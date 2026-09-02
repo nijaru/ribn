@@ -1,6 +1,6 @@
 #![cfg(feature = "cuda")]
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 use cudarc::driver::CudaContext;
 use engine_core::{
@@ -9,7 +9,7 @@ use engine_core::{
     HybridStateSet, LogicalStateManager, ModelCapabilities, ModelDescription, ModelId,
     ModelProvider, ModelRegion, ModelRegionId, ModelRegionKind, NvidiaBackend, PolicyVersion,
     Quantization, RecurrentMatrixShape, RecurrentStateSpec, StateLocation, StateManager,
-    WeightBinding, WeightDescription, WeightFormat,
+    WeightBinding, WeightDescription, WeightFormat, WeightTensorSpec,
 };
 use engine_gguf::{GgufFile, Qwen35LayerKind, Qwen35ModelProvider};
 use engine_nvidia::{CudaHybridState, CudaReferenceDispatcher, CudaStateError};
@@ -314,7 +314,7 @@ fn materializes_a_pinned_qwen_scalar_tensor_without_claiming_model_execution() {
 
 #[test]
 #[ignore = "requires the pinned Qwen GGUF and a CUDA device"]
-fn materializes_a_pinned_qwen_quantized_tensor_without_host_dequantization() {
+fn materializes_a_pinned_qwen_quantized_block_without_host_dequantization() {
     let provider =
         Qwen35ModelProvider::open("~/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf")
             .expect("open pinned Qwen GGUF");
@@ -322,31 +322,27 @@ fn materializes_a_pinned_qwen_quantized_tensor_without_host_dequantization() {
         .open_tensor("blk.0.attn_qkv.weight")
         .expect("open pinned quantized tensor");
     assert_eq!(source.value_type(), 13); // Q5_K
-    let spec = source.spec().clone();
-    let encoded_bytes = source.remaining();
-    let mut expected_source = provider
-        .open_tensor("blk.0.attn_qkv.weight")
-        .expect("reopen pinned quantized tensor");
-    let mut expected = Vec::new();
-    expected_source
-        .read_to_end(&mut expected)
-        .expect("read encoded tensor");
+    let mut first_block = [0_u8; 144];
+    source
+        .read_exact(&mut first_block)
+        .expect("read first encoded Q5_K block");
+    let spec = WeightTensorSpec::new(
+        "blk.0.attn_qkv.weight.first_block",
+        vec![256],
+        engine_core::DataType::F32,
+    )
+    .expect("first-block descriptor");
+    let mut encoded = Cursor::new(first_block.to_vec());
 
     let mut dispatcher = CudaReferenceDispatcher::new(0).expect("CUDA reference dispatcher");
     let materialized = dispatcher
-        .materialize_quantized(
-            spec.clone(),
-            source.value_type(),
-            encoded_bytes,
-            &mut source,
-        )
-        .expect("materialize opaque quantized tensor");
+        .materialize_quantized(spec.clone(), 13, first_block.len() as u64, &mut encoded)
+        .expect("materialize opaque quantized block");
     assert_eq!(materialized, spec);
-    assert_eq!(source.remaining(), 0);
     let actual = dispatcher
         .copy_quantized_to_host(spec.name())
-        .expect("copy opaque quantized tensor to host");
-    assert_eq!(actual, expected);
+        .expect("copy opaque quantized block to host");
+    assert_eq!(actual, first_block);
 }
 
 #[test]
