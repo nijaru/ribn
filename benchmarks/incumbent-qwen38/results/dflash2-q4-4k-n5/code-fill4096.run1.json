@@ -1,0 +1,39 @@
+{
+  "choices": [
+    {
+      "finish_reason": "length",
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "We need answer user's request. Need produce final with complete module code block. Need analyze requirements.\n\nUser provided 15 modules pipeline_stage_0..14, each identical except name. Need write new module pipeline_aggregator that:\n1. Collects results from run_stage_0 through run_stage_14 with the retry semantics shown,\n2. Aggregates per-stage record counts into a summary dict,\n3. Stops at first non-retryable StageError and returns partial results plus the error.\nEmit complete module as single code block.\n\nNeed infer retry semantics shown. In modules: StageError has retryable bool. run_stage functions don't implement retries themselves; they just raise StageError if KeyError (retryable=False). There are constants MAX_RETRIES=3, DEFAULT_TIMEOUT_MS. \"with the retry semantics shown\" likely means aggregator should retry retryable StageErrors up to max_retries? But shown modules don't show retry loop. Maybe need implement aggregator that calls each stage, if StageError and retryable, retry up to config.max_retries? Need decide.\n\nNeed likely import run_stage_0...run_stage_14 and StageConfig/StageError from each? Since each module defines its own StageError and StageConfig. Aggregator should collect results from run_stage_0 through run_stage_14. Need handle non-retryable StageError: stop and return partial results plus error. For retryable errors, retry? \"with the retry semantics shown\" maybe means use MAX_RETRIES = 3 from modules? But no actual retry shown. Could implement: for each stage, attempt up to max_retries (default 3) if StageError.retryable is True; if non-retryable, stop. If retries exhausted, maybe return partial plus error? The requirement only says stops at first non-retryable StageError"
+      }
+    }
+  ],
+  "created": 1787288525,
+  "model": "~/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf",
+  "system_fingerprint": "b10498-5ecbe1ac1",
+  "object": "chat.completion",
+  "usage": {
+    "completion_tokens": 384,
+    "prompt_tokens": 6766,
+    "total_tokens": 7150,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "id": "chatcmpl-8Z1njW1m3oRqKz1L6BnRCKHSTP6SJ5b0",
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 6766,
+    "prompt_ms": 3021.417,
+    "prompt_per_token_ms": 0.44655882352941173,
+    "prompt_per_second": 2239.346637686887,
+    "predicted_n": 384,
+    "predicted_ms": 3788.11,
+    "predicted_per_token_ms": 9.890626631853786,
+    "predicted_per_second": 101.10582850022834,
+    "draft_n": 562,
+    "draft_n_accepted": 270
+  }
+}
