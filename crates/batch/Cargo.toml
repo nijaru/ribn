@@ -10,5 +10,8 @@ publish = false
 [dependencies]
 ribn-foundation = { path = "../foundation" }
 
+[dev-dependencies]
+ribn-safetensors = { path = "../safetensors" }
+
 [lints]
 workspace = true
