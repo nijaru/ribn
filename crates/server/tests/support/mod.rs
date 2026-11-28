@@ -27,6 +27,7 @@ pub struct Plan {
     pub hold: AtomicBool,
     pub fail: AtomicBool,
     pub fail_sync: AtomicBool,
+    pub rejected_prompt_byte: Option<u8>,
     pub live: AtomicUsize,
     pub produced: AtomicUsize,
     pub supports_sampling: bool,
@@ -57,6 +58,15 @@ impl GenerationExecutor for Fixture {
         sequence: SequenceId,
         request: &TokenRequest,
     ) -> Result<Admission, ExecutionError> {
+        if self
+            .plan
+            .rejected_prompt_byte
+            .is_some_and(|byte| request.tokens.as_ref() == [u32::from(byte)])
+        {
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
+                "fixture-specific admission diagnostic",
+            )));
+        }
         self.rows.insert(
             sequence,
             (

@@ -19,7 +19,9 @@ pub(crate) fn stream(
                 return match reason {
                     FinishReason::Length | FinishReason::Stop => Ok(()),
                     FinishReason::Cancelled => Err("generation was cancelled".to_owned()),
-                    FinishReason::Failed(error) => Err(display(error)),
+                    FinishReason::Failed(error) | FinishReason::InvalidRequest(error) => {
+                        Err(display(error))
+                    }
                 };
             }
         }

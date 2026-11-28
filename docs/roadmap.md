@@ -79,8 +79,14 @@ Neither workload establishes a clean competitive ranking.
    `285.2 tok/s`; `c=32` burst: `449.9` vs `223.1 tok/s`; `Prefix burst c=8`:
    `258.5` vs `157.5 tok/s`; `Mixed c=8`: `263.0` vs `179.8 tok/s`; see
    [Metal baseline](../benchmarks/gemma4-metal-baseline.md#unpack-once-m24-gemv-and-native-pre-quantized-mlx-safetensors-loading-2026-11-24)).
-   Formal multi-process matched-quality external serving cohorts, quantized task
-   QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
+   The [six-block HTTP gate](../benchmarks/gemma4-metal-baseline.md#pre-quantized-requalification-and-http-kv-pressure-2026-11-28)
+   confirms deferral, preemption, cancellation and recovery on real E4B.
+   BF16 matched its serial control in the tested burst. Q4/Q8 did not always
+   match, including in a roomy pool without preemption; isolate the packed
+   arithmetic and replay effects on common histories before claiming numerical
+   invariance. Formal multi-process matched-quality external serving cohorts,
+   quantized task QA, multi-model Metal expansion, and CUDA/4090 packed-batch
+   parity remain open.
 3. **Native versus externally prepared executor, concurrently.**
    Test a pinned Gemma model and at least two contexts/shapes through
    a truly Rust-invocable prepared program; compare full numerical/
