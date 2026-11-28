@@ -3023,3 +3023,63 @@ concurrent token-equality gate remains open. No kernel or cache changes follow
 from this screen. Earlier runs, including a matching Q4 burst and a Q8 repeated
 recovery text mismatch, are retained with the script, patch, raw token traces
 and manifests under the ignored `benchmarks/results/qualification/gemma4-metal-pressure/`.
+
+#### Fixed-history packing and replay isolation
+
+A release probe at `30814a0` on the same M3 Max reproduced each selected HTTP
+serial trace for all 32 output steps. The regenerated Q4/Q8 model shards and JSON
+files matched the preceding run's SHA-256 manifests. The probe called `step_packed`
+directly, using the same four rendered prompts and forcing the archived serial
+tokens for every row. Each arm loaded a fresh model with a roomy pool and distinct
+first pages. The Q4/BF16 target was the 29-token telescope prompt; the Q8 target
+was the 31-token river-cleanup prompt. Repeating the serial arm was bit-exact.
+
+Full BF16 logit rows bit-identical to serial on each common history:
+
+| Only the named change | Q4 | Q8 | BF16 |
+| --- | ---: | ---: | ---: |
+| Pack all four prefills, then decode solo | 31/32 | 31/32 | 32/32 |
+| Prefill solo, then pack decode (each of widths 2, 3 and 4) | 1/32 | 1/32 | 32/32 |
+| Cold replay after emitting token 4 / 20, then decode solo | 0/28 · 0/12 | 0/28 · 0/12 | 0/28 · 0/12 |
+| Same replay with 32 / 48 prefix tokens reused | 28/28 · 12/12 | 0/28 · 0/12 | 28/28 · 12/12 |
+
+Packing decode alone reproduced the first roomy HTTP token flip at step 7 for
+Q4 (`47277 → 49757`) and step 29 for Q8 (`28764 → 822`). Q4 also flipped at
+step 15 on the forced history. At width 4, the full-row relative L2 at the first
+flip was 0.00899 for Q4 and 0.00774 for Q8. The Q4 step-7 pair was tied in
+serial and favored the packed choice by 0.125 after packing; the Q8 step-29
+margin moved from +0.125 to −0.125 for the serial choice. Prefill-only packing
+changed the first logit row for Q4/Q8 but did not change any winner. Cold replay
+alone flipped the Q8 step-29 winner at both cuts; cached replay kept that winner
+but was still not exact. Thus neither pressure nor replay is needed for the
+packed decode failure, and cold recomputation can independently change results.
+
+- **Q4:** Repeating the existing single-row quantized projection per packed row
+  recovered 32/32 bit-identical rows at all three widths when applied to the body
+  and LM head. Body-only recovered all winners but just 2/32 exact rows per
+  width; head-only retained both flips. A single-dispatch candidate using the
+  single-row grouped scale/bias expression in the packed loop still flipped step
+  7 and had only 1/32 exact rows per width. Source-level algebra alone was not
+  enough to recover the original evaluation.
+- **Q8:** Repeating the single-row projections alone did not recover the serial
+  winner. Suppressing only single-row FFN fusion changed the serial winner at
+  step 29 to the packed choice; suppressing only K/V or PLE fusion did not.
+  With all three fusions disabled and repeated projections the paths matched
+  32/32, but this matched a **changed** serial control. A side-by-side tap at
+  position 58 kept the archived serial outputs and compared identical FFN
+  activation rows: fused FFN exactly matched dual projection plus separate GeGLU
+  in all 42 layers. Separate single projections instead differed in 59 gate/up
+  channels across 35 layers, changing the GeGLU output in 34 layers. The wider
+  synthetic `10240×2560` test had matched, so shape alone was insufficient to
+  expose this. Against an FP64 dot product over the original affine values,
+  neither projection consistently won (dual closer 31/59, separate closer 28/59;
+  52/59 discrepancies were adjacent BF16 values). At layer 0 up channel 2274,
+  the FP64 value `0.00284573498` lay within `0.00192` BF16 steps of the rounding
+  midpoint between the observed outputs `0.00283813477` and `0.00285339355`.
+
+These are disposable diagnostics. None changes the serving path or numerical
+gate. A replacement must preserve the selected projection contract across
+widths and fused forms, then pass fixed-history replay, independent quality and
+representative serving checks. The probe, patches, token tapes, selected logits
+and FP64 replay are retained under the ignored `gemma4-metal-pressure/` evidence
+as `matched-shapes/`.
