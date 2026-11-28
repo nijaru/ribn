@@ -81,12 +81,15 @@ Neither workload establishes a clean competitive ranking.
    [Metal baseline](../benchmarks/gemma4-metal-baseline.md#unpack-once-m24-gemv-and-native-pre-quantized-mlx-safetensors-loading-2026-11-24)).
    The [six-block HTTP gate](../benchmarks/gemma4-metal-baseline.md#pre-quantized-requalification-and-http-kv-pressure-2026-11-28)
    confirms deferral, preemption, cancellation and recovery on real E4B.
-   BF16 matched its serial control in the tested burst. Q4/Q8 did not always
-   match, including in a roomy pool without preemption; isolate the packed
-   arithmetic and replay effects on common histories before claiming numerical
-   invariance. Formal multi-process matched-quality external serving cohorts,
-   quantized task QA, multi-model Metal expansion, and CUDA/4090 packed-batch
-   parity remain open.
+   BF16 matched its serial control in the tested burst. The
+   [fixed-history probe](../benchmarks/gemma4-metal-baseline.md#fixed-history-packing-and-replay-isolation)
+   reproduced Q4/Q8 winner changes with packed decode alone. Q4's scalar-row
+   diagnostic was exact but its single-dispatch candidate was not. Q8's fused
+   FFN matched dual projection plus GeGLU, not two separate projections on the
+   captured real input. Qualify one projection contract across widths and fused
+   forms before promoting a replacement; gate cold and cached replay separately.
+   Formal multi-process matched-quality external serving cohorts, quantized task
+   QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
 3. **Native versus externally prepared executor, concurrently.**
    Test a pinned Gemma model and at least two contexts/shapes through
    a truly Rust-invocable prepared program; compare full numerical/
