@@ -105,6 +105,8 @@ pub enum FinishReason {
     Length,
     Stop,
     Cancelled,
+    /// An explicitly invalid request refused before first admission.
+    InvalidRequest(ExecutionError),
     Failed(ExecutionError),
 }
 

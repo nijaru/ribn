@@ -953,9 +953,12 @@ collection has a separate byte limit, not the unbounded facade collect helper.
 
 Normal streaming delivers ordered deltas, one finish chunk and `[DONE]`. A failure after
 headers yields one error frame then `[DONE]`, never fabricated successful usage. Before
-headers, malformed/unsupported input is 400, oversize is 413 and temporary overload is
-503. Owner failure is server-scoped and makes readiness faulted; request-local failure
-leaves peers serving. Readiness distinguishes loading, serving, closing and faulted.
+headers, malformed/unsupported input and initial admission reported as `InvalidRequest`
+are 400, oversize is 413 and temporary overload is 503. After SSE headers, the same
+invalid request uses the `invalid_request` code in the error frame. It does not expose
+backend diagnostics on the wire. A failure during execution or readmission is not an
+initial refusal. Owner failure makes readiness faulted; request-local rejection leaves
+peers serving. Readiness distinguishes loading, serving, closing and faulted.
 Metrics use fixed names and no request/model label cardinality.
 
 Shutdown closes transport admission and abandons connections before invoking text

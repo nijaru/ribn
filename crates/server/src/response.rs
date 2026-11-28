@@ -144,6 +144,7 @@ fn finish_reason(reason: &FinishReason) -> Result<&'static str, ApiError> {
     match reason {
         FinishReason::Length => Ok("length"),
         FinishReason::Stop => Ok("stop"),
+        FinishReason::InvalidRequest(_) => Err(ApiError::bad("request rejected by text model")),
         FinishReason::Cancelled | FinishReason::Failed(_) => Err(ApiError::failed()),
     }
 }

@@ -594,6 +594,9 @@ impl Engine {
                         .resource_wait = Some(wait);
                     self.waiting.push_back(index);
                 }
+                Ok(Admission::InvalidRequest(error)) => {
+                    self.terminate(index, FinishReason::InvalidRequest(error));
+                }
                 Ok(Admission::Rejected(error)) => {
                     self.terminate(index, FinishReason::Failed(error));
                 }
@@ -673,7 +676,7 @@ impl Engine {
                         .resource_wait = Some(wait);
                     self.preempted.push_back(index);
                 }
-                Ok(Admission::Rejected(error)) => {
+                Ok(Admission::Rejected(error) | Admission::InvalidRequest(error)) => {
                     self.terminate(index, FinishReason::Failed(error));
                 }
                 Err(error) => {

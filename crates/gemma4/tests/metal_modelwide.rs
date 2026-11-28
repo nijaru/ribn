@@ -371,11 +371,10 @@ fn kv_pool_and_slot_pressure_defer_wake_and_reject_impossibly_large_requests() {
     assert!(
         matches!(
             first_event,
-            Err(_)
-                | Ok(Event::Finished {
-                    reason: ribn::FinishReason::Failed(_),
-                    ..
-                })
+            Ok(Event::Finished {
+                reason: ribn::FinishReason::InvalidRequest(_),
+                ..
+            })
         ),
         "request exceeding total KV pool blocks must fail cleanly, got {first_event:?}"
     );

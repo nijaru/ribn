@@ -259,7 +259,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
             request,
         ) {
             Ok(logical) => logical,
-            Err(error) => return Ok(Admission::Rejected(error)),
+            Err(error) => return Ok(Admission::InvalidRequest(error)),
         };
 
         // Individually impossible requests whose full reachable KV span exceeds the
@@ -274,7 +274,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         let max_reach_pages = kv_reach_tokens.div_ceil(KV_PAGE_TOKENS);
         let pool_blocks = owner.model.kv_pool_total_blocks();
         if max_reach_pages > pool_blocks {
-            return Ok(Admission::Rejected(ExecutionError::new(format!(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(format!(
                 "request needs {max_reach_pages} KV pages, exceeding shared KV pool capacity of {pool_blocks}"
             ))));
         }
@@ -1230,7 +1230,7 @@ mod tests {
         assert!(matches!(
             engine.pop_event_for(bad),
             Some(Event::Finished {
-                reason: FinishReason::Failed(_),
+                reason: FinishReason::InvalidRequest(_),
                 ..
             })
         ));

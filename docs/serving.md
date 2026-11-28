@@ -59,8 +59,10 @@ headers sends an error frame then `[DONE]` without successful finish or usage;
 a broken connection or deadline can end delivery without a final frame.
 
 Before streaming headers: 400 for invalid input (including prompt plus output
-beyond context), 413 for byte limits, 503 with `Retry-After: 1` for unavailable
-or overloaded admission, 500 for generation failure, and 404 for unknown routes.
+beyond context or beyond the paged Gemma model's total KV-pool capacity), 413 for byte limits,
+503 with `Retry-After: 1` for unavailable or overloaded admission, 500 for
+generation failure, and 404 for unknown routes. An invalid request discovered
+after SSE headers uses the `invalid_request` error code instead.
 
 Each HTTP/1 connection serves one request. Defaults include a 256 KiB JSON
 body, 4,096 output tokens, 32 generation slots, 64 connections and a 120-second

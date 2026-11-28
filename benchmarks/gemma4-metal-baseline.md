@@ -2962,4 +2962,64 @@ passed. The online Q8 and Q4 real-artifact gate also matched all 12 winners
 and preserved bit-identical prefix replay at each precision. Worst relative L2
 and KL were 0.06316 and 0.013561 for Q8, and 0.43213 and 0.605768 for Q4;
 argmax agreement on these histories does not establish task-quality parity.
-The real pre-quantized package gate was not rerun.
+The real pre-quantized package gate was not rerun in that pass.
+
+### Pre-quantized requalification and HTTP KV pressure (2026-11-28)
+
+On the M3 Max, rebuilt native affine group-64 Q8 and Q4 packages from the pinned
+`ee0ef6023621cff504d758262d4e04895a5af4a2` E4B BF16 snapshot with
+`mlx-lm==0.32.2`, `mlx==0.32.4`, and `mlx-metal==0.32.4`:
+
+```sh
+mlx_lm.convert --hf-path "$RIBN_GEMMA_PACKAGE" --mlx-path "$quantized" \
+  -q --q-group-size 64 --q-bits "$bits"
+RIBN_GEMMA_PREQUANT_PACKAGE="$quantized" \
+  cargo test -p engine-gemma4 --release --features metal --locked --test metal_modelwide \
+    -- e4b_prequantized_mlx_oracle_and_prefix_gate --ignored --nocapture --test-threads=1
+```
+
+With the archived BF16 tensors, both packages matched all 12 winners and replayed
+a 512-token cached prefix bit-identically. Worst relative L2/KL were
+0.05542/0.005627 for Q8 and 0.45932/0.391364 for Q4. These are measurements, not
+an expanded tolerance or a task-quality grant.
+
+For HTTP, a disposable release build put a six-block limit on the unchanged
+`serve-gemma` load path and logged the existing KV deferral, preemption and token
+commit points. It did not change kernels, scheduling policy or the default
+2,048-block pool. Each precision used separate fresh processes for serial control,
+a four-request concurrent control at 2,048 blocks and a four-request burst at
+six blocks. All requests used the real chat template, greedy sampling, EOS
+ignored, and a 32-token limit. Their prompts occupied 30/30/29/31 tokens, so
+every request fit individually but the four initial prompts required eight
+blocks before decode. No pre-quantized server invocation set `--quantize`.
+
+The lifecycle screen passed for BF16 and Q8 (one run each) and Q4 (three runs).
+Each constrained burst reached six pinned blocks with four live HTTP requests;
+logs recorded two capacity deferrals and three completion-safe preemptions.
+Every request delivered 32 committed tokens, a single length finish and
+`[DONE]`. Pinned and live counts returned to zero. An impossible 160-token
+budget returned HTTP 400 with `invalid_request`, not the pre-fix HTTP 500.
+Closing a 48-token stream after its first content delta incremented abandonment
+and released all pinned blocks. Fresh and repeated recovery requests matched their
+serial controls in these five runs. Both roomy and constrained servers shut down
+cleanly. This is a real-model lifecycle check with a small pool, not a production
+capacity or performance measurement.
+
+Exact emitted token sequences versus the same package's serial control:
+
+| Precision | Roomy burst, no preemption | Six-block burst |
+| --- | ---: | ---: |
+| BF16 | 4/4 | 4/4 |
+| Q8 | 3/4 | 3/4 |
+| Q4, three runs | 9/12 | 9/12 |
+
+The Q4 telescope prompt first differed at output token 7 in all roomy cold
+bursts, and at 7 or 25 in constrained bursts. An earlier constrained trace
+differed at token 7 before that request's first preemption (after token 20).
+The Q8 river-cleanup prompt first differed at token 29 in both cold burst arms.
+These mismatches do not require preemption, but the comparison does not re-create
+identical packed schedules or isolate the contribution of replay. The quantized
+concurrent token-equality gate remains open. No kernel or cache changes follow
+from this screen. Earlier runs, including a matching Q4 burst and a Q8 repeated
+recovery text mismatch, are retained with the script, patch, raw token traces
+and manifests under the ignored `benchmarks/results/qualification/gemma4-metal-pressure/`.

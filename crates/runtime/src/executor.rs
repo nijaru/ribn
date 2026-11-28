@@ -119,9 +119,13 @@ pub struct StepCompletion {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Admission {
     Ready,
-    /// Permanent request-local refusal. No new admission resources are retained;
-    /// existing peer continuations remain usable.
+    /// Clean backend refusal without classifying the client's input as invalid.
+    /// No new admission resources are retained and peers remain usable.
     Rejected(ExecutionError),
+    /// The initial request is permanently infeasible or invalid. Unlike a
+    /// backend refusal, a caller must change the request rather than retry it.
+    /// No new admission resources are retained.
+    InvalidRequest(ExecutionError),
     /// No sequence resources were retained. Register before checking the
     /// blocking condition; the engine retries only when the source changes.
     /// The driver arms this registration on its bounded wake transport before parking.
@@ -212,7 +216,8 @@ pub trait GenerationExecutor: Send {
     ///
     /// # Errors
     /// Reports an execution-owner failure. Retain uncertain construction resources
-    /// until synchronization; report clean request refusal with `Admission::Rejected`.
+    /// until synchronization. Use `Admission::InvalidRequest` when the input must
+    /// change, or `Admission::Rejected` for a clean backend refusal.
     fn admit(
         &mut self,
         request_id: RequestId,

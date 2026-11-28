@@ -145,6 +145,58 @@ async fn completion_chat_streaming_and_usage_have_one_ordered_terminal() {
 }
 
 #[tokio::test]
+async fn permanent_admission_rejection_is_a_client_error_in_both_modes() {
+    let running = Running::start(
+        ServerConfig::default(),
+        Arc::new(Plan {
+            rejected_prompt_byte: Some(b'r'),
+            ..Plan::default()
+        }),
+        2,
+    )
+    .await;
+    let rejected = |stream| {
+        json!({
+            "model": "ribn", "prompt": "r", "max_tokens": 3, "stream": stream
+        })
+        .to_string()
+    };
+    let collected = running.post("/v1/completions", &rejected(false)).await;
+    assert_eq!(collected.status, 400);
+    let error: Value = serde_json::from_str(&collected.body).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(error.get("usage").is_none());
+    assert!(!collected.body.contains("fixture-specific"));
+
+    let streamed = running.post("/v1/completions", &rejected(true)).await;
+    assert_eq!(
+        streamed.status, 200,
+        "SSE headers precede backend admission"
+    );
+    let frames: Vec<_> = streamed
+        .body
+        .split("\n\n")
+        .filter_map(|frame| frame.strip_prefix("data: "))
+        .collect();
+    assert_eq!(frames.len(), 2);
+    let error: Value = serde_json::from_str(frames[0]).unwrap();
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(error.get("usage").is_none());
+    assert!(!streamed.body.contains("fixture-specific"));
+    assert_eq!(frames[1], "[DONE]");
+
+    assert_eq!(running.get("/ready").await.status, 200);
+    assert_eq!(
+        running
+            .post("/v1/completions", &prompt(false, 1))
+            .await
+            .status,
+        200
+    );
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
 async fn malformed_unsupported_and_oversized_bodies_do_not_poison_peers() {
     let config = ServerConfig {
         max_body_bytes: 512,
