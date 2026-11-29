@@ -388,7 +388,11 @@ fixed page size per model, whole pages per sequence, capacity `pages * page_toke
 while Qwen still materializes one contiguous run per sequence with an identity-bound
 table. The Gemma 4 Metal model-wide path shares a resident pool of 16-token blocks,
 reuses exact prefix pages, evicts unpinned pages and opts into the AR engine's
-completion-safe recomputation preemption. Qwen's shared-arena work remains open.
+completion-safe recomputation preemption. The eviction index contains only
+unpinned cached leaves, ordered by last use. Pinning removes a leaf from the
+index. Losing the final child can expose an unpinned ancestor without refreshing
+its age. Eviction recycles a resident block; it does not refund backing bytes.
+Qwen's shared-arena work remains open.
 
 Continuation is the state a sequence must keep to continue: full-attention KV,
 sliding-window KV, recurrent matrices and convolution history, and hybrid combinations

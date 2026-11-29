@@ -3224,3 +3224,28 @@ a changed arithmetic baseline, require fixed-history full-model checks
 (including cold and cached replay) and independent quality acceptance. The
 capture patch, runner, operands, and log are under `explicit-reduction/`
 alongside the ignored pressure evidence.
+
+### Indexed KV eviction under cache churn (2026-11-29)
+
+The host pool now indexes only unpinned cached leaves in LRU order. Pinning
+removes a leaf from the index; evicting a last child can expose its parent
+at the parent's original age. This changes victim selection from a full scan
+to an ordered lookup without changing the policy or resident KV storage.
+
+On M3 Max, a single-threaded release probe compared seven interleaved runs of
+20,000 two-page prompt cycles per configuration against `d295fb2`. Each run
+started with a full pool. Block-ID digests, hit-token totals and eviction
+counts matched the scan. Median host times, in ns per cycle:
+
+| Pool | Workload | Scan | Index |
+| --- | --- | ---: | ---: |
+| 2,048 blocks | Cold churn | 3,185 | 464 |
+| 2,048 blocks | Repeated prompt with prefix hit | 109 | 159 |
+| 64 blocks | Cold churn | 491 | 481 |
+| 64 blocks | Repeated prompt with prefix hit | 109 | 144 |
+
+The large full pool benefits under churn; a warmed hit pays a small index
+update cost. This is an allocator probe, not a throughput or TTFT result.
+The synthetic `metal_modelwide` tests passed bit-exact cache reuse and LRU
+eviction, plus pressure deferral, wakeup and rejection of impossible requests.
+No full-model Metal serving or CUDA device benchmark ran for this change.
