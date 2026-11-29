@@ -21,8 +21,10 @@ use engine_metal::{
 use ribn_foundation::{BlockPoolError, BytePool};
 use std::{collections::BTreeMap, sync::Arc};
 
+mod batch_scratch;
+mod execution_backing;
 mod kv_backing;
-use kv_backing::{KvBacking, KvBackingPlan};
+use execution_backing::{ExecutionBacking, ExecutionLayout};
 
 /// Weight quantization policy for `Gemma4MetalModelWide`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -461,36 +463,6 @@ struct SlotState {
     last_node: u64,
 }
 
-struct BatchScratch {
-    hidden: MetalDeviceBf16,
-    normed: MetalDeviceBf16,
-    proj_out: MetalDeviceBf16,
-    ple_id: MetalDeviceBf16,
-    ple_proj: MetalDeviceBf16,
-    per_layer_ple: MetalDeviceBf16,
-    q_buf: MetalDeviceBf16,
-    k_buf: MetalDeviceBf16,
-    v_buf: MetalDeviceBf16,
-    attn_out: MetalDeviceBf16,
-    ffn_gate: MetalDeviceBf16,
-    ffn_up: MetalDeviceBf16,
-    ple_gate: MetalDeviceBf16,
-    tail_hidden: MetalDeviceBf16,
-    tail_normed: MetalDeviceBf16,
-    tail_ple: MetalDeviceBf16,
-    final_normed: MetalDeviceBf16,
-    logits: MetalDeviceBf16,
-    token_ids: MetalDeviceU32,
-    row_slot: MetalDeviceU32,
-    row_pos: MetalDeviceU32,
-    out_row_slot: MetalDeviceU32,
-    out_row_pos: MetalDeviceU32,
-    block_table: MetalDeviceU32,
-    output_rows: MetalDeviceU32,
-    argmax_out: MetalDeviceU32,
-    error_flag: MetalDeviceU32,
-}
-
 /// Model-wide Gemma 4 Metal engine with paged KV pool, radix prefix caching, and continuous batching.
 pub struct Gemma4MetalModelWide {
     executor: MetalBf16Executor,
@@ -498,11 +470,10 @@ pub struct Gemma4MetalModelWide {
     gelu_table: MetalBf16Buffer,
     inv_freqs: Vec<MetalDeviceF32>,
     // Present in every live model. Drop can move the whole backing into quarantine.
-    kv_backing: Option<KvBacking>,
+    backing: Option<ExecutionBacking>,
     last_kv_owner: usize,
     kv_pool: PagedKvPool,
     max_pages_per_seq: usize,
-    scratch: BatchScratch,
     slots: Vec<Option<SlotState>>,
     limits: Gemma4MetalModelWideConfig,
     // Reusable host staging vectors to avoid per-step heap allocations.
@@ -519,7 +490,7 @@ pub struct Gemma4MetalModelWide {
 impl Drop for Gemma4MetalModelWide {
     fn drop(&mut self) {
         if self.executor.retire_failure().is_err()
-            && let Some(backing) = self.kv_backing.take()
+            && let Some(backing) = self.backing.take()
         {
             // The native owner also quarantines any unresolved command. Retain
             // this backing *and* its charge rather than granting the bytes again.
@@ -530,7 +501,7 @@ impl Drop for Gemma4MetalModelWide {
 
 impl Gemma4MetalModelWide {
     /// Load weights and pre-allocate paged KV and scratch on Metal, using a
-    /// private authority for this model's resident KV buffers.
+    /// private authority for this model's resident KV and batch scratch buffers.
     ///
     /// # Errors
     /// Rejects invalid limits, device/compilation failure, weight load failure, or OOM.
@@ -541,13 +512,14 @@ impl Gemma4MetalModelWide {
         Self::load_inner(source, limits, None)
     }
 
-    /// Prepare the native model after reserving its resident K/V buffer lengths
-    /// from a caller-supplied authority. Weights, scratch, and driver overhead
-    /// are outside this grant. This does not change page or slot limits.
+    /// Prepare the native model after reserving its resident K/V and batch
+    /// scratch buffer lengths from a caller-supplied authority. Weights, `RoPE`
+    /// and `GeLU` constants, host staging and driver overhead are outside this
+    /// grant. It does not change page or slot limits.
     ///
     /// # Errors
-    /// Also rejects a closed or insufficient KV authority before device preparation.
-    pub fn load_with_kv_authority(
+    /// Also rejects a closed or insufficient authority before device preparation.
+    pub fn load_with_execution_authority(
         source: &Gemma4Source,
         limits: Gemma4MetalModelWideConfig,
         authority: &Arc<BytePool>,
@@ -555,10 +527,6 @@ impl Gemma4MetalModelWide {
         Self::load_inner(source, limits, Some(authority))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "prepares one engine's weights, KV backing, RoPE frequencies, and scratch"
-    )]
     fn load_inner(
         source: &Gemma4Source,
         mut limits: Gemma4MetalModelWideConfig,
@@ -592,14 +560,21 @@ impl Gemma4MetalModelWide {
         }
 
         Gemma4MetalQuant::resolve_for_source(Some(limits.quant), source.encoding())?;
-        let kv_plan = KvBackingPlan::new(config, limits.num_kv_blocks)?;
-        let kv_lease = match authority {
-            Some(authority) => authority.reserve(kv_plan.bytes),
-            None => BytePool::new(kv_plan.bytes).shared().reserve(kv_plan.bytes),
+        let layout = ExecutionLayout::new(config, limits, max_pages_per_seq)?;
+        let lease = match authority {
+            Some(authority) => authority.reserve(layout.bytes),
+            None => BytePool::new(layout.bytes).shared().reserve(layout.bytes),
         }
-        .map_err(|error| Gemma4Error::new("Metal KV backing", error.to_string()))?;
+        .map_err(|error| Gemma4Error::new("Metal execution backing", error.to_string()))?;
 
         let executor = MetalBf16Executor::new().map_err(|e| metal_error(&e))?;
+        // Fail on an unmaterializable execution layout before uploading weights.
+        let last_kv_owner = layout.last_kv_owner();
+        let backing = layout.materialize(
+            lease,
+            |n| executor.alloc_bf16(n).map_err(|e| metal_error(&e)),
+            |n| executor.alloc_u32(n).map_err(|e| metal_error(&e)),
+        )?;
         let gelu = GeluTable::new()?;
         let gelu_table = executor
             .upload(gelu.values())
@@ -607,57 +582,12 @@ impl Gemma4MetalModelWide {
         let weights = ModelWideWeights::load(source, &executor, limits.quant)?;
 
         let mut inv_freqs = Vec::with_capacity(config.layers().len());
-        let mut max_head_dim = 0_usize;
-        for (layer, geometry) in config.layers().iter().enumerate() {
-            max_head_dim = max_head_dim.max(geometry.head_dim);
+        for layer in 0..config.layers().len() {
             let freqs = inverse_frequencies(config, layer)?;
             inv_freqs.push(executor.upload_f32(&freqs).map_err(|e| metal_error(&e))?);
         }
-        let last_kv_owner = kv_plan.last_owner;
-        let kv_backing = kv_plan.materialize(kv_lease, |elements| {
-            executor.alloc_bf16(elements).map_err(|e| metal_error(&e))
-        })?;
-
         let max_m = limits.max_batch_tokens;
         let max_out = limits.max_sequences;
-        let hidden_size = config.hidden_size();
-        let intermediate = config.intermediate_size();
-        let packed_ple = config.packed_ple_dim();
-        let max_q_cols = config.num_attention_heads() * max_head_dim;
-        let max_kv_cols = config.num_key_value_heads() * max_head_dim;
-
-        let alloc = |n: usize| executor.alloc_bf16(n).map_err(|e| metal_error(&e));
-        let alloc_u32 = |n: usize| executor.alloc_u32(n).map_err(|e| metal_error(&e));
-
-        let scratch = BatchScratch {
-            hidden: alloc(max_m * hidden_size)?,
-            normed: alloc(max_m * hidden_size)?,
-            proj_out: alloc(max_m * hidden_size)?,
-            ple_id: alloc(max_m * packed_ple)?,
-            ple_proj: alloc(max_m * packed_ple)?,
-            per_layer_ple: alloc(max_m * packed_ple)?,
-            q_buf: alloc(max_m * max_q_cols)?,
-            k_buf: alloc(max_m * max_kv_cols)?,
-            v_buf: alloc(max_m * max_kv_cols)?,
-            attn_out: alloc(max_m * max_q_cols)?,
-            ffn_gate: alloc(max_m * intermediate)?,
-            ffn_up: alloc(max_m * intermediate)?,
-            ple_gate: alloc(max_m * config.ple_dim())?,
-            tail_hidden: alloc(max_out * hidden_size)?,
-            tail_normed: alloc(max_out * hidden_size)?,
-            tail_ple: alloc(max_out * config.ple_dim())?,
-            final_normed: alloc(max_out * hidden_size)?,
-            logits: alloc(max_out * config.vocab_size())?,
-            token_ids: alloc_u32(max_m)?,
-            row_slot: alloc_u32(max_m)?,
-            row_pos: alloc_u32(max_m)?,
-            out_row_slot: alloc_u32(max_out)?,
-            out_row_pos: alloc_u32(max_out)?,
-            block_table: alloc_u32(limits.max_sequences * max_pages_per_seq)?,
-            output_rows: alloc_u32(max_out)?,
-            argmax_out: alloc_u32(max_out)?,
-            error_flag: alloc_u32(1)?,
-        };
 
         let kv_pool = PagedKvPool::new(limits.num_kv_blocks)
             .map_err(|error| Gemma4Error::new("KV pool", error.to_string()))?;
@@ -669,11 +599,10 @@ impl Gemma4MetalModelWide {
             weights,
             gelu_table,
             inv_freqs,
-            kv_backing: Some(kv_backing),
+            backing: Some(backing),
             last_kv_owner,
             kv_pool,
             max_pages_per_seq,
-            scratch,
             slots,
             limits,
             host_tokens: Vec::with_capacity(max_m),
@@ -705,13 +634,19 @@ impl Gemma4MetalModelWide {
     /// Charged resident K/V buffer bytes, independent of slot occupancy.
     #[must_use]
     pub const fn kv_resident_bytes(&self) -> u64 {
-        self.kv_backing().bytes()
+        self.backing().kv.bytes
     }
 
-    const fn kv_backing(&self) -> &KvBacking {
-        self.kv_backing
+    /// Charged resident bytes for K/V and batch scratch together.
+    #[must_use]
+    pub const fn execution_resident_bytes(&self) -> u64 {
+        self.backing().bytes()
+    }
+
+    const fn backing(&self) -> &ExecutionBacking {
+        self.backing
             .as_ref()
-            .expect("live model owns KV backing")
+            .expect("live model owns execution backing")
     }
 
     #[must_use]
@@ -966,7 +901,10 @@ impl Gemma4MetalModelWide {
                 .map_err(|_| Gemma4Error::new("Metal modelwide", "block index exceeds u32"))?;
             self.host_page_row.push(phys_u32);
         }
-        self.scratch
+        self.backing
+            .as_mut()
+            .expect("live model owns execution backing")
+            .scratch
             .block_table
             .write_at(slot * self.max_pages_per_seq, &self.host_page_row)
             .map_err(|e| metal_error(&e))
@@ -1014,7 +952,7 @@ impl Gemma4MetalModelWide {
             return Err(error);
         }
 
-        let flags = self.scratch.error_flag.as_slice(1)[0];
+        let flags = self.backing().scratch.error_flag.as_slice(1)[0];
         if flags != 0 {
             self.faulted = true;
             return Err(Gemma4Error::new(
@@ -1031,9 +969,10 @@ impl Gemma4MetalModelWide {
         self.commit_packed(items)?;
 
         let vocab_size = self.weights.config().vocab_size();
+        let scratch = &self.backing().scratch;
         Ok(PackedStepOutput {
-            argmax: self.scratch.argmax_out.as_slice(out_rows),
-            logits: self.scratch.logits.as_slice(out_rows * vocab_size),
+            argmax: scratch.argmax_out.as_slice(out_rows),
+            logits: scratch.logits.as_slice(out_rows * vocab_size),
             vocab_size,
         })
     }
@@ -1158,35 +1097,40 @@ impl Gemma4MetalModelWide {
         for &(slot, _) in slots {
             self.sync_slot_block_table(slot)?;
         }
-        self.scratch
+        let scratch = &mut self
+            .backing
+            .as_mut()
+            .expect("live model owns execution backing")
+            .scratch;
+        scratch
             .token_ids
             .write(&self.host_tokens)
             .map_err(|e| metal_error(&e))?;
-        self.scratch
+        scratch
             .row_slot
             .write(&self.host_slots)
             .map_err(|e| metal_error(&e))?;
-        self.scratch
+        scratch
             .row_pos
             .write(&self.host_pos)
             .map_err(|e| metal_error(&e))?;
         if out_rows > 0 {
-            self.scratch
+            scratch
                 .output_rows
                 .write(&self.host_out_rows)
                 .map_err(|e| metal_error(&e))?;
             if out_rows < total_tokens {
-                self.scratch
+                scratch
                     .out_row_slot
                     .write(&self.host_out_slots)
                     .map_err(|e| metal_error(&e))?;
-                self.scratch
+                scratch
                     .out_row_pos
                     .write(&self.host_out_pos)
                     .map_err(|e| metal_error(&e))?;
             }
         }
-        self.scratch
+        scratch
             .error_flag
             .write(&[0_u32])
             .map_err(|e| metal_error(&e))
@@ -1197,7 +1141,9 @@ impl Gemma4MetalModelWide {
         reason = "single-command-buffer 42-layer Gemma 4 forward encoding"
     )]
     fn encode_and_submit(&self, total_tokens: usize, out_rows: usize) -> Result<(), Gemma4Error> {
-        let kv_caches = &self.kv_backing().owners;
+        let backing = self.backing();
+        let kv_caches = &backing.kv.owners;
+        let scratch = &backing.scratch;
         let config = self.weights.config();
         let hidden_size = config.hidden_size();
         let intermediate = config.intermediate_size();
@@ -1223,37 +1169,37 @@ impl Gemma4MetalModelWide {
         // 1. Embeddings + PLE projection/norm/combine/transpose
         self.weights.encode_embed(
             &mut session,
-            &self.scratch.token_ids,
+            &scratch.token_ids,
             ParameterId::TokenEmbedding,
-            &self.scratch.hidden,
+            &scratch.hidden,
             total_tokens,
             hidden_size,
             embed_scale,
         )?;
         self.weights.encode_embed(
             &mut session,
-            &self.scratch.token_ids,
+            &scratch.token_ids,
             ParameterId::PleEmbedding,
-            &self.scratch.ple_id,
+            &scratch.ple_id,
             total_tokens,
             packed_ple,
             ple_scale,
         )?;
         self.weights.encode_linear(
             &mut session,
-            &self.scratch.hidden,
+            &scratch.hidden,
             ParameterId::PleProjection,
-            &self.scratch.ple_proj,
+            &scratch.ple_proj,
             total_tokens,
             packed_ple,
             hidden_size,
         )?;
         session
             .ple_combine_transpose(
-                &self.scratch.ple_proj,
-                &self.scratch.ple_id,
+                &scratch.ple_proj,
+                &scratch.ple_id,
                 ple_norm_w,
-                &self.scratch.per_layer_ple,
+                &scratch.per_layer_ple,
                 total_tokens,
                 num_layers,
                 ple_dim,
@@ -1272,10 +1218,10 @@ impl Gemma4MetalModelWide {
         //    FLOPs on Gemma 4 E4B with zero approximation).
         let mut pruned = false;
         let mut active_tokens = total_tokens;
-        let mut active_hidden = &self.scratch.hidden;
-        let mut active_normed = &self.scratch.normed;
-        let mut active_slots = &self.scratch.row_slot;
-        let mut active_pos = &self.scratch.row_pos;
+        let mut active_hidden = &scratch.hidden;
+        let mut active_normed = &scratch.normed;
+        let mut active_slots = &scratch.row_slot;
+        let mut active_pos = &scratch.row_pos;
 
         for (layer, geometry) in config.layers().iter().enumerate() {
             let head_dim = geometry.head_dim;
@@ -1308,21 +1254,21 @@ impl Gemma4MetalModelWide {
                         layer,
                         parameter: LayerParameter::Value,
                     },
-                    &self.scratch.k_buf,
-                    &self.scratch.v_buf,
+                    &scratch.k_buf,
+                    &scratch.v_buf,
                     active_tokens,
                     kv_cols,
                     hidden_size,
                 )?;
                 session
                     .kv_norm_rope_write(
-                        &self.scratch.k_buf,
-                        &self.scratch.v_buf,
+                        &scratch.k_buf,
+                        &scratch.v_buf,
                         self.weights.layer_bf16(layer, LayerParameter::KeyNorm)?,
                         &self.inv_freqs[layer],
                         active_slots,
                         active_pos,
-                        &self.scratch.block_table,
+                        &scratch.block_table,
                         &owner_kv.keys,
                         &owner_kv.values,
                         active_tokens,
@@ -1341,10 +1287,10 @@ impl Gemma4MetalModelWide {
                 if out_rows < total_tokens {
                     session
                         .gather_rows(
-                            &self.scratch.hidden,
+                            &scratch.hidden,
                             0,
-                            &self.scratch.output_rows,
-                            &self.scratch.tail_hidden,
+                            &scratch.output_rows,
+                            &scratch.tail_hidden,
                             total_tokens,
                             out_rows,
                             hidden_size,
@@ -1352,10 +1298,10 @@ impl Gemma4MetalModelWide {
                         .map_err(|e| metal_error(&e))?;
                     session
                         .gather_rows(
-                            &self.scratch.normed,
+                            &scratch.normed,
                             0,
-                            &self.scratch.output_rows,
-                            &self.scratch.tail_normed,
+                            &scratch.output_rows,
+                            &scratch.tail_normed,
                             total_tokens,
                             out_rows,
                             hidden_size,
@@ -1363,10 +1309,10 @@ impl Gemma4MetalModelWide {
                         .map_err(|e| metal_error(&e))?;
                     pruned = true;
                     active_tokens = out_rows;
-                    active_hidden = &self.scratch.tail_hidden;
-                    active_normed = &self.scratch.tail_normed;
-                    active_slots = &self.scratch.out_row_slot;
-                    active_pos = &self.scratch.out_row_pos;
+                    active_hidden = &scratch.tail_hidden;
+                    active_normed = &scratch.tail_normed;
+                    active_slots = &scratch.out_row_slot;
+                    active_pos = &scratch.out_row_pos;
                 }
             }
 
@@ -1377,14 +1323,14 @@ impl Gemma4MetalModelWide {
                     layer,
                     parameter: LayerParameter::Query,
                 },
-                &self.scratch.q_buf,
+                &scratch.q_buf,
                 active_tokens,
                 q_cols,
                 hidden_size,
             )?;
             session
                 .q_norm_rope(
-                    &self.scratch.q_buf,
+                    &scratch.q_buf,
                     self.weights.layer_bf16(layer, LayerParameter::QueryNorm)?,
                     &self.inv_freqs[layer],
                     active_pos,
@@ -1404,13 +1350,13 @@ impl Gemma4MetalModelWide {
             };
             session
                 .flash_attention(
-                    &self.scratch.q_buf,
+                    &scratch.q_buf,
                     &donor_kv.keys,
                     &donor_kv.values,
-                    &self.scratch.attn_out,
+                    &scratch.attn_out,
                     active_slots,
                     active_pos,
-                    &self.scratch.block_table,
+                    &scratch.block_table,
                     active_tokens,
                     heads,
                     kv_heads,
@@ -1422,12 +1368,12 @@ impl Gemma4MetalModelWide {
 
             self.weights.encode_linear(
                 &mut session,
-                &self.scratch.attn_out,
+                &scratch.attn_out,
                 ParameterId::Layer {
                     layer,
                     parameter: LayerParameter::AttentionOutput,
                 },
-                &self.scratch.proj_out,
+                &scratch.proj_out,
                 active_tokens,
                 hidden_size,
                 q_cols,
@@ -1435,12 +1381,12 @@ impl Gemma4MetalModelWide {
             session
                 .post_norm_add_pre_norm(
                     active_hidden,
-                    &self.scratch.proj_out,
+                    &scratch.proj_out,
                     self.weights
                         .layer_bf16(layer, LayerParameter::PostAttentionNorm)?,
                     self.weights
                         .layer_bf16(layer, LayerParameter::PreFeedforwardNorm)?,
-                    &self.scratch.proj_out,
+                    &scratch.proj_out,
                     active_tokens,
                     hidden_size,
                     epsilon,
@@ -1449,7 +1395,7 @@ impl Gemma4MetalModelWide {
 
             self.weights.encode_gate_up_geglu(
                 &mut session,
-                &self.scratch.proj_out,
+                &scratch.proj_out,
                 ParameterId::Layer {
                     layer,
                     parameter: LayerParameter::Gate,
@@ -1459,21 +1405,21 @@ impl Gemma4MetalModelWide {
                     parameter: LayerParameter::Up,
                 },
                 &self.gelu_table,
-                &self.scratch.ffn_gate,
-                &self.scratch.ffn_up,
-                &self.scratch.error_flag,
+                &scratch.ffn_gate,
+                &scratch.ffn_up,
+                &scratch.error_flag,
                 active_tokens,
                 intermediate,
                 hidden_size,
             )?;
             self.weights.encode_linear(
                 &mut session,
-                &self.scratch.ffn_gate,
+                &scratch.ffn_gate,
                 ParameterId::Layer {
                     layer,
                     parameter: LayerParameter::Down,
                 },
-                &self.scratch.proj_out,
+                &scratch.proj_out,
                 active_tokens,
                 hidden_size,
                 intermediate,
@@ -1481,7 +1427,7 @@ impl Gemma4MetalModelWide {
             session
                 .rms_norm_residual_add_scale(
                     active_hidden,
-                    &self.scratch.proj_out,
+                    &scratch.proj_out,
                     self.weights
                         .layer_bf16(layer, LayerParameter::PostFeedforwardNorm)?,
                     None,
@@ -1494,18 +1440,18 @@ impl Gemma4MetalModelWide {
             let (ple_up, ple_up_offset) = if pruned {
                 session
                     .gather_rows(
-                        &self.scratch.per_layer_ple,
+                        &scratch.per_layer_ple,
                         layer * total_tokens * ple_dim,
-                        &self.scratch.output_rows,
-                        &self.scratch.tail_ple,
+                        &scratch.output_rows,
+                        &scratch.tail_ple,
                         total_tokens,
                         out_rows,
                         ple_dim,
                     )
                     .map_err(|e| metal_error(&e))?;
-                (&self.scratch.tail_ple, 0)
+                (&scratch.tail_ple, 0)
             } else {
-                (&self.scratch.per_layer_ple, layer * total_tokens * ple_dim)
+                (&scratch.per_layer_ple, layer * total_tokens * ple_dim)
             };
             self.weights.encode_linear_geglu(
                 &mut session,
@@ -1517,20 +1463,20 @@ impl Gemma4MetalModelWide {
                 ple_up,
                 ple_up_offset,
                 &self.gelu_table,
-                &self.scratch.ple_gate,
-                &self.scratch.error_flag,
+                &scratch.ple_gate,
+                &scratch.error_flag,
                 active_tokens,
                 ple_dim,
                 hidden_size,
             )?;
             self.weights.encode_linear(
                 &mut session,
-                &self.scratch.ple_gate,
+                &scratch.ple_gate,
                 ParameterId::Layer {
                     layer,
                     parameter: LayerParameter::PleProjection,
                 },
-                &self.scratch.proj_out,
+                &scratch.proj_out,
                 active_tokens,
                 hidden_size,
                 ple_dim,
@@ -1538,7 +1484,7 @@ impl Gemma4MetalModelWide {
             session
                 .rms_norm_residual_add_scale(
                     active_hidden,
-                    &self.scratch.proj_out,
+                    &scratch.proj_out,
                     self.weights
                         .layer_bf16(layer, LayerParameter::PostPleNorm)?,
                     Some(
@@ -1560,7 +1506,7 @@ impl Gemma4MetalModelWide {
                     .rms_norm(
                         active_hidden,
                         Some(final_norm),
-                        &self.scratch.final_normed,
+                        &scratch.final_normed,
                         out_rows,
                         hidden_size,
                         epsilon,
@@ -1569,10 +1515,10 @@ impl Gemma4MetalModelWide {
             } else {
                 session
                     .gather_rows_rms(
-                        &self.scratch.hidden,
-                        &self.scratch.output_rows,
+                        &scratch.hidden,
+                        &scratch.output_rows,
                         final_norm,
-                        &self.scratch.final_normed,
+                        &scratch.final_normed,
                         total_tokens,
                         out_rows,
                         hidden_size,
@@ -1582,18 +1528,18 @@ impl Gemma4MetalModelWide {
             }
             self.weights.encode_linear(
                 &mut session,
-                &self.scratch.final_normed,
+                &scratch.final_normed,
                 ParameterId::TokenEmbedding,
-                &self.scratch.logits,
+                &scratch.logits,
                 out_rows,
                 config.vocab_size(),
                 hidden_size,
             )?;
             session
                 .softcap_argmax(
-                    &self.scratch.logits,
-                    &self.scratch.argmax_out,
-                    &self.scratch.error_flag,
+                    &scratch.logits,
+                    &scratch.argmax_out,
+                    &scratch.error_flag,
                     out_rows,
                     config.vocab_size(),
                     config.final_logit_softcapping(),
@@ -1677,73 +1623,139 @@ mod tests {
         assert_eq!(default_kv_blocks(2, 4), 8);
     }
 
+    const BACKING_LIMITS: Gemma4MetalModelWideConfig = Gemma4MetalModelWideConfig {
+        max_sequences: 2,
+        max_positions: 64,
+        max_batch_tokens: 64,
+        num_kv_blocks: 4,
+        quant: Gemma4MetalQuant::Bf16,
+    };
+
     #[test]
-    fn kv_budget_rejects_impossible_or_closed_authorities_before_preparation() {
-        // 4 pages × 16 tokens, one KV head, two owners (4 and 8 lanes),
-        // two BF16 buffers per owner. Shared consumers add no buffers.
-        const EXPECTED_KV_BYTES: u64 = 4 * 16 * (4 + 8) * 2 * 2;
+    fn execution_budget_rejects_impossible_or_closed_authorities_before_preparation() {
+        // Two KV owners (4 and 8 lanes), one head, 4 pages of 16 tokens.
+        const KV_BYTES: u64 = 4 * 16 * (4 + 8) * 2 * 2;
+        const SCRATCH_BYTES: u64 = 15_932;
         let dir = Dir::new();
         let pkg = package(&dir, &inventory(), false);
         let source = Gemma4Source::open(&pkg).unwrap();
-        let limits = Gemma4MetalModelWideConfig {
-            max_sequences: 2,
-            max_positions: 64,
-            max_batch_tokens: 64,
-            num_kv_blocks: 4,
-            ..Gemma4MetalModelWideConfig::default()
-        };
-        let plan = KvBackingPlan::new(source.config(), limits.num_kv_blocks).unwrap();
-        assert_eq!(plan.bytes, EXPECTED_KV_BYTES);
-        assert_eq!(plan.last_owner, 1);
-        assert!(KvBackingPlan::new(source.config(), usize::MAX).is_err());
+        let layout = ExecutionLayout::new(source.config(), BACKING_LIMITS, 4).unwrap();
+        assert_eq!(layout.bytes, KV_BYTES + SCRATCH_BYTES);
+        assert_eq!(layout.last_kv_owner(), 1);
 
-        let small = BytePool::new(EXPECTED_KV_BYTES - 1).shared();
-        let error = Gemma4MetalModelWide::load_with_kv_authority(&source, limits, &small)
-            .err()
-            .expect("preflight must reject a permanently insufficient budget");
-        assert_eq!(error.field, "Metal KV backing");
+        let small = BytePool::new(layout.bytes - 1).shared();
+        let error =
+            Gemma4MetalModelWide::load_with_execution_authority(&source, BACKING_LIMITS, &small)
+                .err()
+                .expect("KV alone fits but KV plus scratch does not");
+        assert_eq!(error.field, "Metal execution backing");
         assert!(error.reason.contains("cannot grant"));
         assert_eq!(small.granted(), 0);
 
-        let closed = BytePool::new(EXPECTED_KV_BYTES).shared();
+        let closed = BytePool::new(layout.bytes).shared();
         closed.close();
-        let error = Gemma4MetalModelWide::load_with_kv_authority(&source, limits, &closed)
-            .err()
-            .expect("preflight must reject a closed budget");
-        assert_eq!(error.field, "Metal KV backing");
+        let error =
+            Gemma4MetalModelWide::load_with_execution_authority(&source, BACKING_LIMITS, &closed)
+                .err()
+                .expect("preflight must reject a closed budget");
+        assert_eq!(error.field, "Metal execution backing");
         assert_eq!(error.reason, "pool is closed");
         assert_eq!(closed.granted(), 0);
     }
 
     #[test]
-    fn partial_kv_allocation_returns_the_grant_on_failure() {
+    fn unrepresentable_execution_sizes_fail_without_reserving_or_loading() {
         let dir = Dir::new();
         let pkg = package(&dir, &inventory(), false);
         let source = Gemma4Source::open(&pkg).unwrap();
-        let plan = KvBackingPlan::new(source.config(), 4).unwrap();
-        let pool = BytePool::new(plan.bytes).shared();
-        let lease = pool.reserve(plan.bytes).unwrap();
+        let pool = BytePool::new(u64::MAX).shared();
+        for (limits, field) in [
+            (
+                Gemma4MetalModelWideConfig {
+                    num_kv_blocks: usize::MAX,
+                    ..BACKING_LIMITS
+                },
+                "Metal KV backing",
+            ),
+            (
+                Gemma4MetalModelWideConfig {
+                    max_batch_tokens: usize::MAX,
+                    ..BACKING_LIMITS
+                },
+                "Metal batch scratch",
+            ),
+            // Counts still fit usize, but the scratch buffers do not fit a host slice.
+            (
+                Gemma4MetalModelWideConfig {
+                    max_batch_tokens: usize::MAX / 32,
+                    ..BACKING_LIMITS
+                },
+                "Metal batch scratch",
+            ),
+            (
+                Gemma4MetalModelWideConfig {
+                    max_sequences: usize::MAX,
+                    ..BACKING_LIMITS
+                },
+                "Metal batch scratch",
+            ),
+        ] {
+            let error = Gemma4MetalModelWide::load_with_execution_authority(&source, limits, &pool)
+                .err()
+                .expect("overflow must fail before any device work");
+            assert_eq!(error.field, field);
+            assert_eq!(pool.granted(), 0);
+        }
+    }
+
+    #[test]
+    fn partial_execution_allocation_returns_the_whole_grant() {
+        let dir = Dir::new();
+        let pkg = package(&dir, &inventory(), false);
+        let source = Gemma4Source::open(&pkg).unwrap();
         let executor = MetalBf16Executor::new().unwrap();
-        let mut attempted = 0;
-        let error = plan
-            .materialize(lease, |elements| {
-                assert_eq!(pool.granted(), pool.capacity());
-                attempted += 1;
-                if attempted == 4 {
-                    // One full owner and the second owner's keys now exist.
-                    return Err(Gemma4Error::new(
-                        "test",
-                        "injected value allocation failure",
-                    ));
-                }
-                executor.alloc_bf16(elements).map_err(|e| metal_error(&e))
-            })
-            .err()
-            .unwrap();
-        assert_eq!(attempted, 4);
-        assert_eq!(error.reason, "injected value allocation failure");
-        assert_eq!(pool.granted(), 0);
-        assert!(pool.reserve(pool.capacity()).is_ok());
+        for fail_in_kv in [true, false] {
+            let layout = ExecutionLayout::new(source.config(), BACKING_LIMITS, 4).unwrap();
+            let pool = BytePool::new(layout.bytes).shared();
+            let lease = pool.reserve(layout.bytes).unwrap();
+            let mut attempted_bf16 = 0;
+            let mut attempted_u32 = 0;
+            let error = layout
+                .materialize(
+                    lease,
+                    |elements| {
+                        assert_eq!(pool.granted(), pool.capacity());
+                        attempted_bf16 += 1;
+                        if fail_in_kv && attempted_bf16 == 4 {
+                            return Err(Gemma4Error::new("test", "injected KV allocation failure"));
+                        }
+                        executor.alloc_bf16(elements).map_err(|e| metal_error(&e))
+                    },
+                    |elements| {
+                        assert_eq!(pool.granted(), pool.capacity());
+                        attempted_u32 += 1;
+                        if attempted_u32 == 3 {
+                            return Err(Gemma4Error::new(
+                                "test",
+                                "injected scratch allocation failure",
+                            ));
+                        }
+                        executor.alloc_u32(elements).map_err(|e| metal_error(&e))
+                    },
+                )
+                .err()
+                .unwrap();
+            if fail_in_kv {
+                assert_eq!((attempted_bf16, attempted_u32), (4, 0));
+                assert_eq!(error.reason, "injected KV allocation failure");
+            } else {
+                // All four K/V and all 18 BF16 scratch buffers already exist.
+                assert_eq!((attempted_bf16, attempted_u32), (22, 3));
+                assert_eq!(error.reason, "injected scratch allocation failure");
+            }
+            assert_eq!(pool.granted(), 0);
+            assert!(pool.reserve(pool.capacity()).is_ok());
+        }
     }
 
     // These tests use real shared Metal buffers, but do no device submission.
@@ -1780,7 +1792,8 @@ mod tests {
                 need_logits: false,
             }])
             .unwrap();
-        model.scratch.block_table = model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
+        model.backing.as_mut().unwrap().scratch.block_table =
+            model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
         assert!(
             model
                 .allocate_slot_with_prefix(&[2; KV_PAGE_TOKENS + 1])
@@ -1798,10 +1811,11 @@ mod tests {
             let first = model.allocate_slot().unwrap();
             let second = model.allocate_slot().unwrap();
             if table_error {
-                model.scratch.block_table =
+                model.backing.as_mut().unwrap().scratch.block_table =
                     model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
             } else {
-                model.scratch.token_ids = model.executor.alloc_u32(1).unwrap();
+                model.backing.as_mut().unwrap().scratch.token_ids =
+                    model.executor.alloc_u32(1).unwrap();
             }
             let items = [
                 PackedStepItem {
@@ -1833,7 +1847,8 @@ mod tests {
             .try_reserve_slot_blocks(slot, tokens.len())
             .unwrap()
             .unwrap();
-        model.scratch.block_table = model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
+        model.backing.as_mut().unwrap().scratch.block_table =
+            model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
         assert!(
             model
                 .commit_packed(&[PackedStepItem {
