@@ -163,26 +163,16 @@ fn main() {
         .iter()
         .map(|name| {
             let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
             let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
             if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
+                StagedTensorSource::f32(reader)
             } else {
-                StagedTensorSource {
-                    spec,
+                StagedTensorSource::encoded(
+                    reader.spec().clone(),
                     value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
+                    reader.remaining(),
+                    reader,
+                )
             }
         })
         .collect();

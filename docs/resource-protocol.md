@@ -1066,6 +1066,21 @@ Shard-count limits bound cache entries, not caller-retained descriptors, metadat
 decoded model weights, OS page cache or upload staging. Model/backend owners must budget
 those separately before claiming a whole-loader or device-memory bound.
 
+### Qwen CUDA weight staging
+
+Each staged tensor is either a canonical F32 block stream or an encoded quantized
+payload. There is no second representation to retain or override: the F32 stream's
+spec supplies the name, layout and element count for both the device byte budget
+and upload. An encoded source instead carries its logical spec, quantized value
+type and exact bounded byte range from the format adapter. Its budget is the
+encoded length, not the size of the decoded scalar view.
+
+The host checks byte sizes, the total budget and supported quantized types before
+reading payloads. Uploads preserve input order, F32 stream order and native encoded
+bytes. Only encoded sources select GEMV kernels, one per value type in first-use
+order. The budget covers tensor payloads, not CUDA context, allocator or kernel
+overhead.
+
 ### Native BF16 weight preparation
 
 The Gemma 4 loading slice materializes the already-validated text inventory,

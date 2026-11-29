@@ -50,6 +50,7 @@ pub enum CudaWeightError {
         encoded_bytes: u64,
     },
     EmptyEncoding(String),
+    F32LengthOverflow(String),
     UnsupportedDtype {
         name: String,
         dtype: ScalarType,
@@ -94,6 +95,12 @@ impl fmt::Display for CudaWeightError {
             Self::EmptyEncoding(name) => {
                 write!(f, "tensor {name:?} has an empty encoded representation")
             }
+            Self::F32LengthOverflow(name) => {
+                write!(
+                    f,
+                    "tensor {name:?} materialized F32 byte length does not fit this host"
+                )
+            }
             Self::UnsupportedDtype { name, dtype } => {
                 write!(
                     f,
@@ -128,6 +135,33 @@ impl fmt::Display for CudaWeightError {
 }
 
 impl std::error::Error for CudaWeightError {}
+
+pub(crate) fn f32_weight_bytes(spec: &WeightTensorSpec) -> Result<usize, CudaWeightError> {
+    if spec.dtype() != &ScalarType::F32 {
+        return Err(CudaWeightError::UnsupportedDtype {
+            name: spec.name().to_owned(),
+            dtype: spec.dtype().clone(),
+        });
+    }
+    spec.byte_size()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| CudaWeightError::F32LengthOverflow(spec.name().to_owned()))
+}
+
+pub(crate) fn encoded_weight_bytes(
+    spec: &WeightTensorSpec,
+    encoded_bytes: u64,
+) -> Result<usize, CudaWeightError> {
+    let capacity =
+        usize::try_from(encoded_bytes).map_err(|_| CudaWeightError::EncodedLengthOverflow {
+            name: spec.name().to_owned(),
+            encoded_bytes,
+        })?;
+    if capacity == 0 {
+        return Err(CudaWeightError::EmptyEncoding(spec.name().to_owned()));
+    }
+    Ok(capacity)
+}
 
 /// One F32 tensor materialized in backend-owned CUDA memory.
 pub struct CudaF32Weight {
@@ -217,27 +251,16 @@ impl CudaWeightStore {
         source: &mut S,
     ) -> Result<WeightTensorSpec, CudaWeightError>
     where
-        S: F32BlockStream,
+        S: F32BlockStream + ?Sized,
         S::Error: fmt::Display,
     {
         let spec = source.spec().clone();
-        if spec.dtype() != &ScalarType::F32 {
-            return Err(CudaWeightError::UnsupportedDtype {
-                name: spec.name().to_owned(),
-                dtype: spec.dtype().clone(),
-            });
-        }
+        let capacity = f32_weight_bytes(&spec)? / size_of::<f32>();
         if self.tensors.contains_key(spec.name())
             || self.quantized_tensors.contains_key(spec.name())
         {
             return Err(CudaWeightError::DuplicateTensor(spec.name().to_owned()));
         }
-        let capacity = usize::try_from(spec.element_count()).map_err(|_| {
-            CudaWeightError::BindingMismatch(format!(
-                "tensor {:?} element count does not fit this host",
-                spec.name()
-            ))
-        })?;
         let mut device = unsafe { self.stream.alloc::<f32>(capacity) }
             .map_err(|error| CudaWeightError::Driver(error.to_string()))?;
         let mut offset = 0_usize;
@@ -327,14 +350,7 @@ impl CudaWeightStore {
         {
             return Err(CudaWeightError::DuplicateTensor(spec.name().to_owned()));
         }
-        let capacity =
-            usize::try_from(encoded_bytes).map_err(|_| CudaWeightError::EncodedLengthOverflow {
-                name: spec.name().to_owned(),
-                encoded_bytes,
-            })?;
-        if capacity == 0 {
-            return Err(CudaWeightError::EmptyEncoding(spec.name().to_owned()));
-        }
+        let capacity = encoded_weight_bytes(&spec, encoded_bytes)?;
         let mut device = unsafe { self.stream.alloc::<u8>(capacity) }
             .map_err(|error| CudaWeightError::Driver(error.to_string()))?;
         let mut host = vec![0_u8; capacity.min(1024 * 1024)];
