@@ -18,7 +18,7 @@ engine-gguf = { path = "../gguf" }
 engine-gemma4 = { path = "../gemma4" }
 ribn-hf = { path = "../hf" }
 engine-qwen = { path = "../qwen", optional = true }
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "cuda-13020", "dynamic-loading"] }
+cudarc = { workspace = true, optional = true }
 ribn-foundation = { path = "../foundation", optional = true }
 flume = { version = "0.12", default-features = false, features = ["async"] }
 
