@@ -1505,6 +1505,12 @@ mod tests {
         assert_eq!(owner.executor().quarantined_requests(), 0);
 
         for (failed_upload, actual_bytes) in [(false, 48), (true, bytes)] {
+            let mut owner =
+                BatchRuntime::new(encoder(), Arc::clone(&pool), BatchConfig::default()).unwrap();
+            assert_ne!(
+                owner.executor().stream().cu_stream(),
+                peer.executor().stream().cu_stream()
+            );
             let id = owner.submit(request.clone()).unwrap();
             let wait = pool.capacity_wait();
             if failed_upload {
@@ -1518,6 +1524,11 @@ mod tests {
             assert!(
                 matches!(owner.step(), Err(RuntimeError::Uncertain { requests, .. }) if requests == [id])
             );
+            assert!(owner.is_faulted());
+            assert!(matches!(
+                owner.submit(request.clone()),
+                Err(RuntimeError::Faulted)
+            ));
             assert!(owner.pop_completed().is_none());
             assert!(owner.executor().is_faulted());
             assert_eq!(owner.executor().quarantined_requests(), 1);
