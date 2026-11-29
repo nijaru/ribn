@@ -83,10 +83,11 @@ Neither workload establishes a clean competitive ranking.
    confirms deferral, preemption, cancellation and recovery on real E4B.
    BF16 matched its serial control in the tested burst. The
    [fixed-history probe](../benchmarks/gemma4-metal-baseline.md#fixed-history-packing-and-replay-isolation)
-   reproduced Q4/Q8 winner changes with packed decode alone. Q4's scalar-row
-   diagnostic was exact but its single-dispatch candidate was not. Q8's fused
-   FFN matched dual projection plus GeGLU, not two separate projections on the
-   captured real input. Qualify one projection contract across widths and fused
+   reproduced Q4/Q8 winner changes with packed decode alone. The
+   [Q4 row-grid control](../benchmarks/gemma4-metal-baseline.md#q4-shared-row-grid-gemv-screen-2026-11-29)
+   was bit-exact at widths 2–4 but slowed short width-4 decode; keep stock.
+   Q8's fused FFN matched dual projection plus GeGLU, not two separate projections
+   on the captured real input. Qualify one projection contract across widths and fused
    forms before promoting a replacement; gate cold and cached replay separately.
    Formal multi-process matched-quality external serving cohorts, quantized task
    QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
