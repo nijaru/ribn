@@ -400,16 +400,16 @@ of them. It is owned per sequence until a cache owns it. The target is one physi
 byte authority per shared device pool. AR and encoder use the same `BytePool` mechanism,
 but production Qwen still owns a private authority; neither common types nor readiness
 establish shared physical capacity. Resident backing and slot occupancy remain distinct.
-Gemma 4's native Metal model-wide loader reserves one checked grant for its
-resident BF16 K/V owner buffers and BF16/u32 batch scratch before device
-preparation. The scratch layout used for accounting also drives allocation.
-Ordinary loading uses a private authority; a caller can supply a shared one with
-`load_with_execution_authority`. The buffers and lease stay together until
+Gemma 4's native Metal model-wide loader reserves one checked grant for the
+requested lengths of its resident weights, RoPE/GeLU tables, BF16 K/V owner
+buffers and BF16/u32 batch scratch before device preparation. Prepared weight
+sources and scratch layouts drive both accounting and allocation. Ordinary
+loading uses a private authority; a caller can supply a shared one with
+`load_with_resident_authority`. The buffers and lease stay together until
 terminal retirement and backing release. Slot release, prefix eviction and
 reuse within that backing do not refund the lease. A defensive drop without
-terminal proof quarantines the buffers and their charge. This covers requested
-lengths only, not weights, auxiliary RoPE/GeLU buffers, host staging, driver
-overhead, or a whole-device memory bound.
+terminal proof quarantines the buffers and their charge. Host staging, pipeline
+state, driver overhead and a whole-device memory bound are outside this grant.
 
 The first paged Qwen materialization uses bounded resident K/V arenas matching the
 qualified common-base reader. Account recurrent storage, workspace, immutable table/copy

@@ -326,9 +326,10 @@ stochastic sampling (`GenerationExecutor::supports_sampling`, backed by shared
 online and direct pre-quantized MLX affine group-64 weight loading
 (`Gemma4MetalQuant::{Bf16, Q8, Q4}`, backed by `engine-metal`'s
 `quant_fast.metal` and `bf16/quant.rs`, defaulting to native package precision).
-The fixed resident K/V owner buffers and batch scratch carry one `BytePool`
-lease, separate from logical block occupancy. Direct loaders can supply a shared
-authority; eviction and slot release reuse backing without refunding its charge.
+The resident weights, tables, fixed K/V owner buffers and batch scratch carry
+one `BytePool` lease, separate from logical block occupancy. Direct loaders can
+supply a shared authority; eviction and slot release reuse backing without
+refunding its charge.
 See the [continuation contract](resource-protocol.md#ar-continuation-resources).
 Explicit `ExperimentalGraph`, wider heads, and out-of-scope CUDA configurations
 retain the serial `Gemma4Executor` (and reject non-`Bf16` quantization). Failed continuation cannot resume, but teardown can succeed:

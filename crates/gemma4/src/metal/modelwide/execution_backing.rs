@@ -1,7 +1,6 @@
-//! One reservation for the paged KV and scratch used by a native submission.
+//! Paged KV and scratch buffers used by a native submission.
 
 use engine_metal::{MetalDeviceBf16, MetalDeviceU32};
-use ribn_foundation::PoolLease;
 
 use super::Gemma4MetalModelWideConfig;
 use super::batch_scratch::{BatchScratch, ScratchLayout};
@@ -34,30 +33,23 @@ impl ExecutionLayout {
 
     pub(super) fn materialize(
         self,
-        lease: PoolLease,
         mut bf16: impl FnMut(usize) -> Result<MetalDeviceBf16, Gemma4Error>,
         indices: impl FnMut(usize) -> Result<MetalDeviceU32, Gemma4Error>,
     ) -> Result<ExecutionBacking, Gemma4Error> {
-        debug_assert_eq!(self.bytes, lease.bytes());
-        // On a partial build, locals and partial buffers drop before the lease
-        // parameter. There is no device submission during materialization.
         let kv = self.kv.materialize(&mut bf16)?;
         let scratch = self.scratch.build(bf16, indices)?;
-        Ok(ExecutionBacking { kv, scratch, lease })
+        Ok(ExecutionBacking {
+            kv,
+            scratch,
+            bytes: self.bytes,
+        })
     }
 }
 
 pub(super) struct ExecutionBacking {
-    // Field drop order: release both sets of buffers before refunding the grant.
     pub(super) kv: KvBacking,
     pub(super) scratch: BatchScratch,
-    lease: PoolLease,
-}
-
-impl ExecutionBacking {
-    pub(super) const fn bytes(&self) -> u64 {
-        self.lease.bytes()
-    }
+    pub(super) bytes: u64,
 }
 
 pub(super) fn checked_buffer_bytes(elements: usize, element_bytes: usize) -> Option<u64> {

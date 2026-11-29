@@ -10,6 +10,8 @@ pub(super) struct GeluTable {
 }
 
 impl GeluTable {
+    pub(super) const BYTES: usize = ENCODINGS * size_of::<u16>();
+
     pub(super) fn new() -> Result<Self, Gemma4Error> {
         let mut inputs = try_vector(ENCODINGS, 0_u16)?;
         for (slot, bits) in inputs.iter_mut().zip(0..=u16::MAX) {
