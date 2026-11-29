@@ -78,8 +78,11 @@ hashing and bounded tensor readers retain one shared opened source, with indepen
 reader cursors; pathname replacement/unlink cannot redirect it. The source file must not
 be modified in place through any alias while artifact owners/readers live. Qwen CUDA
 preparation returns its tokenizer with the executor, so text assembly no longer reopens
-the pathname or builds a second tokenizer. Loading rejects disagreement
-with the CUDA executor's declared geometry/numerical profile before tokenizer or device
+the pathname or builds a second tokenizer. Each GGUF tokenizer compiles its embedded
+chat template once at construction. Clones share the compiled template, but each render
+uses its own context and fuel budget. Template syntax errors are reported on chat
+requests and do not prevent raw prompt encoding. Loading rejects disagreement with
+the CUDA executor's declared geometry/numerical profile before tokenizer or device
 access; the profile is data in `engine-nvidia`, not a list of comparisons here. The pinned artifact's real header and existing bounded CUDA gates passed
 re-execution; this does not establish broader artifact or context support.
 See [metadata preflight evidence](../benchmarks/runtime-contract.md#qwen-model-metadata-preflight-host-gate).

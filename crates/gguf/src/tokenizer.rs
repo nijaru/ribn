@@ -5,7 +5,7 @@ use crate::{
 };
 use regex::Regex;
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// A text role/content pair passed to the artifact's embedded chat template.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -71,7 +71,7 @@ impl Default for ChatTemplateOptions {
 pub struct GgufTokenizer {
     model: String,
     pretokenizer: String,
-    chat_template: Option<String>,
+    chat_template: Option<Arc<PreparedChatTemplate>>,
     tokens: Vec<String>,
     merges: Vec<String>,
     token_types: Vec<i32>,
@@ -85,6 +85,53 @@ pub struct GgufTokenizer {
     padding_token_id: Option<u32>,
     token_ids: BTreeMap<String, u32>,
     merge_ranks: BTreeMap<(String, String), u32>,
+}
+
+#[derive(Debug)]
+struct PreparedChatTemplate {
+    // MiniJinja owns the compiled input (which may be normalized), but its
+    // source accessor borrows a temporary template handle, not the environment.
+    source: String,
+    environment: Result<minijinja::Environment<'static>, GgufError>,
+}
+
+impl PartialEq for PreparedChatTemplate {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for PreparedChatTemplate {}
+
+impl PreparedChatTemplate {
+    fn new(source: &str) -> Self {
+        Self {
+            source: source.to_owned(),
+            // Keep syntax errors for chat requests: raw encoding does not need a template.
+            environment: Self::compile(source),
+        }
+    }
+
+    fn compile(source: &str) -> Result<minijinja::Environment<'static>, GgufError> {
+        let mut environment = minijinja::Environment::new();
+        // The environment stores the limit; MiniJinja creates fresh fuel and VM state per render.
+        environment.set_fuel(Some(1_000_000));
+        environment
+            .set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        environment.add_function(
+            "raise_exception",
+            |message: String| -> Result<String, minijinja::Error> {
+                Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    message,
+                ))
+            },
+        );
+        environment
+            .add_template_owned("chat", strip_hf_generation_tags(source).into_owned())
+            .map_err(|error| template_error(&error))?;
+        Ok(environment)
+    }
 }
 
 const QWEN35_PRETOKENIZER: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s+";
@@ -297,7 +344,9 @@ impl GgufTokenizer {
 
     #[must_use]
     pub fn chat_template(&self) -> Option<&str> {
-        self.chat_template.as_deref()
+        self.chat_template
+            .as_deref()
+            .map(|chat| chat.source.as_str())
     }
 
     #[must_use]
@@ -526,15 +575,13 @@ impl GgufTokenizer {
         messages: &[ChatMessage],
         options: ChatTemplateOptions,
     ) -> Result<String, GgufError> {
-        self.with_chat_template(messages, |template| {
-            template
-                .render(minijinja::context! {
-                    messages => messages,
-                    add_generation_prompt => options.add_generation_prompt(),
-                    enable_thinking => options.enable_thinking(),
-                })
-                .map_err(|error| template_error(&error))
-        })?
+        self.chat_template_for(messages)?
+            .render(minijinja::context! {
+                messages => messages,
+                add_generation_prompt => options.add_generation_prompt(),
+                enable_thinking => options.enable_thinking(),
+            })
+            .map_err(|error| template_error(&error))
     }
 
     /// Render the artifact's template into `out`.
@@ -551,26 +598,23 @@ impl GgufTokenizer {
         options: ChatTemplateOptions,
         out: W,
     ) -> Result<(), GgufError> {
-        self.with_chat_template(messages, |template| {
-            template
-                .render_captured_to(
-                    minijinja::context! {
-                        messages => messages,
-                        add_generation_prompt => options.add_generation_prompt(),
-                        enable_thinking => options.enable_thinking(),
-                    },
-                    out,
-                )
-                .map(|_| ())
-                .map_err(|error| template_error(&error))
-        })?
+        self.chat_template_for(messages)?
+            .render_captured_to(
+                minijinja::context! {
+                    messages => messages,
+                    add_generation_prompt => options.add_generation_prompt(),
+                    enable_thinking => options.enable_thinking(),
+                },
+                out,
+            )
+            .map(|_| ())
+            .map_err(|error| template_error(&error))
     }
 
-    fn with_chat_template<R>(
+    fn chat_template_for(
         &self,
         messages: &[ChatMessage],
-        render: impl FnOnce(&minijinja::Template<'_, '_>) -> R,
-    ) -> Result<R, GgufError> {
+    ) -> Result<minijinja::Template<'_, '_>, GgufError> {
         let template = self
             .chat_template
             .as_deref()
@@ -587,27 +631,12 @@ impl GgufTokenizer {
                 "only text chat roles are supported",
             ));
         }
-        let mut environment = minijinja::Environment::new();
-        environment.set_fuel(Some(1_000_000));
-        environment
-            .set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
-        environment.add_function(
-            "raise_exception",
-            |message: String| -> Result<String, minijinja::Error> {
-                Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    message,
-                ))
-            },
-        );
-        let normalized = strip_hf_generation_tags(template);
-        environment
-            .add_template("chat", normalized.as_ref())
-            .map_err(|error| template_error(&error))?;
-        let template = environment
+        template
+            .environment
+            .as_ref()
+            .map_err(Clone::clone)?
             .get_template("chat")
-            .map_err(|error| template_error(&error))?;
-        Ok(render(&template))
+            .map_err(|error| template_error(&error))
     }
 
     /// Render and encode the embedded Qwen text chat template, preserving its
@@ -719,17 +748,17 @@ impl GgufTokenizer {
         let chat_template = metadata
             .get("tokenizer.chat_template")
             .map(|value| {
-                value.as_str().map(ToOwned::to_owned).ok_or_else(|| {
-                    GgufError::MetadataTypeMismatch {
+                value
+                    .as_str()
+                    .ok_or_else(|| GgufError::MetadataTypeMismatch {
                         key: "tokenizer.chat_template".to_owned(),
-                    }
-                })
+                    })
             })
             .transpose()?;
         Ok(Self {
             model: required_string(metadata, "tokenizer.ggml.model")?,
             pretokenizer: required_string(metadata, "tokenizer.ggml.pre")?,
-            chat_template,
+            chat_template: chat_template.map(|source| Arc::new(PreparedChatTemplate::new(source))),
             tokens,
             merges,
             token_types,
@@ -1092,7 +1121,7 @@ mod tests {
         GgufTokenizer {
             model: "gpt2".into(),
             pretokenizer: "qwen35".into(),
-            chat_template: Some(template.into()),
+            chat_template: Some(Arc::new(PreparedChatTemplate::new(template))),
             token_ids: build_token_ids(&tokens).unwrap(),
             special_markers: build_special_markers(&tokens, &token_types).unwrap(),
             tokens,
@@ -1161,6 +1190,73 @@ mod tests {
         );
     }
 
+    // Each inner loop uses more than half the render budget. Running it twice
+    // in one render exhausts fuel, but separate renders must not share a budget.
+    const REUSE_TEMPLATE: &str = "\
+        {%- for pass in range(2 if enable_thinking else 1) -%}\
+        {%- for i in range(100000) -%}{%- set k = i + 1 -%}{%- endfor -%}\
+        {%- endfor -%}\
+        {{- messages[0].content -}}\
+        {%- if add_generation_prompt -%}!{%- endif -%}";
+
+    #[test]
+    fn sequential_renders_reset_context_and_fuel_after_an_error() {
+        let tokenizer = tokenizer(REUSE_TEMPLATE);
+        let render =
+            |content, options| tokenizer.render_chat(&[ChatMessage::new("user", content)], options);
+        assert_eq!(
+            render("first", ChatTemplateOptions::new(true, false)).unwrap(),
+            "first!"
+        );
+        assert!(matches!(
+            render("exhausted", ChatTemplateOptions::new(false, true)),
+            Err(GgufError::TokenizerEncoding { detail }) if detail.contains("engine ran out of fuel")
+        ));
+        let mut out = Vec::new();
+        tokenizer
+            .render_chat_to(
+                &[ChatMessage::new("user", "last")],
+                ChatTemplateOptions::new(false, false),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out, b"last");
+    }
+
+    #[test]
+    fn parallel_renders_share_preparation_but_not_context_or_fuel() {
+        let tokenizer = tokenizer(REUSE_TEMPLATE);
+        let cloned = tokenizer.clone();
+        assert!(Arc::ptr_eq(
+            tokenizer.chat_template.as_ref().unwrap(),
+            cloned.chat_template.as_ref().unwrap()
+        ));
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            let workers = [
+                (&tokenizer, "first", true),
+                (&tokenizer, "second", false),
+                (&cloned, "third", true),
+            ]
+            .map(|(tokenizer, content, add_generation_prompt)| {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    tokenizer
+                        .render_chat(
+                            &[ChatMessage::new("user", content)],
+                            ChatTemplateOptions::new(add_generation_prompt, false),
+                        )
+                        .unwrap()
+                })
+            });
+            assert_eq!(
+                workers.map(|worker| worker.join().unwrap()),
+                ["first!", "second", "third!"]
+            );
+        });
+    }
+
     #[test]
     fn template_execution_budget_rejects_excessive_work() {
         let template = "{% for i in range(100000) %}{% for j in range(100000) %}{% set k = i + j %}{% endfor %}{% endfor %}";
@@ -1173,8 +1269,29 @@ mod tests {
 
     #[test]
     fn invalid_or_unsupported_templates_are_not_replaced() {
+        let malformed = tokenizer("{% invalid %}");
+        assert_eq!(malformed.chat_template(), Some("{% invalid %}"));
+        assert!(malformed.encode("raw prompt").is_ok());
+        assert!(matches!(
+            malformed.render_chat(
+                &[ChatMessage::new("tool", "result")],
+                ChatTemplateOptions::default()
+            ),
+            Err(GgufError::UnsupportedPromptFormat(
+                "only text chat roles are supported"
+            ))
+        ));
+        let options = ChatTemplateOptions::default();
+        let syntax_error = malformed.render_chat(&[], options).unwrap_err();
+        assert!(
+            matches!(&syntax_error, GgufError::TokenizerEncoding { detail } if detail.contains("syntax error"))
+        );
+        assert_eq!(
+            malformed.render_chat_to(&[], options, Vec::new()),
+            Err(syntax_error)
+        );
+
         for template in [
-            "{% invalid %}",
             "{{ raise_exception('invalid chat') }}",
             "{{ unknown_function() }}",
         ] {
@@ -1260,20 +1377,32 @@ mod tests {
             "Hello,  world!\n"
         );
 
+        assert_eq!(inkling.chat_template(), None);
+        assert!(matches!(
+            inkling.render_chat(
+                &[ChatMessage::new("tool", "result")],
+                ChatTemplateOptions::default()
+            ),
+            Err(GgufError::UnsupportedPromptFormat(
+                "the GGUF has no embedded chat template"
+            ))
+        ));
+
         let gen_tpl = "{%- for m in messages -%}\
             {%- if m.role == 'assistant' -%}{%- generation -%}{{- m.content -}}{%- endgeneration -%}\
             {%- else -%}{{- m.content -}}{%- endif -%}\
             {%- endfor -%}";
+        let chat = tokenizer(gen_tpl);
+        assert_eq!(chat.chat_template(), Some(gen_tpl));
         assert_eq!(
-            tokenizer(gen_tpl)
-                .render_chat(
-                    &[
-                        ChatMessage::new("user", "Q:"),
-                        ChatMessage::new("assistant", "A"),
-                    ],
-                    ChatTemplateOptions::default()
-                )
-                .expect("render template with HF generation tags"),
+            chat.render_chat(
+                &[
+                    ChatMessage::new("user", "Q:"),
+                    ChatMessage::new("assistant", "A"),
+                ],
+                ChatTemplateOptions::default()
+            )
+            .expect("render template with HF generation tags"),
             "Q:A"
         );
     }

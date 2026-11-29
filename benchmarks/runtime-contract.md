@@ -350,7 +350,7 @@ For a short device window, build only the intended backend and run the
 ```sh
 cargo build --release --locked -p ribn-cli --features cuda
 python3 benchmarks/local_cli_smoke.py target/release/ribn \
-  "$RIBN_QWEN_GGUF" benchmarks/results/qwen-local-cli-smoke
+  "$ENGINE_QWEN_GGUF" benchmarks/results/qwen-local-cli-smoke
 ```
 
 The same command accepts a Gemma package directory (`--features metal` for
@@ -361,6 +361,20 @@ retains stdout, stderr and the SSE stream in a new evidence directory. Use
 stops before four tokens. This does not replace numerical, cancellation, or
 throughput gates. The maintained checker passed against the same Metal CLI
 build and E4B artifact described above.
+
+### GGUF chat template preparation (2026-11-29)
+
+The tokenizer now compiles its embedded template once, at construction.
+Independent renders share the environment, not VM state, fuel, or output.
+Archived Qwen Jinja fixtures still match byte-for-byte; parallel renders,
+syntax/runtime errors and the bounded text writer passed their host tests.
+
+A single-threaded M3 Max release-build probe alternated the two archived chat
+fixtures, checked their exact output before timing, and took seven interleaved
+samples of 6,000 `render_chat` calls per build. Against `b301c3c`, median
+render time fell from 83.6 µs (83.2–84.2) to 11.7 µs (11.3–11.8). This
+isolates warm template rendering; it excludes tokenizer construction, token
+encoding, HTTP queueing and model execution. No Qwen CUDA or TTFT claim.
 
 ### Runtime-owned discard qualification (2026-09-14)
 
