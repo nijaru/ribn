@@ -1,31 +1,14 @@
 use std::time::Duration;
 
 use ribn_server::{Server, ServerConfig};
-#[cfg(feature = "cuda")]
-use ribn_text::LoadOptions;
-use ribn_text::{TextError, TextOwner};
+use ribn_text::{LocalModelLoad, TextError};
 
-use crate::serve_cli::{self, ModelLoad, ServeModel};
+use crate::output::{display, ready};
+use crate::serve_cli;
 
-pub(crate) fn run(arguments: &[String], kind: ServeModel) -> Result<(), String> {
-    if matches!(arguments, [help] if matches!(help.as_str(), "-h" | "--help")) {
-        let (model, decoding) = match kind {
-            ServeModel::Qwen => ("Qwen GGUF/CUDA", "Greedy decoding only."),
-            ServeModel::Gemma => (
-                "Gemma 4 package, using the same Metal/CUDA selection as run-gemma",
-                "Sampling is available with the Metal model-wide executor.",
-            ),
-        };
-        println!(
-            "{}\n\nExperimental {model} HTTP server; loopback only.\n{decoding}\nSee docs/serving.md for the supported completion/chat subset and bounds.",
-            kind.usage()
-        );
-        return Ok(());
-    }
-    let options = serve_cli::parse(arguments, kind)?;
-    if kind == ServeModel::Qwen && !cfg!(feature = "cuda") {
-        return Err("Qwen serving requires building ribn with --features cuda".to_owned());
-    }
+pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
+    let options = serve_cli::parse(arguments)?;
+    let load = LocalModelLoad::resolve(options.model, options.load).map_err(display)?;
     let defaults = ServerConfig::default();
     let config = ServerConfig {
         bind: options.bind,
@@ -61,7 +44,9 @@ pub(crate) fn run(arguments: &[String], kind: ServeModel) -> Result<(), String> 
         );
         let loading = async move {
             tokio::task::spawn_blocking(move || {
-                load_model(options.model, options.load)
+                let (owner, report) = load.load()?;
+                ready(owner.model(), report);
+                Ok(owner)
             })
             .await
             .map_err(|_| TextError::InvalidInput("model loading task panicked"))?
@@ -77,45 +62,6 @@ pub(crate) fn run(arguments: &[String], kind: ServeModel) -> Result<(), String> 
         }
         Ok(())
     })
-}
-
-fn load_model(path: std::path::PathBuf, load: ModelLoad) -> Result<TextOwner, TextError> {
-    match load {
-        #[cfg(feature = "cuda")]
-        ModelLoad::Qwen {
-            device,
-            context_length,
-            max_sequences,
-        } => {
-            let load = LoadOptions {
-                device,
-                context_tokens: context_length,
-                max_sequences: max_sequences.unwrap_or(LoadOptions::default().max_sequences),
-                ..LoadOptions::default()
-            };
-            let (owner, memory) = TextOwner::load(path, load)?;
-            eprintln!(
-                "ready: active sequence limit={}; application request capacity={}; sequence state reservation={} bytes",
-                load.max_sequences,
-                owner.model().request_capacity(),
-                memory.reserved_sequence_bytes
-            );
-            Ok(owner)
-        }
-        #[cfg(not(feature = "cuda"))]
-        ModelLoad::Qwen { .. } => Err(TextError::InvalidInput(
-            "Qwen serving requires --features cuda",
-        )),
-        ModelLoad::Gemma { quant } => {
-            let (owner, report) = crate::gemma::load_model(path, quant)?;
-            eprintln!(
-                "ready: application request capacity={}; materialized model bytes={} (not resident or peak bytes)",
-                owner.model().request_capacity(),
-                report.model_bytes
-            );
-            Ok(owner)
-        }
-    }
 }
 
 #[cfg(unix)]

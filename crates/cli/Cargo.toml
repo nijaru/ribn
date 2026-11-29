@@ -18,6 +18,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "signal"], optional = tr
 ribn-text = { path = "../text", optional = true }
 engine-gguf = { path = "../gguf" }
 
+[dev-dependencies]
+ribn-text = { path = "../text" }
+
 [lints]
 workspace = true
 

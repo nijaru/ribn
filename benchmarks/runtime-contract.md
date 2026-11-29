@@ -1,5 +1,9 @@
 # Runtime contract verification
 
+Historical device runs used `run-gemma` and `serve-gemma` on their recorded
+revisions. Current CLI equivalents are `run <package-dir>` and
+`serve <package-dir>` with the same model and transport options.
+
 ## Host-only gates
 
 The `ribn` crate has no CUDA dependency. It uses foundation readiness and Flume for
@@ -307,8 +311,7 @@ for partial-construction, event-creation failure and cross-stream release gaps.
 `ribn-text` reuses the low-level runtime for raw prompt, chat-message, and token-ID
 input. Since the owned text facade landed it is a thin layer over `ribn::driver`:
 bounded preprocessing, incremental decoding and ordered batching above owned request
-streams. Its behavior is host-qualified; only `TextOwner::load` (Qwen GGUF/CUDA
-assembly) needs a device.
+streams. These contracts are host-qualified; device preparation is separate.
 
 CLI behavior uses the same frontend: default text input is one user chat message,
 `--raw` bypasses the chat template, and prompt/file/piped-stdin input share the same
@@ -321,6 +324,25 @@ the bounded incremental interface. CLI file/stdin ingestion now reads at most th
 payload limit plus one overflow-probe byte before model loading, rejecting oversize or
 invalid UTF-8 without truncation. Caller-provided argument storage and allocator spare
 capacity are not a process-RSS bound.
+
+### Shared local artifact loading (2026-11-29)
+
+`ribn run` and `ribn serve` now use one `ribn-text` loader selector. Regular
+files take the Qwen GGUF path; directories take the Gemma package path. The
+real CLI rejects controls for the wrong artifact type before device work or
+HTTP binding. The run path still enforces the input byte limit first.
+
+On M3 Max with the pinned E4B BF16 snapshot, `run <package-dir>` and a
+separate fresh `serve <package-dir>` process produced identical output on
+the archived mutex chat prompt. SSE delivered four completion tokens, a
+length finish, usage and `[DONE]`; then SIGTERM exited zero. The release
+`ribn-text` `gemma_metal` gate passed on both Native (through the unified
+loader) and explicit Graph, as did `engine-gemma4`'s `metal_decoder` gate.
+See the [Metal verification commands](../docs/README.md#verification). These
+are loading, output, and shutdown checks, not performance comparisons.
+CUDA-feature host checks passed; CUDA-device requalification of the new
+entry point remains open. Loader device policy and scheduler defaults did
+not change.
 
 ### Runtime-owned discard qualification (2026-09-14)
 

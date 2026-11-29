@@ -1,9 +1,7 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-#[cfg(any(feature = "cuda", test))]
-const DEFAULT_MAX_TOKENS: u32 = 32;
-#[cfg(any(feature = "cuda", test))]
-const DEFAULT_CONTEXT_LENGTH: u32 = 4096;
+use ribn_text::{LocalModelOptions, WeightPrecision};
 
 #[derive(Debug)]
 pub(crate) struct RunOptions {
@@ -12,42 +10,34 @@ pub(crate) struct RunOptions {
     pub(crate) file: Option<PathBuf>,
     pub(crate) raw: bool,
     pub(crate) max_tokens: u32,
-    #[cfg_attr(
-        not(any(feature = "cuda", test)),
-        expect(dead_code, reason = "only the Qwen path reads this")
-    )]
-    pub(crate) context_length: u32,
-    #[cfg_attr(
-        not(any(feature = "cuda", test)),
-        expect(dead_code, reason = "only the Qwen path reads this")
-    )]
-    pub(crate) device: u16,
+    pub(crate) load: LocalModelOptions,
 }
 
-#[cfg(any(feature = "cuda", test))]
 pub(crate) fn parse(arguments: &[String], usage: &str) -> Result<RunOptions, String> {
     let mut model = None;
     let mut prompt = None;
     let mut file = None;
     let mut raw = false;
-    let mut max_tokens = DEFAULT_MAX_TOKENS;
-    let mut context_length = DEFAULT_CONTEXT_LENGTH;
-    let mut device = 0_u16;
-    let mut index = 0;
-    while index < arguments.len() {
-        let name = &arguments[index];
+    let mut max_tokens = 32;
+    let mut load = LocalModelOptions::default();
+    let mut seen = HashSet::new();
+    let mut args = arguments.iter();
+    while let Some(name) = args.next() {
+        if !name.starts_with('-') {
+            if model.replace(PathBuf::from(name)).is_some() {
+                return Err("model may be specified only once".to_owned());
+            }
+            continue;
+        }
+        if !seen.insert(name) {
+            return Err(format!("duplicate option {name}"));
+        }
         if name == "--raw" {
             raw = true;
-            index += 1;
             continue;
         }
-        if !name.starts_with('-') && model.is_none() {
-            model = Some(PathBuf::from(name));
-            index += 1;
-            continue;
-        }
-        let value = arguments
-            .get(index + 1)
+        let value = args
+            .next()
             .ok_or_else(|| format!("missing value for {name}; usage: {usage}"))?;
         match name.as_str() {
             "--model" => {
@@ -57,20 +47,13 @@ pub(crate) fn parse(arguments: &[String], usage: &str) -> Result<RunOptions, Str
             }
             "--prompt" => prompt = Some(value.clone()),
             "--file" => file = Some(PathBuf::from(value)),
-            "--max-tokens" => {
-                max_tokens = positive_u32(value, "--max-tokens")?;
+            "--max-tokens" => max_tokens = positive_u32(value, name)?,
+            other => {
+                if !parse_load(&mut load, name, value)? {
+                    return Err(format!("unknown run option {other:?}; usage: {usage}"));
+                }
             }
-            "--context-length" => {
-                context_length = positive_u32(value, "--context-length")?;
-            }
-            "--device" => {
-                device = value
-                    .parse::<u16>()
-                    .map_err(|_| "--device expects a non-negative device ordinal".to_owned())?;
-            }
-            other => return Err(format!("unknown run option {other:?}; usage: {usage}")),
         }
-        index += 2;
     }
     if prompt.is_some() && file.is_some() {
         return Err("--prompt and --file are mutually exclusive".to_owned());
@@ -81,13 +64,44 @@ pub(crate) fn parse(arguments: &[String], usage: &str) -> Result<RunOptions, Str
         file,
         raw,
         max_tokens,
-        context_length,
-        device,
+        load,
     })
 }
 
-#[cfg(any(feature = "cuda", test))]
-fn positive_u32(value: &str, option: &str) -> Result<u32, String> {
+/// Shared option syntax; the artifact loader decides which knobs apply.
+pub(crate) fn parse_load(
+    load: &mut LocalModelOptions,
+    name: &str,
+    value: &str,
+) -> Result<bool, String> {
+    match name {
+        "--context-length" => load.context_tokens = Some(positive_u32(value, name)?),
+        "--max-sequences" => load.max_sequences = Some(positive_u32(value, name)? as usize),
+        "--device" => {
+            load.device = Some(
+                value
+                    .parse::<u16>()
+                    .map_err(|_| "--device expects a non-negative device ordinal".to_owned())?,
+            );
+        }
+        "--quantize" => {
+            load.quantize = Some(match value {
+                "bf16" => WeightPrecision::Bf16,
+                "q8" => WeightPrecision::Q8,
+                "q4" => WeightPrecision::Q4,
+                other => {
+                    return Err(format!(
+                        "--quantize expects bf16, q8, or q4 (got {other:?})"
+                    ));
+                }
+            });
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+pub(crate) fn positive_u32(value: &str, option: &str) -> Result<u32, String> {
     let value = value
         .parse::<u32>()
         .map_err(|_| format!("{option} expects a positive integer"))?;
@@ -116,18 +130,20 @@ mod tests {
         assert_eq!(options.model, PathBuf::from("test.gguf"));
         assert!(options.raw);
         assert_eq!(options.max_tokens, 32);
-        assert_eq!(options.context_length, 4096);
-        assert_eq!(options.device, 2);
+        assert_eq!(options.load.context_tokens, None);
+        assert_eq!(options.load.device, Some(2));
     }
 
     #[test]
-    fn keeps_model_flag_compatible_and_accepts_file_input() {
+    fn accepts_model_flag_and_leaves_artifact_options_explicit() {
         let options = parse(
             &args(&[
                 "--model",
-                "test.gguf",
+                "package",
                 "--file",
                 "prompt.txt",
+                "--quantize",
+                "q4",
                 "--context-length",
                 "8192",
             ]),
@@ -135,29 +151,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(options.file, Some(PathBuf::from("prompt.txt")));
-        assert_eq!(options.context_length, 8192);
+        // Compatibility is validated by the selected loader, not the parser.
+        assert_eq!(options.load.context_tokens, Some(8192));
+        assert_eq!(options.load.quantize, Some(WeightPrecision::Q4));
     }
 
     #[test]
     fn rejects_conflicts_and_invalid_values() {
-        assert!(parse(&[], "usage").is_err());
-        assert!(parse(&args(&["--model"]), "usage").is_err());
-        assert!(
-            parse(
-                &args(&["m.gguf", "--prompt", "hi", "--file", "prompt.txt"]),
-                "usage"
-            )
-            .is_err()
-        );
-        for option in [
-            ["--max-tokens", "0"],
-            ["--context-length", "0"],
-            ["--device", "-1"],
-            ["--unknown", "1"],
+        for items in [
+            vec![],
+            vec!["--model"],
+            vec!["a", "b"],
+            vec!["a", "--model", "b"],
+            vec!["m", "--prompt", "hi", "--file", "prompt.txt"],
+            vec!["m", "--context-length", "8", "--context-length", "9"],
+            vec!["m", "--max-tokens", "0"],
+            vec!["m", "--context-length", "0"],
+            vec!["m", "--device", "-1"],
+            vec!["m", "--quantize", "q3"],
+            vec!["m", "--unknown", "1"],
         ] {
-            let mut arguments = args(&["m.gguf", "--prompt", "hi"]);
-            arguments.extend(args(&option));
-            assert!(parse(&arguments, "usage").is_err());
+            assert!(parse(&args(&items), "usage").is_err(), "{items:?}");
         }
     }
 }

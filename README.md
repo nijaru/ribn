@@ -35,7 +35,7 @@ alone is about 16 GB; allow additional memory for execution.
 
 ```sh
 cargo run --locked --release -p ribn-cli --features metal -- \
-  run-gemma /path/to/gemma-4-E4B-it --prompt 'Explain a mutex.' --max-tokens 128
+  run /path/to/gemma-4-E4B-it --prompt 'Explain a mutex.' --max-tokens 128
 ```
 
 Use `--features cuda` instead of `--features metal` on NVIDIA. `--raw` selects

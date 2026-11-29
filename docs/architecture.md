@@ -16,8 +16,9 @@ CLI run / HTTP (CLI serve → ribn-server)
   → engine-nvidia: physical state, dispatch and kernels
 ```
 
-`TextOwner::load` assembles the Qwen GGUF/CUDA path. `TextOwner` owns shutdown;
-cloneable `TextModel` handles share its token worker. Preprocessing uses a permit-bounded
+`LocalModelLoad` selects the ordinary Qwen GGUF/CUDA or Gemma package loader
+for both CLI commands. `TextOwner` owns shutdown; cloneable `TextModel` handles
+share its token worker. Preprocessing uses a permit-bounded
 pool, not a second execution loop. Separate payload and retained-heap envelopes reject
 excess string/token capacity, chat/stop-container storage and generation options before
 queue insertion, including each decoded-text stop string's spare capacity. Stop-token
@@ -202,7 +203,7 @@ covers the scope selected by the loader.
 
 A host-orchestrated CUDA decoder now binds the components, keeps KV owner caches
 device-resident and reproduces the archived greedy chat tokens through the engine, the
-text facade and `ribn run-gemma` (CUDA or Metal). Completion-owned device copies append
+text facade and the Gemma package CLI path (CUDA or Metal). Completion-owned device copies append
 K/V without a host round trip; initialized-row prefixes bound cache reads and attention.
 The decoder materializes only host token/PLE lookup tables and layer scalars from that
 same validated source, not a full CPU inventory alongside device projections/norms.
@@ -218,8 +219,8 @@ with device-side last-row extraction for a full group. Executor admission binds 
 prepared cache capacity and rejects invalid token/media/sampling requests locally.
 See the [eight-row numerical policy](../benchmarks/gemma4-reference/README.md#bounded-eight-row-cuda-prefill-2026-10-21-utc)
 and [sixteen-row qualification](../benchmarks/gemma4-cuda-baseline.md#sixteen-row-full-reach-and-integration-qualification-2026-10-25).
-`ribn serve-gemma` loads the same text owner behind the existing bounded HTTP adapter;
-its [Metal](../benchmarks/runtime-contract.md#gemma-http-cli-qualification-2026-10-21) and
+`ribn serve` loads Gemma through the same `LocalModelLoad` as `ribn run`. The
+historical CLI's [Metal](../benchmarks/runtime-contract.md#gemma-http-cli-qualification-2026-10-21) and
 [CUDA CLI qualification](../benchmarks/runtime-contract.md#cuda-device-requalification-2026-10-22)
 cover transport and shutdown, not competitive serving. Sampling and trimmed/mixed-retention
 cache lifetime remain unqualified.
@@ -425,7 +426,7 @@ Shared CUDA physical retirement and downstream-workspace progress remain unprove
 | `crates/foundation` / `ribn-foundation` | Byte accounting, paged block allocation and prefix caching, readiness and version/scalar types |
 | `crates/batch` / `ribn-batch` | Non-AR batching, leased results, cancellation and owner faulting |
 | `crates/server` / `ribn-server` | Bounded loopback text HTTP transport, health/metrics and lifecycle adapter |
-| `crates/cli` / `ribn-cli` | `inspect`, experimental `run`/`serve` (CUDA) and `run-gemma`/`serve-gemma` (Metal or CUDA) |
+| `crates/cli` / `ribn-cli` | `inspect` and shared local text `run`/`serve` (Qwen GGUF on CUDA, Gemma packages on Metal or CUDA) |
 
 `tools/check-boundaries.py` checks production dependency direction and retired-path
 resurrection. It does not freeze the remaining shared crates against an accepted migration.

@@ -21,9 +21,9 @@ use crate::{GgufProcessor, ProcessorLimits};
 
 pub use engine_qwen::MemoryReport;
 
-/// Model loading and text-layer limits for the currently supported path.
+/// Detailed loading and text-layer controls for the Qwen CUDA path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LoadOptions {
+pub struct QwenCudaLoadOptions {
     pub device: u16,
     pub context_tokens: u32,
     /// Prepared sequence capacity and the token runtime's active-sequence limit.
@@ -47,7 +47,7 @@ pub struct LoadOptions {
     pub limits: ProcessorLimits,
 }
 
-impl Default for LoadOptions {
+impl Default for QwenCudaLoadOptions {
     fn default() -> Self {
         let qwen = QwenLoadOptions::default();
         Self {
@@ -65,8 +65,8 @@ impl Default for LoadOptions {
     }
 }
 
-impl From<LoadOptions> for QwenLoadOptions {
-    fn from(value: LoadOptions) -> Self {
+impl From<QwenCudaLoadOptions> for QwenLoadOptions {
+    fn from(value: QwenCudaLoadOptions) -> Self {
         Self {
             device: value.device,
             context_tokens: value.context_tokens,
@@ -126,9 +126,9 @@ impl TextOwner {
     /// # Errors
     /// Returns an explicit unsupported-architecture error instead of inferring
     /// execution support from the existence of GGUF metadata.
-    pub fn load(
+    pub fn load_qwen_cuda(
         path: impl Into<PathBuf>,
-        options: LoadOptions,
+        options: QwenCudaLoadOptions,
     ) -> Result<(Self, MemoryReport), TextError> {
         let config = engine_config(options.max_sequences)?;
         let limits = ProcessorLimits {

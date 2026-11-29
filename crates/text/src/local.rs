@@ -1,0 +1,198 @@
+//! Local artifact dispatch for ordinary text generation and serving.
+
+/// An explicit Gemma weight-precision override. Omit it to use the package's
+/// native precision. The model loader validates the supported representations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WeightPrecision {
+    Bf16,
+    Q8,
+    Q4,
+}
+
+/// Overrides accepted by the ordinary local loader. An explicit setting that
+/// the selected model/backend does not support is rejected, even if it equals
+/// that loader's default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalModelOptions {
+    /// Qwen CUDA device ordinal.
+    pub device: Option<u16>,
+    /// Qwen prepared context capacity (tokens).
+    pub context_tokens: Option<u32>,
+    /// Qwen prepared and active sequence capacity.
+    pub max_sequences: Option<usize>,
+    /// Gemma weight precision override.
+    pub quantize: Option<WeightPrecision>,
+}
+
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+mod dispatch {
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    use super::{LocalModelOptions, WeightPrecision};
+    use crate::{GemmaLoadReport, TextError, TextOwner};
+
+    /// What the selected loader measured during preparation. These values are
+    /// not interchangeable or process-resident/peak memory measurements.
+    #[derive(Clone, Copy, Debug)]
+    pub enum LocalModelReport {
+        Qwen {
+            max_sequences: usize,
+            reserved_sequence_bytes: u64,
+            free_after_preparation_bytes: u64,
+        },
+        Gemma(GemmaLoadReport),
+    }
+
+    /// An ordinary compatible loader selected without opening weights or
+    /// initializing a device. This is not a validated executable snapshot.
+    pub struct LocalModelLoad {
+        path: PathBuf,
+        backend: Backend,
+    }
+
+    enum Backend {
+        #[cfg(feature = "cuda")]
+        Qwen(crate::QwenCudaLoadOptions),
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        GemmaMetal(Option<engine_gemma4::Gemma4MetalQuant>),
+        #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+        GemmaCuda,
+    }
+
+    impl LocalModelLoad {
+        /// Select by local artifact form, not by filename or CLI command. A
+        /// regular file selects Qwen GGUF/CUDA; a package directory selects
+        /// Gemma Metal on macOS builds with Metal, otherwise Gemma CUDA. The
+        /// selected model loader checks the actual format and architecture.
+        ///
+        /// # Errors
+        /// Rejects unavailable paths, non-file/directory paths, and options
+        /// or build features incompatible with the selected loader.
+        pub fn resolve(
+            path: impl Into<PathBuf>,
+            options: LocalModelOptions,
+        ) -> Result<Self, TextError> {
+            let path: PathBuf = path.into();
+            let metadata = fs::metadata(&path).map_err(|source| TextError::ModelPath {
+                path: path.clone(),
+                source: Arc::new(source),
+            })?;
+            let backend = if metadata.is_file() {
+                qwen(options)?
+            } else if metadata.is_dir() {
+                gemma(options)?
+            } else {
+                return Err(TextError::InvalidInput(
+                    "model artifact must be a regular GGUF file or a package directory",
+                ));
+            };
+            Ok(Self { path, backend })
+        }
+
+        /// Prepare the selected device and start the one owning text runtime.
+        /// A preparation failure never triggers another backend or a second
+        /// load of the artifact.
+        ///
+        /// # Errors
+        /// Propagates model validation, device preparation, and owner errors.
+        pub fn load(self) -> Result<(TextOwner, LocalModelReport), TextError> {
+            match self.backend {
+                #[cfg(feature = "cuda")]
+                Backend::Qwen(options) => {
+                    let (owner, report) = TextOwner::load_qwen_cuda(self.path, options)?;
+                    Ok((
+                        owner,
+                        LocalModelReport::Qwen {
+                            max_sequences: options.max_sequences,
+                            reserved_sequence_bytes: report.reserved_sequence_bytes,
+                            free_after_preparation_bytes: report.free_after_preparation_bytes,
+                        },
+                    ))
+                }
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                Backend::GemmaMetal(quant) => {
+                    let (owner, report) = TextOwner::load_gemma_metal(
+                        self.path,
+                        engine_gemma4::Gemma4MetalFfn::Native,
+                        quant,
+                    )?;
+                    Ok((owner, LocalModelReport::Gemma(report)))
+                }
+                #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+                Backend::GemmaCuda => {
+                    let (owner, report) = TextOwner::load_gemma_cuda(self.path)?;
+                    Ok((owner, LocalModelReport::Gemma(report)))
+                }
+            }
+        }
+    }
+
+    fn qwen(options: LocalModelOptions) -> Result<Backend, TextError> {
+        if options.quantize.is_some() {
+            return Err(TextError::InvalidInput(
+                "--quantize is not supported for GGUF files; use the artifact's existing encoding",
+            ));
+        }
+        if options.context_tokens == Some(0) || options.max_sequences == Some(0) {
+            return Err(TextError::InvalidInput(
+                "Qwen context and sequence limits must be nonzero",
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let defaults = crate::QwenCudaLoadOptions::default();
+            Ok(Backend::Qwen(crate::QwenCudaLoadOptions {
+                device: options.device.unwrap_or(defaults.device),
+                context_tokens: options.context_tokens.unwrap_or(defaults.context_tokens),
+                max_sequences: options.max_sequences.unwrap_or(defaults.max_sequences),
+                ..defaults
+            }))
+        }
+        #[cfg(not(feature = "cuda"))]
+        Err(TextError::InvalidInput(
+            "Qwen GGUF loading requires --features cuda",
+        ))
+    }
+
+    fn gemma(options: LocalModelOptions) -> Result<Backend, TextError> {
+        if options.device.is_some() {
+            return Err(TextError::InvalidInput(
+                "--device is not supported for Gemma packages",
+            ));
+        }
+        if options.context_tokens.is_some() {
+            return Err(TextError::InvalidInput(
+                "--context-length is not supported for Gemma packages",
+            ));
+        }
+        if options.max_sequences.is_some() {
+            return Err(TextError::InvalidInput(
+                "--max-sequences is not supported for Gemma packages",
+            ));
+        }
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        {
+            use engine_gemma4::Gemma4MetalQuant as Quant;
+            Ok(Backend::GemmaMetal(options.quantize.map(|q| match q {
+                WeightPrecision::Bf16 => Quant::Bf16,
+                WeightPrecision::Q8 => Quant::Q8,
+                WeightPrecision::Q4 => Quant::Q4,
+            })))
+        }
+        #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+        {
+            if matches!(
+                options.quantize,
+                Some(WeightPrecision::Q4 | WeightPrecision::Q8)
+            ) {
+                return Err(TextError::InvalidInput(
+                    "--quantize q8/q4 is currently supported only on Metal",
+                ));
+            }
+            Ok(Backend::GemmaCuda)
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+pub use dispatch::{LocalModelLoad, LocalModelReport};

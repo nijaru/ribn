@@ -8,7 +8,9 @@ mod wire;
 use std::net::SocketAddr;
 
 use ribn_server::{Readiness, Server, ServerConfig};
-use ribn_text::{GenerationOptions, LoadOptions, Message, TextInput, TextOwner, TextResponse};
+use ribn_text::{
+    GenerationOptions, LocalModelLoad, LocalModelOptions, Message, TextInput, TextResponse,
+};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -22,14 +24,15 @@ const PROMPT: &str = "Write a Rust function that adds two integers.";
 async fn http_matches_direct_text_and_preserves_disconnect_peer_progress() {
     let path = std::env::var("ENGINE_QWEN_GGUF").expect("pinned artifact path");
     let (owner, _) = tokio::task::spawn_blocking(move || {
-        TextOwner::load(
+        LocalModelLoad::resolve(
             path,
-            LoadOptions {
-                context_tokens: 512,
-                max_sequences: 2,
-                ..LoadOptions::default()
+            LocalModelOptions {
+                context_tokens: Some(512),
+                max_sequences: Some(2),
+                ..LocalModelOptions::default()
             },
-        )
+        )?
+        .load()
     })
     .await
     .unwrap()

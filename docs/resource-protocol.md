@@ -813,11 +813,15 @@ shutdown owner and the preprocessing pool. `TextModel` is a cloneable generation
 handle over the same worker. Assembly rejects a shutdown owner and generation handle
 that came from different workers, because that pair would shut down one worker while
 another served requests. `TextConfig` carries preprocessing worker count and batch
-window. `ProcessorLimits` carries the text byte bounds. `TextOwner::load` assembles
-the CUDA/GGUF path, and the Gemma loaders assemble the CPU, Metal or CUDA text paths
-from local packages.
+window. `ProcessorLimits` carries the text byte bounds. For ordinary local
+loading, `LocalModelLoad::resolve` checks the path and rejects incompatible
+controls without allocating device resources. A file selects Qwen GGUF/CUDA;
+a directory selects the native Gemma Metal path on a macOS Metal build, or
+Gemma CUDA on a CUDA-only build. The selected loader validates the artifact
+and owns preparation; rejection never falls back to a second backend. The
+CLI resolves before binding HTTP and resolves after bounded input for `run`.
 
-For CUDA text loading, `LoadOptions::max_sequences` selects both prepared sequence
+For Qwen CUDA text loading, `QwenCudaLoadOptions::max_sequences` selects both prepared sequence
 capacity and the AR active-sequence limit; assembly must not silently apply the
 runtime's default eight-request cap. Keep at least the existing default global
 event grant, increasing it when necessary to cover the requested active sequences'

@@ -1,6 +1,25 @@
 use std::io::Write;
 
-use ribn_text::{FinishReason, GenerationOptions, TextEvent, TextInput, TextModel};
+use ribn_text::{
+    FinishReason, GenerationOptions, LocalModelReport, TextEvent, TextInput, TextModel,
+};
+
+pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
+    let capacity = model.request_capacity();
+    match report {
+        LocalModelReport::Qwen {
+            max_sequences,
+            reserved_sequence_bytes,
+            free_after_preparation_bytes,
+        } => eprintln!(
+            "ready: active sequence limit={max_sequences}; application request capacity={capacity}; sequence state reservation={reserved_sequence_bytes} bytes; device free after preparation={free_after_preparation_bytes} bytes"
+        ),
+        LocalModelReport::Gemma(report) => eprintln!(
+            "ready: application request capacity={capacity}; materialized model bytes={} (not resident or peak bytes)",
+            report.model_bytes
+        ),
+    }
+}
 
 pub(crate) fn stream(
     model: &TextModel,

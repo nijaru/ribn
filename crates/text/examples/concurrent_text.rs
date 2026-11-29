@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use ribn::GenerationOptions;
-use ribn_text::{LoadOptions, TextEvent, TextInput, TextOwner};
+use ribn_text::{LocalModelLoad, LocalModelOptions, LocalModelReport, TextEvent, TextInput};
 
 struct Arguments {
     model: String,
@@ -114,20 +114,32 @@ fn main() -> Result<(), String> {
     let arguments = parse()?;
     println!("loading {}", arguments.model);
     let started = Instant::now();
-    let load = LoadOptions {
-        max_sequences: arguments
-            .sequences
-            .unwrap_or(LoadOptions::default().max_sequences),
-        ..LoadOptions::default()
-    };
-    let (mut owner, memory) =
-        TextOwner::load(&arguments.model, load).map_err(|error| format!("load failed: {error}"))?;
-    println!(
-        "ready in {:.1?}: {} bytes reserved for sequence state, {} device bytes free",
-        started.elapsed(),
-        memory.reserved_sequence_bytes,
-        memory.free_after_preparation_bytes
-    );
+    let load = LocalModelLoad::resolve(
+        &arguments.model,
+        LocalModelOptions {
+            max_sequences: arguments.sequences,
+            ..LocalModelOptions::default()
+        },
+    )
+    .map_err(|error| format!("load failed: {error}"))?;
+    let (mut owner, report) = load
+        .load()
+        .map_err(|error| format!("load failed: {error}"))?;
+    match report {
+        LocalModelReport::Qwen {
+            reserved_sequence_bytes,
+            free_after_preparation_bytes,
+            ..
+        } => println!(
+            "ready in {:.1?}: {reserved_sequence_bytes} bytes reserved for sequence state, {free_after_preparation_bytes} device bytes free",
+            started.elapsed(),
+        ),
+        LocalModelReport::Gemma(report) => println!(
+            "ready in {:.1?}: {} materialized model bytes",
+            started.elapsed(),
+            report.model_bytes,
+        ),
+    }
     let model = owner.model().clone();
 
     // One caller abandons a live stream. Dropping it must not disturb its peers,

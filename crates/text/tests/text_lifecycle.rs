@@ -12,7 +12,7 @@
 #![cfg(feature = "cuda")]
 
 use ribn::GenerationOptions;
-use ribn_text::{FinishReason, LoadOptions, TextInput, TextModel, TextOwner, TextRequest};
+use ribn_text::{FinishReason, QwenCudaLoadOptions, TextInput, TextModel, TextOwner, TextRequest};
 
 const DEFAULT_MODEL: &str = "/home/nick/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf";
 
@@ -23,12 +23,12 @@ struct Loaded {
 
 fn load() -> Loaded {
     let path = std::env::var("ENGINE_QWEN_GGUF").unwrap_or_else(|_| DEFAULT_MODEL.to_owned());
-    let mut options = LoadOptions::default();
+    let mut options = QwenCudaLoadOptions::default();
     // Small budgets keep these lifecycle tests independent of the qualification
     // runs: they exercise request ownership, not throughput.
     options.context_tokens = options.context_tokens.min(512);
     options.max_sequences = options.max_sequences.min(2);
-    let (owner, _memory) = TextOwner::load(path, options).expect("load pinned Qwen GGUF");
+    let (owner, _memory) = TextOwner::load_qwen_cuda(path, options).expect("load pinned Qwen GGUF");
     let model = owner.model().clone();
     Loaded { owner, model }
 }
