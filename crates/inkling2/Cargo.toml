@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 engine-gguf = { path = "../gguf" }
+rayon = "1.12"
 ribn = { path = "../runtime" }
 
 [dev-dependencies]

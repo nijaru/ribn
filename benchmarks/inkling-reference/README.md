@@ -117,6 +117,32 @@ starting before the first key leaves the sliding window. This later build
 includes the F16 rounding fix in `6cbb018`; it is not an isolated A/B of that
 fix against the November 24 run. Long-context qualification remains blocked.
 
+### CPU matvec worker reuse (2026-11-29)
+
+On an M3 Max with 16 available CPUs, three interleaved release probes compared
+per-call scoped threads with one reusable pool on synthetic operands. The probes
+shared the same inner dot kernels, alternated execution order, and timed warm
+blocks after four discarded pairs per shape.
+
+| Projection | Warm median paired speedup across runs |
+| --- | ---: |
+| Q8 query, 3,072 × 2,304 | 1.06–1.09× |
+| F32 K/V, 1,024 × 2,304 | 1.41–1.72× |
+| IQ4 expert gate/up, 2,304 × 2,304, eight rotated banks | 1.14–1.17× |
+| IQ4 expert down, 2,304 × 1,152 | 1.33–1.34× |
+| Q8 vocab prefix, 200,058 × 2,304 | 1.07–1.28× |
+
+The smaller 128 × 2,304 F32 router stays serial: pooling was slower than the
+serial control. The first query was slightly to substantially slower with pool
+startup (0.719–0.760 ms pooled vs. 0.535–0.756 ms scoped), and one run's vocab
+p90 increased from 31.86 to 33.77 ms. This is not a serving throughput or tail
+latency result.
+
+`cargo test --locked --release -p engine-inkling2 parallel_matvec_matches_serial_bits`
+checks output bits against serial for F32, F16, Q8_0 and IQ4_NL, including
+prefixes, offset expert slices and partial chunks. The pinned GGUF was not
+replayed for this change; the stock numerical gate remains open.
+
 ### CUDA boundary capture (2026-11-25)
 
 The pinned CUDA replay captured the last-token Q/K/V and relative-query rows,
