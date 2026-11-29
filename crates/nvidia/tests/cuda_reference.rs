@@ -6257,7 +6257,7 @@ fn stage_full_text_path(
 fn serves_qwen_tokens_asynchronously_matching_the_eager_path() {
     use engine_core::{
         ComputeBackend, ExecutionBatch, ExecutionPhase, InferenceState, LogicalStateManager,
-        RequestId, SamplingParams, StateRequirement,
+        RequestId, SamplingParams, StateRelease, StateRequirement,
     };
     use engine_nvidia::NvidiaBackend;
     use engine_nvidia::{CudaQwen35Decode, CudaQwen35ServingDispatcher, QwenLayerKind};
@@ -6505,9 +6505,14 @@ fn serves_qwen_tokens_asynchronously_matching_the_eager_path() {
         .submit(&batch, std::slice::from_mut(&mut async_state))
         .expect("submit final step");
     assert_eq!(async_backend.dispatcher().pending_submissions(), 1);
-    async_backend
-        .release_inference_state(&async_state)
-        .expect("defer release");
+    for _ in 0..2 {
+        assert_eq!(
+            async_backend
+                .release_inference_state(&async_state)
+                .expect("defer release"),
+            StateRelease::Deferred
+        );
+    }
     assert_eq!(async_backend.dispatcher().state_registry().len(), 1);
     let started = std::time::Instant::now();
     while async_backend
@@ -6520,6 +6525,12 @@ fn serves_qwen_tokens_asynchronously_matching_the_eager_path() {
     }
     assert_eq!(async_backend.dispatcher().pending_submissions(), 0);
     assert_eq!(async_backend.dispatcher().state_registry().len(), 0);
+    assert_eq!(
+        async_backend
+            .release_inference_state(&async_state)
+            .expect("acknowledge release"),
+        StateRelease::Released
+    );
 }
 
 /// Same-sequence prefill chunking parity through the real serving seam.
@@ -7069,7 +7080,7 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
     reason = "one staging pass and both retirement paths"
 )]
 fn retires_in_flight_members_without_losing_peers_or_state() {
-    use engine_core::{ExecutionTokenInput, InferenceState, SamplingParams};
+    use engine_core::{ExecutionTokenInput, InferenceState, SamplingParams, StateRelease};
     use engine_nvidia::{CudaQwen35Decode, CudaQwen35ServingDispatcher, QwenLayerKind};
 
     const PROMPT: [u32; 5] = [760, 6511, 314, 9338, 369];
@@ -7160,7 +7171,10 @@ fn retires_in_flight_members_without_losing_peers_or_state() {
             let batch = ExecutionBatch::new(segments).unwrap();
             let submission = backend.submit(&batch, &mut states[first..]).unwrap();
             if step == 1 {
-                backend.release_inference_state(&states[0]).unwrap();
+                assert_eq!(
+                    backend.release_inference_state(&states[0]).unwrap(),
+                    StateRelease::Deferred
+                );
                 // Release intent is not completion; retain storage and charge.
                 assert_eq!(backend.dispatcher().state_registry().len(), members);
                 assert_eq!(manager.used_bytes(), state_bytes * members as u64);
@@ -7192,6 +7206,10 @@ fn retires_in_flight_members_without_losing_peers_or_state() {
                     .all(|&token| token == next_tokens[first])
             );
             if step == 1 {
+                assert_eq!(
+                    backend.release_inference_state(&states[0]).unwrap(),
+                    StateRelease::Released
+                );
                 manager.release_set(&states[0]).unwrap();
                 assert_eq!(backend.dispatcher().state_registry().len(), members - 1);
             }
@@ -7240,9 +7258,17 @@ fn retires_in_flight_members_without_losing_peers_or_state() {
             assert_eq!(backend.dispatcher().state_registry().len(), members - 1);
             assert_eq!(backend.dispatcher().pending_submissions(), 0);
             assert_eq!(manager.used_bytes(), state_bytes * (members - 1) as u64);
+            assert!(matches!(
+                backend.submit(&batch, &mut states[1..]),
+                Err(engine_core::BackendError::ExecutionFailed(message))
+                    if message.contains("dispatcher is unusable")
+            ));
         }
         for state in &states[1..] {
-            backend.release_inference_state(state).unwrap();
+            assert_eq!(
+                backend.release_inference_state(state).unwrap(),
+                StateRelease::Released
+            );
             manager.release_set(state).unwrap();
         }
         assert!(backend.dispatcher().state_registry().is_empty());

@@ -236,18 +236,24 @@ Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not
    prepared-model bytes, pinned staging or allocator caching. Locked cudarc 0.19.9
    can lose an allocation pointer on tracking-event failure where tracking is
    enabled. Qualify the 0.19.10 pinned-allocation cleanup against the locked path
-   before editing the lockfile. Prove that NVIDIA deferred release acknowledges
-   safe reuse before Qwen refunds the logical charge. Inject partial enqueue and
-   failed drain to verify that pinned slots stay quarantined until acknowledgement.
-   On BERT, qualify enqueue and drain serialization on the same `CudaBertEncoder`
-   under concurrent retirement. A hard shared-device peak claim depends on these gates.
+   before editing the lockfile. NVIDIA now reports `StateRelease::Deferred` while
+   pending work references continuation state. Qwen waits for `Released` before
+   refunding its `BytePool` reservation. The dispatcher faults after a partial
+   enqueue, retains pinned slot leases through a single drain attempt, and keeps
+   CUDA resources alive if the final Drop barrier fails. BERT serializes enqueue and
+   retirement drain on the same encoder, waits on each submission's completion
+   event, and finishes weight uploads before returning from `from_host`.
+   Host regressions and CUDA-feature compilation cover the ownership changes locally.
+   RTX 4090 requalification is pending for deferred-release acknowledgement,
+   partial enqueue and failed-drain retirement, and concurrent BERT submission and
+   consumer retirement. A hard shared-device peak claim depends on these gates.
 
 The 2026-10-15 audit repaired preprocessing insertion racing final-worker exit,
 removed the unused charge-dropping `Completed::into_outcome` extraction, validated all
 mutable BERT host parameters before CUDA initialization, and added the missing Qwen
 quarantine settlement after a successful shutdown drain. Host regressions and bounded
-CUDA success-path requalification passed; real failed-drain device injection and the
-physical-accounting repairs above remain open. See [audit qualification](../benchmarks/runtime-contract.md#audit-boundary-repairs-2026-10-15).
+CUDA success-path requalification passed for that audit. See
+[audit qualification](../benchmarks/runtime-contract.md#audit-boundary-repairs-2026-10-15).
 
 Qwen now normalizes model-owned numerical metadata and rejects mismatches against the
 backend's declared execution profile before tokenizer/device access. `QwenCudaProfile`

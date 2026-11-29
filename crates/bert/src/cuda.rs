@@ -204,11 +204,15 @@ impl CudaBertEncoder {
                 .collect::<Result<Vec<_>, EncoderError>>()?,
             pooler: upload_dense(&host.pooler)?,
         };
+        stream
+            .synchronize()
+            .map_err(|error| EncoderError::Driver(error.to_string()))?;
         Ok(Self {
             requests,
             max_batch_items: DEFAULT_MAX_BATCH_ITEMS,
             retirement: EncoderRetirement(Arc::new(RetirementOwner {
                 stream,
+                stream_op: Mutex::new(()),
                 state: Mutex::new(Retirement::default()),
             })),
             prepared: Arc::new(Prepared { ops, blas, weights }),
@@ -293,6 +297,9 @@ impl CudaBertEncoder {
         &self,
         request: &EncoderRequest,
     ) -> Result<EncoderSubmission, EnqueueFailure> {
+        // The guard is released on every return before the caller can retire
+        // partial storage and attempt a drain.
+        let _stream_guard = self.retirement.lock_stream();
         {
             let retirement = self.retirement();
             if retirement.closed {
@@ -490,6 +497,7 @@ impl EncoderRetirement {
     /// # Errors
     /// Returns the device error that prevented completion.
     pub fn drain(&self) -> Result<usize, EncoderError> {
+        let stream_guard = self.lock_stream();
         let mut retirement = self.state();
         if let Some(failure) = &retirement.free_failure {
             return Err(EncoderError::Faulted(failure.clone()));
@@ -497,8 +505,8 @@ impl EncoderRetirement {
         if retirement.quarantined.is_empty() && retirement.free_pending.is_empty() {
             return Ok(0);
         }
-        // Serialize the drain with quarantine insertion. In particular, a new
-        // submission may not join the set covered by an earlier stream fence.
+        // Keep both the stream operations and the quarantine set stable
+        // between proving producer completion and submitting frees.
         let stream = &self.0.stream;
         let attempt: Result<(), EncoderError> = (|| {
             if !retirement.quarantined.is_empty() {
@@ -562,8 +570,9 @@ impl EncoderRetirement {
         let released = std::mem::take(&mut retirement.free_pending);
         retirement.fault = None;
         drop(retirement);
+        drop(stream_guard);
         let drained = released.len();
-        // Returning leases publishes sibling readiness, outside the lock.
+        // Returning leases publishes sibling readiness outside both locks.
         drop(released);
         Ok(drained)
     }
@@ -577,10 +586,19 @@ impl EncoderRetirement {
     fn state(&self) -> std::sync::MutexGuard<'_, Retirement> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn lock_stream(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0
+            .stream_op
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct RetirementOwner {
     stream: Arc<CudaStream>,
+    /// Acquire before `state` for operations that need both locks.
+    stream_op: Mutex<()>,
     state: Mutex<Retirement>,
 }
 
@@ -975,13 +993,13 @@ impl EncoderSubmission {
     /// Block until this submission's device work and copies have completed.
     ///
     /// # Errors
-    /// Returns [`EncoderError::Driver`] when the stream reports a device failure.
+    /// Returns [`EncoderError::Driver`] when the device wait fails.
     pub fn synchronize(&self) -> Result<(), EncoderError> {
-        self.prepared
-            .ops
-            .stream()
-            .synchronize()
-            .map_err(|error| EncoderError::Driver(error.to_string()))
+        match &self.completion {
+            Some(event) => event.synchronize(),
+            None => self.prepared.ops.stream().synchronize(),
+        }
+        .map_err(|error| EncoderError::Driver(error.to_string()))
     }
 
     /// Read this submission's results.
@@ -1261,6 +1279,66 @@ mod tests {
 
     fn encoder() -> CudaBertEncoder {
         CudaBertEncoder::load(fixture(), 0).expect("prepare encoder")
+    }
+
+    #[test]
+    #[ignore = "requires an idle CUDA GPU; run serially with --test-threads=1"]
+    fn concurrent_submission_and_consumer_retirement_share_the_encoder_stream() {
+        use crate::EncoderCompletion;
+        use ribn_batch::{BatchConfig, BatchRuntime, StepOutcome};
+        use std::sync::Barrier;
+
+        const REQUESTS: usize = 8;
+        let encoder = encoder();
+        let request = EncoderRequest::single_segment(vec![4, 1, 9, 3]);
+        let bytes = encoder.request_bytes(request.sequence()).unwrap();
+        let pool = BytePool::new(bytes * REQUESTS as u64).shared();
+        let mut runtime = BatchRuntime::new(encoder, Arc::clone(&pool), BatchConfig::default())
+            .expect("batch runtime");
+        let mut outputs = Vec::with_capacity(REQUESTS);
+        for _ in 0..REQUESTS {
+            runtime.submit(request.clone()).unwrap();
+            assert_eq!(
+                runtime.step().unwrap(),
+                StepOutcome::Executed { results: 1 }
+            );
+            let EncoderCompletion::Result(output) =
+                EncoderCompletion::from_completed(runtime.pop_completed().unwrap())
+            else {
+                panic!("expected an encoder result");
+            };
+            outputs.push(output);
+        }
+        assert_eq!(pool.granted(), bytes * REQUESTS as u64);
+
+        let encoder = runtime.executor();
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let start = &start;
+            let consumer = scope.spawn(move || {
+                start.wait();
+                for output in outputs {
+                    output.synchronize().expect("wait for the consumer result");
+                    drop(output);
+                    encoder
+                        .drain_retirement()
+                        .expect("drain consumer retirement");
+                }
+            });
+            start.wait();
+            for _ in 0..REQUESTS {
+                let submission = encoder.submit(&request).expect("concurrent submit");
+                assert!(submission.completion.is_some());
+                submission
+                    .synchronize()
+                    .expect("wait for the submission event");
+                assert!(submission.is_complete().unwrap());
+            }
+            consumer.join().expect("consumer thread");
+        });
+        assert!(!encoder.is_faulted());
+        assert_eq!(encoder.drain_retirement().expect("idle drain"), 0);
+        assert_eq!(pool.granted(), 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use engine_core::{
     BackendSubmissionId, ComputeBackend, ExecutionBatch, ExecutionBatchEvent, ExecutionPhase,
     ExecutionSegment, ExecutionTokenInput, InferenceStateSet, LogicalStateManager, RequestId,
-    SamplingParams, StateError, StateRequirement,
+    SamplingParams, StateError, StateRelease, StateRequirement,
 };
 use ribn::{
     Admission, BatchItem, BatchPreparation, ExecutionError, ExecutorInfo, SequenceId,
@@ -429,12 +429,20 @@ impl<B: ComputeBackend> QwenExecution<B> {
             .state
             .as_ref()
             .ok_or_else(|| ExecutionError::new("cannot release in-flight Qwen state"))?;
-        self.backend
+        match self
+            .backend
             .release_inference_state(state)
-            .map_err(model_error)?;
-        self.manager.release_set(state).map_err(model_error)?;
-        self.sequences.remove(&id);
-        Ok(())
+            .map_err(model_error)?
+        {
+            StateRelease::Released => {
+                self.manager.release_set(state).map_err(model_error)?;
+                self.sequences.remove(&id);
+                Ok(())
+            }
+            StateRelease::Deferred => Err(ExecutionError::new(
+                "Qwen physical state release is deferred until pending device work completes",
+            )),
+        }
     }
 
     /// After the CUDA owner establishes a stream barrier, collect pending

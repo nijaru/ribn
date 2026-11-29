@@ -29,6 +29,7 @@ impl<T> Submissions<T> {
     }
     pub(crate) fn quarantine(&mut self, value: T) {
         self.quarantined.push(value);
+        self.undrained = true;
     }
 
     /// Stop polling every affected submission. A successful stream drain is

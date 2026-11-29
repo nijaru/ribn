@@ -7,23 +7,22 @@ use crate::dispatch_diagnostics::{DecodeFallback, DispatchObserver, DispatchRout
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, PinnedHostSlice};
 use engine_core::{
     BackendError, BackendSubmissionId, ExecutionBatch, ExecutionPhase, ExecutionSegment,
-    InferenceStateSet, WeightBinding,
+    InferenceStateSet, StateRelease, WeightBinding,
 };
 
 use crate::decode::{CudaQwen35BatchDecode, CudaQwen35Decode};
 use crate::state::{CudaHybridState, CudaStateKey, CudaStateRegistry};
 
 /// Which dispatcher-owned pinned output slot backs one scheduler row.
-#[derive(Clone, Copy)]
 struct PinnedSlotLease {
     index: usize,
 }
 
 /// Retained resources for one asynchronously in-flight scheduler batch.
 struct PendingSubmission {
-    /// Recorded after every kernel and pinned copy of this submission, in
-    /// stream order.
-    completion: CudaEvent,
+    /// Accepted submissions record this after their kernels and pinned copies.
+    /// A partial enqueue is quarantined without an event.
+    completion: Option<CudaEvent>,
     /// One leased output slot per row, in scheduler order. Rows that did not
     /// request sampling hold `None`, keeping row order aligned with batch
     /// order.
@@ -34,6 +33,12 @@ struct PendingSubmission {
     state_keys: Vec<CudaStateKey>,
 }
 
+impl PendingSubmission {
+    fn recycle_outputs(self, free_outputs: &mut Vec<usize>) {
+        free_outputs.extend(self.outputs.into_iter().flatten().map(|lease| lease.index));
+    }
+}
+
 /// Row results collected while queueing one scheduler batch.
 struct QueuedRows {
     outputs: Vec<Option<PinnedSlotLease>>,
@@ -41,6 +46,13 @@ struct QueuedRows {
 }
 
 impl QueuedRows {
+    fn new(row_count: usize) -> Self {
+        Self {
+            outputs: (0..row_count).map(|_| None).collect(),
+            state_keys: Vec::with_capacity(row_count),
+        }
+    }
+
     /// Restore scheduler positions after independently owned rows run together.
     fn scatter_group(&mut self, indices: &[usize], group: Self) {
         debug_assert_eq!(indices.len(), group.outputs.len());
@@ -65,25 +77,34 @@ impl QueuedRows {
 /// the stream has finished that work.
 ///
 /// Error contract, matching the `NvidiaDispatcher` seam:
-/// - ordinary enqueue errors flush partial work before recycling leases;
-///   a failed flush poisons the dispatcher and blocks physical release until
-///   teardown, preserving ownership while completion is uncertain;
+/// - partial enqueue faults the dispatcher and drains before recycling leases;
+///   a failed drain retains the leases and blocks physical release until a
+///   later successful barrier;
 /// - `poll_batch` returns `Ok(None)` while the completion event is pending.
 ///   A device fault poisons the dispatcher. Pending records are retired after
-///   a successful drain or quarantined until teardown if the drain fails.
+///   a successful drain or quarantined if the drain fails.
 ///   Quarantined state cannot be reported as successfully released.
 pub struct CudaQwen35ServingDispatcher {
-    executor: CudaQwen35Decode,
-    states: CudaStateRegistry,
+    resources: Option<ServingResources>,
     stream: Arc<CudaStream>,
-    /// Reusable pinned one-`u32` output slots.
-    pinned_outputs: Vec<PinnedHostSlice<u32>>,
     free_outputs: Vec<usize>,
     submissions: crate::submissions::Submissions<PendingSubmission>,
     /// State keys released while still referenced by pending submissions.
     /// Their physical entries stay alive until the referencing submission
     /// completes, then they are released for real.
     deferred_releases: Vec<CudaStateKey>,
+    exact_prefill_tail: bool,
+    /// Unqualified subgroup selection is opt-in; defaults retain whole-batch selection.
+    grouped_decode: bool,
+    diagnostics: Option<DispatchObserver>,
+}
+
+/// Allocations the stream can still access after an unproven shutdown drain.
+struct ServingResources {
+    executor: CudaQwen35Decode,
+    states: CudaStateRegistry,
+    /// Reusable pinned one-`u32` output slots.
+    pinned_outputs: Vec<PinnedHostSlice<u32>>,
     /// Supported execution lanes are prepared before accepting submissions.
     /// Compiled kernels and validated model bindings are shared by all lanes.
     batched: HashMap<usize, CudaQwen35BatchDecode>,
@@ -96,10 +117,6 @@ pub struct CudaQwen35ServingDispatcher {
     /// one long prompt benefits even when only one request is live. Exact
     /// tails can reuse the shorter decode lanes on this same stream.
     prefill_lane: Option<CudaQwen35BatchDecode>,
-    exact_prefill_tail: bool,
-    /// Unqualified subgroup selection is opt-in; defaults retain whole-batch selection.
-    grouped_decode: bool,
-    diagnostics: Option<DispatchObserver>,
 }
 
 /// How many leading tokens of one prefill segment can run through a
@@ -334,14 +351,6 @@ fn run_row(
     work: Option<&mut DispatchWork>,
     mut output: RowOutput<'_>,
 ) -> Result<Option<u32>, BackendError> {
-    if let Some(sampling) = segment.sampling()
-        && sampling.temperature() != 0.0
-    {
-        return Err(BackendError::Unsupported(
-            "non-greedy Qwen3.8 CUDA sampling on the correctness path",
-        ));
-    }
-
     let physical = registry
         .get_or_create(state)
         .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
@@ -390,6 +399,18 @@ fn run_row(
     Ok(output_token)
 }
 
+fn validate_sampling(segment: &ExecutionSegment) -> Result<(), BackendError> {
+    if segment
+        .sampling()
+        .is_some_and(|sampling| sampling.temperature() != 0.0)
+    {
+        return Err(BackendError::Unsupported(
+            "non-greedy Qwen3.8 CUDA sampling on the correctness path",
+        ));
+    }
+    Ok(())
+}
+
 impl CudaQwen35ServingDispatcher {
     /// Build the dispatcher with a pool of `max_pending_rows` pinned output
     /// slots. The pool bounds the number of sampling rows that can be
@@ -433,19 +454,33 @@ impl CudaQwen35ServingDispatcher {
             batched.insert(members, batch);
         }
         Ok(Self {
-            executor,
-            states: CudaStateRegistry::new(stream.clone()),
+            resources: Some(ServingResources {
+                executor,
+                states: CudaStateRegistry::new(stream.clone()),
+                pinned_outputs,
+                batched,
+                prefill_lane: None,
+            }),
             stream,
-            pinned_outputs,
             free_outputs: (0..max_pending_rows).rev().collect(),
             submissions: crate::submissions::Submissions::default(),
             deferred_releases: Vec::new(),
-            batched,
-            prefill_lane: None,
             exact_prefill_tail: false,
             grouped_decode: false,
             diagnostics: None,
         })
+    }
+
+    const fn resources(&self) -> &ServingResources {
+        self.resources
+            .as_ref()
+            .expect("CUDA resources owned until Drop")
+    }
+
+    fn resources_mut(&mut self) -> &mut ServingResources {
+        self.resources
+            .as_mut()
+            .expect("CUDA resources owned until Drop")
     }
 
     /// Enable bounded observation of future asynchronous submit attempts. Repeated
@@ -471,17 +506,17 @@ impl CudaQwen35ServingDispatcher {
     /// # Errors
     /// Returns an execution error if candidate compilation or allocation fails.
     pub fn with_member_descriptors(mut self, enabled: bool) -> Result<Self, BackendError> {
-        if enabled && !self.batched.is_empty() {
+        if enabled && !self.resources().batched.is_empty() {
             let ops = Arc::new(
                 crate::model_ops::member::MemberOps::new(Arc::clone(&self.stream))
                     .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?,
             );
-            for lane in self.batched.values_mut() {
+            for lane in self.resources_mut().batched.values_mut() {
                 lane.prepare_member_descriptors(Arc::clone(&ops))
                     .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
             }
         } else if !enabled {
-            for lane in self.batched.values_mut() {
+            for lane in self.resources_mut().batched.values_mut() {
                 lane.set_member_descriptors(false)
                     .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
             }
@@ -512,9 +547,10 @@ impl CudaQwen35ServingDispatcher {
                     .to_owned(),
             ));
         }
-        let lane = CudaQwen35BatchDecode::from_decode(&self.executor, members)
+        let resources = self.resources_mut();
+        let lane = CudaQwen35BatchDecode::from_decode(&resources.executor, members)
             .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
-        self.prefill_lane = Some(lane);
+        resources.prefill_lane = Some(lane);
         self.exact_prefill_tail = false;
         Ok(self)
     }
@@ -528,7 +564,7 @@ impl CudaQwen35ServingDispatcher {
     /// prefill lane there is nothing to sample from, so the preference is inert.
     #[must_use]
     pub fn with_sampled_prefill_final(mut self, enabled: bool) -> Self {
-        if let Some(lane) = self.prefill_lane.as_mut() {
+        if let Some(lane) = self.resources_mut().prefill_lane.as_mut() {
             lane.set_sampled_final_chunk(enabled);
         }
         self
@@ -540,7 +576,8 @@ impl CudaQwen35ServingDispatcher {
     /// # Errors
     /// Returns an error if no qualified full lane was configured or preparation fails.
     pub fn with_exact_prefill_tail(mut self) -> Result<Self, BackendError> {
-        let lane = self
+        let resources = self.resources_mut();
+        let lane = resources
             .prefill_lane
             .as_ref()
             .filter(|lane| lane.can_sample_final_chunk())
@@ -548,8 +585,9 @@ impl CudaQwen35ServingDispatcher {
                 "exact prefill tail requires warp sampled-final prefill",
             ))?;
         for width in 2..lane.members() {
-            if let std::collections::hash_map::Entry::Vacant(entry) = self.batched.entry(width) {
-                let lane = CudaQwen35BatchDecode::from_decode(&self.executor, width)
+            if let std::collections::hash_map::Entry::Vacant(entry) = resources.batched.entry(width)
+            {
+                let lane = CudaQwen35BatchDecode::from_decode(&resources.executor, width)
                     .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
                 entry.insert(lane);
             }
@@ -561,7 +599,7 @@ impl CudaQwen35ServingDispatcher {
     /// The configured same-sequence prefill chunk size, if any.
     #[must_use]
     pub const fn prefill_chunk_members(&self) -> Option<usize> {
-        match &self.prefill_lane {
+        match &self.resources().prefill_lane {
             Some(lane) => Some(lane.members()),
             None => None,
         }
@@ -569,7 +607,7 @@ impl CudaQwen35ServingDispatcher {
 
     #[must_use]
     pub const fn state_registry(&self) -> &CudaStateRegistry {
-        &self.states
+        &self.resources().states
     }
 
     #[must_use]
@@ -615,11 +653,25 @@ impl CudaQwen35ServingDispatcher {
         error
     }
 
+    fn fail_after_enqueue(
+        &mut self,
+        error: BackendError,
+        outputs: Vec<Option<PinnedSlotLease>>,
+        state_keys: Vec<CudaStateKey>,
+    ) -> BackendError {
+        if outputs.iter().any(Option::is_some) || !state_keys.is_empty() {
+            self.submissions.quarantine(PendingSubmission {
+                completion: None,
+                outputs,
+                state_keys,
+            });
+        }
+        self.fail_device(error)
+    }
+
     fn retire_submissions(&mut self, retired: Vec<PendingSubmission>) {
         for record in retired {
-            for lease in record.outputs.into_iter().flatten() {
-                self.recycle_output(lease);
-            }
+            record.recycle_outputs(&mut self.free_outputs);
         }
         self.drain_deferred_releases();
     }
@@ -631,10 +683,6 @@ impl CudaQwen35ServingDispatcher {
             )
         })?;
         Ok(PinnedSlotLease { index })
-    }
-
-    fn recycle_output(&mut self, lease: PinnedSlotLease) {
-        self.free_outputs.push(lease.index);
     }
 
     /// Query one submission's completion event. `is_complete` swallows the
@@ -660,14 +708,15 @@ impl CudaQwen35ServingDispatcher {
         segment: &ExecutionSegment,
         state: &InferenceStateSet,
     ) -> Result<Option<u32>, BackendError> {
-        let Self {
+        validate_sampling(segment)?;
+        let exact_prefill_tail = self.exact_prefill_tail;
+        let ServingResources {
             executor,
             prefill_lane,
             batched,
-            exact_prefill_tail,
             states: registry,
             ..
-        } = self;
+        } = self.resources_mut();
         let result = run_row(
             executor,
             PrefillLanes {
@@ -789,8 +838,8 @@ impl CudaQwen35ServingDispatcher {
     ///
     /// Returns [`BackendError::ExecutionFailed`] when member geometry,
     /// construction, or launch fails; [`BackendError::Unsupported`] for
-    /// non-greedy sampling. On failure the stream is flushed and all
-    /// leased slots recycled.
+    /// non-greedy sampling. The caller owns all leases and state references
+    /// collected in `rows`, including on failure.
     #[allow(
         clippy::too_many_lines,
         reason = "one full batched submit seam; splitting it hides the registry take/reinsert contract"
@@ -799,53 +848,45 @@ impl CudaQwen35ServingDispatcher {
         &mut self,
         segments: &[&ExecutionSegment],
         states: &[&InferenceStateSet],
+        rows: &mut QueuedRows,
         work: Option<&mut DispatchWork>,
-    ) -> Result<QueuedRows, BackendError> {
+    ) -> Result<(), BackendError> {
         let row_count = segments.len();
-        let mut leased: Vec<Option<PinnedSlotLease>> = Vec::with_capacity(row_count);
-        let mut state_keys = Vec::with_capacity(row_count);
+        for segment in segments {
+            validate_sampling(segment)?;
+        }
+        for (segment, output) in segments.iter().zip(&mut rows.outputs) {
+            if segment.requests_sampling() {
+                *output = Some(self.lease_output()?);
+            }
+        }
 
+        let ServingResources {
+            states: registry,
+            batched,
+            pinned_outputs,
+            ..
+        } = self.resources_mut();
         // Member physical states live outside the step closure so every
         // return path - success, launch failure, even a panic-free error
         // after the take - can re-insert them; dropping a taken state would
         // silently lose the request's device history.
-        let mut members: Vec<CudaHybridState> = Vec::with_capacity(row_count);
+        let mut members = Vec::with_capacity(row_count);
 
         let result = (|| -> Result<(), BackendError> {
-            // Reject non-greedy sampling before touching any device state.
-            for segment in segments {
-                if let Some(sampling) = segment.sampling()
-                    && sampling.temperature() != 0.0
-                {
-                    return Err(BackendError::Unsupported(
-                        "non-greedy Qwen3.8 CUDA sampling on the correctness path",
-                    ));
-                }
-            }
-
-            // Lease one pinned slot per sampling row, in batch order.
-            for segment in segments {
-                if segment.requests_sampling() {
-                    leased.push(Some(self.lease_output()?));
-                } else {
-                    leased.push(None);
-                }
-            }
-
             // Take member physical states out of the registry in row order;
             // the registry allows one mutable borrow at a time.
             for state in states {
                 let key = CudaStateKey::from_state_set(state);
-                let Some(physical) = self.states.take(&key) else {
+                let Some(physical) = registry.take(&key) else {
                     return Err(BackendError::ExecutionFailed(
                         "batched decode found no physical state for a decode row".to_owned(),
                     ));
                 };
-                members.push(physical);
-                state_keys.push(key);
+                members.push((key, physical));
             }
 
-            let executor = self.batched.get_mut(&row_count).ok_or_else(|| {
+            let executor = batched.get_mut(&row_count).ok_or_else(|| {
                 BackendError::ExecutionFailed("batch shape was not prepared".to_owned())
             })?;
 
@@ -867,13 +908,18 @@ impl CudaQwen35ServingDispatcher {
 
             // One submission's worth of batched launches, then per-member
             // pinned copies, all stream-ordered.
-            let mut member_refs: Vec<&mut CudaHybridState> = members.iter_mut().collect();
+            rows.state_keys
+                .extend(members.iter().map(|(key, _)| key.clone()));
+            let mut member_refs = members
+                .iter_mut()
+                .map(|(_, physical)| physical)
+                .collect::<Vec<_>>();
             executor
                 .decode_step_batch_enqueue(&mut member_refs, &tokens, &positions)
                 .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
-            for (member, lease) in leased.iter().enumerate() {
+            for (member, lease) in rows.outputs.iter().enumerate() {
                 let Some(lease) = lease else { continue };
-                let pinned = self.pinned_outputs.get_mut(lease.index).ok_or_else(|| {
+                let pinned = pinned_outputs.get_mut(lease.index).ok_or_else(|| {
                     BackendError::ExecutionFailed(
                         "pinned Qwen output slot was out of range".to_owned(),
                     )
@@ -885,7 +931,7 @@ impl CudaQwen35ServingDispatcher {
 
             // Advance every member state by one position; re-insertion is
             // owned by the caller below so error paths also restore state.
-            for (physical, position) in members.iter_mut().zip(positions.iter()) {
+            for ((_, physical), position) in members.iter_mut().zip(positions.iter()) {
                 let next = position.checked_add(1).ok_or_else(|| {
                     BackendError::ExecutionFailed("decode position overflowed".to_owned())
                 })?;
@@ -900,190 +946,156 @@ impl CudaQwen35ServingDispatcher {
         // Re-insert every taken member state before reporting success or
         // failure: the registry is the single owner of physical state, and a
         // dropped member would lose the request's device history.
-        for (state, physical) in states.iter().zip(members) {
-            let key = CudaStateKey::from_state_set(state);
-            self.states.reinsert(key, physical);
+        for (key, physical) in members {
+            registry.reinsert(key, physical);
         }
 
-        match result {
-            Ok(()) => {
-                if let Some(work) = work {
-                    work.merge(DispatchWork::decode(row_count));
-                }
-                Ok(QueuedRows {
-                    outputs: leased,
-                    state_keys,
-                })
-            }
-            Err(error) => {
-                if let Err(sync_error) = self.stream.synchronize() {
-                    return Err(self.fail_device(BackendError::ExecutionFailed(format!(
-                        "{error}; CUDA flush after batched enqueue failure also failed: {sync_error}"
-                    ))));
-                }
-                for lease in leased.iter().flatten() {
-                    self.recycle_output(*lease);
-                }
-                Err(error)
-            }
+        result?;
+        if let Some(work) = work {
+            work.merge(DispatchWork::decode(row_count));
         }
+        Ok(())
     }
 
     /// Queue every row of one scheduler batch without blocking the host.
     ///
-    /// On success, all row work and pinned output copies are enqueued on the
-    /// serving stream. On failure the stream is flushed and every leased slot
-    /// is recycled before the error is returned, leaving no retained
-    /// asynchronous ownership.
+    /// Each row leaves its output lease and any device-accessed state key
+    /// in `queued_rows` for the caller to settle.
     fn enqueue_batch(
         &mut self,
         batch: &ExecutionBatch,
-        states: &mut [InferenceStateSet],
+        states: &[InferenceStateSet],
+        queued_rows: &mut QueuedRows,
         mut work: Option<&mut DispatchWork>,
-    ) -> Result<QueuedRows, BackendError> {
+    ) -> Result<(), BackendError> {
         let row_count = batch.len();
         let segments = batch.segments();
-        let mut queued_rows = QueuedRows {
-            outputs: vec![None; row_count],
-            state_keys: Vec::with_capacity(row_count),
-        };
         let mut scheduled = vec![false; row_count];
 
-        let enqueue_result = (|| -> Result<(), BackendError> {
-            for first in 0..row_count {
-                if scheduled[first] {
-                    continue;
-                }
-                let group = self
-                    .grouped_decode
-                    .then(|| Self::decode_group(segments, states, &scheduled, first));
-                if let Some(group) = group.filter(|group| group.len() > 1) {
-                    let group_segments = group
-                        .iter()
-                        .map(|&index| &segments[index])
-                        .collect::<Vec<_>>();
-                    let group_states = group
-                        .iter()
-                        .map(|&index| &states[index])
-                        .collect::<Vec<_>>();
-                    let queued = self.enqueue_batched_decode(
-                        &group_segments,
-                        &group_states,
-                        work.as_deref_mut(),
-                    )?;
-                    queued_rows.scatter_group(&group, queued);
-                    for index in group {
-                        scheduled[index] = true;
-                    }
-                    continue;
-                }
-                let segment = &segments[first];
-                let state = &states[first];
-                let lease = if segment.requests_sampling() {
-                    Some(self.lease_output()?)
-                } else {
-                    None
-                };
-                // Retain the lease before any fallible launch so partial rows
-                // and previously enqueued groups share the outer retirement guard.
-                queued_rows.outputs[first] = lease;
-                // Disjoint field borrows: the executor, the state registry,
-                // and the leased pinned slot are independent of each other,
-                // so one row can hold all three at once.
-                let Self {
-                    executor,
-                    prefill_lane,
-                    batched,
-                    exact_prefill_tail,
-                    states: registry,
-                    pinned_outputs,
-                    ..
-                } = self;
-                let mut pinned = lease
-                    .map(|lease| {
-                        pinned_outputs.get_mut(lease.index).ok_or_else(|| {
-                            BackendError::ExecutionFailed(
-                                "pinned Qwen output slot was out of range".to_owned(),
-                            )
-                        })
-                    })
-                    .transpose()?;
-                let output = match &mut pinned {
-                    Some(pinned) => RowOutput::Pinned(pinned),
-                    None => RowOutput::Unsampled,
-                };
-                let _ = run_row(
-                    executor,
-                    PrefillLanes {
-                        full: prefill_lane.as_mut(),
-                        tails: exact_prefill_tail.then_some(batched),
-                    },
-                    registry,
-                    segment,
-                    state,
+        for first in 0..row_count {
+            if scheduled[first] {
+                continue;
+            }
+            let group = self
+                .grouped_decode
+                .then(|| Self::decode_group(segments, states, &scheduled, first));
+            if let Some(group) = group.filter(|group| group.len() > 1) {
+                let group_segments = group
+                    .iter()
+                    .map(|&index| &segments[index])
+                    .collect::<Vec<_>>();
+                let group_states = group
+                    .iter()
+                    .map(|&index| &states[index])
+                    .collect::<Vec<_>>();
+                let mut queued = QueuedRows::new(group.len());
+                let result = self.enqueue_batched_decode(
+                    &group_segments,
+                    &group_states,
+                    &mut queued,
                     work.as_deref_mut(),
-                    output,
-                )?;
-                queued_rows
-                    .state_keys
-                    .push(CudaStateKey::from_state_set(state));
-                scheduled[first] = true;
+                );
+                queued_rows.scatter_group(&group, queued);
+                result?;
+                for index in group {
+                    scheduled[index] = true;
+                }
+                continue;
             }
-            Ok(())
-        })();
-
-        if let Err(error) = enqueue_result {
-            if let Err(sync_error) = self.stream.synchronize() {
-                return Err(self.fail_device(BackendError::ExecutionFailed(format!(
-                    "{error}; CUDA flush after enqueue failure also failed: {sync_error}"
-                ))));
+            let segment = &segments[first];
+            let state = &states[first];
+            // Retain the lease before any fallible launch so partial rows
+            // and previously enqueued groups share the outer retirement guard.
+            if segment.requests_sampling() {
+                queued_rows.outputs[first] = Some(self.lease_output()?);
             }
-            for lease in queued_rows.outputs.into_iter().flatten() {
-                self.recycle_output(lease);
-            }
-            return Err(error);
+            validate_sampling(segment)?;
+            // Disjoint field borrows: the executor, the state registry,
+            // and the leased pinned slot are independent of each other,
+            // so one row can hold all three at once.
+            let exact_prefill_tail = self.exact_prefill_tail;
+            let ServingResources {
+                executor,
+                prefill_lane,
+                batched,
+                states: registry,
+                pinned_outputs,
+            } = self.resources_mut();
+            let mut pinned = queued_rows.outputs[first]
+                .as_ref()
+                .map(|lease| {
+                    pinned_outputs.get_mut(lease.index).ok_or_else(|| {
+                        BackendError::ExecutionFailed(
+                            "pinned Qwen output slot was out of range".to_owned(),
+                        )
+                    })
+                })
+                .transpose()?;
+            let output = match &mut pinned {
+                Some(pinned) => RowOutput::Pinned(pinned),
+                None => RowOutput::Unsampled,
+            };
+            queued_rows
+                .state_keys
+                .push(CudaStateKey::from_state_set(state));
+            let _ = run_row(
+                executor,
+                PrefillLanes {
+                    full: prefill_lane.as_mut(),
+                    tails: exact_prefill_tail.then_some(batched),
+                },
+                registry,
+                segment,
+                state,
+                work.as_deref_mut(),
+                output,
+            )?;
+            scheduled[first] = true;
         }
-
-        Ok(queued_rows)
+        Ok(())
     }
 
     fn enqueue_submission(
         &mut self,
         submission: BackendSubmissionId,
         batch: &ExecutionBatch,
-        states: &mut [InferenceStateSet],
+        states: &[InferenceStateSet],
         route: DispatchRoute,
         work: Option<&mut DispatchWork>,
     ) -> Result<(), BackendError> {
-        let rows = if matches!(route, DispatchRoute::WholeDecode) {
+        let mut rows = QueuedRows::new(batch.len());
+        let result = if matches!(route, DispatchRoute::WholeDecode) {
             let segments = batch.segments().iter().collect::<Vec<_>>();
             let states = states.iter().collect::<Vec<_>>();
-            self.enqueue_batched_decode(&segments, &states, work)?
+            self.enqueue_batched_decode(&segments, &states, &mut rows, work)
         } else {
-            self.enqueue_batch(batch, states, work)?
+            self.enqueue_batch(batch, states, &mut rows, work)
         };
+        if let Err(error) = result {
+            if rows.state_keys.is_empty() {
+                // No row reached device access. Return unused leases immediately.
+                self.free_outputs
+                    .extend(rows.outputs.into_iter().flatten().map(|lease| lease.index));
+                return Err(error);
+            }
+            return Err(self.fail_after_enqueue(error, rows.outputs, rows.state_keys));
+        }
+
         // Every kernel and pinned copy precedes this event in stream order.
-        let completion = match self.executor.record_completion_event() {
+        let completion = match self.resources().executor.record_completion_event() {
             Ok(event) => event,
             Err(error) => {
-                let flush = self.stream.synchronize().map_err(|sync_error| {
-                    BackendError::ExecutionFailed(format!(
-                        "event recording failed: {error}; CUDA flush also failed: {sync_error}"
-                    ))
-                });
-                if let Err(error) = flush {
-                    return Err(self.fail_device(error));
-                }
-                for lease in rows.outputs.iter().filter_map(|lease| *lease) {
-                    self.recycle_output(lease);
-                }
-                return Err(BackendError::ExecutionFailed(error.to_string()));
+                return Err(self.fail_after_enqueue(
+                    BackendError::ExecutionFailed(error.to_string()),
+                    rows.outputs,
+                    rows.state_keys,
+                ));
             }
         };
         self.submissions.pending.insert(
             submission,
             PendingSubmission {
-                completion,
+                completion: Some(completion),
                 outputs: rows.outputs,
                 state_keys: rows.state_keys,
             },
@@ -1094,8 +1106,9 @@ impl CudaQwen35ServingDispatcher {
     /// Read one leased pinned output slot. Safe only after the owning
     /// submission's completion event covers the stream-ordered copy into the
     /// slot; `as_slice` additionally synchronizes the slot's own event.
-    fn read_pinned_output(&self, lease: PinnedSlotLease) -> Result<u32, BackendError> {
+    fn read_pinned_output(&self, lease: &PinnedSlotLease) -> Result<u32, BackendError> {
         let slot = self
+            .resources()
             .pinned_outputs
             .get(lease.index)
             .ok_or_else(|| {
@@ -1121,8 +1134,21 @@ impl CudaQwen35ServingDispatcher {
             if still_referenced {
                 self.deferred_releases.push(key);
             } else {
-                self.states.release_key(&key);
+                self.resources_mut().states.release_key(&key);
             }
+        }
+    }
+}
+
+impl Drop for CudaQwen35ServingDispatcher {
+    fn drop(&mut self) {
+        if (!self.submissions.release_is_safe() || !self.submissions.pending.is_empty())
+            && self.stream.synchronize().is_err()
+        {
+            // An unsuccessful barrier cannot prove DMA has stopped. In
+            // particular, cudarc frees pinned memory even if its wait fails.
+            // Retain the source buffers, destinations, and their stream owners.
+            std::mem::forget(self.resources.take());
         }
     }
 }
@@ -1214,7 +1240,11 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
             let Some(pending) = self.submissions.pending.get(&submission) else {
                 return Err(BackendError::UnknownSubmission(submission));
             };
-            Self::completion_is_ready(&pending.completion)
+            let completion = pending
+                .completion
+                .as_ref()
+                .expect("accepted submission has a completion event");
+            Self::completion_is_ready(completion)
         };
         match ready {
             Ok(false) => return Ok(None),
@@ -1236,7 +1266,7 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
             .outputs
             .iter()
             .map(|lease| match lease {
-                Some(lease) => self.read_pinned_output(*lease).map(Some),
+                Some(lease) => self.read_pinned_output(lease).map(Some),
                 None => Ok(None),
             })
             .collect::<Result<Vec<_>, BackendError>>();
@@ -1248,16 +1278,16 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
                 return Err(self.fail_device(error));
             }
         };
-        for lease in pending.outputs.iter().flatten() {
-            self.recycle_output(*lease);
-        }
-        drop(pending);
+        pending.recycle_outputs(&mut self.free_outputs);
         self.drain_deferred_releases();
 
         Ok(Some(outcomes))
     }
 
-    fn release_inference_state(&mut self, state: &InferenceStateSet) -> Result<(), BackendError> {
+    fn release_inference_state(
+        &mut self,
+        state: &InferenceStateSet,
+    ) -> Result<StateRelease, BackendError> {
         if !self.submissions.release_is_safe() {
             return Err(BackendError::ExecutionFailed(
                 "CUDA resource release awaits a successful dispatcher drain".to_owned(),
@@ -1272,11 +1302,14 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
             .values()
             .any(|pending| pending.state_keys.contains(&key));
         if referenced {
-            self.deferred_releases.push(key);
+            if !self.deferred_releases.contains(&key) {
+                self.deferred_releases.push(key);
+            }
+            Ok(StateRelease::Deferred)
         } else {
-            self.states.release_key(&key);
+            self.resources_mut().states.release_key(&key);
+            Ok(StateRelease::Released)
         }
-        Ok(())
     }
 }
 
@@ -1286,10 +1319,7 @@ mod tests {
     #[test]
     fn nonadjacent_group_slots_return_to_original_positions() {
         use super::{PinnedSlotLease, QueuedRows};
-        let mut rows = QueuedRows {
-            outputs: vec![None; 3],
-            state_keys: Vec::new(),
-        };
+        let mut rows = QueuedRows::new(3);
         rows.scatter_group(
             &[0, 2],
             QueuedRows {
@@ -1303,10 +1333,54 @@ mod tests {
         assert_eq!(
             rows.outputs
                 .iter()
-                .map(|slot| slot.map(|slot| slot.index))
+                .map(|slot| slot.as_ref().map(|slot| slot.index))
                 .collect::<Vec<_>>(),
             [Some(7), None, Some(3)]
         );
+    }
+
+    #[test]
+    fn partial_enqueue_retires_slots_once_and_leaves_execution_faulted() {
+        use super::{PendingSubmission, PinnedSlotLease};
+        use crate::submissions::Submissions;
+
+        for first_drain_succeeds in [false, true] {
+            let mut submissions = Submissions::default();
+            submissions.quarantine(PendingSubmission {
+                completion: None,
+                outputs: vec![
+                    Some(PinnedSlotLease { index: 1 }),
+                    None,
+                    Some(PinnedSlotLease { index: 2 }),
+                ],
+                state_keys: Vec::new(),
+            });
+            assert!(!submissions.release_is_safe());
+            let mut retired = submissions.fail("partial enqueue".into(), first_drain_succeeds);
+            assert_eq!(submissions.fault(), Some("partial enqueue"));
+            assert_eq!(submissions.release_is_safe(), first_drain_succeeds);
+            if !first_drain_succeeds {
+                assert!(retired.is_empty());
+                assert!(
+                    submissions
+                        .fail("drain retry failed".into(), false)
+                        .is_empty()
+                );
+                assert!(!submissions.release_is_safe());
+                retired = submissions.retire_after_barrier();
+            }
+
+            assert_eq!(retired.len(), 1);
+            let mut free_outputs = vec![0];
+            for record in retired {
+                assert!(record.completion.is_none());
+                record.recycle_outputs(&mut free_outputs);
+            }
+            assert_eq!(free_outputs, [0, 1, 2]);
+            assert!(submissions.release_is_safe());
+            assert!(submissions.fault().is_some());
+            assert!(submissions.retire_after_barrier().is_empty());
+        }
     }
 
     #[test]
