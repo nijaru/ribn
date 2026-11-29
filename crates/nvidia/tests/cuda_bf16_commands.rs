@@ -1,12 +1,11 @@
 //! Same-stream dataflow and retirement gates, not full-model promotion.
 #![cfg(feature = "cuda")]
 use cudarc::driver::{CudaContext, sys};
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::{
     AttentionGeometry, AttentionSpan, CudaBf16Commands, CudaBf16Error, CudaBf16Matrix,
     CudaBf16Stream,
 };
-use ribn_foundation::BytePool;
+use ribn_foundation::{BytePool, ScalarType, WeightTensorSpec};
 use std::{io::Cursor, sync::Arc};
 
 const WIDTH: usize = 16;
@@ -117,9 +116,9 @@ fn dependent_commands_match_blocking_bits_and_preserve_member_histories() {
     let stream = CudaBf16Stream::new(&context).unwrap();
     let pool = BytePool::new(64 * 1024 * 1024).shared();
     let specs = vec![
-        WeightTensorSpec::new("q", vec![16, 16], DataType::BF16).unwrap(),
-        WeightTensorSpec::new("out", vec![16, 16], DataType::BF16).unwrap(),
-        WeightTensorSpec::new("norm", vec![16], DataType::BF16).unwrap(),
+        WeightTensorSpec::new("q", vec![16, 16], ScalarType::Bf16).unwrap(),
+        WeightTensorSpec::new("out", vec![16, 16], ScalarType::Bf16).unwrap(),
+        WeightTensorSpec::new("norm", vec![16], ScalarType::Bf16).unwrap(),
     ];
     let mut weights = stream.weights(specs, &pool, 512).unwrap();
     weights.upload(0, &mut Cursor::new(bytes(16, 1))).unwrap();
@@ -415,7 +414,7 @@ fn recording_retirement_abandons_outputs_and_releases_dropped_projection_owners(
     let context = CudaContext::new(0).unwrap();
     let stream = CudaBf16Stream::new(&context).unwrap();
     let pool = BytePool::new(2 * 1024 * 1024).shared();
-    let spec = WeightTensorSpec::new("projection", vec![16, 16], DataType::BF16).unwrap();
+    let spec = WeightTensorSpec::new("projection", vec![16, 16], ScalarType::Bf16).unwrap();
     let mut weights = stream.weights(vec![spec], &pool, 512).unwrap();
     weights.upload(0, &mut Cursor::new(bytes(16, 1))).unwrap();
     let mut gemm = stream.gemm(&pool, 1 << 20).unwrap();

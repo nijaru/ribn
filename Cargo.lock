@@ -382,7 +382,6 @@ name = "engine-gemma4"
 version = "0.0.0"
 dependencies = [
  "cudarc",
- "engine-core",
  "engine-metal",
  "engine-nvidia",
  "minijinja",
@@ -402,10 +401,10 @@ dependencies = [
 name = "engine-gguf"
 version = "0.0.0"
 dependencies = [
- "engine-core",
  "minijinja",
  "minijinja-contrib",
  "regex",
+ "ribn-foundation",
  "serde",
 ]
 

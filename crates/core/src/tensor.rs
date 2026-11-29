@@ -1,8 +1,8 @@
-//! Tensor and weight metadata shared by model providers and backends.
+//! Qwen seam vocabulary for state scalars and checkpoint formats.
 
 use std::fmt;
 
-/// Scalar types that a backend may expose for model weights or state.
+/// Scalar types for continuation state in the Qwen backend seam.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DataType {
     F16,

@@ -8,10 +8,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-engine-core = { path = "../core" }
 minijinja = { version = "2.24.0", features = ["fuel", "json"] }
 minijinja-contrib = { version = "2.24.0", features = ["pycompat"] }
 regex = "1.13.1"
+ribn-foundation = { path = "../foundation" }
 serde = { version = "1.0.229", features = ["derive"] }
 
 [lints]

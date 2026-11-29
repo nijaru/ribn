@@ -4,8 +4,7 @@ use super::{
     CudaBf16Matrix, CudaBf16RmsNorm, CudaBf16RotaryApply, CudaBf16RotaryFactors, CudaBf16Weights,
 };
 use cudarc::driver::{CudaContext, CudaStream};
-use engine_core::WeightTensorSpec;
-use ribn_foundation::BytePool;
+use ribn_foundation::{BytePool, WeightTensorSpec};
 use std::sync::Arc;
 
 /// A private nonblocking CUDA stream and its associated BF16 resource factory.

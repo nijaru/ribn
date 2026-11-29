@@ -96,8 +96,8 @@ mod kernels {
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     use cudarc::driver::CudaContext as OracleContext;
-    use engine_core::{DataType, WeightTensorSpec};
     use engine_nvidia::{CudaQ4KQ8_1Gemv, CudaWeightStore};
+    use ribn_foundation::{ScalarType, WeightTensorSpec};
     use std::io::Cursor;
     let ctx = CudaContext::new(0)?;
     let stream = ctx.default_stream();
@@ -134,7 +134,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
             .collect();
         let weights = DeviceBuffer::from_host(&stream, &words)?;
-        let spec = WeightTensorSpec::new("q4", vec![k as u64, n as u64], DataType::F32)?;
+        let spec = WeightTensorSpec::new("q4", vec![k as u64, n as u64], ScalarType::F32)?;
         let mut store = CudaWeightStore::new(oracle_stream.clone());
         store.materialize_quantized(spec, 12, encoded.len() as u64, &mut Cursor::new(&encoded))?;
         let weight = store

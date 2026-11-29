@@ -1,9 +1,8 @@
 #![cfg(feature = "cuda")]
 
 use cudarc::driver::CudaContext;
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::CudaBf16Weights;
-use ribn_foundation::BytePool;
+use ribn_foundation::{BytePool, ScalarType, WeightTensorSpec};
 
 #[test]
 #[ignore = "requires CUDA GPU; native BF16 byte storage/readback/retirement qualification"]
@@ -12,8 +11,8 @@ fn native_bf16_bits_alignment_unload_reload() {
     let stream = context.new_stream().unwrap();
     let pool = BytePool::new(32).shared();
     let specs = vec![
-        WeightTensorSpec::new("embedding", vec![1, 5], DataType::BF16).unwrap(),
-        WeightTensorSpec::new("norm", vec![3], DataType::BF16).unwrap(),
+        WeightTensorSpec::new("embedding", vec![1, 5], ScalarType::Bf16).unwrap(),
+        WeightTensorSpec::new("norm", vec![3], ScalarType::Bf16).unwrap(),
     ];
     // Storage preserves signed zero, infinities and arbitrary NaN payloads;
     // no BF16 arithmetic or host F32 promotion is involved.

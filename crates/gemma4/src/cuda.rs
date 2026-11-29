@@ -12,9 +12,8 @@ pub use decoder::{
 
 use crate::{Gemma4Config, Gemma4Error, Gemma4Source, ParameterId};
 use cudarc::driver::CudaStream;
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::{CudaBf16Error, CudaBf16Stream, CudaBf16Weights};
-use ribn_foundation::{AllocationId, BytePool};
+use ribn_foundation::{AllocationId, BytePool, ScalarType, WeightTensorSpec};
 use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 /// Model interpretation or physical preparation failure.
@@ -164,7 +163,7 @@ impl Gemma4CudaWeights {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let descriptor = WeightTensorSpec::new(&spec.name, dimensions, DataType::BF16)
+            let descriptor = WeightTensorSpec::new(&spec.name, dimensions, ScalarType::Bf16)
                 .map_err(|e| {
                     Gemma4CudaLoadError::model(Gemma4Error::new(&spec.name, e.to_string()))
                 })?;

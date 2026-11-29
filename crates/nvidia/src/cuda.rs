@@ -7,10 +7,8 @@ use crate::NvidiaDispatcher;
 use cudarc::cublas::sys::cublasOperation_t;
 use cudarc::cublas::{CudaBlas, Gemv, GemvConfig};
 use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
-use engine_core::{
-    BackendError, DataType, ExecutionSegment, F32BlockStream, InferenceStateSet, WeightBinding,
-    WeightTensorSpec,
-};
+use engine_core::{BackendError, ExecutionSegment, InferenceStateSet, WeightBinding};
+use ribn_foundation::{F32BlockStream, ScalarType, WeightTensorSpec};
 
 const INPUT: [f32; 4] = [1.0, 2.0, 3.0, 4.0];
 // Column-major 2x4 matrix. Its rows are [1, 2, 1, 2] and [2, 1, 2, 1].
@@ -54,7 +52,7 @@ pub enum CudaWeightError {
     EmptyEncoding(String),
     UnsupportedDtype {
         name: String,
-        dtype: DataType,
+        dtype: ScalarType,
     },
     DuplicateTensor(String),
     EmptyBlock(String),
@@ -223,10 +221,10 @@ impl CudaWeightStore {
         S::Error: fmt::Display,
     {
         let spec = source.spec().clone();
-        if spec.dtype() != DataType::F32 {
+        if spec.dtype() != &ScalarType::F32 {
             return Err(CudaWeightError::UnsupportedDtype {
                 name: spec.name().to_owned(),
-                dtype: spec.dtype(),
+                dtype: spec.dtype().clone(),
             });
         }
         if self.tensors.contains_key(spec.name())
@@ -483,7 +481,7 @@ impl CudaReferenceDispatcher {
     ///
     /// Returns [`CudaRuntimeError`] when CUDA or cuBLAS initialization fails.
     pub fn new(device_index: usize) -> Result<Self, CudaRuntimeError> {
-        let spec = WeightTensorSpec::new("reference.weight", vec![2, 4], DataType::F32)
+        let spec = WeightTensorSpec::new("reference.weight", vec![2, 4], ScalarType::F32)
             .map_err(|error| CudaRuntimeError::Weight(error.to_string()))?;
         let mut source = SingleF32BlockStream {
             spec,
