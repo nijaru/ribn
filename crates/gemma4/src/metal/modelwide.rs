@@ -18,8 +18,11 @@ use engine_metal::{
     METAL_QUANT_GROUP_SIZE, MetalBf16Buffer, MetalBf16Executor, MetalDeviceBf16, MetalDeviceF32,
     MetalDeviceU32, MetalFastSession, MetalQuantKind, MetalQuantWeight,
 };
-use ribn_foundation::BlockPoolError;
-use std::collections::BTreeMap;
+use ribn_foundation::{BlockPoolError, BytePool};
+use std::{collections::BTreeMap, sync::Arc};
+
+mod kv_backing;
+use kv_backing::{KvBacking, KvBackingPlan};
 
 /// Weight quantization policy for `Gemma4MetalModelWide`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -81,7 +84,6 @@ impl ModelWideWeights {
         executor: &MetalBf16Executor,
         quant_policy: Gemma4MetalQuant,
     ) -> Result<Self, Gemma4Error> {
-        Gemma4MetalQuant::resolve_for_source(Some(quant_policy), source.encoding())?;
         let quant_kind = match quant_policy {
             Gemma4MetalQuant::Bf16 => None,
             Gemma4MetalQuant::Q8 => Some(MetalQuantKind::Q8),
@@ -459,11 +461,6 @@ struct SlotState {
     last_node: u64,
 }
 
-struct OwnerKv {
-    keys: MetalDeviceBf16,
-    values: MetalDeviceBf16,
-}
-
 struct BatchScratch {
     hidden: MetalDeviceBf16,
     normed: MetalDeviceBf16,
@@ -500,7 +497,8 @@ pub struct Gemma4MetalModelWide {
     weights: ModelWideWeights,
     gelu_table: MetalBf16Buffer,
     inv_freqs: Vec<MetalDeviceF32>,
-    kv_caches: Vec<Option<OwnerKv>>,
+    // Present in every live model. Drop can move the whole backing into quarantine.
+    kv_backing: Option<KvBacking>,
     last_kv_owner: usize,
     kv_pool: PagedKvPool,
     max_pages_per_seq: usize,
@@ -518,17 +516,53 @@ pub struct Gemma4MetalModelWide {
     faulted: bool,
 }
 
+impl Drop for Gemma4MetalModelWide {
+    fn drop(&mut self) {
+        if self.executor.retire_failure().is_err()
+            && let Some(backing) = self.kv_backing.take()
+        {
+            // The native owner also quarantines any unresolved command. Retain
+            // this backing *and* its charge rather than granting the bytes again.
+            std::mem::forget(backing);
+        }
+    }
+}
+
 impl Gemma4MetalModelWide {
-    /// Load weights and pre-allocate paged KV pool and batch scratch on Metal.
+    /// Load weights and pre-allocate paged KV and scratch on Metal, using a
+    /// private authority for this model's resident KV buffers.
+    ///
     /// # Errors
     /// Rejects invalid limits, device/compilation failure, weight load failure, or OOM.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "pre-allocates weights, paged KV pools, RoPE frequencies, and batch scratch"
-    )]
     pub fn load(
         source: &Gemma4Source,
+        limits: Gemma4MetalModelWideConfig,
+    ) -> Result<Self, Gemma4Error> {
+        Self::load_inner(source, limits, None)
+    }
+
+    /// Prepare the native model after reserving its resident K/V buffer lengths
+    /// from a caller-supplied authority. Weights, scratch, and driver overhead
+    /// are outside this grant. This does not change page or slot limits.
+    ///
+    /// # Errors
+    /// Also rejects a closed or insufficient KV authority before device preparation.
+    pub fn load_with_kv_authority(
+        source: &Gemma4Source,
+        limits: Gemma4MetalModelWideConfig,
+        authority: &Arc<BytePool>,
+    ) -> Result<Self, Gemma4Error> {
+        Self::load_inner(source, limits, Some(authority))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prepares one engine's weights, KV backing, RoPE frequencies, and scratch"
+    )]
+    fn load_inner(
+        source: &Gemma4Source,
         mut limits: Gemma4MetalModelWideConfig,
+        authority: Option<&Arc<BytePool>>,
     ) -> Result<Self, Gemma4Error> {
         let config = source.config();
         if limits.max_sequences == 0 || limits.max_positions == 0 || limits.max_batch_tokens == 0 {
@@ -557,6 +591,14 @@ impl Gemma4MetalModelWide {
             }
         }
 
+        Gemma4MetalQuant::resolve_for_source(Some(limits.quant), source.encoding())?;
+        let kv_plan = KvBackingPlan::new(config, limits.num_kv_blocks)?;
+        let kv_lease = match authority {
+            Some(authority) => authority.reserve(kv_plan.bytes),
+            None => BytePool::new(kv_plan.bytes).shared().reserve(kv_plan.bytes),
+        }
+        .map_err(|error| Gemma4Error::new("Metal KV backing", error.to_string()))?;
+
         let executor = MetalBf16Executor::new().map_err(|e| metal_error(&e))?;
         let gelu = GeluTable::new()?;
         let gelu_table = executor
@@ -565,30 +607,16 @@ impl Gemma4MetalModelWide {
         let weights = ModelWideWeights::load(source, &executor, limits.quant)?;
 
         let mut inv_freqs = Vec::with_capacity(config.layers().len());
-        let mut kv_caches = Vec::with_capacity(config.layers().len());
         let mut max_head_dim = 0_usize;
-        let mut last_kv_owner = 0_usize;
-
         for (layer, geometry) in config.layers().iter().enumerate() {
             max_head_dim = max_head_dim.max(geometry.head_dim);
             let freqs = inverse_frequencies(config, layer)?;
             inv_freqs.push(executor.upload_f32(&freqs).map_err(|e| metal_error(&e))?);
-
-            if geometry.kv_owner == layer {
-                last_kv_owner = layer;
-                let elems = limits
-                    .num_kv_blocks
-                    .checked_mul(config.num_key_value_heads())
-                    .and_then(|n| n.checked_mul(KV_PAGE_TOKENS))
-                    .and_then(|n| n.checked_mul(geometry.head_dim))
-                    .ok_or_else(|| Gemma4Error::new("Metal modelwide", "KV pool size overflow"))?;
-                let keys = executor.alloc_bf16(elems).map_err(|e| metal_error(&e))?;
-                let values = executor.alloc_bf16(elems).map_err(|e| metal_error(&e))?;
-                kv_caches.push(Some(OwnerKv { keys, values }));
-            } else {
-                kv_caches.push(None);
-            }
         }
+        let last_kv_owner = kv_plan.last_owner;
+        let kv_backing = kv_plan.materialize(kv_lease, |elements| {
+            executor.alloc_bf16(elements).map_err(|e| metal_error(&e))
+        })?;
 
         let max_m = limits.max_batch_tokens;
         let max_out = limits.max_sequences;
@@ -641,7 +669,7 @@ impl Gemma4MetalModelWide {
             weights,
             gelu_table,
             inv_freqs,
-            kv_caches,
+            kv_backing: Some(kv_backing),
             last_kv_owner,
             kv_pool,
             max_pages_per_seq,
@@ -672,6 +700,18 @@ impl Gemma4MetalModelWide {
     #[must_use]
     pub const fn weights_bytes(&self) -> u64 {
         self.weights.bytes()
+    }
+
+    /// Charged resident K/V buffer bytes, independent of slot occupancy.
+    #[must_use]
+    pub const fn kv_resident_bytes(&self) -> u64 {
+        self.kv_backing().bytes()
+    }
+
+    const fn kv_backing(&self) -> &KvBacking {
+        self.kv_backing
+            .as_ref()
+            .expect("live model owns KV backing")
     }
 
     #[must_use]
@@ -1157,6 +1197,7 @@ impl Gemma4MetalModelWide {
         reason = "single-command-buffer 42-layer Gemma 4 forward encoding"
     )]
     fn encode_and_submit(&self, total_tokens: usize, out_rows: usize) -> Result<(), Gemma4Error> {
+        let kv_caches = &self.kv_backing().owners;
         let config = self.weights.config();
         let hidden_size = config.hidden_size();
         let intermediate = config.intermediate_size();
@@ -1253,7 +1294,7 @@ impl Gemma4MetalModelWide {
                 .map_err(|e| metal_error(&e))?;
 
             if geometry.kv_owner == layer {
-                let owner_kv = self.kv_caches[layer]
+                let owner_kv = kv_caches[layer]
                     .as_ref()
                     .ok_or_else(|| Gemma4Error::new("Metal modelwide", "missing KV owner cache"))?;
                 self.weights.encode_dual_linear(
@@ -1354,7 +1395,7 @@ impl Gemma4MetalModelWide {
                 )
                 .map_err(|e| metal_error(&e))?;
 
-            let donor_kv = self.kv_caches[geometry.kv_owner]
+            let donor_kv = kv_caches[geometry.kv_owner]
                 .as_ref()
                 .ok_or_else(|| Gemma4Error::new("Metal modelwide", "missing donor KV cache"))?;
             let window = match geometry.kind {
@@ -1634,6 +1675,75 @@ mod tests {
         let pages = limits.max_positions.div_ceil(KV_PAGE_TOKENS);
         assert_eq!(default_kv_blocks(limits.max_sequences, pages), 2049);
         assert_eq!(default_kv_blocks(2, 4), 8);
+    }
+
+    #[test]
+    fn kv_budget_rejects_impossible_or_closed_authorities_before_preparation() {
+        // 4 pages × 16 tokens, one KV head, two owners (4 and 8 lanes),
+        // two BF16 buffers per owner. Shared consumers add no buffers.
+        const EXPECTED_KV_BYTES: u64 = 4 * 16 * (4 + 8) * 2 * 2;
+        let dir = Dir::new();
+        let pkg = package(&dir, &inventory(), false);
+        let source = Gemma4Source::open(&pkg).unwrap();
+        let limits = Gemma4MetalModelWideConfig {
+            max_sequences: 2,
+            max_positions: 64,
+            max_batch_tokens: 64,
+            num_kv_blocks: 4,
+            ..Gemma4MetalModelWideConfig::default()
+        };
+        let plan = KvBackingPlan::new(source.config(), limits.num_kv_blocks).unwrap();
+        assert_eq!(plan.bytes, EXPECTED_KV_BYTES);
+        assert_eq!(plan.last_owner, 1);
+        assert!(KvBackingPlan::new(source.config(), usize::MAX).is_err());
+
+        let small = BytePool::new(EXPECTED_KV_BYTES - 1).shared();
+        let error = Gemma4MetalModelWide::load_with_kv_authority(&source, limits, &small)
+            .err()
+            .expect("preflight must reject a permanently insufficient budget");
+        assert_eq!(error.field, "Metal KV backing");
+        assert!(error.reason.contains("cannot grant"));
+        assert_eq!(small.granted(), 0);
+
+        let closed = BytePool::new(EXPECTED_KV_BYTES).shared();
+        closed.close();
+        let error = Gemma4MetalModelWide::load_with_kv_authority(&source, limits, &closed)
+            .err()
+            .expect("preflight must reject a closed budget");
+        assert_eq!(error.field, "Metal KV backing");
+        assert_eq!(error.reason, "pool is closed");
+        assert_eq!(closed.granted(), 0);
+    }
+
+    #[test]
+    fn partial_kv_allocation_returns_the_grant_on_failure() {
+        let dir = Dir::new();
+        let pkg = package(&dir, &inventory(), false);
+        let source = Gemma4Source::open(&pkg).unwrap();
+        let plan = KvBackingPlan::new(source.config(), 4).unwrap();
+        let pool = BytePool::new(plan.bytes).shared();
+        let lease = pool.reserve(plan.bytes).unwrap();
+        let executor = MetalBf16Executor::new().unwrap();
+        let mut attempted = 0;
+        let error = plan
+            .materialize(lease, |elements| {
+                assert_eq!(pool.granted(), pool.capacity());
+                attempted += 1;
+                if attempted == 4 {
+                    // One full owner and the second owner's keys now exist.
+                    return Err(Gemma4Error::new(
+                        "test",
+                        "injected value allocation failure",
+                    ));
+                }
+                executor.alloc_bf16(elements).map_err(|e| metal_error(&e))
+            })
+            .err()
+            .unwrap();
+        assert_eq!(attempted, 4);
+        assert_eq!(error.reason, "injected value allocation failure");
+        assert_eq!(pool.granted(), 0);
+        assert!(pool.reserve(pool.capacity()).is_ok());
     }
 
     // These tests use real shared Metal buffers, but do no device submission.
