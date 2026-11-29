@@ -1,6 +1,8 @@
 //! Full Inkling 2 / Inkling 2 Loop CPU reference model and persistent sequence state.
 #![allow(clippy::cast_precision_loss)]
 
+use std::collections::VecDeque;
+
 use crate::Inkling2Error;
 use crate::config::{AttentionKind, Inkling2Config};
 use crate::continuation::KvCachePrecision;
@@ -70,23 +72,24 @@ struct LoopLayerWeights {
     ctrl_forget: [QuantizedMatrix; 4],
 }
 
-/// Persistent KV cache storage for one logical state slot.
+/// KV rows for one logical state slot, indexed oldest to newest. Full attention
+/// keeps the entire prefix; sliding attention keeps only the next query's history.
 #[derive(Clone, Debug)]
 enum KvStorage {
-    F16 { k: Vec<u16>, v: Vec<u16> },
-    F32 { k: Vec<f32>, v: Vec<f32> },
+    F16 { k: VecDeque<u16>, v: VecDeque<u16> },
+    F32 { k: VecDeque<f32>, v: VecDeque<f32> },
 }
 
 impl KvStorage {
     fn new(precision: KvCachePrecision) -> Self {
         match precision {
             KvCachePrecision::F16 => Self::F16 {
-                k: Vec::new(),
-                v: Vec::new(),
+                k: VecDeque::new(),
+                v: VecDeque::new(),
             },
             KvCachePrecision::F32 => Self::F32 {
-                k: Vec::new(),
-                v: Vec::new(),
+                k: VecDeque::new(),
+                v: VecDeque::new(),
             },
         }
     }
@@ -98,24 +101,44 @@ impl KvStorage {
                 v.extend(v_tok.iter().map(|&x| f32_to_f16(x)));
             }
             Self::F32 { k, v } => {
-                k.extend_from_slice(k_tok);
-                v.extend_from_slice(v_tok);
+                k.extend(k_tok);
+                v.extend(v_tok);
+            }
+        }
+    }
+
+    fn has_len(&self, elements: usize) -> bool {
+        match self {
+            Self::F16 { k, v } => k.len() == elements && v.len() == elements,
+            Self::F32 { k, v } => k.len() == elements && v.len() == elements,
+        }
+    }
+
+    fn discard_oldest_row(&mut self, kv_dim: usize) {
+        match self {
+            Self::F16 { k, v } => {
+                k.drain(..kv_dim);
+                v.drain(..kv_dim);
+            }
+            Self::F32 { k, v } => {
+                k.drain(..kv_dim);
+                v.drain(..kv_dim);
             }
         }
     }
 
     #[inline]
-    fn k_dot(&self, pos: usize, kv_dim: usize, kv_h: usize, head_dim: usize, q: &[f32]) -> f32 {
-        let base = pos * kv_dim + kv_h * head_dim;
+    fn k_dot(&self, row: usize, kv_dim: usize, kv_h: usize, head_dim: usize, q: &[f32]) -> f32 {
+        let base = row * kv_dim + kv_h * head_dim;
         let mut sum = 0.0_f32;
         match self {
             Self::F16 { k, .. } => {
-                for (&kb, &qv) in k[base..base + head_dim].iter().zip(q) {
+                for (&kb, &qv) in k.range(base..base + head_dim).zip(q) {
                     sum += f16_to_f32(kb) * qv;
                 }
             }
             Self::F32 { k, .. } => {
-                for (&kv, &qv) in k[base..base + head_dim].iter().zip(q) {
+                for (&kv, &qv) in k.range(base..base + head_dim).zip(q) {
                     sum += kv * qv;
                 }
             }
@@ -126,22 +149,22 @@ impl KvStorage {
     #[inline]
     fn v_axpy(
         &self,
-        pos: usize,
+        row: usize,
         kv_dim: usize,
         kv_h: usize,
         head_dim: usize,
         weight: f32,
         acc: &mut [f32],
     ) {
-        let base = pos * kv_dim + kv_h * head_dim;
+        let base = row * kv_dim + kv_h * head_dim;
         match self {
             Self::F16 { v, .. } => {
-                for (dst, &vb) in acc.iter_mut().zip(&v[base..base + head_dim]) {
+                for (dst, &vb) in acc.iter_mut().zip(v.range(base..base + head_dim)) {
                     *dst += weight * f16_to_f32(vb);
                 }
             }
             Self::F32 { v, .. } => {
-                for (dst, &vv) in acc.iter_mut().zip(&v[base..base + head_dim]) {
+                for (dst, &vv) in acc.iter_mut().zip(v.range(base..base + head_dim)) {
                     *dst += weight * vv;
                 }
             }
@@ -165,6 +188,8 @@ pub struct Inkling2CpuState {
     position: usize,
     precision: KvCachePrecision,
     slots: Vec<SlotState>,
+    #[cfg(test)]
+    append_only_kv: bool,
 }
 
 impl Inkling2CpuState {
@@ -191,6 +216,8 @@ impl Inkling2CpuState {
             position: 0,
             precision,
             slots,
+            #[cfg(test)]
+            append_only_kv: false,
         }
     }
 
@@ -485,13 +512,13 @@ impl Inkling2CpuModel {
         Inkling2CpuState::new(&self.config, kv_precision)
     }
 
-    /// Advance one sequence by `tokens`, updating persistent KV and short-conv state.
-    /// When `compute_logits` is true, returns the final token's unpadded F32 logits
+    /// Advance one sequence by `tokens` using state from this model. When
+    /// `compute_logits` is true, returns the final token's unpadded F32 logits
     /// (length `config.vocab_unpadded()`).
     ///
     /// # Errors
-    /// Rejects empty token slices, out-of-range token IDs, mismatched state slot count,
-    /// or context overflow.
+    /// Rejects empty token slices, out-of-range token IDs, incompatible state slot
+    /// count or KV coverage, or context overflow.
     pub fn forward_tokens(
         &self,
         state: &mut Inkling2CpuState,
@@ -504,8 +531,8 @@ impl Inkling2CpuModel {
     /// Same as [`Self::forward_tokens`], with an optional layer tap callback for localization.
     ///
     /// # Errors
-    /// Rejects empty token slices, out-of-range token IDs, mismatched state slot count,
-    /// or context overflow.
+    /// Rejects empty token slices, out-of-range token IDs, incompatible state slot
+    /// count or KV coverage, or context overflow.
     #[allow(clippy::too_many_lines, clippy::missing_panics_doc)]
     pub fn forward_tokens_with_tap(
         &self,
@@ -550,6 +577,31 @@ impl Inkling2CpuModel {
         }
 
         let start_pos = state.position;
+        let bound_swa = true;
+        // The test oracle retains the old whole-chunk append and absolute addressing.
+        #[cfg(test)]
+        let bound_swa = bound_swa && !state.append_only_kv;
+        for (slot, cache) in state.slots.iter().enumerate() {
+            let geom = self
+                .config
+                .slot_geometry(slot)
+                .expect("validated slot geometry");
+            let rows = if bound_swa && geom.kind == AttentionKind::Sliding {
+                start_pos.min(self.config.sliding_window() - 1)
+            } else {
+                start_pos
+            };
+            if !rows
+                .checked_mul(geom.kv_dim())
+                .is_some_and(|len| cache.kv.has_len(len))
+            {
+                return Err(Inkling2Error::new(
+                    "state",
+                    format!("slot {slot} KV coverage does not match the required prefix"),
+                ));
+            }
+        }
+
         let n_tokens = tokens.len();
         let n_embd = self.config.hidden_size();
         let eps = self.config.rms_norm_eps();
@@ -630,6 +682,7 @@ impl Inkling2CpuModel {
                 &mut blocks,
                 messages.as_deref(),
                 loop_weights,
+                bound_swa,
                 &mut state.slots[step.state_slot],
                 &mut tap,
             );
@@ -682,12 +735,14 @@ impl Inkling2CpuModel {
         blocks: &mut Vec<Vec<f32>>,
         messages: Option<&[Vec<f32>]>,
         loop_weights: Option<&LoopLayerWeights>,
+        bound_swa: bool,
         slot_state: &mut SlotState,
         tap: &mut Option<LayerTap<'_>>,
     ) -> Vec<f32> {
         let geom = &self.config.physical_layers()[physical_layer];
         let layer = &self.layers[physical_layer];
         let is_swa = geom.kind == AttentionKind::Sliding;
+        let stream_kv = is_swa && bound_swa;
         let n_embd = self.config.hidden_size();
         let n_head = geom.heads;
         let n_head_kv = geom.kv_heads;
@@ -858,8 +913,9 @@ impl Inkling2CpuModel {
                 }
             }
 
-            // Append K and V to this logical slot's KV cache
-            slot_state.kv.push_kv(kt, vt);
+            if !stream_kv {
+                slot_state.kv.push_kv(kt, vt);
+            }
         }
 
         // 7. Grouped-query attention with relative-position bias and per-query sink
@@ -878,6 +934,15 @@ impl Inkling2CpuModel {
                 0
             };
             let span_len = q_pos + 1 - k_start;
+            // Insert just this query's row: appending a whole chunk before
+            // attention would evict rows still needed by early queries.
+            let first_row = if stream_kv {
+                let row = t * kv_dim..(t + 1) * kv_dim;
+                slot_state.kv.push_kv(&k_all[row.clone()], &v_all[row]);
+                0
+            } else {
+                k_start
+            };
             scores.resize(span_len, 0.0);
 
             for h in 0..n_head {
@@ -899,7 +964,10 @@ impl Inkling2CpuModel {
                     } else {
                         0.0
                     };
-                    let sc = slot_state.kv.k_dot(k_pos, kv_dim, kv_h, head_dim, q_vec) * attn_scale
+                    let sc = slot_state
+                        .kv
+                        .k_dot(first_row + j, kv_dim, kv_h, head_dim, q_vec)
+                        * attn_scale
                         + bias;
                     scores[j] = sc;
                     if sc > max_s {
@@ -917,12 +985,17 @@ impl Inkling2CpuModel {
                 let out_head =
                     &mut attn_concat[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
                 out_head.fill(0.0);
-                for (j, k_pos) in (k_start..=q_pos).enumerate() {
-                    let w = scores[j] * inv_denom;
+                for (j, &score) in scores.iter().enumerate() {
+                    let w = score * inv_denom;
                     slot_state
                         .kv
-                        .v_axpy(k_pos, kv_dim, kv_h, head_dim, w, out_head);
+                        .v_axpy(first_row + j, kv_dim, kv_h, head_dim, w, out_head);
                 }
+            }
+            // Leave exactly the suffix visible to the next query, excluding
+            // its not-yet-appended row. Window 1 leaves no persistent KV.
+            if stream_kv && span_len == window {
+                slot_state.kv.discard_oldest_row(kv_dim);
             }
         }
 
@@ -1095,6 +1168,12 @@ mod tests {
             "inkling2_loop.attention.value_length".into(),
             MetadataValue::U32(4),
         );
+        for key in ["key_length_swa", "value_length_swa"] {
+            m.insert(
+                format!("inkling2_loop.attention.{key}"),
+                MetadataValue::U32(3),
+            );
+        }
         m.insert(
             "inkling2_loop.attention.layer_norm_rms_epsilon".into(),
             MetadataValue::F32(1e-6),
@@ -1332,6 +1411,121 @@ mod tests {
         );
     }
 
+    fn append_only_state(
+        model: &Inkling2CpuModel,
+        precision: KvCachePrecision,
+    ) -> Inkling2CpuState {
+        let mut state = model.new_state(precision);
+        state.append_only_kv = true;
+        state
+    }
+
+    fn bits(row: &[f32]) -> Vec<u32> {
+        row.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn kv_snapshot(kv: &KvStorage) -> ([Vec<u32>; 2], bool, [usize; 2]) {
+        match kv {
+            KvStorage::F16 { k, v } => (
+                [k, v].map(|side| side.iter().map(|&x| u32::from(x)).collect()),
+                !k.as_slices().1.is_empty() && !v.as_slices().1.is_empty(),
+                [k.capacity(), v.capacity()],
+            ),
+            KvStorage::F32 { k, v } => (
+                [k, v].map(|side| side.iter().map(|x| x.to_bits()).collect()),
+                !k.as_slices().1.is_empty() && !v.as_slices().1.is_empty(),
+                [k.capacity(), v.capacity()],
+            ),
+        }
+    }
+
+    #[test]
+    fn bounded_mixed_kv_matches_append_only_forward_and_retains_exact_suffixes() {
+        for precision in [KvCachePrecision::F16, KvCachePrecision::F32] {
+            for window in [1, 5] {
+                let model = synthetic_loop_model(3, window);
+                let config = model.config();
+                let mut bounded = model.new_state(precision);
+                let mut reference = append_only_state(&model, precision);
+                let forward = |state: &mut Inkling2CpuState, tokens: &[u32]| {
+                    let mut rows = Vec::new();
+                    let mut tap = |step, slot, _, stage: &str, data: &[f32]| {
+                        rows.push((step, slot, stage.to_owned(), bits(data)));
+                    };
+                    let logits = model
+                        .forward_tokens_with_tap(state, tokens, true, Some(&mut tap))
+                        .unwrap()
+                        .unwrap();
+                    (bits(&logits), rows)
+                };
+                let mut saw_wrapped_rows = false;
+                let mut saturated_capacity = vec![None; config.state_slot_count()];
+                // Includes the first eviction, widths crossing multiple wraps,
+                // and both single- and multi-token continuation after a wrap.
+                for width in [4, 1, 1, 13, 2, 18, 1, 6, 1, 1, 1, 1, 1, 1] {
+                    let prefix = bounded.position();
+                    let end = prefix + width;
+                    let tokens: Vec<_> = (prefix..end)
+                        .map(|i| u32::try_from((i * 13 + i / 3) % 16).unwrap())
+                        .collect();
+                    assert_eq!(
+                        forward(&mut bounded, &tokens),
+                        forward(&mut reference, &tokens),
+                        "logits or layer taps: {precision:?}, window {window}, {prefix}..{end}",
+                    );
+                    assert_eq!(bounded.position(), end);
+                    assert_eq!(reference.position(), end);
+                    let plan = config
+                        .continuation_step(prefix, width, config.context_length(), precision)
+                        .unwrap();
+                    for step in plan.slots() {
+                        let slot = step.slot();
+                        let state = &bounded.slots[slot];
+                        let oracle = &reference.slots[slot];
+                        let kv_dim = config.slot_geometry(slot).unwrap().kv_dim();
+                        let (actual, wrapped, capacity) = kv_snapshot(&state.kv);
+                        let (full, _, _) = kv_snapshot(&oracle.kv);
+                        let retained = step.after_kv();
+                        for (actual, full) in actual.iter().zip(&full) {
+                            assert_eq!(full.len(), end * kv_dim);
+                            assert_eq!(actual.len(), retained.len() * kv_dim, "slot {slot}");
+                            assert_eq!(actual, &full[retained.start * kv_dim..], "slot {slot}");
+                        }
+                        if step.kind() == AttentionKind::Sliding && end >= config.sliding_window() {
+                            saw_wrapped_rows |= wrapped;
+                            assert_eq!(capacity, *saturated_capacity[slot].get_or_insert(capacity));
+                        }
+                        assert_eq!(bits(&state.k_conv), bits(&oracle.k_conv));
+                        assert_eq!(bits(&state.v_conv), bits(&oracle.v_conv));
+                        assert_eq!(bits(&state.attn_post_conv), bits(&oracle.attn_post_conv));
+                        assert_eq!(bits(&state.ffn_post_conv), bits(&oracle.ffn_post_conv));
+                    }
+                }
+                if window > 1 {
+                    assert!(saw_wrapped_rows, "fixture did not exercise a split KV ring");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_forward_preserves_wrapped_continuation() {
+        let model = synthetic_loop_model(3, 5);
+        let mut state = model.new_state(KvCachePrecision::F16);
+        model.forward_tokens(&mut state, &[3; 18], false).unwrap();
+        let mut prior = state.clone();
+        for incompatible_window in [3, 7] {
+            let other = synthetic_loop_model(3, incompatible_window);
+            assert!(other.forward_tokens(&mut state, &[2, 3], true).is_err());
+        }
+        assert!(model.forward_tokens(&mut state, &[2, 16], true).is_err());
+        assert_eq!(state.position(), prior.position());
+        let resume = |state: &mut Inkling2CpuState| {
+            bits(&model.forward_tokens(state, &[2, 3], true).unwrap().unwrap())
+        };
+        assert_eq!(resume(&mut state), resume(&mut prior));
+    }
+
     #[test]
     fn only_sliding_slots_stop_reading_the_oldest_value_at_window_transition() {
         let model = synthetic_loop_model(3, 5);
@@ -1350,7 +1544,8 @@ mod tests {
             assert!(!row.is_empty());
             row
         };
-        let mut prefix = model.new_state(KvCachePrecision::F16);
+        // Use the append-only path so the out-of-window row can be perturbed.
+        let mut prefix = append_only_state(&model, KvCachePrecision::F16);
         for len in [window - 1, window] {
             let start = prefix.position;
             model
@@ -1364,7 +1559,7 @@ mod tests {
                 };
                 // Touch only the stored value at absolute position zero in this slot;
                 // every other cache entry, convolution history and token stays fixed.
-                for value in &mut v[..geom.kv_dim()] {
+                for value in v.iter_mut().take(geom.kv_dim()) {
                     *value = f32_to_f16(f16_to_f32(*value) + 32.0);
                 }
                 let clean = attention(&mut prefix.clone(), slot, tokens[len]);

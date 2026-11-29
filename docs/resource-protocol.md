@@ -403,10 +403,14 @@ path until its allocation, peak overlap and physical retirement are qualified.
 
 ### Mixed-retention and shared KV
 
-Status: model-local Gemma 4 range semantics can be checked on the host. Current
-CPU/device decoders retain complete owner histories; bounded mixed-retention storage,
-charged preparation and execution remain unimplemented. Do not encode this as two
-homogeneous full-attention requirements and then select only the first KV.
+Status: Gemma 4's model-local range semantics are host-checked; its decoders
+retain complete owner histories. Trimmed shared-donor backing and charged
+preparation remain open. The Inkling 2 CPU reference has no cross-layer KV
+donors: it appends one row per sliding query and discards the oldest row after
+its last use. Each sliding slot retains at most `w` rows during attention and
+`w-1` between queries; full-attention slots retain their complete prefix. Host
+fixtures check this against an append-only forward. This is not a shared byte
+grant, real-checkpoint parity, or device qualification.
 
 The model owns the layer-to-KV-owner mapping, head widths, retention and last consumers.
 The AR runtime sees sequence progress through `GenerationExecutor`, not model-family
