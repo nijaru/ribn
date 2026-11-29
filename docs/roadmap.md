@@ -85,10 +85,12 @@ Neither workload establishes a clean competitive ranking.
    [fixed-history probe](../benchmarks/gemma4-metal-baseline.md#fixed-history-packing-and-replay-isolation)
    reproduced Q4/Q8 winner changes with packed decode alone. The
    [Q4 row-grid control](../benchmarks/gemma4-metal-baseline.md#q4-shared-row-grid-gemv-screen-2026-11-29)
-   was bit-exact at widths 2–4 but slowed short width-4 decode; keep stock.
-   Q8's fused FFN matched dual projection plus GeGLU, not two separate projections
-   on the captured real input. Qualify one projection contract across widths and fused
-   forms before promoting a replacement; gate cold and cached replay separately.
+   was bit-exact at widths 2–4 but slowed short width-4 decode, even with axes
+   swapped. Register reuse and threadgroup staging changed the stock singleton
+   results; keep stock. Q8's fused FFN matched dual projection plus GeGLU, not two
+   separate projections on the captured real input. Test an explicit reduction
+   with real operands before more full-model timing. Qualify it across widths and
+   fused forms before promotion; gate cold and cached replay separately.
    Formal multi-process matched-quality external serving cohorts, quantized task
    QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
 3. **Native versus externally prepared executor, concurrently.**
