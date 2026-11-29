@@ -381,7 +381,11 @@ slots while keeping loop core weights shared, and preflights the complete tensor
 inventory and embedded GPT-2/`inkling2` tokenizer over one retained descriptor.
 It includes a pure-Rust CPU reference forward over compact encoded `F32`/`F16`/`Q8_0`/`IQ4_NL`
 weights and a greedy `ribn::GenerationExecutor` sharing weights across concurrent
-sequences. CPU sliding slots retain only the next query's `window - 1` history
+sequences. Large CPU projections share one private, lazily created process-lifetime
+worker pool, sized from available CPU parallelism at first use. Small projections
+stay serial and do not start workers. Calls wait for all their rows, with no change
+to per-row accumulation order or the application's global Rayon pool. CPU sliding
+slots retain only the next query's `window - 1` history
 rows; full-attention slots keep the complete prefix. Host fixtures check logits,
 layer taps and retained state bit-for-bit against append-only continuation across
 wraps. They also qualify mixed-encoding GGUF loading, concurrent cancellation, and

@@ -1,6 +1,10 @@
 //! Compact quantized weight storage and row-major dot products (`F32`, `F16`, `Q8_0`, `IQ4_NL`).
 
 use std::io::Read;
+use std::sync::LazyLock;
+
+use rayon::prelude::{IndexedParallelIterator, ParallelIterator, ParallelSliceMut};
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::source::{Inkling2Source, TensorEncoding};
 use crate::{Inkling2Error, ParameterId};
@@ -460,21 +464,65 @@ fn matvec_storage_slice(
     x: &[f32],
     out: &mut [f32],
 ) {
-    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let min_parallel_work = 256 * 256;
-    if threads <= 1 || row_count < 64 || row_count * cols < min_parallel_work {
+    // F32 dots are cheap enough to keep small router-like projections serial.
+    // Neither serial cutoff starts workers or queries CPU availability.
+    let min_parallel_work = if matches!(storage, MatrixStorage::F32(_)) {
+        512 * 1024
+    } else {
+        256 * 256
+    };
+    if row_count >= 64
+        && row_count * cols >= min_parallel_work
+        && let Some(pool) = MATVEC_POOL.as_ref()
+    {
+        matvec_parallel(pool, storage, cols, row_offset, x, out);
+    } else {
         matvec_chunk(storage, cols, row_offset, x, out);
-        return;
     }
+}
 
-    let chunk_rows = row_count.div_ceil(threads).max(32);
-    std::thread::scope(|scope| {
-        for (chunk_idx, out_chunk) in out.chunks_mut(chunk_rows).enumerate() {
-            let start_row = row_offset + chunk_idx * chunk_rows;
-            scope.spawn(move || {
-                matvec_chunk(storage, cols, start_row, x, out_chunk);
+// Share one bounded pool across Inkling CPU models and callers, not one pool per
+// matrix/model or the application's global Rayon pool. Snapshot the same host
+// parallelism hint as the old scoped path once; a single CPU or unavailable OS
+// workers leaves this optional optimization disabled for the process.
+static MATVEC_POOL: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().ok()?.get();
+    if threads == 1 {
+        return None;
+    }
+    ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("inkling2-matvec-{index}"))
+        .build()
+        .ok()
+});
+
+fn matvec_parallel(
+    pool: &ThreadPool,
+    storage: &MatrixStorage,
+    cols: usize,
+    row_offset: usize,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    // Multiple chunks per worker let idle workers pick up rows sooner on
+    // heterogeneous or busy hosts. Each task still handles at least 16 rows
+    // except for the final tail.
+    let chunk_rows = out.len().div_ceil(4 * pool.current_num_threads()).max(16);
+    // Install joins all work before returning; only disjoint output rows are
+    // shared with workers, and each row keeps the original accumulation order.
+    pool.install(|| {
+        out.par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                matvec_chunk(
+                    storage,
+                    cols,
+                    row_offset + chunk_idx * chunk_rows,
+                    x,
+                    out_chunk,
+                );
             });
-        }
     });
 }
 
@@ -630,6 +678,88 @@ mod tests {
             assert_eq!(f32_to_f16(sign * below), bits);
             assert_eq!(f32_to_f16(sign * midpoint), bits);
             assert_eq!(f32_to_f16(sign * above), bits | 1);
+        }
+    }
+
+    #[test]
+    fn parallel_matvec_matches_serial_bits_for_prefixes_and_expert_slices() {
+        let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        // Above the production cutoff with a partial final chunk. The second
+        // expert starts at a nonzero row that is not chunk-aligned.
+        let rows = 135;
+        for encoding in [
+            TensorEncoding::F32,
+            TensorEncoding::F16,
+            TensorEncoding::Q8_0,
+            TensorEncoding::Iq4Nl,
+        ] {
+            let cols = if encoding == TensorEncoding::F32 {
+                4097
+            } else {
+                512
+            };
+            let value = |i: usize| (f32::from(u16::try_from(i % 509).unwrap()) - 255.0) * 0.003_71;
+            let x: Vec<_> = (0..cols).map(|i| value(i * 179)).collect();
+            let elements = 2 * rows * cols;
+            let raw = match encoding {
+                TensorEncoding::F32 => (0..elements)
+                    .flat_map(|i| value(i * 101).to_le_bytes())
+                    .collect(),
+                TensorEncoding::F16 => (0..elements)
+                    .flat_map(|i| f32_to_f16(value(i * 101)).to_le_bytes())
+                    .collect(),
+                TensorEncoding::Q8_0 | TensorEncoding::Iq4Nl => {
+                    let block_bytes = if encoding == TensorEncoding::Q8_0 {
+                        34
+                    } else {
+                        18
+                    };
+                    let mut raw = Vec::with_capacity(elements / 32 * block_bytes);
+                    for block in 0..elements / 32 {
+                        let scale = f32_to_f16(value(block * 17));
+                        raw.extend(scale.to_le_bytes());
+                        raw.extend(
+                            (0..block_bytes - 2)
+                                .map(|i| u8::try_from((block * 29 + i * 113) % 251).unwrap()),
+                        );
+                    }
+                    raw
+                }
+            };
+            let matrix = QuantizedMatrix::from_raw(encoding, rows * 2, cols, raw).unwrap();
+            let mut serial = vec![0.0; rows];
+            let mut actual = vec![f32::NAN; rows];
+            let check_bits = |serial: &[f32], actual: &[f32]| {
+                for (row, (&expected, &got)) in serial.iter().zip(actual).enumerate() {
+                    assert!(expected.is_finite());
+                    assert_eq!(expected.to_bits(), got.to_bits(), "{encoding:?} row {row}");
+                }
+            };
+
+            matvec_chunk(&matrix.storage, cols, 0, &x, &mut serial);
+            matvec_parallel(&pool, &matrix.storage, cols, 0, &x, &mut actual);
+            check_bits(&serial, &actual);
+            actual.fill(f32::NAN);
+            matrix.matvec_prefix(&x, rows, &mut actual);
+            check_bits(&serial, &actual);
+            actual.fill(f32::NAN);
+            matrix.matvec_prefix(&x, 17, &mut actual[..17]);
+            check_bits(&serial[..17], &actual[..17]);
+            assert!(actual[17..].iter().all(|value| value.is_nan()));
+
+            let tensor = QuantizedTensor3d {
+                slices: 2,
+                rows,
+                cols,
+                storage: matrix.storage,
+            };
+            matvec_chunk(&tensor.storage, cols, rows, &x, &mut serial);
+            actual.fill(f32::NAN);
+            matvec_parallel(&pool, &tensor.storage, cols, rows, &x, &mut actual);
+            check_bits(&serial, &actual);
+            actual.fill(f32::NAN);
+            tensor.matvec_slice(1, &x, &mut actual);
+            check_bits(&serial, &actual);
         }
     }
 
