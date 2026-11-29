@@ -44,9 +44,8 @@ On Fedora at `fbb8c9a`, the real-artifact GGUF preflight found 704 tensors and
 KV and the width-64 checkpoint schedule from `replay.cpp`. The 8- and 32-token
 checkpoints passed (centered logit RMSE 0.13521 and 0.22549). At 1,023 tokens,
 argmax still matched (368), but centered RMSE was 0.40711 against the existing
-`< 0.25` bound; max absolute logit error was 2.17214. The test stopped there,
-so the 1,024-token boundary and later checkpoints remain untested. Do not
-raise the bound on this evidence. Compare matched-history layer/state taps
+`< 0.25` bound; max absolute logit error was 2.17214. That run stopped before
+the 1,024-token boundary. Do not raise the bound on this evidence. Compare matched-history layer/state taps
 before attributing the drift to a specific operation.
 
 A follow-up compared last-token layer rows at lengths 8 and 32 against the
@@ -91,6 +90,32 @@ RIBN_INKLING_GGUF="$MODEL" RIBN_INKLING_ORACLE=/tmp/inkling-logits \
   cpu_forward_matches_all_ten_pinned_oracle_checkpoints_across_swa_boundary \
   -- --ignored --exact --nocapture --test-threads=1
 ```
+
+### Complete stock CPU replay (2026-11-29)
+
+On Fedora/i9-13900KF at `ea558e9` plus the reporting change, the pinned model
+and all width-64 fixtures passed SHA-256 verification. The report checks the
+shape and finiteness of the reference rows before the model replay. An argmax
+or RMSE miss is recorded without changing the teacher-forced history; the
+same acceptance conditions now fail the test after all ten comparisons.
+
+| Tokens | Centered logit RMSE | Meets `< 0.25` |
+| ---: | ---: | :---: |
+| 8 | 0.13521 | Yes |
+| 32 | 0.22549 | Yes |
+| 1,023 | 0.37526 | No |
+| 1,024 | 0.30757 | No |
+| 1,025 | 0.37866 | No |
+| 1,032 | 0.25377 | No |
+| 1,033 | 0.24448 | Yes |
+| 1,034 | 0.33723 | No |
+| 1,035 | 0.25230 | No |
+| 1,036 | 0.23264 | Yes |
+
+Argmax matched at all ten positions, but six rows missed the RMSE bound,
+starting before the first key leaves the sliding window. This later build
+includes the F16 rounding fix in `6cbb018`; it is not an isolated A/B of that
+fix against the November 24 run. Long-context qualification remains blocked.
 
 ### CUDA boundary capture (2026-11-25)
 
@@ -308,6 +333,48 @@ advanced to another full-model gate.
 
 Logs, tensor rows and the disposable driver are in the local
 `benchmarks/results/qualification/inkling-layer-taps/` directory.
+
+### Layer-0 Q input normalization (2026-11-29)
+
+A host replay derived the layer-0 Q input from the original Q8_0 embedding
+rows, embedding RMSNorm weights, and attention RMSNorm weights. It used
+`1e-6`, the epsilon in the verified GGUF. It checked 129 captured CUDA rows
+(21 distinct tokens) at widths 1, 8, 24, 31 and 64. Multiple occurrences of
+one token had identical captured Q inputs. The stock arithmetic replay
+reproduced the archived Rust Q inputs bit-for-bit at 1,023–1,025.
+
+FP64 accumulation and inverse RMS in **both** norms reduced aggregate input
+relative L2 from `3.01e-7` to `5.71e-8` compared with CUDA, leaving the
+weighted products in F32. Applying the same reciprocal-based Q8 code calculation
+to the reconstructed and captured operands found 16 differing codes out of
+297,216 values with stock and none with both norms changed. Changing only one
+norm did not remove the 16 mismatches. Source-shaped F32 reduction trees also
+removed the sampled code differences without reproducing the CUDA inputs
+bit-for-bit. Their host inverse square root does not model the CUDA instruction.
+
+For a projection check, the replay used the real Q8_0 Q matrix and held the
+activation-packing rule fixed within each width: F16 scales at widths 1 and 8,
+F32 at widths 24, 31 and 64. An FP64 dot over those packed values on captured
+CUDA inputs matched every captured Q output row within `1.10e-7` relative L2.
+On the replay's own inputs, the worst row error fell from `1.21e-3` with stock
+norms to `1.59e-7` with both FP64 norms. This isolates one source of variation
+in packed Q.
+
+A disposable Rust layer-0 A/B then replayed the same history to 1,025, holding
+fixed the earlier width-specific packing probe and changing only the two
+norms. The control reproduced every archived layer-0 tap byte-for-byte. At
+1,023 the current Q relative L2 error fell from `1.18e-3` to `1.77e-7`. At
+1,025, substituting only the resulting historical K/V into the independent
+FP64 attention replay (with CUDA's current row, query, bias and sink) reduced
+the attention perturbation from `1.24e-4` to `2.13e-6`. The final layer-0
+output error fell from `4.88e-3` to `4.06e-3` at 1,023 and from `4.82e-3` to
+`3.97e-3` at 1,025. The projection and cache gains carried into the layer
+output, but the remaining error is substantially larger than the packed-Q
+error. Production arithmetic is unchanged. The combined probe has not run
+through all 48 logical layers or the ten-checkpoint logit gate.
+
+Local evidence for both November 29 runs (checksums, commands, raw rows and
+logs) is in `benchmarks/results/qualification/inkling-cpu-all-checkpoints/20261129T062557Z/`.
 
 ## Native port boundary
 

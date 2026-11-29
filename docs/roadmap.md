@@ -113,8 +113,11 @@ Neither workload establishes a clean competitive ranking.
 5. **Broader architecture/hardware.** Inkling 2 Mini is the next new text
    port, alongside continued Qwen and Gemma qualification and optimization.
    The fixed-loop checkpoint in the pinned [reference replay](../benchmarks/inkling-reference/README.md)
-   is a starting point, not a model-support boundary. Qualify continuation across
-   loop passes and the sliding-window boundary before exposing support. Continue Gemma VLM's failed
+   is a starting point, not a model-support boundary. The
+   [complete CPU replay](../benchmarks/inkling-reference/README.md#complete-stock-cpu-replay-2026-11-29)
+   matched all ten argmaxes but missed the RMSE bound on six rows. Qualify
+   continuation across loop passes and the sliding-window boundary before
+   exposing support. Continue Gemma VLM's failed
    full-checkpoint numerical and feature-handoff gates, then test
    a different architecture and backend. Bind encoder features to processor/model/input
    identity and exact prompt layout, with bounded structural metadata and producer
