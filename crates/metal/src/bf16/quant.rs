@@ -24,6 +24,24 @@ pub enum MetalQuantKind {
     Q4,
 }
 
+impl MetalQuantKind {
+    /// Requested resident bytes for the packed and interleaved scale/bias Shared buffers.
+    /// Does not query the device or include host staging and driver overhead.
+    ///
+    /// # Errors
+    /// Rejects invalid group-64 dimensions, size overflow, or buffer lengths that
+    /// exceed the host's Shared allocation limit. Device limits are checked at upload.
+    pub fn resident_bytes(self, rows: usize, cols: usize) -> Result<usize, MetalBf16Error> {
+        let (_, _, packed_bytes, sb_bytes, total_bytes) = quant_layout(rows, cols, self)?;
+        if isize::try_from(packed_bytes).is_err() || isize::try_from(sb_bytes).is_err() {
+            return Err(MetalBf16Error::Invalid(
+                "quantized Metal buffer length exceeds host limits",
+            ));
+        }
+        Ok(total_bytes)
+    }
+}
+
 /// Immutable shared-storage affine group-64 quantized weight matrix `[rows, cols]`.
 pub struct MetalQuantWeight {
     kind: MetalQuantKind,
@@ -916,6 +934,24 @@ impl MetalFastSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quant_resident_bytes_checks_layout_without_device() {
+        assert_eq!(MetalQuantKind::Q4.resident_bytes(3, 128).unwrap(), 216);
+        assert_eq!(MetalQuantKind::Q8.resident_bytes(3, 128).unwrap(), 408);
+        for (kind, packed) in [(MetalQuantKind::Q4, 32), (MetalQuantKind::Q8, 64)] {
+            assert!(kind.resident_bytes(0, 64).is_err());
+            assert!(kind.resident_bytes(1, 0).is_err());
+            assert!(kind.resident_bytes(1, 63).is_err());
+            assert!(kind.resident_bytes(usize::MAX, 64).is_err());
+
+            let rows = isize::MAX as usize / packed;
+            // The two buffers fit individually even if their sum exceeds isize::MAX.
+            assert_eq!(kind.resident_bytes(rows, 64).unwrap(), rows * (packed + 4));
+            // One more group makes the packed buffer unrepresentable, not the sum.
+            assert!(kind.resident_bytes(rows + 1, 64).is_err());
+        }
+    }
 
     fn dequant_cpu(rows: usize, cols: usize, kind: MetalQuantKind, bf16: &[u16]) -> Vec<f32> {
         let groups = cols / METAL_QUANT_GROUP_SIZE;

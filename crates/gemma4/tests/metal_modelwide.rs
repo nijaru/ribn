@@ -308,16 +308,20 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
         num_kv_blocks: 4,
         quant: Gemma4MetalQuant::Bf16,
     };
-    let authority = BytePool::new(TIGHT_EXECUTION_BYTES).shared();
+    let full_bytes = TIGHT_EXECUTION_BYTES
+        + u64::try_from(source.encoded_bytes()).unwrap()
+        + (65_536 * 2 + (2 + 4 + 2 + 4) * 4);
+    let authority = BytePool::new(full_bytes).shared();
     let mut evicted_model =
-        Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority).unwrap();
+        Gemma4MetalModelWide::load_with_resident_authority(&source, tight, &authority).unwrap();
     assert_eq!(evicted_model.kv_resident_bytes(), TIGHT_KV_BYTES);
     assert_eq!(
         evicted_model.execution_resident_bytes(),
         TIGHT_EXECUTION_BYTES
     );
-    assert_eq!(authority.granted(), TIGHT_EXECUTION_BYTES);
-    let blocked = Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority)
+    assert_eq!(evicted_model.resident_bytes(), full_bytes);
+    assert_eq!(authority.granted(), full_bytes);
+    let blocked = Gemma4MetalModelWide::load_with_resident_authority(&source, tight, &authority)
         .err()
         .expect("the first backing still occupies the shared budget");
     assert!(blocked.reason.contains("pool has 0 bytes available"));
@@ -336,16 +340,12 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
         evicted_model.prefix_cache_stats().evictions >= 1,
         "tight KV pool must evict unreferenced cached blocks under pressure"
     );
-    assert_eq!(
-        authority.granted(),
-        TIGHT_EXECUTION_BYTES,
-        "eviction reuses backing"
-    );
+    assert_eq!(authority.granted(), full_bytes, "eviction reuses backing");
     drop(evicted_model);
     assert_eq!(authority.granted(), 0);
     let _next =
-        Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority).unwrap();
-    assert_eq!(authority.granted(), TIGHT_EXECUTION_BYTES);
+        Gemma4MetalModelWide::load_with_resident_authority(&source, tight, &authority).unwrap();
+    assert_eq!(authority.granted(), full_bytes);
 }
 
 #[test]
@@ -1485,9 +1485,28 @@ fn synthetic_prequantized_mlx_q4_and_q8_match_online_quant_and_reject_mismatches
             num_kv_blocks: 16,
             quant: resolved,
         };
-        let mut online_model = Gemma4MetalModelWide::load(&bf16_source, cfg).unwrap();
-        let mut preq_model = Gemma4MetalModelWide::load(&mlx_source, cfg).unwrap();
-        assert_eq!(preq_model.weights_bytes(), online_model.weights_bytes());
+        let weight_bytes = u64::try_from(mlx_source.encoded_bytes()).unwrap();
+        // Two KV owners; 54,400 BF16 scratch elements; 121 u32 indices;
+        // one BF16 GeLU table and four 32-element f32 frequency tables.
+        let resident = weight_bytes
+            + 2 * 16 * 16 * 64 * 2 * 2
+            + 54_400 * 2
+            + 121 * 4
+            + 65_536 * 2
+            + 4 * 32 * 4;
+        let authority = BytePool::new(2 * resident).shared();
+        let mut online_model =
+            Gemma4MetalModelWide::load_with_resident_authority(&bf16_source, cfg, &authority)
+                .unwrap();
+        assert_eq!(authority.granted(), resident);
+        let mut preq_model =
+            Gemma4MetalModelWide::load_with_resident_authority(&mlx_source, cfg, &authority)
+                .unwrap();
+        assert_eq!(authority.granted(), 2 * resident);
+        for model in [&online_model, &preq_model] {
+            assert_eq!(model.weights_bytes(), weight_bytes);
+            assert_eq!(model.resident_bytes(), resident);
+        }
 
         let s_on = online_model.allocate_slot().unwrap();
         let s_pre = preq_model.allocate_slot().unwrap();

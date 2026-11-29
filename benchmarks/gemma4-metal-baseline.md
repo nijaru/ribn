@@ -3279,5 +3279,21 @@ through KV and again after all 18 BF16 scratch buffers return the entire grant.
 On M3 Max, all five synthetic model-wide integration tests passed, including
 bit-exact prefix reuse, shared-budget refusal, eviction without refund, and
 reuse of the grant after drop. The pinned E4B BF16 text facade and decoder
-archive checks passed again. Weights, auxiliary RoPE/GeLU buffers, host staging,
-and driver overhead are not charged by this grant.
+archive checks passed again. This gate did not charge weights or auxiliary tables.
+
+### Full native resident buffer grant (2026-11-29)
+
+The same grant now includes weights and the RoPE and GeLU tables. The weight
+plan binds retained readers to BF16, online conversion, or native affine
+upload before device preparation. The affine byte calculation is shared with
+both backend upload paths. A budget one byte below the complete layout rejects
+even though KV and scratch fit. Truncating a disposable fixture after opening
+its source failed during weight upload and returned the entire grant.
+
+On M3 Max, the synthetic online and native MLX Q4/Q8 paths used the same exact
+grant and matched prefill and decode logits bit-for-bit. The pinned BF16 E4B
+facade and decoder archive passed. On the same pinned BF16 source, real online
+Q4 and Q8 each matched 12/12 archived winners and reproduced the 512-token
+cached prefix bit-for-bit; worst KL was 0.605768 for Q4 and 0.013561 for Q8.
+The full native pre-quantized E4B gate was not rerun. These are requested
+buffer lengths, not a peak bound on host staging, drivers or the device.
