@@ -43,13 +43,20 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
             server.local_addr()
         );
         let loading = async move {
-            tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || {
                 let (owner, report) = load.load()?;
                 ready(owner.model(), report);
                 Ok(owner)
             })
             .await
-            .map_err(|_| TextError::InvalidInput("model loading task panicked"))?
+            .map_err(|_| TextError::InvalidInput("model loading task panicked"))
+            .flatten();
+            if let Err(error) = &result {
+                // Keep the server faulted for health checks, but give the
+                // operator the cause without waiting for shutdown.
+                eprintln!("model load failed: {error}");
+            }
+            result
         };
         let result = server.run(loading, shutdown).await;
         if let Err(error) = result {

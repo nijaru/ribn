@@ -108,7 +108,12 @@ def read_chat(port, prompt, timeout, evidence):
         connection.close()
 
 
-def smoke(binary, artifact, output, prompt, timeout):
+def smoke(binary, artifact, output, prompt, timeout, *, max_resident_bytes=None):
+    load_flags = (
+        ["--max-resident-bytes", str(max_resident_bytes)]
+        if max_resident_bytes is not None
+        else []
+    )
     output.mkdir(parents=True, exist_ok=False)
     text_path = output / "run.stdout"
     with text_path.open("wb") as stdout, (output / "run.stderr").open("wb") as stderr:
@@ -121,6 +126,7 @@ def smoke(binary, artifact, output, prompt, timeout):
                 prompt,
                 "--max-tokens",
                 str(TOKEN_CAP),
+                *load_flags,
             ],
             stdout=stdout,
             stderr=stderr,
@@ -140,6 +146,7 @@ def smoke(binary, artifact, output, prompt, timeout):
                 MODEL,
                 "--connection-deadline-secs",
                 str(timeout),
+                *load_flags,
             ],
             stdout=subprocess.DEVNULL,
             stderr=stderr,
@@ -175,6 +182,9 @@ def main():
     )
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument(
+        "--max-resident-bytes", type=int, help="requested-byte cap for native Gemma Metal"
+    )
+    parser.add_argument(
         "--timeout", type=int, default=180, help="seconds per load/request"
     )
     args = parser.parse_args()
@@ -187,6 +197,7 @@ def main():
             args.output,
             args.prompt,
             args.timeout,
+            max_resident_bytes=args.max_resident_bytes,
         )
     except (
         OSError,

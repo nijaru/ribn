@@ -405,8 +405,12 @@ requested lengths of its resident weights, RoPE/GeLU tables, BF16 K/V owner
 buffers and BF16/u32 batch scratch before device preparation. Prepared weight
 sources and scratch layouts drive both accounting and allocation. Ordinary
 loading uses a private authority; a caller can supply a shared one with
-`load_with_resident_authority`. The buffers and lease stay together until
-terminal retirement and backing release. Slot release, prefix eviction and
+`load_with_resident_authority` or the text facade's `load_gemma_with_resident_authority`.
+The ordinary CLI can supply a private upper limit with `--max-resident-bytes`.
+This setting requires the native model-wide Metal path and never falls back to
+an uncharged loader. On failure `serve` reports the load error to stderr and
+keeps faulted readiness until shutdown. The buffers and lease stay together
+until terminal retirement and backing release. Slot release, prefix eviction and
 reuse within that backing do not refund the lease. A defensive drop without
 terminal proof quarantines the buffers and their charge. Host staging, pipeline
 state, driver overhead and a whole-device memory bound are outside this grant.

@@ -10,7 +10,7 @@ publish = false
 [features]
 default = []
 cuda = ["dep:engine-qwen", "engine-qwen/cuda", "engine-gemma4/cuda", "dep:cudarc", "dep:ribn-foundation"]
-metal = ["engine-gemma4/metal"]
+metal = ["engine-gemma4/metal", "dep:ribn-foundation"]
 
 [dependencies]
 ribn = { path = "../runtime" }

@@ -3297,3 +3297,19 @@ Q4 and Q8 each matched 12/12 archived winners and reproduced the 512-token
 cached prefix bit-for-bit; worst KL was 0.605768 for Q4 and 0.013561 for Q8.
 The full native pre-quantized E4B gate was not rerun. These are requested
 buffer lengths, not a peak bound on host staging, drivers or the device.
+
+### CLI and text facade resident cap (2026-11-29)
+
+On the pinned E4B BF16 package, the default native prepared layout reported
+16,886,559,576 requested resident buffer bytes. At that exact cap,
+`benchmarks/local_cli_smoke.py --max-resident-bytes` exercised both `run` and
+`serve`: four output tokens matched byte-for-byte over stdout and chat SSE,
+and SIGTERM exited zero. One byte below the layout, `run` rejected the load;
+`serve` logged the refusal before reporting faulted `/ready` (503) and
+exited with an error on SIGTERM. Faulted health intentionally stays observable
+until shutdown.
+
+The real text-facade archive also passed with a caller-supplied authority:
+its grant matched the native report while the model served and returned to
+zero after shutdown. The Graph control passed without a resident byte report.
+CPU-only CLI tests rejected this option for GGUF and non-Metal packages.

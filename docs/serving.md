@@ -23,6 +23,14 @@ weights / ~9.6 GiB RSS; `q4`: ~3.9 GiB weights / ~6.1 GiB RSS on Gemma 4 E4B).
 Mismatched `--quantize` overrides on pre-quantized packages and non-`bf16` values
 on non-Metal builds are rejected explicitly.
 
+For native model-wide Gemma Metal, `run` and `serve` accept
+`--max-resident-bytes <n>`. It caps requested lengths for weights, constants,
+KV and batch scratch, not host staging, driver memory or peak RSS. If the
+layout does not fit, loading fails before device preparation. `serve` reports
+the error to stderr and stays faulted for health checks until shutdown; it
+never becomes ready. Successful loads print `resident buffer bytes` to stderr.
+Other loaders reject the option rather than falling back.
+
 The adapter binds only to loopback. It has no authentication, TLS or authorization
 boundary; do not expose it through a proxy. This is an experimental OpenAI-style
 subset, not a general OpenAI-compatible server.
