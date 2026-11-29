@@ -344,6 +344,24 @@ CUDA-feature host checks passed; CUDA-device requalification of the new
 entry point remains open. Loader device policy and scheduler defaults did
 not change.
 
+For a short device window, build only the intended backend and run the
+[local CLI smoke](local_cli_smoke.py) on the pinned artifact. For example:
+
+```sh
+cargo build --release --locked -p ribn-cli --features cuda
+python3 benchmarks/local_cli_smoke.py target/release/ribn \
+  "$RIBN_QWEN_GGUF" benchmarks/results/qwen-local-cli-smoke
+```
+
+The same command accepts a Gemma package directory (`--features metal` for
+an Apple GPU). It loads `run` and `serve` serially, checks `/ready` and exact
+four-token chat output and usage, then requires a clean SIGTERM exit. It
+retains stdout, stderr and the SSE stream in a new evidence directory. Use
+`--timeout` for slow cold loads and `--prompt` if a different pinned model
+stops before four tokens. This does not replace numerical, cancellation, or
+throughput gates. The maintained checker passed against the same Metal CLI
+build and E4B artifact described above.
+
 ### Runtime-owned discard qualification (2026-09-14)
 
 Revision `4477a0e` removes the text facade's discard/retry list. Batch collection
