@@ -4,9 +4,10 @@ Date: 2026-09-15
 Status: hardware-qualified at `3fc3b2f` for the fixture geometry, the pool-backed
 runtime wiring (slices 3b.2–3c), the encoder's own retirement cycle behind an injected
 post-enqueue failure, cancellation before and after enqueue, and a lagging consumer
-beside a healthy peer. One slice-3 criterion remains unprovable rather than unqualified:
-downstream workspace headroom needs a downstream stage sharing the pool, which arrives
-with slice 4.
+beside a healthy peer. This fixture does not establish downstream workspace
+headroom; that needs a real encoder-to-decoder pipeline sharing the pool. The
+[2026-11-28 follow-up](#cuda-shutdown-and-consumer-retirement-2026-11-28) also
+qualifies retryable shutdown, consumer discard and partial request construction.
 
 Result: the device encoder reproduces an independent Hugging Face `transformers`
 reference for all four fixture cases, worst absolute deviation `4.77e-7` on hidden
@@ -177,8 +178,9 @@ Existing envelope and request-validation coverage now exercises the prepared int
 These are host preparation/runtime results, not new CUDA numerical, long-context,
 physical-memory or failed-drain qualification. Unchanged kernels' existing tiny fixture
 cases were [rerun on device](runtime-contract.md#device-re-execution-2026-10-16-dc4aed0);
-that does not device-qualify the host-tested 4096/4097 boundary. Broader non-AR input
-bounds, readiness and local shutdown are still required before encoder application exposure.
+that does not device-qualify the host-tested 4096/4097 boundary. See the
+[roadmap](../docs/roadmap.md#immediate-bounds-and-lifecycle-repairs) for the current
+encoder application gates.
 
 ## Limits
 
