@@ -9,15 +9,15 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"ribn","messages":[{"role":"user","content":"Explain a mutex."}],"max_tokens":64,"stream":true}'
 ```
 
-For a Gemma 4 package, use `serve-gemma /path/to/gemma-package` with
-`--features metal` on macOS or `--features cuda` on NVIDIA. Gemma uses its
-prepared context (16K paged KV with automatic exact prefix caching on Metal;
-4K on CUDA) and default device; omit `--device`, `--context-length` and
-`--max-sequences` for `serve-gemma`. On Metal, pre-quantized MLX affine
+For Gemma 4, pass the local package directory to the same command:
+`serve /path/to/gemma-package`, built with `--features metal` on macOS or
+`--features cuda` on NVIDIA. Gemma uses its prepared context (16K paged KV
+with automatic exact prefix caching on Metal; 4K on CUDA) and default device.
+`--device`, `--context-length` and `--max-sequences` apply only to Qwen GGUF. On Metal, pre-quantized MLX affine
 group-64 4-bit/8-bit packages (`mlx_lm convert -q --q-bits 4|8 --q-group-size 64`)
 load directly at their native precision without `--quantize` (`~0.60 s` / `~0.90 s`
 weight load on Gemma 4 E4B). For BF16 packages on Metal, optional
-`--quantize bf16|q8|q4` (default `bf16`; also available on `run-gemma`) streams
+`--quantize bf16|q8|q4` (default `bf16`; also available on `run`) streams
 weights directly into affine group-64 quantized GPU storage on load (`q8`: ~7.4 GiB
 weights / ~9.6 GiB RSS; `q4`: ~3.9 GiB weights / ~6.1 GiB RSS on Gemma 4 E4B).
 Mismatched `--quantize` overrides on pre-quantized packages and non-`bf16` values
@@ -40,7 +40,7 @@ model via `GET /v1/models` and `GET /v1/models/{model}` (`503` while loading;
 | `messages` | 1–128 text messages; roles `system`, `user`, `assistant`; `content` accepts a string or up to 64 `{"type":"text","text":"..."}` parts; artifact template applies |
 | `max_tokens` / `max_completion_tokens` | Positive integer, default 32; limited by server cap and remaining context. `max_completion_tokens` is accepted on `/v1/chat/completions` (specify one, not both) |
 | `stream`, `stream_options` | Default false; streaming optionally accepts `{"include_usage":true/false}` |
-| `temperature`, `top_p`, `top_k`, `n` | `n` must be `1`. On sampling-capable executors (Gemma 4 Metal model-wide, Inkling 2), accepts finite `temperature >= 0`, `top_p` in `(0, 1]`, and optional `top_k`; on greedy-only executors, only `temperature = 0`, `top_p = 1`, and omitted/`0` `top_k` are accepted |
+| `temperature`, `top_p`, `top_k`, `n` | `n` must be `1`. On a sampling-capable executor (currently Gemma 4 Metal model-wide through this loader), accepts finite `temperature >= 0`, `top_p` in `(0, 1]`, and optional `top_k`; on greedy-only executors, only `temperature = 0`, `top_p = 1`, and omitted/`0` `top_k` are accepted |
 | `repetition_penalty`, `presence_penalty`, `frequency_penalty`, `logprobs` | Only `1`, `0`, `0`, and `null` respectively |
 | `stop` | One string or up to four strings, 256 bytes total; matched against decoded text and excluded from output |
 | `seed` | Deterministic sampling seed when stochastic sampling is active; accepted with no effect on greedy decoding |
@@ -66,7 +66,7 @@ after SSE headers uses the `invalid_request` error code instead.
 
 Each HTTP/1 connection serves one request. Defaults include a 256 KiB JSON
 body, 4,096 output tokens, 32 generation slots, 64 connections and a 120-second
-absolute connection deadline. See `serve --help` or `serve-gemma --help` for options.
+absolute connection deadline. See `serve --help` for options.
 HTTP slots include body reading and response consumption; they are separate from
 application admission and active sequences. Qwen defaults to one active sequence;
 increasing that limit can increase state reservation without increasing physical

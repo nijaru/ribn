@@ -1,5 +1,7 @@
 use std::error::Error;
 use std::fmt;
+use std::io;
+use std::path::PathBuf;
 use std::str::Utf8Error;
 
 use ribn::driver::DriverError;
@@ -21,6 +23,11 @@ pub enum TextError {
     },
     /// The input cannot be prepared as text, for example an empty chat.
     InvalidInput(&'static str),
+    /// Could not inspect the local artifact path before selecting a loader.
+    ModelPath {
+        path: PathBuf,
+        source: Arc<io::Error>,
+    },
     /// Model text preparation, decoder construction or finalization rejection.
     Processor(Arc<dyn Error + Send + Sync>),
     /// The runtime rejected this request, or has no execution owner left.
@@ -99,6 +106,13 @@ impl fmt::Display for TextError {
                 "{field} is {actual} bytes, over the {allowed}-byte bound"
             ),
             Self::InvalidInput(message) => formatter.write_str(message),
+            Self::ModelPath { path, source } => {
+                write!(
+                    formatter,
+                    "cannot inspect model artifact {}: {source}",
+                    path.display()
+                )
+            }
             Self::Processor(error) => write!(formatter, "model text processing failed: {error}"),
             Self::Admission(error) => write!(formatter, "request not admitted: {error}"),
             Self::Decode { token, source } => {
@@ -125,6 +139,7 @@ impl Error for TextError {
             Self::Processor(error) | Self::Decode { source: error, .. } => Some(error.as_ref()),
             Self::Admission(error) | Self::Owner(error) => Some(error),
             Self::Encoding { source, .. } => Some(source),
+            Self::ModelPath { source, .. } => Some(source.as_ref()),
             Self::Engine(error) => Some(error),
             Self::Execution(error) => Some(error),
             _ => None,

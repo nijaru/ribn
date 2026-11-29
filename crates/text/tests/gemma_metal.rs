@@ -2,7 +2,9 @@
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
 use ribn::GenerationOptions;
-use ribn_text::{Gemma4MetalFfn, TextInput, TextOwner};
+use ribn_text::{
+    Gemma4MetalFfn, LocalModelLoad, LocalModelOptions, LocalModelReport, TextInput, TextOwner,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -42,8 +44,23 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
         // This ignored qualification gate targets the M3 Max Native ModelWide
         // and experimental Graph lanes. Unsupported preparation is a failure
         // here, never fallback evidence.
-        let (mut owner, _) = TextOwner::load_gemma(environment("RIBN_GEMMA_PACKAGE"), ffn)
-            .expect("ordinary package/text-owner assembly");
+        let package = environment("RIBN_GEMMA_PACKAGE");
+        let mut owner = match ffn {
+            Gemma4MetalFfn::Native => {
+                let (owner, report) =
+                    LocalModelLoad::resolve(package, LocalModelOptions::default())
+                        .expect("ordinary artifact dispatch")
+                        .load()
+                        .expect("ordinary package/text-owner assembly");
+                assert!(matches!(report, LocalModelReport::Gemma(r) if r.model_bytes > 0));
+                owner
+            }
+            Gemma4MetalFfn::ExperimentalGraph => {
+                TextOwner::load_gemma(package, ffn)
+                    .expect("explicit experimental Graph assembly")
+                    .0
+            }
+        };
         for _ in 0..2 {
             let response = owner
                 .model()

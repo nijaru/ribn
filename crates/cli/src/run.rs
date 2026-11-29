@@ -1,28 +1,14 @@
 use std::io;
 
-use ribn_text::{GenerationOptions, LoadOptions, Message, TextInput, TextOwner};
+use ribn_text::{GenerationOptions, LocalModelLoad, Message, ProcessorLimits, TextInput};
 
-use crate::output::{display, stream};
+use crate::output::{display, ready, stream};
 
-const USAGE: &str = "ribn run <model.gguf> [--prompt <text> | --file <path>] [--raw] [--max-tokens <n>] [--context-length <n>] [--device <ordinal>]";
-
-pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
-    if matches!(arguments, [help] if matches!(help.as_str(), "-h" | "--help")) {
-        println!(
-            "{USAGE}\n\nWithout --raw, text input is sent as one user chat message through the model's embedded chat template. If neither --prompt nor --file is given, piped stdin is used. Interactive terminal chat is not implemented yet.\n\nExperimental Qwen GGUF/CUDA path. Input uses the text processor's byte limit (including the user role in chat mode) and is checked before model loading."
-        );
-        return Ok(());
-    }
-    let mut options = crate::cli::parse(arguments, USAGE)?;
-    let load = LoadOptions {
-        device: options.device,
-        context_tokens: options.context_length,
-        ..LoadOptions::default()
-    };
+pub(crate) fn run(arguments: &[String], usage: &str) -> Result<(), String> {
+    let mut options = crate::cli::parse(arguments, usage)?;
     let mut message = Message::user("");
     let role_bytes = if options.raw { 0 } else { message.role.len() };
-    let max_text_bytes = load
-        .limits
+    let max_text_bytes = ProcessorLimits::default()
         .max_input_bytes
         .checked_sub(role_bytes)
         .ok_or_else(|| "input byte limit cannot hold the chat role".to_owned())?;
@@ -34,15 +20,10 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         TextInput::chat(vec![message])
     };
 
-    eprintln!(
-        "preparing model on CUDA device {} with {}-token context capacity (experimental Ribn runtime)",
-        options.device, options.context_length
-    );
-    let (mut owner, memory) = TextOwner::load(options.model, load).map_err(display)?;
-    eprintln!(
-        "ready: {} bytes reserved for sequence state; {} device bytes free after preparation",
-        memory.reserved_sequence_bytes, memory.free_after_preparation_bytes
-    );
+    eprintln!("preparing model (experimental Ribn runtime)");
+    let load = LocalModelLoad::resolve(options.model, options.load).map_err(display)?;
+    let (mut owner, report) = load.load().map_err(display)?;
+    ready(owner.model(), report);
 
     let generation = GenerationOptions {
         max_output_tokens: options.max_tokens,

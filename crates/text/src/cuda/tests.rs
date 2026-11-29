@@ -97,13 +97,13 @@ fn loaded_sequence_limit_controls_admission_without_a_hidden_permit_cap() {
 
 #[test]
 fn sampled_final_prefill_preference_is_on_by_default_and_can_be_disabled() {
-    let defaults = LoadOptions::default();
+    let defaults = QwenCudaLoadOptions::default();
     assert!(defaults.sampled_prefill_final);
     assert_eq!(
         QwenLoadOptions::from(defaults).prefill_tail,
         PrefillTail::SampleFullChunk
     );
-    let disabled = QwenLoadOptions::from(LoadOptions {
+    let disabled = QwenLoadOptions::from(QwenCudaLoadOptions {
         sampled_prefill_final: false,
         ..defaults
     });
@@ -117,12 +117,12 @@ fn sampled_final_prefill_preference_is_on_by_default_and_can_be_disabled() {
 #[test]
 fn impossible_count_envelopes_reject_before_artifact_or_device_access() {
     for max_sequences in [0, usize::MAX, usize::MAX / 2] {
-        let result = TextOwner::load(
+        let result = TextOwner::load_qwen_cuda(
             "nonexistent-capacity-fixture.gguf",
-            LoadOptions {
+            QwenCudaLoadOptions {
                 device: u16::MAX,
                 max_sequences,
-                ..LoadOptions::default()
+                ..QwenCudaLoadOptions::default()
             },
         );
         assert!(matches!(result, Err(TextError::InvalidInput(_))));

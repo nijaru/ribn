@@ -1,5 +1,5 @@
-//! Exercise rejection before model loading through the CUDA-enabled CLI, without a GPU.
-#![cfg(feature = "cuda")]
+//! Exercise rejection before artifact selection or device preparation.
+#![cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -42,7 +42,7 @@ fn exact_limit_reaches_model_loading_in_raw_and_chat_modes() {
         let output = piped_input(raw, &vec![b'x'; limit]);
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("preparing model"), "{stderr}");
+        assert!(stderr.contains("cannot inspect model artifact"), "{stderr}");
         assert!(!stderr.contains("text limit"), "{stderr}");
     }
 }

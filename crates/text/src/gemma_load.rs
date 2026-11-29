@@ -66,7 +66,7 @@ impl TextOwner {
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    fn load_gemma_metal(
+    pub(crate) fn load_gemma_metal(
         path: impl Into<std::path::PathBuf>,
         ffn: engine_gemma4::Gemma4MetalFfn,
         requested_quant: Option<engine_gemma4::Gemma4MetalQuant>,
