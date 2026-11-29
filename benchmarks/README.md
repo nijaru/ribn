@@ -425,14 +425,22 @@ usage-only frame after the completion finish. This is a vendor wire-format
 exception, not support for chat content on this endpoint; usage and terminal-order
 checks still apply.
 AIPerf 0.13.0 treats replies without visible content, including immediate EOS, as
-`InvalidInferenceResultError`; the audit preserves that client classification.
-An EOS-only reply with `stop` and one consumed token is a valid engine outcome,
-not evidence of a server fault. In a mixed population it stays in the attempted-SLO
-denominator, but native successful-usage totals omit its consumed EOS. Do not rank
-those totals as all completed output work, or treat `protocol_valid` as complete
-quality acceptance. An all-error population exits nonzero without an auditable
-aggregate. Do not suppress EOS, force nonempty output or drop these attempts to
-work around the pinned client's limitation.
+`InvalidInferenceResultError`. The audit preserves that client classification:
+these requests remain failures in the attempted-SLO denominator, with no content
+latencies, and the top-level token totals and rate audit still cover native
+successes only.
+
+`terminal_usage` separately sums server-reported profiling usage for validated
+successes and recoverable empty stops. Recovery requires matching no-content client
+errors in both exports, a noncancelled HTTP 200 response with no visible text, a
+`stop` finish, coherent terminal usage reporting one completion token, and `[DONE]`.
+The report lists recovered usage by request ID in `empty_stop_usage_by_request` and
+counts profiling requests with and without verified terminal usage. If
+`unverified_requests` is nonzero, the token sums cover only the verified subset;
+missing or partial usage is not counted as zero device work. The audit cannot
+attest the identity of a hidden token. An all-error population still exits nonzero
+without an auditable aggregate. Do not suppress EOS, force nonempty output or drop
+attempts to work around the pinned client's limitation.
 
 `protocol_valid` validates protocol/accounting and the per-request clocks below.
 `audited_request_timing_metrics` lists the reconciled per-request metrics;
@@ -616,7 +624,8 @@ ITL divisor rather than visible chunk count or output cap. A single-token respon
 checks ITL absence and undefined SLO attainment; without an ITL requirement, its
 other latency SLOs remain measurable. Joint SLO rejection and partial overload check
 attainment counts and the all-attempt fraction. EOS-only fixtures check the pinned
-client's all-error exit and mixed-population denominator; the quality tests retain
+client's all-error exit and mixed-population denominator, and reconcile recovered
+terminal usage without inflating native success rates. The quality tests retain
 the empty answer and terminal usage without inventing a score or survivor mean.
 A concurrency-capped rate case checks actual start intervals against raw timestamps.
 Delayed terminal frames also distinguish phase-rate denominators from the shorter

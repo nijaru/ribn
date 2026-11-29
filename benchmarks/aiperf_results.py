@@ -227,6 +227,27 @@ def prompt_cohort(raw, profiling):
     }
 
 
+def client_empty_stop_usage(record, raw, manifest):
+    """Recover terminal usage only for the pinned client's no-content error."""
+    error = record["error"]
+    if not (
+        raw.get("status") == 200
+        and raw["metadata"].get("was_cancelled") is False
+        and isinstance(error, dict)
+        and error == raw.get("error")
+        and error.get("type") == "InvalidInferenceResultError"
+        and isinstance(error.get("message"), str)
+        and "No responses with actual content" in error["message"]
+    ):
+        return None
+    try:
+        usage, _ = completion_stream(raw, manifest, empty_stop=True)
+    except (ValueError, KeyError, TypeError):
+        # The client error alone does not establish a valid terminal response.
+        return None
+    return usage
+
+
 def validate(directory):
     snapshot = (directory / "manifest.toml").read_bytes()
     manifest = parse_manifest(snapshot)
@@ -294,6 +315,7 @@ def validate(directory):
     invalid = []
     warmup_errors = []
     totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+    empty_stop_usage = {}
     successful = 0
     for key, record in ordinary.items():
         request = raw[key]
@@ -312,6 +334,12 @@ def validate(directory):
                         "good_request_count" not in record.get("metrics", {}),
                         "failed request must not have a good_request_count",
                     )
+                if phase == "profiling":
+                    usage = client_empty_stop_usage(record, request, manifest)
+                    if usage is not None:
+                        empty_stop_usage[key] = {
+                            field: usage[field] for field in totals
+                        }
             except (ValueError, KeyError, TypeError) as error:
                 if phase == "profiling":
                     invalid.append({"request_id": key, "error": str(error)})
@@ -387,6 +415,7 @@ def validate(directory):
                 slo_attainment,
                 provenance.get("client_timezone"),
             )
+    verified_terminals = successful + len(empty_stop_usage)
     return {
         "protocol_valid": not invalid and not warmup_errors and successful > 0,
         "quality_scope": manifest["run"]["quality_scope"],
@@ -408,6 +437,15 @@ def validate(directory):
         "warmup_errors": warmup_errors,
         "failures": failures,
         **totals,
+        "terminal_usage": {
+            "verified_requests": verified_terminals,
+            "unverified_requests": expected - verified_terminals,
+            **{
+                field: total + sum(usage[field] for usage in empty_stop_usage.values())
+                for field, total in totals.items()
+            },
+            "empty_stop_usage_by_request": empty_stop_usage,
+        },
         "slo": slos,
         "slo_attainment": slo_attainment,
         "aggregate_rate_audit": aggregate_rate_audit,

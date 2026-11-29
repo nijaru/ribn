@@ -60,8 +60,11 @@ def validate_payload(raw, manifest):
     )
 
 
-def completion_stream(raw, manifest):
-    """Audit one-choice completion events, not SSE wire framing or HTTP EOF."""
+def completion_stream(raw, manifest, *, empty_stop=False):
+    """Audit normalized completion events, not SSE wire framing or HTTP EOF.
+
+    The empty-stop path verifies terminal usage without inventing a content clock.
+    """
     validate_payload(raw, manifest)
     cap = manifest["workload"]["output_tokens_mean"]
     start = validate_clocks(raw)
@@ -151,6 +154,12 @@ def completion_stream(raw, manifest):
                 "length finish below token cap",
             )
     require(done is not None, "missing [DONE] (truncated stream)")
+    if empty_stop:
+        require(
+            first is None and finish == "stop" and usage["completion_tokens"] == 1,
+            "not an empty one-token stop",
+        )
+        return usage, {"done_receipt": done - start}
     require(first is not None, "successful stream has no nonempty content clock")
     return usage, {
         "first_content": first - start,
