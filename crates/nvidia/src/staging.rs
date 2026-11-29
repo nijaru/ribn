@@ -18,7 +18,7 @@ use crate::quantized::{
     CudaIq3SGemv, CudaIq4NlGemv, CudaIq4XsGemv, CudaQ3KGemv, CudaQ4KGemv, CudaQ5KGemv, CudaQ6KGemv,
     CudaQ8_0Gemv, CudaQuantizedKernelError,
 };
-use engine_core::weights::F32BlockStream;
+use ribn_foundation::{F32BlockStream, WeightTensorSpec};
 
 /// Errors returned while staging the full model onto the device.
 #[derive(Debug)]
@@ -71,7 +71,7 @@ impl From<CudaQuantizedKernelError> for CudaWeightStagingError {
 /// weights) staged through `materialize_f32`.
 pub struct StagedTensorSource<'a> {
     /// Logical tensor descriptor carrying the real dimensions.
-    pub spec: engine_core::WeightTensorSpec,
+    pub spec: WeightTensorSpec,
     /// GGUF value type (12 = `Q4_K`, 14 = `Q6_K`, ...). Unused for the F32
     /// path.
     pub value_type: u32,
@@ -338,7 +338,7 @@ impl CudaQwen35Weights {
 /// `materialize_f32`. The spec is carried alongside because the boxed
 /// stream owns the authoritative one.
 struct DelegatingF32Stream<'a> {
-    spec: engine_core::WeightTensorSpec,
+    spec: WeightTensorSpec,
     blocks: Box<dyn F32BlockStream<Error = F32SourceError> + 'a>,
 }
 
@@ -378,7 +378,7 @@ where
 {
     type Error = F32SourceError;
 
-    fn spec(&self) -> &engine_core::WeightTensorSpec {
+    fn spec(&self) -> &WeightTensorSpec {
         self.inner.spec()
     }
 
@@ -389,10 +389,10 @@ where
     }
 }
 
-impl engine_core::weights::F32BlockStream for DelegatingF32Stream<'_> {
+impl F32BlockStream for DelegatingF32Stream<'_> {
     type Error = CudaWeightError;
 
-    fn spec(&self) -> &engine_core::WeightTensorSpec {
+    fn spec(&self) -> &WeightTensorSpec {
         &self.spec
     }
 
@@ -406,33 +406,27 @@ impl engine_core::weights::F32BlockStream for DelegatingF32Stream<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_core::tensor::DataType;
+    use ribn_foundation::ScalarType;
 
-    struct EmptyBlocks(engine_core::WeightTensorSpec);
+    struct BudgetOnlyBlocks(WeightTensorSpec);
 
-    impl F32BlockStream for EmptyBlocks {
+    impl F32BlockStream for BudgetOnlyBlocks {
         type Error = F32SourceError;
 
-        fn spec(&self) -> &engine_core::WeightTensorSpec {
+        fn spec(&self) -> &WeightTensorSpec {
             &self.0
         }
 
         fn next_block(&mut self) -> Result<Option<Vec<f32>>, Self::Error> {
-            Ok(None)
+            unreachable!("budgeting must not read the stream")
         }
     }
 
-    fn spec(dtype: DataType, elements: u64) -> engine_core::WeightTensorSpec {
-        engine_core::WeightTensorSpec::new("blk.0.weight", vec![elements], dtype)
-            .expect("valid spec")
-    }
-
-    fn source(
-        spec: engine_core::WeightTensorSpec,
-        encoded_bytes: u64,
-    ) -> StagedTensorSource<'static> {
+    fn source(elements: u64, encoded_bytes: u64) -> StagedTensorSource<'static> {
+        let spec = WeightTensorSpec::new("blk.0.weight", vec![elements], ScalarType::F32)
+            .expect("valid spec");
         StagedTensorSource {
-            f32_blocks: Some(Box::new(EmptyBlocks(spec.clone()))),
+            f32_blocks: Some(Box::new(BudgetOnlyBlocks(spec.clone()))),
             spec,
             value_type: 1,
             encoded_bytes,
@@ -445,32 +439,32 @@ mod tests {
         // An F16 source uploads four bytes per element, not its two-byte encoding.
         let elements = 1_024;
         let encoded = elements * 2;
-        let source = source(spec(DataType::F16, elements), encoded);
+        let source = source(elements, encoded);
         assert_eq!(source.staged_bytes(), Some(elements * 4));
         assert_ne!(source.staged_bytes(), Some(encoded));
     }
 
     #[test]
     fn quantized_sources_are_charged_at_their_encoded_payload() {
-        let mut source = source(spec(DataType::F16, 8), 4_096);
+        let mut source = source(8, 4_096);
         source.f32_blocks = None;
         assert_eq!(source.staged_bytes(), Some(4_096));
     }
 
     #[test]
     fn materialized_size_overflow_is_reported_rather_than_wrapped() {
-        let source = source(spec(DataType::F32, u64::MAX / 2), 0);
+        let source = source(u64::MAX / 2, 0);
         assert_eq!(source.staged_bytes(), None);
     }
 
     #[test]
     fn staging_set_total_charges_each_source_by_its_own_materialization() {
         let quantized = {
-            let mut source = source(spec(DataType::F16, 4), 4_096);
+            let mut source = source(4, 4_096);
             source.f32_blocks = None;
             source
         };
-        let materialized = source(spec(DataType::F16, 512), 1_024);
+        let materialized = source(512, 1_024);
         assert_eq!(staged_bytes_total(&[quantized, materialized]), Some(6_144));
     }
 }

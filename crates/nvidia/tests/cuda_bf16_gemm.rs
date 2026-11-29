@@ -2,12 +2,11 @@
 #![cfg(feature = "cuda")]
 
 use cudarc::driver::CudaContext;
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::{
     CudaBf16Error, CudaBf16Gemm, CudaBf16Matrix, CudaBf16RmsNorm, CudaBf16RotaryApply,
     CudaBf16RotaryFactors, CudaBf16Weights,
 };
-use ribn_foundation::BytePool;
+use ribn_foundation::{BytePool, ScalarType, WeightTensorSpec};
 use std::{io::Cursor, sync::Arc};
 
 #[path = "cuda_bf16_gemm/error_bound.rs"]
@@ -64,7 +63,7 @@ fn native_bf16_linear_matches_exact_dot_products_and_reuses_output() {
         .iter()
         .enumerate()
         .map(|(i, &(_, k, n))| {
-            WeightTensorSpec::new(format!("w{i}"), vec![n as u64, k as u64], DataType::BF16)
+            WeightTensorSpec::new(format!("w{i}"), vec![n as u64, k as u64], ScalarType::Bf16)
                 .unwrap()
         })
         .collect();
@@ -160,7 +159,7 @@ fn per_thread_default_stream_is_rejected_even_after_cross_thread_move() {
         let stream = Arc::clone(&stream);
         let pool = Arc::clone(&pool);
         let check = move || {
-            let spec = WeightTensorSpec::new("w", vec![1, 1], DataType::BF16).unwrap();
+            let spec = WeightTensorSpec::new("w", vec![1, 1], ScalarType::Bf16).unwrap();
             let weights = CudaBf16Weights::allocate(vec![spec], Arc::clone(&stream), &pool, 3);
             assert!(matches!(weights, Err(CudaBf16Error::Invalid(_))));
             assert_eq!(pool.granted(), 0);

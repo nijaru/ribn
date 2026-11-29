@@ -155,7 +155,7 @@ impl Transport for Fake {
 }
 
 fn spec(name: &str, elements: u64) -> WeightTensorSpec {
-    WeightTensorSpec::new(name, vec![elements], DataType::BF16).unwrap()
+    WeightTensorSpec::new(name, vec![elements], ScalarType::Bf16).unwrap()
 }
 
 fn setup(
@@ -180,7 +180,7 @@ fn validates_the_entire_set_before_reservation_or_allocation() {
         (
             vec![
                 spec("a", 1),
-                WeightTensorSpec::new("b", vec![1], DataType::F32).unwrap(),
+                WeightTensorSpec::new("b", vec![1], ScalarType::F32).unwrap(),
             ],
             3,
         ),

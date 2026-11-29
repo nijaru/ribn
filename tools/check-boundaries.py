@@ -13,7 +13,6 @@ ALLOWED = {
     "ribn-batch": {"ribn-foundation"},
     "engine-bert": {"engine-nvidia", "ribn-batch", "ribn-foundation", "ribn-hf"},
     "engine-gemma4": {
-        "engine-core",
         "engine-metal",
         "engine-nvidia",
         "ribn",
@@ -40,7 +39,7 @@ ALLOWED = {
         "ribn",
         "ribn-foundation",
     },
-    "engine-gguf": {"engine-core"},
+    "engine-gguf": {"ribn-foundation"},
     "engine-nvidia": {"engine-core", "ribn-foundation"},
     "engine-metal": set(),
     "ribn-cli": {"engine-gguf", "ribn-server", "ribn-text"},
@@ -92,8 +91,8 @@ def main() -> int:
     ):
         if (ROOT / obsolete).exists():
             errors.append(f"{obsolete}: implementation is back in the wrong owner")
-    # The model/backend seam is a prepared batch, continuation state and weight
-    # descriptions. A plan/description/capability layer between them was removed
+    # The Qwen seam carries prepared batches, continuation state and device weight
+    # bindings. A plan/description/capability layer between them was removed
     # because nothing read it; keep it from returning as bookkeeping.
     removed_layer = (
         "struct ExecutionPlan",

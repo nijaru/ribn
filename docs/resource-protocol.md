@@ -1046,7 +1046,9 @@ sharing logical cursors. The selected file must not be overwritten or truncated
 through any alias while artifact owners/readers live. Descriptor retention is not
 a copied or filesystem-enforced immutable snapshot; publish updates by replacing
 the pathname, not by mutating the selected file in place. Prepare the executor and
-processor together before exposing the application handle.
+processor together before exposing the application handle. A bounded F32 weight
+stream yields exactly the element count and canonical order declared by its
+`WeightTensorSpec`; the artifact's encoded byte range is a separate bound.
 
 SafeTensors file access validates a bounded header and the complete payload layout
 against the selected file's length, then retains that opened file for independent,
@@ -1063,9 +1065,10 @@ those separately before claiming a whole-loader or device-memory bound.
 ### Native BF16 weight preparation
 
 The Gemma 4 loading slice materializes the already-validated text inventory,
-not an executable model. Keep its BF16 bytes and row ordering unchanged; the raw
-input embedding and output head borrow the same physical region. No whole-model
-F32 conversion, duplicate tied allocation or GGUF value-type tag represents this path.
+not an executable model. Here `WeightTensorSpec` describes native `ScalarType::Bf16`
+bytes. Keep those bytes and their row ordering unchanged; the raw input embedding and
+output head borrow the same physical region. No whole-model F32 conversion, duplicate
+tied allocation or GGUF value-type tag represents this path.
 
 - Validate the complete shape/dtype/name inventory and checked aligned layout before
   allocation. One supplied `BytePool` grants the entire allocation request, including

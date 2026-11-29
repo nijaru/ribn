@@ -107,7 +107,7 @@ fn model_projection_shapes_satisfy_an_independent_accumulation_bound() {
             }
         }
         let spec =
-            WeightTensorSpec::new("mixed", vec![n as u64, k as u64], DataType::BF16).unwrap();
+            WeightTensorSpec::new("mixed", vec![n as u64, k as u64], ScalarType::Bf16).unwrap();
         let mut weights =
             CudaBf16Weights::allocate(vec![spec], Arc::clone(&stream), &pool, 1 << 20).unwrap();
         weights.upload(0, &mut Cursor::new(encoded)).unwrap();

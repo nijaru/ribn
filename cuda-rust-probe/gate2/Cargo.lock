@@ -241,6 +241,7 @@ version = "0.0.0"
 dependencies = [
  "cudarc",
  "engine-core",
+ "ribn-foundation",
 ]
 
 [[package]]
@@ -273,9 +274,9 @@ dependencies = [
  "cuda-device",
  "cuda-host",
  "cudarc",
- "engine-core",
  "engine-nvidia",
  "half",
+ "ribn-foundation",
 ]
 
 [[package]]

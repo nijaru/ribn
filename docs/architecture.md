@@ -12,7 +12,7 @@ CLI run / HTTP (CLI serve → ribn-server)
   → ribn::driver: one worker, request permits, owned streams, shutdown
   → ribn::Engine: AR lifecycle, scheduling, bounded output mailboxes
   → engine-qwen: QwenCuda / QwenExecution
-  → engine-core: prepared batch, continuation state and weight contracts
+  → engine-core: Qwen prepared batches, continuation state and device weight bindings
   → engine-nvidia: physical state, dispatch and kernels
 ```
 
@@ -97,10 +97,10 @@ decode addresses state through a device page table, so appends and attention bot
 logical tokens to physical ones. Each sequence still owns its own run of pages, so the
 table is identity-bound: sharing a resident arena, non-identity pages and page growth are
 pending for Qwen, along with prefix caching, restore and recomputation preemption.
-The surviving `engine-core` contracts describe prepared batches, continuation state
-declarations and accounting, and artifact weights. A plan/description/capability
-layer that nothing read was removed, so a model now describes only what its backend and its
-own state accounting consume.
+The surviving `engine-core` contracts describe Qwen prepared batches, backend
+submission, continuation state and device weight bindings. GGUF and Gemma use
+`ribn-foundation` weight metadata without a direct `engine-core` dependency.
+A plan/description/capability layer that nothing read was removed.
 The former duplicate scheduler, serving runtime and `ribn local` frontend have been removed.
 Whole decode offers of two through eight rows can now batch across different positive
 KV capacities/positions when model geometry/dtype match. Attention remains per-member
@@ -400,7 +400,8 @@ consumer discard and partial construction. The
 this workspace accounting from a whole-device memory bound.
 
 `ribn-foundation` owns `BytePool`/`PoolLease`/`AllocationId`, shared readiness,
-parameter version labels, scalar metadata and the paged KV pool
+parameter version labels, scalar and weight tensor metadata, bounded F32 streams,
+and the paged KV pool
 (`PagedBlockPool<16>`, `BlockPoolError`, `PrefixCacheStats`). Unused topology/materialization/placement
 metadata and the fixture-only operator registry are removed. AR logical state and
 encoder reservations use this same byte authority; host tests cover supplied pools,
@@ -419,11 +420,11 @@ Shared CUDA physical retirement and downstream-workspace progress remain unprove
 | `crates/gemma4` / `engine-gemma4` | Gemma 4 text processing, config, source/KV preflight, CPU text decoder and separate vision component, model-wide single-command-buffer Metal continuous-batching engine and native BF16 CUDA bindings |
 | `crates/inkling2` / `engine-inkling2` | Inkling 2 / Inkling 2 Loop config, GGUF inventory/preflight, logical slot continuation, CPU reference forward and greedy AR executor |
 | `crates/metal` / `engine-metal` | Apple Metal BF16 primitives, Metal 3.1 single-command-buffer fast GEMV/tiled-GEMM/FlashAttention/fused-norm kernels and persistent device buffers; macOS-gated |
-| `crates/core` / `engine-core` | Prepared batch, backend submission, continuation state and weight contracts; no scheduler, plan or model description |
+| `crates/core` / `engine-core` | Qwen prepared batches, backend submission, continuation state and device weight bindings |
 | `crates/gguf` / `engine-gguf` | GGUF artifact access and current tokenizer/chat-template implementation |
 | `crates/safetensors` / `ribn-safetensors` | Validated SafeTensors metadata and bounded payload readers |
 | `crates/hf` / `ribn-hf` | Local HF-style config/shard resolution and residency |
-| `crates/foundation` / `ribn-foundation` | Byte accounting, paged block allocation and prefix caching, readiness and version/scalar types |
+| `crates/foundation` / `ribn-foundation` | Byte accounting, paged block allocation and prefix caching, readiness, parameter version labels, weight metadata and bounded F32 streams |
 | `crates/batch` / `ribn-batch` | Non-AR batching, leased results, cancellation and owner faulting |
 | `crates/server` / `ribn-server` | Bounded loopback text HTTP transport, health/metrics and lifecycle adapter |
 | `crates/cli` / `ribn-cli` | `inspect` and shared local text `run`/`serve` (Qwen GGUF on CUDA, Gemma packages on Metal or CUDA) |

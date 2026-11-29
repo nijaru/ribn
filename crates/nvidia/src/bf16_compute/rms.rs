@@ -7,7 +7,7 @@ use cudarc::{
     driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg},
     nvrtc::compile_ptx,
 };
-use engine_core::DataType;
+use ribn_foundation::ScalarType;
 use std::sync::Arc;
 
 pub(super) struct RmsKernels {
@@ -82,7 +82,7 @@ impl CudaBf16RmsNorm {
         let groups = input.shape.validate_rms(output.shape, width, epsilon)?;
         let (weights, weight_pointer) = if let Some((weights, slot)) = scale {
             let spec = weights.spec(slot).ok_or(CudaBf16Error::InvalidSlot(slot))?;
-            if spec.dtype() != DataType::BF16 || spec.dimensions() != [width as u64] {
+            if spec.dtype() != &ScalarType::Bf16 || spec.dimensions() != [width as u64] {
                 return Err(CudaBf16Error::Invalid("RMS scale must be BF16 [width]").into());
             }
             let (allocation, range) = dispatch.weights(weights, slot)?;

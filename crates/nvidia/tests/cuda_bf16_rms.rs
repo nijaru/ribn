@@ -1,9 +1,8 @@
 //! Grouped RMS component acceptance, not a full-model numerical budget.
 #![cfg(feature = "cuda")]
 use cudarc::driver::CudaContext;
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::{CudaBf16Error, CudaBf16Matrix, CudaBf16RmsNorm, CudaBf16Weights};
-use ribn_foundation::BytePool;
+use ribn_foundation::{BytePool, ScalarType, WeightTensorSpec};
 use std::{io::Cursor, sync::Arc};
 
 fn encode(values: &[f32]) -> Vec<u8> {
@@ -110,7 +109,7 @@ fn grouped_rms_matches_independent_fp64_with_direct_and_absent_scale() {
         let gamma: Vec<_> = (0..width)
             .map(|j| f32::from(i16::try_from(j % 9).unwrap() - 4) / 4.0)
             .collect();
-        let spec = WeightTensorSpec::new("scale", vec![width as u64], DataType::BF16).unwrap();
+        let spec = WeightTensorSpec::new("scale", vec![width as u64], ScalarType::Bf16).unwrap();
         let mut weights =
             CudaBf16Weights::allocate(vec![spec], Arc::clone(&stream), &pool, 3).unwrap();
         weights.upload(0, &mut Cursor::new(encode(&gamma))).unwrap();

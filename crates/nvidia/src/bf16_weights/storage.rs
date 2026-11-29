@@ -1,7 +1,6 @@
 use std::{collections::HashSet, io::Read, ops::Range, sync::Arc};
 
-use engine_core::{DataType, WeightTensorSpec};
-use ribn_foundation::{AllocationId, BytePool};
+use ribn_foundation::{AllocationId, BytePool, ScalarType, WeightTensorSpec};
 
 use crate::cuda_allocation::{Allocation, CudaBf16Error, Transport};
 
@@ -37,7 +36,7 @@ fn layout(specs: Vec<WeightTensorSpec>, staging_bytes: usize) -> Result<(Vec<Slo
     let mut offset = 0_u64;
     let mut slots = Vec::with_capacity(specs.len());
     for spec in specs {
-        if spec.dtype() != DataType::BF16 {
+        if spec.dtype() != &ScalarType::Bf16 {
             return Err(CudaBf16Error::Invalid("only native BF16 is accepted"));
         }
         if !names.insert(spec.name().to_owned()) {

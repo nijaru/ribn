@@ -183,9 +183,11 @@ now uses the real AR engine. Migrated linear/GGUF/8–9-row retirement fixtures 
 nine-row AR cancellation case passed device re-execution; see the [current Qwen gate](../benchmarks/runtime-contract.md#mixed-arrival-native-qwen-gate).
 Historical timings do not qualify the migrated harness.
 
-The remaining `engine-core` dependency for Qwen covers backend submission and
-continuation contracts. Dissolve it once the Qwen/NVIDIA seam owns those contracts
-and the migrated full-model continuation, cancellation and retirement gates pass.
+GGUF and Gemma 4 no longer depend directly on `engine-core`; Gemma CUDA still
+reaches it through `engine-nvidia`. The remaining contracts cover Qwen's backend
+submission, continuation state and device weight bindings. Move them into the
+Qwen/NVIDIA seam and dissolve the crate once the migrated full-model continuation,
+cancellation and retirement gates pass.
 
 ## Immediate bounds and lifecycle repairs
 

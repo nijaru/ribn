@@ -769,14 +769,13 @@ mod tests {
     fn recording_failed_drain_retains_actual_resources_until_retry_without_publication() {
         use super::super::Operation;
         use cudarc::driver::CudaContext;
-        use engine_core::{DataType, WeightTensorSpec};
-        use ribn_foundation::BytePool;
+        use ribn_foundation::{BytePool, ScalarType, WeightTensorSpec};
         use std::io::Cursor;
 
         let context = CudaContext::new(0).unwrap();
         let domain = CudaBf16Stream::new(&context).unwrap();
         let pool = BytePool::new(1024 * 1024).shared();
-        let spec = WeightTensorSpec::new("scale", vec![4], DataType::BF16).unwrap();
+        let spec = WeightTensorSpec::new("scale", vec![4], ScalarType::Bf16).unwrap();
         let mut weights = domain.weights(vec![spec], &pool, 8).unwrap();
         weights
             .upload(0, &mut Cursor::new([0x80, 0x3f].repeat(4)))

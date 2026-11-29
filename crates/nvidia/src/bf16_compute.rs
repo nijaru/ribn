@@ -12,7 +12,7 @@ pub use cuda::{
 };
 
 use crate::cuda_allocation::CudaBf16Error;
-use engine_core::{DataType, WeightTensorSpec};
+use ribn_foundation::{ScalarType, WeightTensorSpec};
 use std::ops::Range;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -169,7 +169,7 @@ impl MatrixShape {
     }
 
     fn validate_linear(self, weight: &WeightTensorSpec, output: Self) -> Result<(), CudaBf16Error> {
-        if weight.dtype() != DataType::BF16
+        if weight.dtype() != &ScalarType::Bf16
             || weight.dimensions() != [output.cols as u64, self.cols as u64]
             || output.rows != self.rows
         {
@@ -298,13 +298,13 @@ mod tests {
         let input = MatrixShape::new(3, 7).unwrap();
         let output = MatrixShape::new(3, 11).unwrap();
         assert_eq!((input.bytes, input.allocation_bytes), (42, 48));
-        let weight = WeightTensorSpec::new("w", vec![11, 7], DataType::BF16).unwrap();
+        let weight = WeightTensorSpec::new("w", vec![11, 7], ScalarType::Bf16).unwrap();
         input.validate_linear(&weight, output).unwrap();
         for shape in [vec![7, 11], vec![77], vec![1, 11, 7]] {
-            let bad = WeightTensorSpec::new("w", shape, DataType::BF16).unwrap();
+            let bad = WeightTensorSpec::new("w", shape, ScalarType::Bf16).unwrap();
             assert!(input.validate_linear(&bad, output).is_err());
         }
-        let wrong_dtype = WeightTensorSpec::new("w", vec![11, 7], DataType::F16).unwrap();
+        let wrong_dtype = WeightTensorSpec::new("w", vec![11, 7], ScalarType::F16).unwrap();
         assert!(input.validate_linear(&wrong_dtype, output).is_err());
         assert!(
             input

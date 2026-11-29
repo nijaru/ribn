@@ -10,7 +10,7 @@ use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use engine_core::{DataType, F32BlockStream, WeightTensorSpec};
+use ribn_foundation::{F32BlockStream, ScalarType, WeightTensorSpec};
 
 mod iq3_s;
 mod source;
@@ -382,7 +382,7 @@ impl GgufFile {
         let value_type = tensor.value_type();
         let dimensions = tensor.dimensions().to_vec();
         let range = self.tensor_data_range(name)?;
-        let spec = WeightTensorSpec::new(name.to_owned(), dimensions, DataType::F32)
+        let spec = WeightTensorSpec::new(name, dimensions, ScalarType::F32)
             .map_err(|error| GgufError::InvalidTensorSpec(error.to_string()))?;
         Ok(TensorDataReader {
             path: self.path.clone(),
@@ -457,6 +457,7 @@ impl TensorDataReader {
         dequantize_block(self.value_type, &encoded).map(Some)
     }
 
+    /// The decoded F32 view, not the value type or byte length of the encoded range.
     #[must_use]
     pub fn spec(&self) -> &WeightTensorSpec {
         &self.spec
@@ -1495,36 +1496,45 @@ mod tests {
 
     #[test]
     fn streams_only_the_selected_tensor_payload() {
-        let path = std::env::temp_dir().join(format!("engine-gguf-{}-2.gguf", std::process::id()));
-        std::fs::write(&path, fixture()).expect("write fixture");
-        let parsed = GgufFile::open(&path).expect("open fixture");
+        let mut bytes = fixture();
+        let data_start = (bytes.len() - 256).next_multiple_of(32);
+        // Consecutive F16 significands give distinct values in stream order.
+        let encoded: Vec<_> = (0x3c00_u16..0x3c20).flat_map(u16::to_le_bytes).collect();
+        bytes[data_start..data_start + encoded.len()].copy_from_slice(&encoded);
+        let parsed = parse_fixture(&bytes).expect("open fixture");
         let mut reader = parsed
             .open_tensor("token_embd.weight")
             .expect("tensor reader");
         let mut payload = Vec::new();
         reader.read_to_end(&mut payload).expect("tensor payload");
-        assert_eq!(payload.len(), 64);
+        assert_eq!(payload, encoded);
         assert_eq!(reader.remaining(), 0);
         assert_eq!(reader.read(&mut [0; 1]).expect("bounded read"), 0);
 
         let mut block_reader = parsed
             .open_tensor("token_embd.weight")
             .expect("tensor block reader");
-        for _ in 0..32 {
+        let spec = F32BlockStream::spec(&block_reader);
+        assert_eq!(spec.dimensions(), [4, 8]);
+        assert_eq!(spec.dtype(), &ScalarType::F32);
+        assert_eq!(spec.byte_size(), Some(128));
+        assert_eq!(block_reader.remaining(), 64);
+        for i in 0..32_u16 {
             let block = block_reader
-                .read_dequantized_block()
+                .next_block()
                 .expect("dequantized block")
                 .expect("block present");
             assert_eq!(block.len(), 1);
-            assert_eq!(block[0].to_bits(), 0.0_f32.to_bits());
+            let expected = 1.0 + f32::from(i) / 1024.0;
+            assert_eq!(block[0].to_bits(), expected.to_bits());
         }
+        assert_eq!(block_reader.remaining(), 0);
         assert!(
             block_reader
-                .read_dequantized_block()
-                .expect("exhausted block reader")
+                .next_block()
+                .expect("exhausted stream")
                 .is_none()
         );
-        std::fs::remove_file(path).expect("remove fixture");
     }
 
     // Distinct bytes expose wrong offsets that all-zero payloads would hide.

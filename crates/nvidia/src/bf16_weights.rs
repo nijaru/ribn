@@ -10,8 +10,7 @@ pub(crate) mod cuda {
     use std::{io::Read, ops::Range, sync::Arc};
 
     use cudarc::driver::{CudaStream, result};
-    use engine_core::WeightTensorSpec;
-    use ribn_foundation::{AllocationId, BytePool};
+    use ribn_foundation::{AllocationId, BytePool, WeightTensorSpec};
 
     use super::CudaBf16Error;
     use super::storage::Storage;

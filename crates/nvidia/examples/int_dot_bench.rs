@@ -15,12 +15,12 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 use cudarc::driver::{CudaContext, CudaSlice};
-use engine_core::{DataType, WeightTensorSpec};
 use engine_nvidia::{
     CudaIq4XsGemv, CudaIq4XsQ8_1Gemv, CudaQ4KGemv, CudaQ4KQ8_1Gemv, CudaQ5KGemv, CudaQ5KQ8_1Gemv,
     CudaQ6KGemv, CudaQ6KQ8_1Gemv, CudaQ8_0Gemv, CudaQ8_0Q8_1Gemv, CudaQ8_1Quantizer,
     CudaQuantizedKernelError, CudaQuantizedWeight, CudaWeightStore,
 };
+use ribn_foundation::{ScalarType, WeightTensorSpec};
 const SHAPES: [(usize, usize); 3] = [(5120, 5120), (5120, 17_408), (17_408, 5120)];
 const WARMUP: usize = 10;
 const BATCH_MEMBERS: usize = 8;
@@ -250,7 +250,7 @@ fn main() {
             let spec = WeightTensorSpec::new(
                 family.tensor_name(),
                 vec![inputs as u64, rows as u64],
-                DataType::F32,
+                ScalarType::F32,
             )
             .expect("weight spec");
             let mut store = CudaWeightStore::new(stream.clone());
@@ -398,7 +398,7 @@ fn main() {
             let spec = WeightTensorSpec::new(
                 family.tensor_name(),
                 vec![inputs as u64, rows as u64],
-                DataType::F32,
+                ScalarType::F32,
             )
             .expect("weight spec");
             let mut store = CudaWeightStore::new(stream.clone());

@@ -253,10 +253,10 @@ fn lossy_activations_have_an_explicit_float_error_bound() {
 mod gpu {
     use super::*;
     use cudarc::driver::CudaContext;
-    use engine_core::{DataType, WeightTensorSpec};
     use engine_nvidia::{
         CudaQ6KQ8_1Gemv, CudaQ8_1Quantizer, CudaQuantizedKernelError, CudaWeightStore,
     };
+    use ribn_foundation::{ScalarType, WeightTensorSpec};
     use std::io::Cursor;
 
     #[test]
@@ -269,7 +269,7 @@ mod gpu {
         let blocks = fixture();
         let encoded: Vec<u8> = blocks.iter().flat_map(|block| block.encoded).collect();
         let spec =
-            WeightTensorSpec::new("q6", vec![INPUTS as u64, ROWS as u64], DataType::F32).unwrap();
+            WeightTensorSpec::new("q6", vec![INPUTS as u64, ROWS as u64], ScalarType::F32).unwrap();
         let mut store = CudaWeightStore::new(stream.clone());
         store
             .materialize_quantized(spec, 14, encoded.len() as u64, &mut Cursor::new(encoded))
@@ -308,7 +308,7 @@ mod gpu {
         let context = CudaContext::new(0).unwrap();
         let stream = context.default_stream();
         let kernel = CudaQ6KQ8_1Gemv::new(stream.clone()).unwrap();
-        let spec = WeightTensorSpec::new("q6", vec![256, 1], DataType::F32).unwrap();
+        let spec = WeightTensorSpec::new("q6", vec![256, 1], ScalarType::F32).unwrap();
         let mut store = CudaWeightStore::new(stream.clone());
         store
             .materialize_quantized(spec, 14, 210, &mut Cursor::new(fixture()[0].encoded))
@@ -332,7 +332,7 @@ mod gpu {
             (vec![256, 1], 14, 209),
             (vec![256, 1], 8, 210),
         ] {
-            let spec = WeightTensorSpec::new("invalid", dimensions, DataType::F32).unwrap();
+            let spec = WeightTensorSpec::new("invalid", dimensions, ScalarType::F32).unwrap();
             let mut invalid_store = CudaWeightStore::new(stream.clone());
             invalid_store
                 .materialize_quantized(
@@ -366,7 +366,7 @@ mod gpu {
         let blocks = fixture();
         let encoded: Vec<u8> = blocks.iter().flat_map(|block| block.encoded).collect();
         let spec =
-            WeightTensorSpec::new("q6", vec![INPUTS as u64, ROWS as u64], DataType::F32).unwrap();
+            WeightTensorSpec::new("q6", vec![INPUTS as u64, ROWS as u64], ScalarType::F32).unwrap();
         let mut store = CudaWeightStore::new(stream.clone());
         store
             .materialize_quantized(spec, 14, encoded.len() as u64, &mut Cursor::new(encoded))
@@ -420,7 +420,7 @@ mod gpu {
         let context = CudaContext::new(0).unwrap();
         let stream = context.default_stream();
         let kernel = CudaQ6KQ8_1Gemv::new(stream.clone()).unwrap();
-        let spec = WeightTensorSpec::new("q6", vec![256, 1], DataType::F32).unwrap();
+        let spec = WeightTensorSpec::new("q6", vec![256, 1], ScalarType::F32).unwrap();
         let mut store = CudaWeightStore::new(stream.clone());
         store
             .materialize_quantized(spec, 14, 210, &mut Cursor::new(fixture()[0].encoded))

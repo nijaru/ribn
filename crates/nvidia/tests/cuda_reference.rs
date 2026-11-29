@@ -7,7 +7,7 @@ use cudarc::driver::{CudaContext, CudaSlice, CudaStream};
 use engine_core::{
     ComputeBackend, ConvolutionStateShape, DeviceId, ExecutionBatch, ExecutionPhase,
     ExecutionSegment, InferenceStateSet, LogicalStateManager, RecurrentMatrixShape,
-    RecurrentStateSpec, WeightBinding, WeightTensorSpec,
+    RecurrentStateSpec, WeightBinding,
 };
 use engine_gguf::GgufFile;
 use engine_nvidia::NvidiaBackend;
@@ -22,6 +22,7 @@ use engine_nvidia::{
     host_gdn_ar_step_traced,
 };
 use engine_qwen::{QwenGguf, QwenLayerKind as GgufQwenLayerKind};
+use ribn_foundation::{ScalarType, WeightTensorSpec};
 
 #[path = "cuda_reference/heterogeneous_decode.rs"]
 mod heterogeneous_decode;
@@ -232,7 +233,7 @@ fn materializes_a_pinned_qwen_quantized_block_without_host_dequantization() {
     let spec = WeightTensorSpec::new(
         "blk.0.attn_qkv.weight.first_block",
         vec![256],
-        engine_core::DataType::F32,
+        ScalarType::F32,
     )
     .expect("first-block descriptor");
     let mut encoded = Cursor::new(first_block.to_vec());
@@ -438,7 +439,7 @@ fn executes_iq3_s_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = iq3_s_fixture();
-    let spec = WeightTensorSpec::new("iq3_s.fixture", vec![512, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq3_s.fixture", vec![512, 3], ScalarType::F32)
         .expect("IQ3_S fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -491,7 +492,7 @@ fn executes_iq3_s_embedding_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = iq3_s_fixture();
-    let spec = WeightTensorSpec::new("iq3_s.embedding", vec![512, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq3_s.embedding", vec![512, 3], ScalarType::F32)
         .expect("IQ3_S embedding fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -533,7 +534,7 @@ fn executes_iq4_nl_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = iq4_nl_fixture();
-    let spec = WeightTensorSpec::new("iq4_nl.fixture", vec![64, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq4_nl.fixture", vec![64, 3], ScalarType::F32)
         .expect("IQ4_NL fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -586,7 +587,7 @@ fn executes_iq4_xs_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = iq4_xs_fixture();
-    let spec = WeightTensorSpec::new("iq4_xs.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq4_xs.fixture", vec![512, 2], ScalarType::F32)
         .expect("IQ4_XS fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -639,7 +640,7 @@ fn executes_q3_k_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = q3_k_fixture();
-    let spec = WeightTensorSpec::new("q3_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q3_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q3_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -692,7 +693,7 @@ fn executes_q6_k_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = q6_k_fixture();
-    let spec = WeightTensorSpec::new("q6_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q6_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q6_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -745,7 +746,7 @@ fn executes_q8_0_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = q8_0_fixture();
-    let spec = WeightTensorSpec::new("q8_0.fixture", vec![64, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q8_0.fixture", vec![64, 3], ScalarType::F32)
         .expect("Q8_0 fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -798,7 +799,7 @@ fn executes_q4_k_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = q4_k_fixture();
-    let spec = WeightTensorSpec::new("q4_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q4_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q4_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -851,7 +852,7 @@ fn executes_q5_k_gemv_against_the_gguf_decoder() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
     let encoded = q5_k_fixture();
-    let spec = WeightTensorSpec::new("q5_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q5_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q5_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -2099,7 +2100,7 @@ fn executes_q4_k_embedding_against_the_gguf_decoder() {
     let stream = context.default_stream();
     // Two tokens x two 256-element blocks: [512, 2] embedding fixture.
     let encoded: Vec<u8> = (0_u8..4).flat_map(q4_k_fixture_block).collect();
-    let spec = WeightTensorSpec::new("q4_k.embedding", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q4_k.embedding", vec![512, 2], ScalarType::F32)
         .expect("Q4_K embedding fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     store
@@ -4977,7 +4978,7 @@ fn decodes_greedy_tokens_matching_llama_server_in_warp_mode() {
 fn executes_warp_gemv_matching_the_scalar_oracle_q8_0() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("q8_0.fixture", vec![64, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q8_0.fixture", vec![64, 3], ScalarType::F32)
         .expect("Q8_0 fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = q8_0_fixture();
@@ -4998,7 +4999,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_q8_0() {
 fn executes_warp_gemv_matching_the_scalar_oracle_q4_k() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("q4_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q4_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q4_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = q4_k_fixture();
@@ -5019,7 +5020,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_q4_k() {
 fn executes_warp_gemv_matching_the_scalar_oracle_q5_k() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("q5_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q5_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q5_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = q5_k_fixture();
@@ -5040,7 +5041,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_q5_k() {
 fn executes_warp_gemv_matching_the_scalar_oracle_q3_k() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("q3_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q3_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q3_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = q3_k_fixture();
@@ -5061,7 +5062,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_q3_k() {
 fn executes_warp_gemv_matching_the_scalar_oracle_q6_k() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("q6_k.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("q6_k.fixture", vec![512, 2], ScalarType::F32)
         .expect("Q6_K fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = q6_k_fixture();
@@ -5082,7 +5083,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_q6_k() {
 fn executes_warp_gemv_matching_the_scalar_oracle_iq4_nl() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("iq4_nl.fixture", vec![64, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq4_nl.fixture", vec![64, 3], ScalarType::F32)
         .expect("IQ4_NL fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = iq4_nl_fixture();
@@ -5111,7 +5112,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_iq4_nl() {
 fn executes_warp_gemv_matching_the_scalar_oracle_iq4_xs() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("iq4_xs.fixture", vec![512, 2], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq4_xs.fixture", vec![512, 2], ScalarType::F32)
         .expect("IQ4_XS fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = iq4_xs_fixture();
@@ -5140,7 +5141,7 @@ fn executes_warp_gemv_matching_the_scalar_oracle_iq4_xs() {
 fn executes_warp_gemv_matching_the_scalar_oracle_iq3_s() {
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let spec = WeightTensorSpec::new("iq3_s.fixture", vec![512, 3], engine_core::DataType::F32)
+    let spec = WeightTensorSpec::new("iq3_s.fixture", vec![512, 3], ScalarType::F32)
         .expect("IQ3_S fixture spec");
     let mut store = CudaWeightStore::new(stream.clone());
     let encoded = iq3_s_fixture();
@@ -5196,7 +5197,7 @@ fn executes_warp_gemv_batch_matching_the_batch1_oracle_per_family() {
         let spec = WeightTensorSpec::new(
             format!("{name}.batch.fixture"),
             vec![cols as u64, rows as u64],
-            engine_core::DataType::F32,
+            ScalarType::F32,
         )
         .expect("fixture spec");
         let encoded = fixture();

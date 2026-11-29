@@ -2,7 +2,8 @@
 //!
 //! Request scheduling and serving lifecycle belong to `ribn`, not this crate. The remaining
 //! contracts are the prepared batch a backend consumes, continuation state declarations and
-//! accounting, and artifact weight descriptions. They are not the general inference API.
+//! accounting, and the device association for prepared weights. They are not the general
+//! inference API.
 
 pub mod backend;
 pub mod device;
@@ -25,9 +26,7 @@ pub use state::{
     StateHandle, StateId, StateRequirement, StateSpecError,
 };
 pub use tensor::{DataType, Quantization, WeightFormat};
-pub use weights::{
-    F32BlockStream, WeightBinding, WeightBindingError, WeightSpecError, WeightTensorSpec,
-};
+pub use weights::{WeightBinding, WeightBindingError};
 
 #[cfg(test)]
 mod tests {

@@ -328,9 +328,13 @@ Model families own configuration, parameter interpretation, processors, special 
 operations, continuation semantics and backend execution. Registration is central selection,
 not family branches throughout lifecycle/routing. Prove this boundary with a real dense
 second decoder, then a real VLM/processor; do not wait for all continuation optimizations.
-The surviving `engine-core` contracts are the prepared batch, continuation state declarations
-and weight descriptions its model and backend actually consume; the plan/description/capability
-layer that nothing read has been removed. What remains is not the universal model layer.
+`ribn-foundation` owns weight tensor metadata and the bounded F32 stream shared by
+GGUF and NVIDIA. Gemma 4 uses the same metadata for native BF16 weights and, like
+GGUF, has no direct dependency on `engine-core`; Gemma CUDA still reaches it
+through `engine-nvidia`. The remaining `engine-core` contracts serve the
+Qwen/NVIDIA seam: prepared batches, continuation state and device weight bindings.
+They are not a universal model layer or a replacement for the removed
+plan/description/capability layer.
 Replace hard-coded geometry and obsolete bridge contracts with their actual model/backend
 owners during those integrations, without creating another catch-all crate.
 
