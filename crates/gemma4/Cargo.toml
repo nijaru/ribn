@@ -15,7 +15,7 @@ metal = ["dep:engine-metal"]
 [dependencies]
 engine-nvidia = { path = "../nvidia", optional = true }
 engine-metal = { path = "../metal", optional = true }
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "cuda-13020", "dynamic-loading"] }
+cudarc = { workspace = true, optional = true }
 ribn-hf = { path = "../hf" }
 ribn = { path = "../runtime" }
 ribn-safetensors = { path = "../safetensors" }

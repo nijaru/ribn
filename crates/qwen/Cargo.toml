@@ -19,7 +19,7 @@ ribn-foundation = { path = "../foundation", optional = true }
 engine-core = { path = "../core", optional = true }
 engine-gguf = { path = "../gguf", optional = true }
 engine-nvidia = { path = "../nvidia", optional = true }
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "cuda-13020", "cublas", "dynamic-loading"] }
+cudarc = { workspace = true, optional = true, features = ["cublas"] }
 
 [[example]]
 name = "qwen_serving_bench"

@@ -14,7 +14,7 @@ cuda = ["dep:cudarc", "cudarc/nvrtc"]
 [dependencies]
 engine-core = { path = "../core" }
 ribn-foundation = { path = "../foundation" }
-cudarc = { version = "0.19", optional = true, default-features = false, features = ["std", "cuda-13020", "cublas", "dynamic-loading"] }
+cudarc = { workspace = true, optional = true, features = ["cublas"] }
 
 [dev-dependencies]
 engine-qwen = { path = "../qwen", default-features = false, features = ["gguf"] }
