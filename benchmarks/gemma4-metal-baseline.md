@@ -3083,3 +3083,48 @@ widths and fused forms, then pass fixed-history replay, independent quality and
 representative serving checks. The probe, patches, token tapes, selected logits
 and FP64 replay are retained under the ignored `gemma4-metal-pressure/` evidence
 as `matched-shapes/`.
+
+#### Q4 shared row-grid GEMV screen (2026-11-29)
+
+**Not promoted.** A single compiled Q4 GEMV pipeline used the stock singleton
+reduction for widths 1–4. Grid Y selected the input and output row; each row
+had its own threadgroups. This was one dispatch per projection, not one dispatch
+per row. Unlike the earlier packed-loop candidate, width 1 and packed widths
+used the same executable reduction. Fused singleton operations and widths above
+4 were unchanged.
+
+At `09b64d3` on M3 Max, the same rebuilt, hash-verified Q4 package and four
+HTTP token tapes exercised all four prompts as targets in the direct fixed-history
+probe. The candidate preserved all 128 stock serial rows bit-for-bit. It matched
+serial on 128/128 rows at each decode width (2, 3 and 4), and 128/128 for the
+four-way packed-prefill arm, with or without packed decode. Stock matched only
+4/128 at each packed decode width. With aligned prefix hits of 32 or 48 tokens,
+candidate replay matched 112/112 and 48/48 rows after the two cuts; stock matched
+28/112 and 12/48. Without prefix hits, neither variant was exact at any of the
+160 cold replay rows. This establishes a narrow numerical control, not a fix for
+arbitrary recomputation or concurrent serving.
+
+Warmed timings used three fresh release processes per variant in interleaved
+order `B1/C1/C2/B2/B3/C3`. Every process used the same teacher-forced inputs,
+one discarded warmup plus three timed trials, and 14 measured decode calls per
+trial and width. Prefill and model load were outside the clock. The 512-token
+inputs were cycled from the short prompts for timing only. Entries are medians
+of process medians, in milliseconds per full decoder step:
+
+| Width | Short stock | Short row grid | 512 stock | 512 row grid |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.10 | 13.68 | 16.05 | 15.63 |
+| 2 | 17.82 | 16.40 | 19.12 | 19.27 |
+| 3 | 22.28 | 21.35 | 27.25 | 26.48 |
+| 4 | 22.12 | 26.63 | 28.31 | 32.04 |
+
+The short width-4 regression (+20.4% latency) exceeded the predeclared stop
+rule: candidate process medians were 25.52–31.48 ms versus 19.41–23.21 ms for
+stock. Long width-4 medians overlapped. The other cohorts do not establish a
+speedup. The row grid has no explicit unpacked-weight reuse across rows;
+these measurements do not attribute the regression to a particular device
+counter. Keep stock execution. Use the exact row-grid results as a control if
+screening a weight-reusing projection, not as grounds for a fallback that changes
+numerical behavior again at width 4. No HTTP timing or task-quality gate was run;
+Q8 was not changed or rerun. The patch, fixed-history metrics and six raw timing
+runs are in `shared-row-grid/` alongside the ignored pressure evidence.
