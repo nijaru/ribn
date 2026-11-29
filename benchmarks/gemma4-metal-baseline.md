@@ -3249,3 +3249,21 @@ update cost. This is an allocator probe, not a throughput or TTFT result.
 The synthetic `metal_modelwide` tests passed bit-exact cache reuse and LRU
 eviction, plus pressure deferral, wakeup and rejection of impossible requests.
 No full-model Metal serving or CUDA device benchmark ran for this change.
+
+### Resident KV backing grants (2026-11-29)
+
+The native model-wide loader checks the fixed resident K/V buffer lengths
+and reserves them before device preparation. In the mixed-width synthetic
+fixture, the two owners held 3,072 bytes. An undersized or closed authority
+rejected the load. A failure injected while allocating the second owner's V
+buffer returned the partial backing's grant. With real Metal buffers, a
+second loader sharing the same authority was refused while the first model
+was live. Prefix eviction did not refund its backing; model drop returned the
+grant and a second load succeeded.
+
+The synthetic bit-exact prefix and pressure gates passed on M3 Max. The
+standalone gated native command still required terminal proof for retirement;
+uncertain retirement of a full model was not injected. The release
+`ribn-text` Metal facade (Native and Graph) and `engine-gemma4` decoder
+reproduced the pinned E4B BF16 archive. The charged scope is resident KV buffer
+lengths, not weights, scratch, driver overhead, or whole-model demand.

@@ -14,6 +14,7 @@ use ribn::{
     Engine, EngineConfig, Event, FinishReason, GenerationOptions, Sampling, SchedulePolicy,
     TokenRequest,
 };
+use ribn_foundation::BytePool;
 use ribn_hf::LocalModelPackage;
 use ribn_safetensors::SafeTensorArtifact;
 use serde_json::Value;
@@ -205,6 +206,7 @@ fn synthetic_modelwide_matches_cpu_and_batches_concurrently() {
     reason = "end-to-end synthetic prefix reuse, bit-exactness, and LRU eviction test"
 )]
 fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
+    const TIGHT_KV_BYTES: u64 = 4 * 16 * (4 + 8) * 2 * 2;
     let dir = weights::Dir::new();
     let pkg = weights::package(&dir, &weights::inventory(), false);
     let source = Gemma4Source::open(&pkg).unwrap();
@@ -305,7 +307,15 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
         num_kv_blocks: 4,
         quant: Gemma4MetalQuant::Bf16,
     };
-    let mut evicted_model = Gemma4MetalModelWide::load(&source, tight).unwrap();
+    let authority = BytePool::new(TIGHT_KV_BYTES).shared();
+    let mut evicted_model =
+        Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority).unwrap();
+    assert_eq!(evicted_model.kv_resident_bytes(), TIGHT_KV_BYTES);
+    assert_eq!(authority.granted(), TIGHT_KV_BYTES);
+    let blocked = Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority)
+        .err()
+        .expect("the first backing still occupies the shared budget");
+    assert!(blocked.reason.contains("pool has 0 bytes available"));
     let p1: Vec<u32> = vec![2; 33]; // uses 3 blocks, caches 2
     let p2: Vec<u32> = vec![3; 33]; // needs 3 blocks -> must evict p1's cached blocks
     let (s1, m1) = evicted_model.allocate_slot_with_prefix(&p1).unwrap();
@@ -321,6 +331,15 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
         evicted_model.prefix_cache_stats().evictions >= 1,
         "tight KV pool must evict unreferenced cached blocks under pressure"
     );
+    assert_eq!(
+        authority.granted(),
+        TIGHT_KV_BYTES,
+        "eviction reuses backing"
+    );
+    drop(evicted_model);
+    assert_eq!(authority.granted(), 0);
+    let _next = Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority).unwrap();
+    assert_eq!(authority.granted(), TIGHT_KV_BYTES);
 }
 
 #[test]

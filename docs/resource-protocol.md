@@ -400,6 +400,16 @@ of them. It is owned per sequence until a cache owns it. The target is one physi
 byte authority per shared device pool. AR and encoder use the same `BytePool` mechanism,
 but production Qwen still owns a private authority; neither common types nor readiness
 establish shared physical capacity. Resident backing and slot occupancy remain distinct.
+Gemma 4's native Metal model-wide loader reserves the checked lengths of every
+resident BF16 K and V owner buffer before device preparation. Ordinary loading
+uses a private authority; a caller can supply a shared one with
+`load_with_kv_authority`. The buffers and lease stay together until terminal
+retirement and backing release. Slot release, prefix eviction and allocator
+reuse within that backing do not refund the lease. A defensive drop without
+terminal proof quarantines the buffers and their charge. This covers requested
+KV buffer lengths only, not weights, scratch, driver overhead, or a whole-device
+memory bound.
+
 The first paged Qwen materialization uses bounded resident K/V arenas matching the
 qualified common-base reader. Account recurrent storage, workspace, immutable table/copy
 staging and retirement overlap separately. Online arena growth is outside the initial
