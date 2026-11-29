@@ -243,10 +243,13 @@ Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not
    CUDA resources alive if the final Drop barrier fails. BERT serializes enqueue and
    retirement drain on the same encoder, waits on each submission's completion
    event, and finishes weight uploads before returning from `from_host`.
-   Host regressions and CUDA-feature compilation cover the ownership changes locally.
-   RTX 4090 requalification is pending for deferred-release acknowledgement,
-   partial enqueue and failed-drain retirement, and concurrent BERT submission and
-   consumer retirement. A hard shared-device peak claim depends on these gates.
+   At `8aeb8cd` on the RTX 4090, all 15 BERT CUDA fixture tests (including
+   concurrent submission and consumer retirement, plus `BatchRuntime` faulting on
+   partial-workspace `Uncertain`), both Qwen deferred-release/retirement device
+   gates (`serves_qwen_tokens_asynchronously_matching_the_eager_path` and
+   `retires_in_flight_members_without_losing_peers_or_state`), and the
+   `ribn-server` CUDA HTTP gate passed. Injected failed-drain device coverage for
+   Qwen partial enqueue and a hard shared-device peak claim remain open.
 
 The 2026-10-15 audit repaired preprocessing insertion racing final-worker exit,
 removed the unused charge-dropping `Completed::into_outcome` extraction, validated all
