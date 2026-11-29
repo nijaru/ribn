@@ -16,6 +16,9 @@ use std::path::PathBuf;
 
 use engine_inkling2::{ArchitectureKind, Inkling2CpuModel, Inkling2Source, KvCachePrecision};
 
+const ORACLE_VOCAB_SIZE: usize = 200_058;
+const MAX_CENTERED_RMSE: f32 = 0.25;
+
 fn env_path(var: &str) -> PathBuf {
     PathBuf::from(
         std::env::var(var)
@@ -33,13 +36,15 @@ fn read_oracle_tokens(oracle_dir: &std::path::Path) -> Vec<u32> {
 
 fn read_oracle_logits(oracle_dir: &std::path::Path, file: &str) -> Vec<f32> {
     let bytes = fs::read(oracle_dir.join(file)).expect("read oracle logits");
-    assert!(bytes.len().is_multiple_of(4));
-    bytes
+    assert_eq!(bytes.len(), ORACLE_VOCAB_SIZE * 4, "invalid shape: {file}");
+    let logits: Vec<_> = bytes
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&c| f32::from_le_bytes(c))
-        .collect()
+        .collect();
+    assert!(logits.iter().all(|v| v.is_finite()), "non-finite: {file}");
+    logits
 }
 
 fn argmax(values: &[f32]) -> usize {
@@ -140,7 +145,7 @@ fn cpu_forward_matches_pinned_oracle_prefix_checkpoints() {
             .expect("logits");
         let elapsed = step_t0.elapsed().as_secs_f64();
 
-        assert_eq!(logits.len(), 200_058);
+        assert_eq!(logits.len(), ORACLE_VOCAB_SIZE);
         assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
 
         let oracle = read_oracle_logits(&oracle_dir, oracle_file);
@@ -155,7 +160,7 @@ fn cpu_forward_matches_pinned_oracle_prefix_checkpoints() {
             "argmax mismatch at checkpoint {end}: got {got_top} vs ref {ref_top}"
         );
         assert!(
-            c_rmse < 0.25,
+            c_rmse < MAX_CENTERED_RMSE,
             "centered logit RMSE {c_rmse} too large at checkpoint {end}"
         );
     }
@@ -164,12 +169,17 @@ fn cpu_forward_matches_pinned_oracle_prefix_checkpoints() {
 #[test]
 #[ignore = "requires local Inkling-2-Mini-IQ4_NL.gguf and all 10 oracle checkpoints (~17 GiB RAM)"]
 fn cpu_forward_matches_all_ten_pinned_oracle_checkpoints_across_swa_boundary() {
+    const CHECKPOINTS: [usize; 10] = [8, 32, 1023, 1024, 1025, 1032, 1033, 1034, 1035, 1036];
+    const WIDTH: usize = 64;
+
     let gguf_path = env_path("RIBN_INKLING_GGUF");
     let oracle_dir = env_path("RIBN_INKLING_ORACLE");
+    let oracle_tokens = read_oracle_tokens(&oracle_dir);
+    assert_eq!(oracle_tokens.len(), CHECKPOINTS[CHECKPOINTS.len() - 1]);
+    let oracle_rows =
+        CHECKPOINTS.map(|len| read_oracle_logits(&oracle_dir, &format!("{WIDTH}-{len}.f32")));
 
     let source = Inkling2Source::open(&gguf_path).expect("preflight");
-    let oracle_tokens = read_oracle_tokens(&oracle_dir);
-    assert_eq!(oracle_tokens.len(), 1036);
 
     let t0 = std::time::Instant::now();
     let model = Inkling2CpuModel::load_from_source(&source).expect("load CPU model");
@@ -179,25 +189,13 @@ fn cpu_forward_matches_all_ten_pinned_oracle_checkpoints_across_swa_boundary() {
     );
 
     let mut state = model.new_state(KvCachePrecision::F16);
-    let checkpoints: &[(usize, &str)] = &[
-        (8, "64-8.f32"),
-        (32, "64-32.f32"),
-        (1023, "64-1023.f32"),
-        (1024, "64-1024.f32"),
-        (1025, "64-1025.f32"),
-        (1032, "64-1032.f32"),
-        (1033, "64-1033.f32"),
-        (1034, "64-1034.f32"),
-        (1035, "64-1035.f32"),
-        (1036, "64-1036.f32"),
-    ];
-
     let mut cursor = 0_usize;
-    for &(target, oracle_file) in checkpoints {
+    let mut failed = Vec::new();
+    for (target, oracle) in CHECKPOINTS.into_iter().zip(&oracle_rows) {
         let step_t0 = std::time::Instant::now();
         let mut last_logits = None;
         while cursor < target {
-            let chunk_end = (cursor + 64).min(target);
+            let chunk_end = (cursor + WIDTH).min(target);
             let want_logits = chunk_end == target;
             last_logits = model
                 .forward_tokens(&mut state, &oracle_tokens[cursor..chunk_end], want_logits)
@@ -207,25 +205,25 @@ fn cpu_forward_matches_all_ten_pinned_oracle_checkpoints_across_swa_boundary() {
         let logits = last_logits.expect("checkpoint logits");
         let elapsed = step_t0.elapsed().as_secs_f64();
 
-        assert_eq!(logits.len(), 200_058);
+        assert_eq!(logits.len(), ORACLE_VOCAB_SIZE);
         assert!(logits.iter().all(|v| v.is_finite()), "non-finite logits");
 
-        let oracle = read_oracle_logits(&oracle_dir, oracle_file);
         let got_top = argmax(&logits);
-        let ref_top = argmax(&oracle);
-        let (c_rmse, max_abs, max_centered) = centered_rmse_and_max_abs(&logits, &oracle);
+        let ref_top = argmax(oracle);
+        let (c_rmse, max_abs, max_centered) = centered_rmse_and_max_abs(&logits, oracle);
         eprintln!(
             "checkpoint {target:4} ({elapsed:.2}s): argmax got={got_top} ref={ref_top} | centered_rmse={c_rmse:.5} max_abs={max_abs:.5} max_centered={max_centered:.5}"
         );
-        assert_eq!(
-            got_top, ref_top,
-            "argmax mismatch at checkpoint {target}: got {got_top} vs ref {ref_top}"
-        );
-        assert!(
-            c_rmse < 0.25,
-            "centered logit RMSE {c_rmse} too large at checkpoint {target}"
-        );
+        // Inputs are teacher-forced. A numerical miss at this checkpoint does
+        // not change the token history against which later rows are compared.
+        if got_top != ref_top || c_rmse >= MAX_CENTERED_RMSE {
+            failed.push(target);
+        }
     }
+    assert!(
+        failed.is_empty(),
+        "oracle mismatch at checkpoint(s) {failed:?}; require matching argmax and centered RMSE < {MAX_CENTERED_RMSE}"
+    );
 }
 
 #[test]
