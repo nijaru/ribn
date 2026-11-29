@@ -207,6 +207,7 @@ fn synthetic_modelwide_matches_cpu_and_batches_concurrently() {
 )]
 fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
     const TIGHT_KV_BYTES: u64 = 4 * 16 * (4 + 8) * 2 * 2;
+    const TIGHT_EXECUTION_BYTES: u64 = TIGHT_KV_BYTES + 2 * 7_548 + 4 * 209;
     let dir = weights::Dir::new();
     let pkg = weights::package(&dir, &weights::inventory(), false);
     let source = Gemma4Source::open(&pkg).unwrap();
@@ -307,12 +308,16 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
         num_kv_blocks: 4,
         quant: Gemma4MetalQuant::Bf16,
     };
-    let authority = BytePool::new(TIGHT_KV_BYTES).shared();
+    let authority = BytePool::new(TIGHT_EXECUTION_BYTES).shared();
     let mut evicted_model =
-        Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority).unwrap();
+        Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority).unwrap();
     assert_eq!(evicted_model.kv_resident_bytes(), TIGHT_KV_BYTES);
-    assert_eq!(authority.granted(), TIGHT_KV_BYTES);
-    let blocked = Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority)
+    assert_eq!(
+        evicted_model.execution_resident_bytes(),
+        TIGHT_EXECUTION_BYTES
+    );
+    assert_eq!(authority.granted(), TIGHT_EXECUTION_BYTES);
+    let blocked = Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority)
         .err()
         .expect("the first backing still occupies the shared budget");
     assert!(blocked.reason.contains("pool has 0 bytes available"));
@@ -333,13 +338,14 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
     );
     assert_eq!(
         authority.granted(),
-        TIGHT_KV_BYTES,
+        TIGHT_EXECUTION_BYTES,
         "eviction reuses backing"
     );
     drop(evicted_model);
     assert_eq!(authority.granted(), 0);
-    let _next = Gemma4MetalModelWide::load_with_kv_authority(&source, tight, &authority).unwrap();
-    assert_eq!(authority.granted(), TIGHT_KV_BYTES);
+    let _next =
+        Gemma4MetalModelWide::load_with_execution_authority(&source, tight, &authority).unwrap();
+    assert_eq!(authority.granted(), TIGHT_EXECUTION_BYTES);
 }
 
 #[test]

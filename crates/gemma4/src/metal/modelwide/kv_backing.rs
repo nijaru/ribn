@@ -1,9 +1,8 @@
-//! Checked, charged backing for the fixed Metal KV block pool.
+//! Checked layout and materialization for the fixed Metal KV block pool.
 
 use engine_metal::MetalDeviceBf16;
-use ribn_foundation::PoolLease;
 
-use super::KV_PAGE_TOKENS;
+use super::{KV_PAGE_TOKENS, execution_backing::checked_buffer_bytes};
 use crate::{Gemma4Config, Gemma4Error};
 
 pub(super) struct KvBackingPlan {
@@ -32,11 +31,8 @@ impl KvBackingPlan {
             let elements = head_tokens
                 .checked_mul(geometry.head_dim)
                 .ok_or_else(overflow)?;
-            let buffer_bytes = elements
-                .checked_mul(size_of::<u16>())
-                .filter(|&n| n > 0 && isize::try_from(n).is_ok())
-                .and_then(|n| u64::try_from(n).ok())
-                .ok_or_else(overflow)?;
+            let buffer_bytes =
+                checked_buffer_bytes(elements, size_of::<u16>()).ok_or_else(overflow)?;
             bytes = buffer_bytes
                 .checked_mul(2) // K and V
                 .and_then(|pair| bytes.checked_add(pair))
@@ -54,16 +50,9 @@ impl KvBackingPlan {
 
     pub(super) fn materialize(
         self,
-        lease: PoolLease,
         mut allocate: impl FnMut(usize) -> Result<MetalDeviceBf16, Gemma4Error>,
     ) -> Result<KvBacking, Gemma4Error> {
-        debug_assert_eq!(self.bytes, lease.bytes());
-        // Attach the lease before building any owner buffers, so an allocation
-        // error also drops the partial backing before returning its charge.
-        let mut backing = KvBacking {
-            owners: Vec::with_capacity(self.layers.len()),
-            lease,
-        };
+        let mut owners = Vec::with_capacity(self.layers.len());
         for elements in self.layers {
             let layer = if let Some(elements) = elements {
                 let keys = allocate(elements)?;
@@ -72,9 +61,12 @@ impl KvBackingPlan {
             } else {
                 None
             };
-            backing.owners.push(layer);
+            owners.push(layer);
         }
-        Ok(backing)
+        Ok(KvBacking {
+            owners,
+            bytes: self.bytes,
+        })
     }
 }
 
@@ -84,13 +76,6 @@ pub(super) struct OwnerKv {
 }
 
 pub(super) struct KvBacking {
-    // Field drop order: release every buffer before refunding its reservation.
     pub(super) owners: Vec<Option<OwnerKv>>,
-    lease: PoolLease,
-}
-
-impl KvBacking {
-    pub(super) const fn bytes(&self) -> u64 {
-        self.lease.bytes()
-    }
+    pub(super) bytes: u64,
 }

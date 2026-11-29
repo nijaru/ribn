@@ -3265,5 +3265,19 @@ The synthetic bit-exact prefix and pressure gates passed on M3 Max. The
 standalone gated native command still required terminal proof for retirement;
 uncertain retirement of a full model was not injected. The release
 `ribn-text` Metal facade (Native and Graph) and `engine-gemma4` decoder
-reproduced the pinned E4B BF16 archive. The charged scope is resident KV buffer
-lengths, not weights, scratch, driver overhead, or whole-model demand.
+reproduced the pinned E4B BF16 archive. That gate charged only resident KV
+buffer lengths.
+
+### Combined KV and scratch grant (2026-11-29)
+
+The same four-page fixture now needs one grant of 19,004 bytes: 3,072 for
+KV, 15,096 for BF16 scratch, and 836 for u32 scratch. A budget one byte short
+rejects before device preparation even though KV alone fits. Host regressions
+reject overflow in element counts and buffer lengths. Injected failures partway
+through KV and again after all 18 BF16 scratch buffers return the entire grant.
+
+On M3 Max, all five synthetic model-wide integration tests passed, including
+bit-exact prefix reuse, shared-budget refusal, eviction without refund, and
+reuse of the grant after drop. The pinned E4B BF16 text facade and decoder
+archive checks passed again. Weights, auxiliary RoPE/GeLU buffers, host staging,
+and driver overhead are not charged by this grant.
