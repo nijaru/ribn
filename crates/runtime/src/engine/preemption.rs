@@ -39,10 +39,12 @@ impl Engine {
             && !self.parked.is_empty()
             && self.active > 1
         {
-            let survivor = self.select_or_keep_survivor();
+            let Some(survivor) = self.select_or_keep_survivor() else {
+                return Ok(false);
+            };
             if let Some(victim) = self.select_growth_victim(survivor) {
-                self.protected_survivor = survivor;
                 self.preempt_slot(victim)?;
+                self.protected_survivor = Some(survivor);
                 // Releasing the victim freed physical blocks; immediately retry
                 // parked peers on the next loop iteration of `step()`.
                 self.reactivate_parked();
@@ -131,12 +133,12 @@ impl Engine {
 
     /// Select a victim distinct from `survivor`: prefer any consumer-stalled peer
     /// first, otherwise choose the newest active peer (LIFO, minimizing recompute).
-    fn select_growth_victim(&self, survivor: Option<usize>) -> Option<usize> {
+    fn select_growth_victim(&self, survivor: usize) -> Option<usize> {
         self.slots
             .iter()
             .enumerate()
             .filter_map(|(idx, slot)| {
-                if Some(idx) == survivor {
+                if idx == survivor {
                     return None;
                 }
                 let seq = slot.as_ref()?;
@@ -155,6 +157,7 @@ impl Engine {
     /// and retains ownership rather than dropping physical charges early.
     fn preempt_slot(&mut self, index: usize) -> Result<(), EngineError> {
         debug_assert!(self.pending.is_none(), "preempt_slot requires idle device");
+        let new_id = SequenceId(next_id()?);
         self.prefill.retain(|&slot| slot != index);
         self.decode.retain(|&slot| slot != index);
         self.parked.retain(|&slot| slot != index);
@@ -170,7 +173,6 @@ impl Engine {
             let _ = self.flush_terminals();
             return Err(EngineError::Faulted(exec_err));
         }
-        let new_id = SequenceId(next_id()?);
         let sequence = self.slots[index].as_mut().expect("preempted slot exists");
         sequence.id = new_id;
         sequence.replay_tokens = u32::try_from(sequence.history.len()).expect("bounded history");

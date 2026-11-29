@@ -60,6 +60,15 @@ impl State {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(model);
         self.set_phase(Readiness::Serving);
     }
+    pub fn clear_model(&self) {
+        let model = self
+            .model
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(model);
+    }
+
     pub fn model(&self) -> Option<TextModel> {
         self.model
             .read()
@@ -158,7 +167,6 @@ pub(crate) struct RequestGuard {
     started_at: Instant,
     ttft_recorded: bool,
     settled: bool,
-    pub started: bool,
 }
 
 impl RequestGuard {
@@ -170,7 +178,6 @@ impl RequestGuard {
             started_at: Instant::now(),
             ttft_recorded: false,
             settled: false,
-            started: false,
         }
     }
     pub fn record_ttft(&mut self) {
@@ -199,7 +206,7 @@ impl RequestGuard {
             .metrics
             .request_duration_count
             .fetch_add(1, Ordering::Relaxed);
-        self.settled = true;
+        self.settle();
         self.state.metrics.completed.fetch_add(1, Ordering::Relaxed);
         self.state
             .metrics
@@ -210,10 +217,21 @@ impl RequestGuard {
             .completion_tokens
             .fetch_add(u64::from(usage.completion_tokens), Ordering::Relaxed);
     }
+    pub fn reject(&mut self) {
+        self.settle();
+        self.state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn fail(&mut self) {
-        self.settled = true;
+        self.settle();
         self.state.metrics.failed.fetch_add(1, Ordering::Relaxed);
     }
+    fn settle(&mut self) {
+        debug_assert!(!self.settled, "request outcome was already counted");
+        self.settled = true;
+        self.state.metrics.active.fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn observe_owner(&self) {
         // Read owner state instead of guessing failure scope from request errors.
         self.state.readiness();
@@ -222,8 +240,8 @@ impl RequestGuard {
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.state.metrics.active.fetch_sub(1, Ordering::Relaxed);
-        if self.started && !self.settled {
+        if !self.settled {
+            self.settle();
             self.state.metrics.abandoned.fetch_add(1, Ordering::Relaxed);
         }
     }

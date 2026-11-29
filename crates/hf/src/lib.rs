@@ -13,11 +13,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 use ribn_safetensors::{ArtifactTensor, SafeTensorArtifact};
 use serde_json::Value;
 
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const CONFIG_FILE: &str = "config.json";
 const SINGLE_WEIGHTS: &str = "model.safetensors";
 const WEIGHT_INDEX: &str = "model.safetensors.index.json";
@@ -65,7 +68,7 @@ impl MemberPolicy {
                     .is_some_and(|name| name.starts_with(REPOSITORY_PREFIX))
             })
             .map(|repository| repository.join(BLOBS_DIR))
-            .filter(|blobs| blobs.is_dir());
+            .filter(|blobs| fs::symlink_metadata(blobs).is_ok_and(|metadata| metadata.is_dir()));
         match trusted_blobs {
             Some(blobs) => {
                 // Only the sibling store at the canonical repository ancestry.
@@ -192,10 +195,7 @@ impl LocalModelPackage {
         let members = MemberPolicy::classify(canonical_root.clone());
 
         let config_path = resolve_member(&members, Path::new(CONFIG_FILE), false)?;
-        let config_bytes = fs::read(&config_path).map_err(|error| PackageError::Io {
-            path: config_path.clone(),
-            message: error.to_string(),
-        })?;
+        let config_bytes = read_bounded(&config_path, MAX_CONFIG_BYTES)?;
         let config: Value =
             serde_json::from_slice(&config_bytes).map_err(|error| PackageError::InvalidJson {
                 path: config_path.clone(),
@@ -440,10 +440,7 @@ fn open_artifact(path: &Path) -> Result<SafeTensorArtifact, PackageError> {
 
 impl Weights {
     fn from_index(members: &MemberPolicy, index_path: PathBuf) -> Result<Self, PackageError> {
-        let bytes = fs::read(&index_path).map_err(|error| PackageError::Io {
-            path: index_path.clone(),
-            message: error.to_string(),
-        })?;
+        let bytes = read_bounded(&index_path, MAX_INDEX_BYTES)?;
         let index: Value =
             serde_json::from_slice(&bytes).map_err(|error| PackageError::InvalidJson {
                 path: index_path.clone(),
@@ -489,6 +486,24 @@ fn resolve_member(
     relative: &Path,
     shard: bool,
 ) -> Result<PathBuf, PackageError> {
+    optional_member(members, relative, shard)?.ok_or_else(|| {
+        let path = members.root().join(relative);
+        let message = "file does not exist".to_owned();
+        if shard {
+            PackageError::MissingShard { path, message }
+        } else {
+            PackageError::MissingPackageFile { path, message }
+        }
+    })
+}
+
+/// Resolve a member that may legitimately be absent. An existing but broken
+/// member, including a dangling link, is a package error.
+fn optional_member(
+    members: &MemberPolicy,
+    relative: &Path,
+    shard: bool,
+) -> Result<Option<PathBuf>, PackageError> {
     if relative.as_os_str().is_empty()
         || relative.is_absolute()
         || relative.components().any(|component| {
@@ -501,51 +516,61 @@ fn resolve_member(
         return Err(unsafe_member_path(relative, shard));
     }
     let joined = members.root().join(relative);
-    let canonical = fs::canonicalize(&joined).map_err(|error| {
-        if shard {
-            PackageError::MissingShard {
-                path: joined.clone(),
-                message: error.to_string(),
-            }
-        } else {
-            PackageError::MissingPackageFile {
-                path: joined.clone(),
-                message: error.to_string(),
+    let canonical = match fs::canonicalize(&joined) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::symlink_metadata(&joined) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(package_io(&joined, &error)),
+                Ok(_) => return Err(package_io(&joined, &error)),
             }
         }
-    })?;
+        Err(error) => return Err(package_io(&joined, &error)),
+    };
     if !members.allows(&canonical) {
         return Err(unsafe_member_path(relative, shard));
     }
-    if !canonical.is_file() {
-        return Err(if shard {
-            PackageError::MissingShard {
-                path: canonical,
-                message: "not a regular file".to_owned(),
-            }
-        } else {
-            PackageError::MissingPackageFile {
-                path: canonical,
-                message: "not a regular file".to_owned(),
-            }
+    if !fs::metadata(&canonical)
+        .map_err(|error| package_io(&canonical, &error))?
+        .is_file()
+    {
+        return Err(PackageError::Io {
+            path: canonical,
+            message: "not a regular file".to_owned(),
         });
     }
-    Ok(canonical)
+    Ok(Some(canonical))
 }
 
-/// Resolve a member that may legitimately be absent.
-fn optional_member(
-    members: &MemberPolicy,
-    relative: &Path,
-    shard: bool,
-) -> Result<Option<PathBuf>, PackageError> {
-    match resolve_member(members, relative, shard) {
-        Ok(path) => Ok(Some(path)),
-        Err(PackageError::MissingShard { .. } | PackageError::MissingPackageFile { .. }) => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
+fn package_io(path: &Path, error: &io::Error) -> PackageError {
+    PackageError::Io {
+        path: path.to_owned(),
+        message: error.to_string(),
     }
+}
+
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, PackageError> {
+    let file = fs::File::open(path).map_err(|error| package_io(path, &error))?;
+    let too_large = || PackageError::MetadataTooLarge {
+        path: path.to_owned(),
+        limit,
+    };
+    if file
+        .metadata()
+        .map_err(|error| package_io(path, &error))?
+        .len()
+        > limit
+    {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| package_io(path, &error))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 fn unsafe_member_path(relative: &Path, shard: bool) -> PackageError {
@@ -560,6 +585,7 @@ fn unsafe_member_path(relative: &Path, shard: bool) -> PackageError {
 pub enum PackageError {
     Io { path: PathBuf, message: String },
     NotDirectory(PathBuf),
+    MetadataTooLarge { path: PathBuf, limit: u64 },
     InvalidJson { path: PathBuf, message: String },
     InvalidConfig(&'static str),
     MissingWeights(PathBuf),
@@ -578,6 +604,9 @@ impl fmt::Display for PackageError {
             Self::Io { path, message } => write!(f, "could not read {}: {message}", path.display()),
             Self::NotDirectory(path) => {
                 write!(f, "{} is not a model-package directory", path.display())
+            }
+            Self::MetadataTooLarge { path, limit } => {
+                write!(f, "metadata file {} exceeds {limit} bytes", path.display())
             }
             Self::InvalidJson { path, message } => {
                 write!(f, "invalid JSON in {}: {message}", path.display())
@@ -1228,5 +1257,64 @@ mod tests {
         fs::remove_file(&marker).unwrap();
         fs::create_dir(marker).unwrap();
         assert!(SharedBlobs::discover(canonical_root).is_none());
+    }
+
+    #[test]
+    fn metadata_files_are_bounded_before_parsing() {
+        for (name, max) in [
+            (CONFIG_FILE, MAX_CONFIG_BYTES),
+            (WEIGHT_INDEX, MAX_INDEX_BYTES),
+        ] {
+            let dir = TestDir::new();
+            write_config(dir.path());
+            let file = dir.path().join(name);
+            fs::File::create(file).unwrap().set_len(max + 1).unwrap();
+            assert!(matches!(LocalModelPackage::open(dir.path()),
+                Err(PackageError::MetadataTooLarge { path, limit }) if path.ends_with(name) && limit == max));
+        }
+    }
+
+    #[test]
+    fn an_existing_index_directory_is_an_error_even_with_single_file_weights() {
+        let dir = TestDir::new();
+        write_config(dir.path());
+        fs::write(dir.path().join(SINGLE_WEIGHTS), b"unused").unwrap();
+        fs::create_dir(dir.path().join(WEIGHT_INDEX)).unwrap();
+        assert!(matches!(LocalModelPackage::open(dir.path()),
+            Err(PackageError::Io { path, message }) if path.ends_with(WEIGHT_INDEX) && message == "not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_broken_index_link_does_not_fall_back_to_single_weights() {
+        let dir = TestDir::new();
+        write_config(dir.path());
+        fs::write(dir.path().join(SINGLE_WEIGHTS), b"unused").unwrap();
+        let index = dir.path().join(WEIGHT_INDEX);
+        for target in ["absent", WEIGHT_INDEX] {
+            symlink(target, &index).unwrap();
+            assert!(matches!(LocalModelPackage::open(dir.path()),
+                Err(PackageError::Io { path, .. }) if path.ends_with(WEIGHT_INDEX)));
+            fs::remove_file(&index).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_repository_blobs_directory_does_not_enable_shared_blobs() {
+        let hub = TestDir::new();
+        let repository = hub.path().join("models--test");
+        let snapshot = repository.join("snapshots/rev");
+        fs::create_dir_all(&snapshot).unwrap();
+        let shared_root = hub.path().join("blobs");
+        fs::create_dir_all(shared_root.join("00")).unwrap();
+        fs::write(shared_root.join(".huggingface-shared-blobs"), b"1\n").unwrap();
+        let blob = shared_root.join("00").join("0".repeat(64));
+        fs::write(&blob, CONFIG_BYTES).unwrap();
+        symlink(&shared_root, repository.join("blobs")).unwrap();
+        symlink(&blob, snapshot.join(CONFIG_FILE)).unwrap();
+        fs::write(snapshot.join(SINGLE_WEIGHTS), b"unused").unwrap();
+        assert!(matches!(LocalModelPackage::open(snapshot),
+            Err(PackageError::UnsafePackagePath(path)) if path == Path::new(CONFIG_FILE)));
     }
 }

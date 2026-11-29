@@ -225,6 +225,21 @@ pub trait GenerationExecutor: Send {
         request: &TokenRequest,
     ) -> Result<Admission, ExecutionError>;
 
+    /// Admit a preempted sequence for replay after `committed_generated` tokens
+    /// have already been sampled and committed. Defaults to [`Self::admit`].
+    ///
+    /// # Errors
+    /// An owner failure has the same ownership contract as [`Self::admit`].
+    fn admit_replay(
+        &mut self,
+        request_id: RequestId,
+        sequence: SequenceId,
+        request: &TokenRequest,
+        _committed_generated: u32,
+    ) -> Result<Admission, ExecutionError> {
+        self.admit(request_id, sequence, request)
+    }
+
     /// Negotiate aggregate resources for one offered batch. Retain all newly
     /// granted resources in the executor, not in the returned report. Deferred
     /// and rejected rows retain no new reservation. Do not advance continuation.

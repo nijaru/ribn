@@ -95,10 +95,9 @@ a sequence holds whole pages, and its capacity is `pages * page_tokens` — and 
 decode addresses state through a device page table, so appends and attention both resolve
 logical tokens to physical ones. Each sequence still owns its own run of pages, so the
 table is identity-bound: sharing a resident arena, non-identity pages and page growth are
-not implemented. There is no shared-arena page-grant/growth consumer, prefix cache, restore operation
-or recomputation preemption. The surviving `engine-core` contracts are the prepared batch
-a backend executes, continuation state declarations and accounting, and artifact weight
-descriptions; they are not a model or execution-plan layer. A plan/description/capability
+pending for Qwen, along with prefix caching, restore and recomputation preemption.
+The surviving `engine-core` contracts describe prepared batches, continuation state
+declarations and accounting, and artifact weights. A plan/description/capability
 layer that nothing read was removed, so a model now describes only what its backend and its
 own state accounting consume.
 The former duplicate scheduler, serving runtime and `ribn local` frontend have been removed.
@@ -176,12 +175,12 @@ host waits. Same-transaction initialized rows are usable internally, but termina
 query does not publish output. Explicit retirement acknowledges completion and releases
 all accesses; failed cleanup remains retryable without reviving failed results.
 The [component gate](../benchmarks/runtime-contract.md#native-bf16-command-stream-foundation-2026-11-11)
-covers independent unequal histories, not a complete model-wide Gemma forward.
-The current loader does not select this regime.
+covers independent unequal histories.
 
-`cuda/decoder/modelwide.rs` now provides a separate experimental physical owner,
-`Gemma4CudaModelWide`. It owns one weight inventory, the opaque stream, mutable
-sequence caches/positions, scalar and qualified prefill workspaces, packed workspace,
+`cuda/decoder/modelwide.rs` provides the physical owner `Gemma4CudaModelWide`.
+The ordinary loader selects it within the qualified RTX 4090/E4B/prepared-4K scope.
+It owns one weight inventory, the opaque stream, mutable sequence caches and positions,
+scalar and qualified prefill workspaces, packed workspace,
 partial construction and pending/failed command envelopes. `modelwide/packed.rs`
 shares two-row projections, FFN and PLE work across all 42 layers; each member appends
 to and attends against its own KV history. The vocabulary head remains one row per
@@ -197,7 +196,9 @@ outside the submitted offer can retire a cache logically without waiting or refu
 its backing before acknowledgement. Recording failures, partial loads and failed
 retirement retain actual resources under retryable owners or whole-owner quarantine.
 The [device gate](../benchmarks/runtime-contract.md#model-wide-gemma-cuda-device-gate-2026-11-11)
-covers the first model-wide implementation, not automatic selection or serving gains.
+covers the first model-wide implementation. The
+[serving qualification](../benchmarks/gemma4-cuda-baseline.md#genuine-ragged-prefill-serving-qualification-2026-11-12)
+covers the scope selected by the loader.
 
 A host-orchestrated CUDA decoder now binds the components, keeps KV owner caches
 device-resident and reproduces the archived greedy chat tokens through the engine, the
@@ -308,12 +309,12 @@ default `Gemma4MetalFfn::Native` path (`head_dim <= 512`) selects
 multi-sequence prefill/decode batches into one `MTLCommandBuffer` over a shared
 16-token paged KV pool (`ribn_foundation::PagedBlockPool<16>`, default 16K context / 2,048 blocks)
 with exact content-addressed radix prefix caching (`GenerationExecutor::admitted_prefix`
-and live lock-free `PrefixCacheStats` exposed on `GET /metrics`),
+and coherent `PrefixCacheStats` exposed on `GET /metrics` with separate free, unpinned
+cached, and pinned block counts),
 partial-envelope prompt-budget admission, pre-submit KV page growth negotiation with
 positive prefill shortening and rollback on `abandon_preparation`, and runtime-managed
 completion-safe recomputation preemption (`GenerationExecutor::supports_preemption` via
-`crates/gemma4/src/paged_executor.rs`, host-qualified over `PagedBlockPool<16>`; Metal GPU
-requalification pending), exact shared-KV tail pruning,
+`crates/gemma4/src/paged_executor.rs`, host-qualified over `PagedBlockPool<16>`), exact shared-KV tail pruning,
 bit-exact fused norm/residual and `M=1` decode kernels (`Gate+Up+GeGLU`,
 `PleGate+GeGLU`, `K+V`), unpack-once `M=2..4` quantized GEMV, capability-gated
 stochastic sampling (`GenerationExecutor::supports_sampling`, backed by shared
@@ -331,17 +332,17 @@ CUDA cache construction stays model-owned, including an unfinished key when valu
 fails. Failed completion or close preserves the same owner and charges for retry; defensive
 Drop quarantines only unresolved cleanup. This does not reset a poisoned model. The
 [roadmap](roadmap.md#immediate-bounds-and-lifecycle-repairs) records device qualification
-limits. A host test checks successful CPU execution against the decoder's direct path. The decoders keep
-complete per-owner history; cache eviction and sampling remain absent, and the
-single-sequence Metal decode timing is diagnostic only. Tests on the
+limits. A host test checks successful CPU execution against the decoder's direct path.
+The serial `Gemma4Executor` retains complete per-owner history and uses greedy output.
+Prefix eviction and stochastic sampling run through the Metal model-wide path.
+The single-sequence Metal decode timing is diagnostic only. Tests on the
 M3 Max compare against an independent host reference, including exact dyadic products
 and attention spans plus bounded general operands; rotary and elementwise results are
 exact against their host references (GELU/soft cap inside declared FP32 bounds). This
 is real device evidence for those primitives. Metal, not the Neural
 Engine, is the Apple decode target: batch decode is bandwidth-bound and needs dynamic
 shapes and custom kernels, while the ANE is reachable only through CoreML. The CPU
-decoder remains the correctness oracle; sampling, eviction and competitive performance
-remain absent.
+decoder remains the correctness oracle.
 
 Model-local KV range calculations distinguish
 persistent suffixes from untrimmed donor spans, with routing/last consumers resolved at
@@ -396,7 +397,8 @@ consumer discard and partial construction. The
 this workspace accounting from a whole-device memory bound.
 
 `ribn-foundation` owns `BytePool`/`PoolLease`/`AllocationId`, shared readiness,
-parameter version labels and scalar metadata. Unused topology/materialization/placement
+parameter version labels, scalar metadata and the paged KV pool
+(`PagedBlockPool<16>`, `BlockPoolError`, `PrefixCacheStats`). Unused topology/materialization/placement
 metadata and the fixture-only operator registry are removed. AR logical state and
 encoder reservations use this same byte authority; host tests cover supplied pools,
 atomic hybrid grants and sibling readiness. Production Qwen retains a private pool.
@@ -406,7 +408,7 @@ Shared CUDA physical retirement and downstream-workspace progress remain unprove
 
 | Path/package | Responsibility |
 | --- | --- |
-| `crates/runtime` / `ribn` | AR lifecycle, scheduling, mailboxes and owned token driver |
+| `crates/runtime` / `ribn` | AR lifecycle, scheduling, mailboxes, owned token driver and recomputation replay via `GenerationExecutor::admit_replay` to preserve sampling state |
 | `crates/text` / `ribn-text` | Raw/chat/token facade, bounded preparation/decoding and offline batching; `TextModel` is cloneable, `TextOwner` owns shutdown |
 | `crates/qwen` / `engine-qwen` | Qwen config, GGUF mapping, CUDA assembly and AR adapter; serving benchmark |
 | `crates/nvidia` / `engine-nvidia` | NVIDIA storage, completion, dispatch and kernels |
@@ -418,8 +420,8 @@ Shared CUDA physical retirement and downstream-workspace progress remain unprove
 | `crates/gguf` / `engine-gguf` | GGUF artifact access and current tokenizer/chat-template implementation |
 | `crates/safetensors` / `ribn-safetensors` | Validated SafeTensors metadata and bounded payload readers |
 | `crates/hf` / `ribn-hf` | Local HF-style config/shard resolution and residency |
-| `crates/foundation` / `ribn-foundation` | Byte accounting, readiness and consumed version/scalar types |
-| `crates/batch` / `ribn-batch` | Non-AR batching, leased results and cancellation |
+| `crates/foundation` / `ribn-foundation` | Byte accounting, paged block allocation and prefix caching, readiness and version/scalar types |
+| `crates/batch` / `ribn-batch` | Non-AR batching, leased results, cancellation and owner faulting |
 | `crates/server` / `ribn-server` | Bounded loopback text HTTP transport, health/metrics and lifecycle adapter |
 | `crates/cli` / `ribn-cli` | `inspect`, experimental `run`/`serve` (CUDA) and `run-gemma`/`serve-gemma` (Metal or CUDA) |
 

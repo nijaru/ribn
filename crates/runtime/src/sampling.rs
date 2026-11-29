@@ -10,7 +10,7 @@ fn bf16_to_f32(bits: u16) -> f32 {
 #[inline]
 fn next_unit_f64(state: &mut u64) -> f64 {
     // SplitMix64 mixing into the 53-bit IEEE-754 mantissa in [0, 1).
-    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    *state = advance_rng_state(*state, 1);
     let mut z = *state;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -23,6 +23,12 @@ fn next_unit_f64(state: &mut u64) -> f64 {
     {
         (mantissa as f64) * (1.0 / ((1_u64 << 53) as f64))
     }
+}
+
+/// Advance the deterministic `SplitMix64` PRNG state by `steps` sampling draws.
+#[must_use]
+pub const fn advance_rng_state(state: u64, steps: u32) -> u64 {
+    state.wrapping_add((steps as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// Initialize per-sequence deterministic PRNG state from an optional user `seed`
@@ -217,6 +223,16 @@ mod tests {
 
     fn f32_to_bf16_trunc(v: f32) -> u16 {
         (v.to_bits() >> 16) as u16
+    }
+
+    #[test]
+    fn advancing_splitmix_matches_individual_draws() {
+        let initial = u64::MAX - 17;
+        let mut stepped = initial;
+        for draws in 0..=100 {
+            assert_eq!(advance_rng_state(initial, draws), stepped);
+            let _ = next_unit_f64(&mut stepped);
+        }
     }
 
     #[test]

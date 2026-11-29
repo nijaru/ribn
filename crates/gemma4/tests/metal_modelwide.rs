@@ -241,7 +241,9 @@ fn synthetic_prefix_cache_is_bit_exact_and_evicts_lru() {
     let (slot_a, matched_a) = model.allocate_slot_with_prefix(&prompt_a).unwrap();
     assert_eq!(matched_a, 0);
     let _ = model.prefill_slot(slot_a, &prompt_a, true).unwrap();
-    assert_eq!(model.prefix_cache_stats().cached_blocks, 2);
+    let stats = model.prefix_cache_stats();
+    assert_eq!(stats.cached_blocks, 0);
+    assert_eq!(stats.pinned_blocks, 3);
 
     // Even while slot_a is still live, slot_b shares the 2 read-only prefix blocks zero-copy.
     let (slot_b, matched_b) = model.allocate_slot_with_prefix(&prompt_b).unwrap();

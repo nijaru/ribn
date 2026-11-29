@@ -141,6 +141,10 @@ impl GenerationExecutor for Fixture {
 }
 
 pub fn owner(plan: Arc<Plan>, requests: usize) -> TextOwner {
+    tracked_owner(plan, requests).0
+}
+
+fn tracked_owner(plan: Arc<Plan>, requests: usize) -> (TextOwner, std::sync::Weak<GgufProcessor>) {
     let mut metadata = BTreeMap::new();
     let mut tokens = (0..=255_u8)
         .map(|b| MetadataValue::String(byte_token_symbol(b).to_string()))
@@ -205,7 +209,8 @@ pub fn owner(plan: Arc<Plan>, requests: usize) -> TextOwner {
         ..DriverConfig::for_engine(&engine)
     };
     let (driver, handle) = Driver::spawn(engine, config).unwrap();
-    TextOwner::new(
+    let weak = Arc::downgrade(&processor);
+    let owner = TextOwner::new(
         processor,
         driver,
         handle,
@@ -214,11 +219,13 @@ pub fn owner(plan: Arc<Plan>, requests: usize) -> TextOwner {
             batch_window: 2,
         },
     )
-    .unwrap()
+    .unwrap();
+    (owner, weak)
 }
 
 pub struct Running {
     pub address: std::net::SocketAddr,
+    pub processor: std::sync::Weak<GgufProcessor>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<(Server, Result<(), ribn_server::ServerError>)>,
 }
@@ -227,7 +234,7 @@ impl Running {
         config.bind.set_port(0);
         let mut server = Server::bind(config).await.unwrap();
         let address = server.local_addr();
-        let owner = owner(plan, requests);
+        let (owner, processor) = tracked_owner(plan, requests);
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             let result = server
@@ -239,6 +246,7 @@ impl Running {
         });
         let running = Self {
             address,
+            processor,
             stop,
             task,
         };

@@ -243,17 +243,19 @@ struct Serviceability {
 }
 
 struct PoolState {
-    jobs: Sender<Job>,
+    jobs: Mutex<Option<Sender<Job>>>,
     serviceability: Arc<Mutex<Serviceability>>,
     limits: ProcessorLimits,
     #[cfg(test)]
     hooks: Arc<tests::Hooks>,
 }
 
-/// Owner of the preprocessing workers. Workers exit once every client and this
-/// owner have released the queue.
+/// Owner of the preprocessing workers and their shutdown. Clients share
+/// admission state, while only the owner can join the threads.
 pub(crate) struct Pool {
     state: Arc<PoolState>,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+    exited: Receiver<()>,
 }
 
 /// Cloneable preprocessing submission handle.
@@ -302,7 +304,10 @@ impl Pool {
         }));
         #[cfg(test)]
         let hooks = Arc::new(tests::Hooks::default());
+        let (exit, exited) = flume::bounded(0);
+        let mut handles = Vec::with_capacity(workers);
         for index in 0..workers {
+            let exit = exit.clone();
             let processor = Arc::clone(processor);
             let worker_jobs = receiver.clone();
             let worker_serviceability = serviceability.clone();
@@ -311,34 +316,41 @@ impl Pool {
             let started = thread::Builder::new()
                 .name(format!("ribn-preprocess-{index}"))
                 .spawn(move || {
+                    // Disconnect only after the processor and final-worker guard
+                    // are dropped, including on unwind.
+                    let _exit = exit;
+                    let worker_processor = processor;
                     let _worker = Worker {
                         jobs: &worker_jobs,
                         serviceability: &worker_serviceability,
                         #[cfg(test)]
                         hooks: &worker_hooks,
                     };
-                    run_worker(&processor, &worker_jobs, &worker_serviceability);
+                    run_worker(&worker_processor, &worker_jobs, &worker_serviceability);
                 });
-            if started.is_err() {
-                // A worker that never starts must still be accounted, or a lost
-                // thread would keep the pool looking alive forever.
-                drop(Worker {
+            match started {
+                Ok(handle) => handles.push(handle),
+                // A worker that never starts must still be accounted.
+                Err(_) => drop(Worker {
                     jobs: &receiver,
                     serviceability: &serviceability,
                     #[cfg(test)]
                     hooks: &hooks,
-                });
+                }),
             }
         }
+        drop(exit);
         drop(receiver);
         Self {
             state: Arc::new(PoolState {
-                jobs,
+                jobs: Mutex::new(Some(jobs)),
                 serviceability,
                 limits: processor.limits(),
                 #[cfg(test)]
                 hooks,
             }),
+            workers: Mutex::new(handles),
+            exited,
         }
     }
 
@@ -348,13 +360,47 @@ impl Pool {
         }
     }
 
-    /// Reject new preprocessing; in-flight jobs finish and return their permits.
+    /// Close queue insertion and disconnect receivers even with live clients.
+    pub(crate) fn close_admission(&self) {
+        let sender = {
+            let mut serviceability = self
+                .state
+                .serviceability
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            serviceability.closed = true;
+            self.state
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        };
+        drop(sender);
+    }
+
+    /// Close admission and wait for the preprocessing threads to exit.
     pub(crate) fn close(&self) {
-        self.state
-            .serviceability
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .closed = true;
+        self.close_admission();
+        self.join_workers();
+    }
+
+    pub(crate) async fn close_async(&self) {
+        self.close_admission();
+        let _ = self.exited.recv_async().await;
+        self.join_workers();
+    }
+
+    fn join_workers(&self) {
+        let workers = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for worker in workers {
+            // Worker::drop has already closed a pool that lost its last worker.
+            let _ = worker.join();
+        }
     }
 }
 
@@ -397,6 +443,10 @@ impl PoolClient {
         let (reply, receiver) = flume::bounded(1);
         self.state
             .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("an open pool owns its sender")
             .try_send(Job {
                 request,
                 permit,

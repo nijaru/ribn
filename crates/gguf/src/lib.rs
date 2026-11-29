@@ -4,9 +4,9 @@
 //! metadata, and tensor descriptors without loading bulk tensor data; model
 //! execution remains owned by a provider and compute backend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +29,8 @@ const MAX_ARRAY_ITEMS: u64 = 1_000_000;
 const MAX_METADATA_DEPTH: u32 = 16;
 const MAX_TENSOR_DIMS: u32 = 16;
 const MAX_TENSORS: u64 = 10_000_000;
+const MAX_INITIAL_ITEMS: usize = 4096;
+type DirectoryReader = io::Take<BufReader<File>>;
 
 /// GGUF metadata value types from the on-disk format.
 #[derive(Clone, Debug, PartialEq)]
@@ -204,14 +206,19 @@ impl GgufFile {
         Self::read_from(file, path)
     }
 
-    fn read_from(mut file: File, path: PathBuf) -> Result<Self, GgufError> {
-        let reader = &mut file;
-        let file_len = reader
-            .seek(SeekFrom::End(0))
+    fn read_from(file: File, path: PathBuf) -> Result<Self, GgufError> {
+        let file_metadata = file
+            .metadata()
             .map_err(|error| GgufError::io(&path, &error))?;
-        reader
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| GgufError::io(&path, &error))?;
+        if !file_metadata.is_file() {
+            return Err(GgufError::Io {
+                path,
+                message: "source is not a regular file".to_owned(),
+            });
+        }
+        let file_len = file_metadata.len();
+        let mut directory = BufReader::new(file).take(file_len);
+        let reader = &mut directory;
 
         let magic = read_u32(reader, &path)?;
         if magic != GGUF_MAGIC {
@@ -223,6 +230,10 @@ impl GgufFile {
         }
         let tensor_count = read_count(reader, &path, "tensor", MAX_TENSORS)?;
         let metadata_count = read_count(reader, &path, "metadata", MAX_ARRAY_ITEMS)?;
+        // Minimum serialized sizes, even for empty names and rank-zero tensors.
+        if tensor_count * 24 + metadata_count * 13 > reader.limit() {
+            return Err(GgufError::Truncated);
+        }
         let mut metadata = BTreeMap::new();
         for _ in 0..metadata_count {
             let key = read_string(reader, &path)?;
@@ -233,47 +244,31 @@ impl GgufFile {
             }
         }
 
-        let mut tensors = Vec::with_capacity(
-            usize::try_from(tensor_count).map_err(|_| GgufError::CountOverflow("tensor"))?,
-        );
-        for _ in 0..tensor_count {
-            let name = read_string(reader, &path)?;
-            let dimension_count = read_u32(reader, &path)?;
-            if dimension_count > MAX_TENSOR_DIMS {
-                return Err(GgufError::InvalidDimensionCount(dimension_count));
-            }
-            let mut dimensions = Vec::with_capacity(
-                usize::try_from(dimension_count)
-                    .map_err(|_| GgufError::CountOverflow("tensor dimension"))?,
-            );
-            for _ in 0..dimension_count {
-                dimensions.push(read_u64(reader, &path)?);
-            }
-            let value_type = read_u32(reader, &path)?;
-            let offset = read_u64(reader, &path)?;
-            tensors.push(TensorInfo {
-                name,
-                dimensions,
-                value_type,
-                offset,
-            });
-        }
-
-        let alignment = metadata
-            .get("general.alignment")
-            .and_then(MetadataValue::as_u64)
-            .unwrap_or(DEFAULT_ALIGNMENT);
+        let tensors = read_tensor_directory(reader, &path, tensor_count)?;
+        let alignment = match metadata.get("general.alignment") {
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| GgufError::MetadataTypeMismatch {
+                    key: "general.alignment".to_owned(),
+                })?,
+            None => DEFAULT_ALIGNMENT,
+        };
         if alignment == 0 || !alignment.is_power_of_two() {
             return Err(GgufError::InvalidAlignment(alignment));
         }
-        let directory_end = reader
+        let mut buffered = directory.into_inner();
+        let directory_end = buffered
             .stream_position()
             .map_err(|error| GgufError::io(&path, &error))?;
         let tensor_data_offset = align(directory_end, alignment)?;
         if tensor_data_offset > file_len {
             return Err(GgufError::Truncated);
         }
+        let mut names = BTreeSet::new();
         for tensor in &tensors {
+            if !names.insert(tensor.name()) {
+                return Err(GgufError::DuplicateTensor(tensor.name().to_owned()));
+            }
             let remaining = file_len
                 .checked_sub(tensor_data_offset)
                 .ok_or(GgufError::Truncated)?;
@@ -287,8 +282,9 @@ impl GgufFile {
 
         Ok(Self {
             source: Arc::new(Mutex::new(Source {
-                file,
-                position: Some(directory_end),
+                file: buffered.into_inner(),
+                // BufReader may have read ahead of the directory.
+                position: None,
             })),
             path,
             version,
@@ -752,6 +748,7 @@ pub enum GgufError {
     CountOverflow(&'static str),
     ArrayNestingTooDeep,
     DuplicateMetadata(String),
+    DuplicateTensor(String),
     InvalidDimensionCount(u32),
     InvalidAlignment(u64),
     Truncated,
@@ -829,6 +826,7 @@ impl std::fmt::Display for GgufError {
             Self::CountOverflow(kind) => write!(f, "GGUF {kind} count does not fit this platform"),
             Self::ArrayNestingTooDeep => f.write_str("GGUF metadata array nesting is too deep"),
             Self::DuplicateMetadata(key) => write!(f, "duplicate GGUF metadata key {key:?}"),
+            Self::DuplicateTensor(name) => write!(f, "duplicate GGUF tensor name {name:?}"),
             Self::InvalidDimensionCount(value) => {
                 write!(f, "invalid GGUF tensor dimension count {value}")
             }
@@ -847,7 +845,7 @@ impl std::fmt::Display for GgufError {
                 write!(f, "unsupported GGUF architecture {architecture:?}")
             }
             Self::InvalidModelConfiguration(reason) => {
-                write!(f, "invalid Qwen3.8 model configuration: {reason}")
+                write!(f, "invalid model configuration: {reason}")
             }
             Self::InvalidTokenizer(reason) => {
                 write!(f, "invalid GGUF tokenizer metadata: {reason}")
@@ -1078,8 +1076,43 @@ fn tensor_layout(value_type: u32) -> Result<(u64, u64), GgufError> {
     }
 }
 
-fn read_value<R: Read>(
-    reader: &mut R,
+fn read_tensor_directory(
+    reader: &mut DirectoryReader,
+    path: &Path,
+    tensor_count: u64,
+) -> Result<Vec<TensorInfo>, GgufError> {
+    let mut tensors = Vec::with_capacity(
+        usize::try_from(tensor_count)
+            .map_err(|_| GgufError::CountOverflow("tensor"))?
+            .min(MAX_INITIAL_ITEMS),
+    );
+    for _ in 0..tensor_count {
+        let name = read_string(reader, path)?;
+        let dimension_count = read_u32(reader, path)?;
+        if dimension_count > MAX_TENSOR_DIMS {
+            return Err(GgufError::InvalidDimensionCount(dimension_count));
+        }
+        let mut dimensions = Vec::with_capacity(
+            usize::try_from(dimension_count)
+                .map_err(|_| GgufError::CountOverflow("tensor dimension"))?,
+        );
+        for _ in 0..dimension_count {
+            dimensions.push(read_u64(reader, path)?);
+        }
+        let value_type = read_u32(reader, path)?;
+        let offset = read_u64(reader, path)?;
+        tensors.push(TensorInfo {
+            name,
+            dimensions,
+            value_type,
+            offset,
+        });
+    }
+    Ok(tensors)
+}
+
+fn read_value(
+    reader: &mut DirectoryReader,
     path: &Path,
     value_type: u32,
     depth: u32,
@@ -1107,8 +1140,21 @@ fn read_value<R: Read>(
         9 => {
             let element_type = read_u32(reader, path)?;
             let count = read_count(reader, path, "array", MAX_ARRAY_ITEMS)?;
+            let min_element_bytes = match element_type {
+                0 | 1 | 7 => 1,
+                2 | 3 => 2,
+                4..=6 => 4,
+                8 | 10..=12 => 8,
+                9 => 12,
+                other => return Err(GgufError::InvalidValueType(other)),
+            };
+            if count * min_element_bytes > reader.limit() {
+                return Err(GgufError::Truncated);
+            }
             let mut values = Vec::with_capacity(
-                usize::try_from(count).map_err(|_| GgufError::CountOverflow("array"))?,
+                usize::try_from(count)
+                    .map_err(|_| GgufError::CountOverflow("array"))?
+                    .min(MAX_INITIAL_ITEMS),
             );
             for _ in 0..count {
                 values.push(read_value(reader, path, element_type, depth + 1)?);
@@ -1135,13 +1181,16 @@ fn read_count<R: Read>(
     Ok(count)
 }
 
-fn read_string<R: Read>(reader: &mut R, path: &Path) -> Result<String, GgufError> {
+fn read_string(reader: &mut DirectoryReader, path: &Path) -> Result<String, GgufError> {
     let length = read_u64(reader, path)?;
     if length > MAX_STRING_BYTES {
         return Err(GgufError::InvalidLength {
             kind: "string",
             value: length,
         });
+    }
+    if length > reader.limit() {
+        return Err(GgufError::Truncated);
     }
     let length = usize::try_from(length).map_err(|_| GgufError::CountOverflow("string"))?;
     let mut bytes = vec![0; length];
@@ -1252,6 +1301,110 @@ mod tests {
         push_u64(&mut bytes, 0);
         bytes.resize(bytes.len() + 256, 0);
         bytes
+    }
+
+    fn header(tensors: u64, metadata: u64) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        push_u32(&mut bytes, GGUF_MAGIC);
+        push_u32(&mut bytes, GGUF_VERSION);
+        push_u64(&mut bytes, tensors);
+        push_u64(&mut bytes, metadata);
+        bytes
+    }
+
+    #[test]
+    fn directory_counts_must_fit_the_backing_file() {
+        assert!(matches!(
+            parse_fixture(&header(MAX_TENSORS, 0)),
+            Err(GgufError::Truncated)
+        ));
+        assert!(matches!(
+            parse_fixture(&header(0, MAX_ARRAY_ITEMS)),
+            Err(GgufError::Truncated)
+        ));
+
+        let mut bytes = header(0, 1);
+        push_string(&mut bytes, "array");
+        push_u32(&mut bytes, 9);
+        push_u32(&mut bytes, 4);
+        push_u64(&mut bytes, MAX_ARRAY_ITEMS);
+        assert!(matches!(parse_fixture(&bytes), Err(GgufError::Truncated)));
+    }
+
+    #[test]
+    fn string_lengths_must_fit_the_backing_file() {
+        let mut bytes = header(0, 1);
+        push_string(&mut bytes, "string");
+        push_u32(&mut bytes, 8);
+        push_u64(&mut bytes, MAX_STRING_BYTES);
+        assert!(matches!(parse_fixture(&bytes), Err(GgufError::Truncated)));
+    }
+
+    #[test]
+    fn duplicate_tensor_names_are_rejected() {
+        let mut bytes = header(2, 0);
+        for offset in [0, 32] {
+            push_string(&mut bytes, "dup");
+            push_u32(&mut bytes, 1);
+            push_u64(&mut bytes, 1);
+            push_u32(&mut bytes, 0);
+            push_u64(&mut bytes, offset);
+        }
+        bytes.resize(128, 0);
+        assert!(
+            matches!(parse_fixture(&bytes), Err(GgufError::DuplicateTensor(name)) if name == "dup")
+        );
+    }
+
+    #[test]
+    fn non_unsigned_alignment_is_rejected() {
+        let mut bytes = header(0, 1);
+        push_string(&mut bytes, "general.alignment");
+        push_u32(&mut bytes, 5);
+        push_u32(&mut bytes, 32);
+        bytes.resize(64, 0);
+        assert!(
+            matches!(parse_fixture(&bytes), Err(GgufError::MetadataTypeMismatch { key })
+            if key == "general.alignment")
+        );
+    }
+
+    #[test]
+    fn model_configuration_error_is_architecture_neutral() {
+        assert_eq!(
+            GgufError::InvalidModelConfiguration("invalid context").to_string(),
+            "invalid model configuration: invalid context"
+        );
+    }
+
+    #[test]
+    fn source_directory_is_rejected_as_a_non_regular_file() {
+        assert!(matches!(GgufFile::open(std::env::temp_dir()),
+            Err(GgufError::Io { message, .. }) if message == "source is not a regular file"));
+    }
+
+    #[test]
+    fn tensor_read_reports_file_truncation_as_an_error() {
+        let path =
+            std::env::temp_dir().join(format!("engine-gguf-{}-truncate.gguf", std::process::id()));
+        std::fs::write(&path, fixture()).unwrap();
+        let parsed = GgufFile::open(&path).unwrap();
+        let mut tensor = parsed.open_tensor("token_embd.weight").unwrap();
+        let start = parsed.tensor_data_range("token_embd.weight").unwrap().start;
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(start + 1)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let mut buffer = [0; 64];
+        assert_eq!(tensor.read(&mut buffer).unwrap(), 1);
+        assert_eq!(
+            tensor.read(&mut buffer).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

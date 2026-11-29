@@ -16,6 +16,8 @@ struct Trace {
     admissions: Vec<(RequestId, Vec<u32>, u32)>,
     releases: Vec<SequenceId>,
     fail_next_release: bool,
+    invalid_prefix_on_replay: Option<bool>,
+    invalid_prefix_sequence: Option<SequenceId>,
 }
 
 struct SequenceData {
@@ -110,11 +112,18 @@ impl GenerationExecutor for PreemptibleModel {
                 prefix_hit = prefix_hit.max(u32::try_from(common).unwrap());
             }
         }
-        self.trace.lock().unwrap().admissions.push((
+        let mut trace = self.trace.lock().unwrap();
+        let replay = trace.admissions.iter().any(|(id, _, _)| *id == request_id);
+        if trace.invalid_prefix_on_replay == Some(replay) {
+            prefix_hit = u32::try_from(request.tokens.len()).unwrap();
+            trace.invalid_prefix_sequence = Some(sequence);
+        }
+        trace.admissions.push((
             request_id,
             request.tokens.to_vec(),
             request.options.max_output_tokens,
         ));
+        drop(trace);
         self.sequences.insert(
             sequence,
             SequenceData {
@@ -775,4 +784,82 @@ fn protected_survivor_is_scheduled_ahead_of_older_parked_peers_after_preemption(
     assert_eq!(outputs[&req_d], vec![401, 402, 403, 404, 405]);
     assert!(engine.preemptions() >= 2);
     assert_eq!(pool.granted(), 0);
+}
+
+fn invalid_prefix_fault_retains_physical_continuation(replay: bool) {
+    let pool = BytePool::new(10).shared();
+    let trace = Arc::new(Mutex::new(Trace {
+        invalid_prefix_on_replay: Some(replay),
+        ..Trace::default()
+    }));
+    let mut engine = Engine::new(
+        PreemptibleModel::new(pool.clone(), trace.clone(), 2),
+        EngineConfig {
+            max_active_requests: 2,
+            ..EngineConfig::default()
+        },
+        test_policy(),
+    )
+    .unwrap();
+    engine.enqueue(req(1, 2, 4)).unwrap();
+    if replay {
+        engine.enqueue(req(2, 2, 4)).unwrap();
+    }
+    let fault = (0..40).find_map(|_| {
+        let result = engine.step();
+        while engine.pop_event().is_some() {}
+        result.err()
+    });
+    assert!(matches!(fault, Some(EngineError::Faulted(error))
+        if error.to_string().contains("admitted prefix")));
+    assert_eq!(engine.preemptions() > 0, replay);
+    let sequence = trace.lock().unwrap().invalid_prefix_sequence.unwrap();
+    assert!(!trace.lock().unwrap().releases.contains(&sequence));
+    engine.shutdown().unwrap();
+    assert!(trace.lock().unwrap().releases.contains(&sequence));
+    assert_eq!(pool.granted(), 0);
+}
+
+#[test]
+fn initial_invalid_prefix_is_released_at_shutdown() {
+    invalid_prefix_fault_retains_physical_continuation(false);
+}
+
+#[test]
+fn replay_invalid_prefix_is_released_at_shutdown() {
+    invalid_prefix_fault_retains_physical_continuation(true);
+}
+
+#[test]
+fn parked_sequences_with_no_output_ready_survivor_are_not_preempted() {
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let model = PreemptibleModel::new(BytePool::new(2).shared(), trace.clone(), 2);
+    let mut engine = Engine::new(
+        model,
+        EngineConfig {
+            max_active_requests: 2,
+            max_buffered_events: 2,
+            max_events_per_request: 2,
+            ..EngineConfig::default()
+        },
+        SchedulePolicy {
+            prefill_chunk_tokens: 1,
+            ..test_policy()
+        },
+    )
+    .unwrap();
+
+    // Leave one global mailbox credit. Each partial prefill can be offered
+    // with one credit, but both park because their base leases fill the pool.
+    let cancelled = engine.enqueue(req(9, 2, 4)).unwrap();
+    engine.cancel(cancelled).unwrap();
+    engine.enqueue(req(1, 2, 4)).unwrap();
+    engine.enqueue(req(2, 2, 4)).unwrap();
+    for _ in 0..2 {
+        assert!(!engine.step().unwrap().submitted);
+        assert_eq!(engine.status().active_sequences, 2);
+        assert_eq!(engine.status().waiting, 2);
+        assert_eq!(engine.preemptions(), 0);
+        assert!(trace.lock().unwrap().releases.is_empty());
+    }
 }

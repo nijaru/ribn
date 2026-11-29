@@ -212,13 +212,14 @@ fn clean_construction_refusal_and_invalid_input_leave_a_peer_usable() {
             finished.push((request, reason));
         }
     }
-    for request in &requests[..2] {
-        assert!(
-            finished.iter().any(
-                |(id, reason)| id == request && matches!(reason, ribn::FinishReason::Failed(_))
-            )
-        );
-    }
+    assert!(finished.iter().any(|(id, reason)| *id == requests[0]
+        && matches!(reason, ribn::FinishReason::InvalidRequest(_))));
+    assert!(
+        finished
+            .iter()
+            .any(|(id, reason)| *id == requests[1]
+                && matches!(reason, ribn::FinishReason::Failed(_)))
+    );
     assert!(finished.contains(&(requests[2], ribn::FinishReason::Length)));
     assert_eq!(probe.creations.load(Ordering::SeqCst), 2);
     assert_eq!(probe.calls.load(Ordering::SeqCst), 1);

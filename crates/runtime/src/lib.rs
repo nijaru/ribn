@@ -29,4 +29,4 @@ pub use request::{
     Event, FinishReason, GenerationOptions, RequestId, Sampling, TokenRequest, Usage,
 };
 pub use ribn_foundation::{PrefixCacheStats, Readiness, ReadinessWait};
-pub use sampling::{init_rng_state, sample_bf16_logits, sample_f32_logits};
+pub use sampling::{advance_rng_state, init_rng_state, sample_bf16_logits, sample_f32_logits};

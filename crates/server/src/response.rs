@@ -109,12 +109,7 @@ impl Write for LimitedWriter {
         }
         let required = self.bytes.len() + bytes.len();
         if required > self.bytes.capacity() {
-            let capacity = self
-                .bytes
-                .capacity()
-                .saturating_mul(2)
-                .max(required)
-                .min(self.limit);
+            let capacity = crate::buffer_capacity(self.bytes.capacity(), required, self.limit);
             self.bytes.reserve_exact(capacity - self.bytes.len());
         }
         self.bytes.extend_from_slice(bytes);
@@ -222,7 +217,7 @@ pub(crate) async fn collected(
     limit: usize,
     mut guard: RequestGuard,
 ) -> Result<Response<Body>, ApiError> {
-    let mut text = String::with_capacity(limit);
+    let mut text = collected_text_buffer(limit);
     while let Some(event) = events.next_async().await {
         match event {
             Ok(TextEvent::Delta { text: delta, .. }) => {
@@ -232,6 +227,11 @@ pub(crate) async fn collected(
                 if delta.len() > limit - text.len() {
                     guard.fail();
                     return Err(ApiError::large());
+                }
+                let required = text.len() + delta.len();
+                if required > text.capacity() {
+                    let capacity = crate::buffer_capacity(text.capacity(), required, limit);
+                    text.reserve_exact(capacity - text.len());
                 }
                 text.push_str(&delta);
             }
@@ -261,4 +261,17 @@ pub(crate) async fn collected(
     }
     guard.fail();
     Err(ApiError::failed())
+}
+
+fn collected_text_buffer(limit: usize) -> String {
+    String::with_capacity(limit.min(1024))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn collected_text_starts_small_under_a_large_limit() {
+        assert_eq!(super::collected_text_buffer(128 * 1024).capacity(), 1024);
+        assert_eq!(super::collected_text_buffer(512).capacity(), 512);
+    }
 }

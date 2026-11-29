@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ribn_batch::{
     BatchConfig, BatchExecutor, BatchRuntime, BatchSelection, BlockReason, CancelOutcome, Job,
-    JobOutput, StepOutcome,
+    JobOutput, StepOutcome, Terminal,
 };
 use ribn_foundation::{BytePool, ParameterVersion};
 
@@ -170,6 +170,7 @@ fn cancelling_a_retained_result_hands_storage_and_charge_to_the_executor() {
     assert_eq!(pool.granted(), ENVELOPE);
 
     assert_eq!(runtime.cancel(request), CancelOutcome::Discarded);
+    assert_eq!(runtime.cancel(request), CancelOutcome::Unknown);
     // The runtime never releases device storage or its charge itself.
     assert_eq!(pool.granted(), ENVELOPE);
     assert_eq!(runtime.executor().quarantined_charge(), ENVELOPE);
@@ -311,4 +312,29 @@ fn cancelling_an_unknown_or_consumed_request_reports_unknown() {
     drop(runtime.pop_completed().expect("entry"));
     assert_eq!(runtime.cancel(request), CancelOutcome::Unknown);
     assert_eq!(runtime.cancel(request), CancelOutcome::Unknown);
+}
+
+#[test]
+fn cancel_leaves_settled_entries_unchanged_and_in_order() {
+    let pool = BytePool::new(ENVELOPE - 1).shared();
+    let mut runtime = runtime(&pool);
+    let rejected = runtime.submit(1).unwrap();
+    let cancelled = runtime.submit(2).unwrap();
+    assert_eq!(
+        runtime.step().unwrap(),
+        StepOutcome::Rejected { request: rejected }
+    );
+    assert_eq!(runtime.cancel(cancelled), CancelOutcome::Queued);
+    assert_eq!(
+        runtime.step().unwrap(),
+        StepOutcome::Cancelled { request: cancelled }
+    );
+    assert_eq!(runtime.cancel(rejected), CancelOutcome::Unknown);
+    assert_eq!(runtime.cancel(cancelled), CancelOutcome::Unknown);
+    let first = runtime.pop_completed().unwrap();
+    assert_eq!(first.request(), rejected);
+    assert!(matches!(first.outcome(), Terminal::Rejected(_)));
+    let second = runtime.pop_completed().unwrap();
+    assert_eq!(second.request(), cancelled);
+    assert!(second.is_cancelled());
 }

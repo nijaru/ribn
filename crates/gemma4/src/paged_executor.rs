@@ -6,7 +6,8 @@ use crate::{Gemma4Config, Gemma4Error};
 use ribn::{
     Admission, BatchItem, BatchPreparation, ExecutionError, ExecutorInfo, GenerationExecutor,
     GenerationLimits, PrefixCacheStats, PreparedRow, Readiness, RequestId, Sampling, SequenceId,
-    StepCompletion, StepKind, SubmissionId, TokenRequest, init_rng_state, sample_bf16_logits,
+    StepCompletion, StepKind, SubmissionId, TokenRequest, advance_rng_state, init_rng_state,
+    sample_bf16_logits,
 };
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -48,6 +49,7 @@ pub(crate) trait PagedModelWideBackend: Send {
     fn max_batch_tokens(&self) -> usize;
     fn active_slots(&self) -> usize;
     fn prefix_cache_stats(&self) -> PrefixCacheStats;
+    fn published_prefix_pages(&self) -> usize;
     fn kv_pool_total_blocks(&self) -> usize;
     fn kv_pool_pinned_blocks(&self) -> usize;
     fn kv_pool_available_blocks(&self) -> usize;
@@ -67,6 +69,8 @@ pub(crate) trait PagedModelWideBackend: Send {
         items: &[PackedStepItem<'_>],
     ) -> Result<PackedStepOutput<'_>, Gemma4Error>;
     fn retire_failure(&self) -> Result<(), Gemma4Error>;
+    /// Release slot storage once retirement has established completion.
+    fn release_all_slots_after_retire(&mut self);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,6 +141,7 @@ impl<B: PagedModelWideBackend> Execution<B> {
         self.model
             .retire_failure()
             .map_err(|error| ExecutionError::new(error.to_string()))?;
+        self.model.release_all_slots_after_retire();
         self.states.clear();
         self.rows.clear();
         self.prepared_growth.clear();
@@ -243,6 +248,16 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         sequence: SequenceId,
         request: &TokenRequest,
     ) -> Result<Admission, ExecutionError> {
+        self.admit_replay(request_id, sequence, request, 0)
+    }
+
+    fn admit_replay(
+        &mut self,
+        request_id: RequestId,
+        sequence: SequenceId,
+        request: &TokenRequest,
+        committed_generated: u32,
+    ) -> Result<Admission, ExecutionError> {
         let owner = self.execution.as_mut().expect("live paged execution");
         if owner.phase != Phase::Idle {
             return Err(ExecutionError::new(
@@ -305,11 +320,19 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
 
         let (slot, matched_prefix) = match owner.model.allocate_slot_with_prefix(&request.tokens) {
             Ok(result) => result,
-            Err(error) => return Ok(Admission::Rejected(execution_error(&error))),
+            Err(error) => {
+                owner.phase = Phase::Failed;
+                return Err(execution_error(&error));
+            }
         };
-        logical.cursor = u32::try_from(matched_prefix)
-            .map_err(|_| ExecutionError::new("cached prefix exceeds u32"))?;
-        let seed = init_rng_state(request.options.sampling.seed, request_id);
+        logical.cursor = u32::try_from(matched_prefix).map_err(|_| {
+            owner.phase = Phase::Failed;
+            ExecutionError::new("cached prefix exceeds u32")
+        })?;
+        let rng_state = advance_rng_state(
+            init_rng_state(request.options.sampling.seed, request_id),
+            committed_generated,
+        );
         owner.states.insert(
             sequence,
             SequenceEntry {
@@ -317,7 +340,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
                 logical,
                 prompt_pages,
                 sampling: request.options.sampling,
-                rng_state: seed,
+                rng_state,
             },
         );
         Ok(Admission::Ready)
@@ -355,6 +378,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         for row in &bound {
             let entry = states.get(&row.work().sequence).expect("bound sequence");
             if model.slot_position(entry.slot) != Some(row.work().prefix as usize) {
+                *phase = Phase::Failed;
                 return Err(ExecutionError::new("physical/logical prefix mismatch"));
             }
         }
@@ -509,7 +533,8 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
             return Err(ExecutionError::new("unknown paged submission"));
         }
         owner.phase = Phase::Failed;
-        let pinned_before = owner.model.kv_pool_pinned_blocks();
+        let before = owner.model.prefix_cache_stats();
+        let published_before = owner.model.published_prefix_pages();
         let reserved_before = owner.reserved_prompt_blocks();
         let Execution {
             model,
@@ -606,7 +631,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         prepared_growth.clear();
         *phase = Phase::Idle;
 
-        let pinned_after = model.kv_pool_pinned_blocks();
+        let after = model.prefix_cache_stats();
         let reserved_after: usize = states
             .values()
             .map(|entry| {
@@ -615,7 +640,10 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
                     .saturating_sub(model.slot_allocated_blocks(entry.slot))
             })
             .sum();
-        if pinned_after + reserved_after < pinned_before + reserved_before {
+        if after.pinned_blocks + reserved_after < before.pinned_blocks + reserved_before
+            || after.cached_blocks > before.cached_blocks
+            || model.published_prefix_pages() > published_before
+        {
             readiness.publish();
         }
         Ok(Some(completions))
@@ -679,6 +707,12 @@ mod tests {
         last_node: u64,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum InjectedFailure {
+        Admission,
+        Step,
+    }
+
     /// Pure-host backend exercising the real `PagedBlockPool<16>` and `Gemma4Config`
     /// with deterministic next-token generation (`2 + (sum(tokens) + pos) % 5`).
     struct HostPagedBackend {
@@ -691,7 +725,7 @@ mod tests {
         argmax_buf: Vec<u32>,
         logits_buf: Vec<u16>,
         max_seen_batch_rows: usize,
-        fail_next_step: bool,
+        next_failure: Option<InjectedFailure>,
         fail_retire: bool,
         faulted: bool,
     }
@@ -716,7 +750,7 @@ mod tests {
                 argmax_buf: Vec::new(),
                 logits_buf: Vec::new(),
                 max_seen_batch_rows: 0,
-                fail_next_step: false,
+                next_failure: None,
                 fail_retire: false,
                 faulted: false,
             }
@@ -752,6 +786,9 @@ mod tests {
         fn prefix_cache_stats(&self) -> PrefixCacheStats {
             self.kv_pool.stats()
         }
+        fn published_prefix_pages(&self) -> usize {
+            self.kv_pool.published_prefix_pages()
+        }
         fn kv_pool_total_blocks(&self) -> usize {
             self.kv_pool.total_blocks()
         }
@@ -768,6 +805,13 @@ mod tests {
             &mut self,
             prompt: &[u32],
         ) -> Result<(usize, usize), Gemma4Error> {
+            if self.next_failure == Some(InjectedFailure::Admission) {
+                self.next_failure = None;
+                return Err(Gemma4Error::new(
+                    "host paged",
+                    "injected slot allocation failure",
+                ));
+            }
             if self.faulted {
                 return Err(Gemma4Error::new("host paged", "faulted"));
             }
@@ -869,7 +913,7 @@ mod tests {
             &mut self,
             items: &[PackedStepItem<'_>],
         ) -> Result<PackedStepOutput<'_>, Gemma4Error> {
-            if self.faulted || self.fail_next_step {
+            if self.faulted || self.next_failure == Some(InjectedFailure::Step) {
                 self.faulted = true;
                 return Err(Gemma4Error::new("host paged", "injected step failure"));
             }
@@ -907,6 +951,11 @@ mod tests {
                 logits: &self.logits_buf,
                 vocab_size: vocab,
             })
+        }
+        fn release_all_slots_after_retire(&mut self) {
+            for state in self.slots.iter_mut().filter_map(Option::take) {
+                self.kv_pool.release_slot_blocks(state.blocks);
+            }
         }
         fn retire_failure(&self) -> Result<(), Gemma4Error> {
             if self.fail_retire {
@@ -1303,7 +1352,7 @@ mod tests {
     #[test]
     fn step_failure_faults_owner_and_retains_state_until_synchronize() {
         let mut backend = HostPagedBackend::new(2, 64, 64, 4);
-        backend.fail_next_step = true;
+        backend.next_failure = Some(InjectedFailure::Step);
         backend.fail_retire = true;
         let mut exec = PagedModelWideExecutor::new(backend).unwrap();
 
@@ -1335,5 +1384,169 @@ mod tests {
         // Allow clean retirement on retry so Drop does not intentionally leak in test.
         exec.execution.as_mut().unwrap().model.fail_retire = false;
         exec.synchronize().unwrap();
+        let model = &exec.execution.as_ref().unwrap().model;
+        assert_eq!(model.active_slots(), 0);
+        assert_eq!(model.kv_pool_pinned_blocks(), 0);
+    }
+
+    #[test]
+    fn synchronize_releases_live_slots_and_pins() {
+        let mut exec = PagedModelWideExecutor::new(HostPagedBackend::new(1, 64, 64, 4)).unwrap();
+        let [(req, seq)] = crate::modelwide_ids::issued::<1>();
+        assert_eq!(
+            exec.admit(req, seq, &make_req(vec![2; 16], 4)).unwrap(),
+            Admission::Ready
+        );
+        let item = [BatchItem {
+            sequence: seq,
+            kind: StepKind::Prefill,
+            prefix: 0,
+            token_budget: 16,
+            output_budget: 1,
+        }];
+        exec.prepare(&item).unwrap();
+        let id = exec.submit(&item).unwrap();
+        exec.poll(id).unwrap();
+        assert_eq!(exec.prefix_cache_stats().unwrap().pinned_blocks, 1);
+        exec.synchronize().unwrap();
+        exec.synchronize().unwrap();
+        let model = &exec.execution.as_ref().unwrap().model;
+        assert_eq!(model.active_slots(), 0);
+        assert_eq!(model.kv_pool_pinned_blocks(), 0);
+        assert_eq!(model.peek_prefix_pages(&[2; 17]), (1, 1));
+    }
+
+    #[test]
+    fn slot_allocation_error_faults_the_paged_owner() {
+        let mut backend = HostPagedBackend::new(2, 64, 64, 4);
+        backend.next_failure = Some(InjectedFailure::Admission);
+        let mut exec = PagedModelWideExecutor::new(backend).unwrap();
+        let [(req, seq), (peer, peer_seq)] = crate::modelwide_ids::issued::<2>();
+        let input = make_req(vec![2; 16], 4);
+        assert!(
+            exec.admit(req, seq, &input)
+                .unwrap_err()
+                .to_string()
+                .contains("slot allocation failure")
+        );
+        assert!(exec.admit(peer, peer_seq, &input).is_err());
+        exec.synchronize().unwrap();
+    }
+
+    #[test]
+    fn physical_prefix_mismatch_faults_the_paged_owner() {
+        let mut exec = PagedModelWideExecutor::new(HostPagedBackend::new(2, 64, 64, 4)).unwrap();
+        let [(req, seq), (peer, peer_seq)] = crate::modelwide_ids::issued::<2>();
+        let input = make_req(vec![2; 16], 4);
+        assert_eq!(exec.admit(req, seq, &input).unwrap(), Admission::Ready);
+        exec.execution.as_mut().unwrap().model.slots[0]
+            .as_mut()
+            .unwrap()
+            .position = 1;
+        let error = exec
+            .prepare(&[BatchItem {
+                sequence: seq,
+                kind: StepKind::Prefill,
+                prefix: 0,
+                token_budget: 16,
+                output_budget: 1,
+            }])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("physical/logical prefix mismatch")
+        );
+        assert!(exec.admit(peer, peer_seq, &input).is_err());
+        assert!(exec.release(seq).is_err());
+        exec.synchronize().unwrap();
+    }
+
+    #[test]
+    fn publishing_a_pinned_prefix_wakes_deferred_admission_before_decode_finishes() {
+        let exec = PagedModelWideExecutor::new(HostPagedBackend::new(2, 64, 64, 3)).unwrap();
+        let mut engine = Engine::new(
+            exec,
+            EngineConfig {
+                max_active_requests: 2,
+                ..EngineConfig::default()
+            },
+            SchedulePolicy {
+                max_batch_tokens: 64,
+                prefill_chunk_tokens: 64,
+                ..SchedulePolicy::default()
+            },
+        )
+        .unwrap();
+        let first = engine.enqueue(make_req(vec![2; 20], 8)).unwrap();
+        let second = engine.enqueue(make_req(vec![2; 20], 8)).unwrap();
+        assert!(engine.step().unwrap().submitted);
+        assert_eq!(engine.status().active_sequences, 1);
+        assert_eq!(engine.status().waiting, 1);
+        assert!(engine.step().unwrap().completed);
+        assert_eq!(engine.status().active_sequences, 2);
+        assert_eq!(engine.committed_prefix(first), Some(20));
+        assert_eq!(engine.committed_prefix(second), Some(16));
+        assert!(matches!(
+            engine.pop_event_for(first),
+            Some(Event::Token { .. })
+        ));
+        assert!(engine.pop_event_for(first).is_none());
+        let stats = engine.prefix_cache_stats().unwrap();
+        assert_eq!(stats.prefix_hit_tokens, 16);
+        assert_eq!(
+            stats.free_blocks + stats.cached_blocks + stats.pinned_blocks,
+            stats.num_blocks
+        );
+    }
+
+    fn stochastic_output(preempt: bool) -> Vec<u32> {
+        let exec = PagedModelWideExecutor::new(HostPagedBackend::new(2, 64, 64, 4)).unwrap();
+        let mut engine = Engine::new(
+            exec,
+            EngineConfig {
+                max_active_requests: 2,
+                ..EngineConfig::default()
+            },
+            SchedulePolicy {
+                max_batch_tokens: 64,
+                prefill_chunk_tokens: 64,
+                ..SchedulePolicy::default()
+            },
+        )
+        .unwrap();
+        if preempt {
+            engine.enqueue(make_req(vec![3; 20], 30)).unwrap();
+        }
+        let mut input = make_req(vec![2; 20], 30);
+        input.options.sampling.temperature = 0.8;
+        input.options.sampling.seed = Some(42);
+        let request = engine.enqueue(input).unwrap();
+        let mut tokens = Vec::new();
+        for _ in 0..400 {
+            engine.step().unwrap();
+            while let Some(event) = engine.pop_event() {
+                match event {
+                    Event::Token { request: id, token } if id == request => tokens.push(token),
+                    Event::Finished {
+                        request: id,
+                        reason,
+                        usage,
+                    } if id == request => {
+                        assert_eq!(reason, FinishReason::Length);
+                        assert_eq!(usage.completion_tokens, 30);
+                        assert_eq!(engine.preemptions() > 0, preempt);
+                        return tokens;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        panic!("sampled request did not finish");
+    }
+
+    #[test]
+    fn seeded_sampling_produces_the_same_tokens_after_preemption() {
+        assert_eq!(stochastic_output(true), stochastic_output(false));
     }
 }

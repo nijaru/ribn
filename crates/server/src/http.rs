@@ -42,9 +42,6 @@ pub(crate) async fn route(
             Full::new(Bytes::from(state.metrics_text())).boxed_unsync(),
         ),
         (&Method::GET, "/v1/models") => models_list(&request, &state, &config),
-        (&Method::GET, path) if path.starts_with("/v1/models/") => {
-            model_retrieve(&request, path, &state, &config)
-        }
         (&Method::POST, "/v1/completions" | "/v1/chat/completions") => {
             let operation = if request.uri().path() == "/v1/completions" {
                 Operation::Completion
@@ -58,6 +55,9 @@ pub(crate) async fn route(
                     state.metrics.rejected.fetch_add(1, Ordering::Relaxed);
                     e.response()
                 })
+        }
+        (&Method::GET, path) if let Some(id) = path.strip_prefix("/v1/models/") => {
+            model_retrieve(&request, id, &state, &config)
         }
         _ => response::json_response(
             StatusCode::NOT_FOUND,
@@ -97,7 +97,7 @@ fn models_list(
 
 fn model_retrieve(
     request: &Request<Incoming>,
-    path: &str,
+    id: &str,
     state: &State,
     config: &ServerConfig,
 ) -> Response<Body> {
@@ -107,7 +107,6 @@ fn model_retrieve(
     if state.readiness() != Readiness::Serving {
         return ApiError::unavailable().response();
     }
-    let id = path.trim_start_matches("/v1/models/");
     if id == config.model_name {
         response::json_response(StatusCode::OK, &model_card(config, state))
     } else {
@@ -135,6 +134,68 @@ async fn generation(
         .try_acquire_owned()
         .map_err(|_| ApiError::unavailable())?;
     let mut guard = RequestGuard::new(state.clone(), permit);
+    let prepared = async {
+        let request = read_generation(request, config, body_done).await?;
+        let model = state.model().ok_or_else(ApiError::unavailable)?;
+        let stream = request.stream;
+        let (text_request, include_usage) =
+            request.prepare(operation, config, model.supports_sampling())?;
+        Ok::<_, ApiError>((model, text_request, include_usage, stream))
+    }
+    .await;
+    let (model, text_request, include_usage, stream) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            guard.reject();
+            return Ok(error.response());
+        }
+    };
+    let events = match model.stream_request(text_request).await {
+        Ok(events) => events,
+        Err(error) => {
+            guard.observe_owner();
+            guard.fail();
+            return Ok(ApiError::text(&error).response());
+        }
+    };
+    let output = Output {
+        operation,
+        id: format!("ribn-{}", events.request_id().get()),
+        model: config.model_name.clone(),
+        created: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    };
+    if stream {
+        // At most six JSON bytes per decoded byte, plus bounded envelope fields.
+        let frame_limit = model
+            .limits()
+            .max_decoded_delta_bytes
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(4096))
+            .unwrap_or(config.max_response_bytes)
+            .min(config.max_response_bytes);
+        Ok(response::streaming(
+            events,
+            output,
+            include_usage,
+            frame_limit,
+            guard,
+        ))
+    } else {
+        Ok(
+            response::collected(events, output, config.max_response_bytes, guard)
+                .await
+                .unwrap_or_else(|error| error.response()),
+        )
+    }
+}
+
+async fn read_generation(
+    request: Request<Incoming>,
+    config: &ServerConfig,
+    body_done: &tokio::sync::Notify,
+) -> Result<GenerationRequest, ApiError> {
     if request.uri().query().is_some() {
         return Err(ApiError::bad("query parameters are unsupported"));
     }
@@ -161,7 +222,7 @@ async fn generation(
         return Err(ApiError::large());
     }
     let mut body = request.into_body();
-    let mut bytes = Vec::with_capacity(config.max_body_bytes);
+    let mut bytes = body_buffer(config.max_body_bytes);
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| ApiError::bad("invalid request body"))?;
         let data = frame
@@ -170,47 +231,28 @@ async fn generation(
         if data.len() > config.max_body_bytes - bytes.len() {
             return Err(ApiError::large());
         }
+        let required = bytes.len() + data.len();
+        if required > bytes.capacity() {
+            let capacity =
+                crate::buffer_capacity(bytes.capacity(), required, config.max_body_bytes);
+            bytes.reserve_exact(capacity - bytes.len());
+        }
         bytes.extend_from_slice(&data);
     }
     body_done.notify_one();
-    let request: GenerationRequest = serde_json::from_slice(&bytes)
-        .map_err(|_| ApiError::bad("malformed or unsupported request fields"))?;
-    drop(bytes);
-    let stream = request.stream;
-    let model = state.model().ok_or_else(ApiError::unavailable)?;
-    let (text_request, include_usage) =
-        request.prepare(operation, config, model.supports_sampling())?;
-    guard.started = true;
-    let events = model.stream_request(text_request).await.map_err(|e| {
-        guard.observe_owner();
-        guard.fail();
-        ApiError::text(&e)
-    })?;
-    let output = Output {
-        operation,
-        id: format!("ribn-{}", events.request_id().get()),
-        model: config.model_name.clone(),
-        created: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    };
-    if stream {
-        // At most six JSON bytes per decoded byte, plus bounded envelope fields.
-        let frame_limit = model
-            .limits()
-            .max_decoded_delta_bytes
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(4096))
-            .unwrap_or(config.max_response_bytes)
-            .min(config.max_response_bytes);
-        Ok(response::streaming(
-            events,
-            output,
-            include_usage,
-            frame_limit,
-            guard,
-        ))
-    } else {
-        response::collected(events, output, config.max_response_bytes, guard).await
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::bad("malformed or unsupported request fields"))
+}
+
+fn body_buffer(limit: usize) -> Vec<u8> {
+    Vec::with_capacity(limit.min(4096))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn body_buffer_starts_small_under_a_large_limit() {
+        assert_eq!(super::body_buffer(128 * 1024).capacity(), 4096);
+        assert_eq!(super::body_buffer(512).capacity(), 512);
     }
 }

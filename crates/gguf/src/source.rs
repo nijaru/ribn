@@ -49,6 +49,12 @@ impl Read for GgufReader {
         // The next attempt must seek again; sequential successful reads needn't.
         source.position = None;
         let read = source.file.read(&mut buffer[..requested])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "GGUF file was truncated while reading",
+            ));
+        }
         self.offset += read as u64;
         self.remaining -= read as u64;
         source.position = Some(self.offset);

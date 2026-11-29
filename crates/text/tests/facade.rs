@@ -1207,9 +1207,26 @@ fn dropping_a_batch_abandons_delivery_without_stranding_the_owner() {
 
 #[test]
 fn owner_shutdown_closes_admission_and_reports_success() {
-    let mut harness = Harness::default_start();
-    harness.plan.script(b'A', &[u32::from(b'a'), EOS]);
+    let processor = processor(limits());
+    let mut harness = Harness::with_processor(
+        processor.clone(),
+        TextConfig {
+            preprocessing_workers: 2,
+            batch_window: 2,
+        },
+        32,
+    );
+    assert!(
+        Arc::strong_count(&processor) > 3,
+        "workers retain the processor"
+    );
     harness.owner.shutdown().expect("clean shutdown");
+    assert_eq!(
+        Arc::strong_count(&processor),
+        3,
+        "all workers dropped their processors"
+    );
+    harness.owner.shutdown().expect("shutdown is idempotent");
 
     let error = harness
         .model
