@@ -6,9 +6,10 @@
 //! subsequent requests via reference counting. Partial tail blocks stay private
 //! (`ref_count == 1`) until they reach `PAGE_TOKENS`. When uncached free blocks
 //! are exhausted, leaf cached blocks (`ref_count == 0 && child_count == 0`) are
-//! evicted in LRU order.
+//! evicted in LRU order. The eviction index contains only those leaves; its
+//! size never exceeds the number of resident blocks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 /// Typed error returned by [`PagedBlockPool`] construction or allocation.
@@ -69,6 +70,11 @@ impl<const PAGE_TOKENS: usize> PhysicalBlock<PAGE_TOKENS> {
             last_used: 0,
         }
     }
+
+    fn eviction_key(&self, block_id: usize) -> Option<(u64, usize)> {
+        (self.ref_count == 0 && self.node_id.is_some() && self.child_count == 0)
+            .then_some((self.last_used, block_id))
+    }
 }
 
 /// Pure-host physical block allocator and exact content-addressed radix prefix trie.
@@ -77,6 +83,7 @@ pub struct PagedBlockPool<const PAGE_TOKENS: usize = 16> {
     free_blocks: Vec<usize>,
     prefix_map: HashMap<(u64, [u32; PAGE_TOKENS]), usize>,
     node_to_block: HashMap<u64, usize>,
+    evictable_leaves: BTreeSet<(u64, usize)>,
     tick: u64,
     next_node_id: u64,
     pinned_blocks: usize,
@@ -107,6 +114,7 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
             free_blocks,
             prefix_map: HashMap::new(),
             node_to_block: HashMap::new(),
+            evictable_leaves: BTreeSet::new(),
             tick: 0,
             next_node_id: 1,
             pinned_blocks: 0,
@@ -199,12 +207,7 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
                 break;
             };
             self.tick += 1;
-            let block = &mut self.blocks[block_id];
-            if block.ref_count == 0 {
-                self.pinned_blocks += 1;
-            }
-            block.ref_count += 1;
-            block.last_used = self.tick;
+            self.pin_cached_block(block_id);
             parent = nid;
             pinned.push(block_id);
         }
@@ -235,7 +238,7 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
                 Ok(block_id) => slot_blocks.push(block_id),
                 Err(error) => {
                     for block_id in slot_blocks.drain(start_len..) {
-                        self.release_private_block(block_id);
+                        self.unpin_block(block_id);
                     }
                     return Err(error);
                 }
@@ -247,6 +250,10 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
     /// Freeze and publish every newly completed `PAGE_TOKENS`-token block into the prefix
     /// trie. Deduplicates against concurrent sequences that completed the exact
     /// same prefix block, freeing the duplicate private block immediately.
+    ///
+    /// # Panics
+    /// Panics if the slot does not own enough blocks for the completed tokens,
+    /// or its block IDs or prefix node do not refer to this pool.
     pub fn publish_completed_blocks(
         &mut self,
         slot_blocks: &mut [usize],
@@ -266,32 +273,23 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
             if let Some(&existing) = self.prefix_map.get(&(*last_node, key)) {
                 if existing == priv_block {
                     let block = &mut self.blocks[existing];
+                    debug_assert!(block.ref_count > 0, "the publishing slot owns the block");
                     block.last_used = self.tick;
-                    if let Some(nid) = block.node_id {
-                        *last_node = nid;
-                    }
                 } else {
-                    let existing_nid = {
-                        let block = &mut self.blocks[existing];
-                        if block.ref_count == 0 {
-                            self.pinned_blocks += 1;
-                        }
-                        block.ref_count += 1;
-                        block.last_used = self.tick;
-                        block.node_id
-                    };
+                    self.pin_cached_block(existing);
                     slot_blocks[page_idx] = existing;
-                    self.release_private_block(priv_block);
-                    if let Some(nid) = existing_nid {
-                        *last_node = nid;
-                    }
+                    self.unpin_block(priv_block);
                 }
+                *last_node = self.blocks[existing]
+                    .node_id
+                    .expect("the prefix map contains only published blocks");
             } else {
                 let nid = self.next_node_id;
                 self.next_node_id += 1;
                 if *last_node != 0 {
-                    let parent_block = self.node_to_block[last_node];
-                    self.blocks[parent_block].child_count += 1;
+                    let parent = &mut self.blocks[self.node_to_block[last_node]];
+                    debug_assert!(parent.ref_count > 0, "the slot pins its ancestor chain");
+                    parent.child_count += 1;
                 }
                 let block = &mut self.blocks[priv_block];
                 debug_assert!(block.node_id.is_none(), "private block already cached");
@@ -312,58 +310,62 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
     /// Published prefix blocks remain cached for reuse until evicted via LRU.
     pub fn release_slot_blocks(&mut self, slot_blocks: Vec<usize>) {
         for block_id in slot_blocks.into_iter().rev() {
-            let block = &mut self.blocks[block_id];
-            debug_assert!(block.ref_count > 0, "block ref_count underflow");
-            block.ref_count -= 1;
-            if block.ref_count == 0 {
-                self.pinned_blocks -= 1;
-                if block.node_id.is_none() {
-                    self.free_blocks.push(block_id);
-                }
-            }
+            self.unpin_block(block_id);
         }
     }
 
-    fn release_private_block(&mut self, block_id: usize) {
+    fn pin_cached_block(&mut self, block_id: usize) {
         let block = &mut self.blocks[block_id];
-        debug_assert!(block.ref_count > 0);
+        debug_assert!(block.node_id.is_some());
+        if block.ref_count == 0 {
+            self.pinned_blocks += 1;
+            if let Some(key) = block.eviction_key(block_id) {
+                let removed = self.evictable_leaves.remove(&key);
+                debug_assert!(removed, "every unpinned cached leaf is indexed");
+            }
+        }
+        block.ref_count += 1;
+        block.last_used = self.tick;
+    }
+
+    fn unpin_block(&mut self, block_id: usize) {
+        let block = &mut self.blocks[block_id];
+        debug_assert!(block.ref_count > 0, "block ref_count underflow");
         block.ref_count -= 1;
         if block.ref_count == 0 {
             self.pinned_blocks -= 1;
             if block.node_id.is_none() {
                 self.free_blocks.push(block_id);
+            } else if let Some(key) = block.eviction_key(block_id) {
+                self.evictable_leaves.insert(key);
             }
         }
     }
 
     fn alloc_private_block(&mut self) -> Result<usize, BlockPoolError> {
-        if let Some(block_id) = self.free_blocks.pop() {
-            self.tick += 1;
-            let block = &mut self.blocks[block_id];
-            debug_assert_eq!(block.ref_count, 0);
-            block.ref_count = 1;
-            self.pinned_blocks += 1;
-            block.node_id = None;
-            block.parent_node = 0;
-            block.child_count = 0;
-            block.last_used = self.tick;
-            return Ok(block_id);
-        }
-
-        // Evict the LRU unreferenced leaf cached block. Because every live
-        // sequence pins its full ancestor chain, ref_count(parent) >= ref_count(child),
-        // so whenever any unreferenced cached block exists, at least one is a leaf.
-        let victim = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| b.ref_count == 0 && b.node_id.is_some() && b.child_count == 0)
-            .min_by_key(|(_, b)| b.last_used)
-            .map(|(idx, _)| idx);
-
-        let Some(victim_id) = victim else {
-            return Err(BlockPoolError::Exhausted);
+        let block_id = match self.free_blocks.pop() {
+            Some(block_id) => block_id,
+            None => self.evict_oldest_leaf()?,
         };
+        self.tick += 1;
+        let block = &mut self.blocks[block_id];
+        debug_assert_eq!(block.ref_count, 0);
+        block.ref_count = 1;
+        self.pinned_blocks += 1;
+        block.node_id = None;
+        block.parent_node = 0;
+        block.child_count = 0;
+        block.last_used = self.tick;
+        Ok(block_id)
+    }
+
+    fn evict_oldest_leaf(&mut self) -> Result<usize, BlockPoolError> {
+        // Every live sequence pins its full ancestor chain. If any unpinned
+        // cached page exists, at least one is a leaf.
+        let (_, victim_id) = self
+            .evictable_leaves
+            .pop_first()
+            .ok_or(BlockPoolError::Exhausted)?;
 
         let (nid, parent, tokens) = {
             let block = &self.blocks[victim_id];
@@ -377,19 +379,14 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
         self.node_to_block.remove(&nid);
         if parent != 0 {
             let parent_block = self.node_to_block[&parent];
-            self.blocks[parent_block].child_count -= 1;
+            let block = &mut self.blocks[parent_block];
+            block.child_count -= 1;
+            if let Some(key) = block.eviction_key(parent_block) {
+                // Eligibility changed, not recency: keep the parent's old timestamp.
+                self.evictable_leaves.insert(key);
+            }
         }
         self.evictions += 1;
-        self.tick += 1;
-
-        let block = &mut self.blocks[victim_id];
-        debug_assert_eq!(block.ref_count, 0);
-        block.ref_count = 1;
-        self.pinned_blocks += 1;
-        block.node_id = None;
-        block.parent_node = 0;
-        block.child_count = 0;
-        block.last_used = self.tick;
         Ok(victim_id)
     }
 }
@@ -397,6 +394,31 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
 #[cfg(test)]
 mod tests {
     use super::{BlockPoolError, PagedBlockPool};
+
+    fn assert_eviction_index<const N: usize>(pool: &PagedBlockPool<N>) {
+        // This is the old scan, independent of the index's transition helpers.
+        let mut expected = pool
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                block.ref_count == 0 && block.node_id.is_some() && block.child_count == 0
+            })
+            .map(|(id, block)| (block.last_used, id))
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert!(pool.evictable_leaves.iter().copied().eq(expected));
+    }
+
+    fn publish_and_release(pool: &mut PagedBlockPool<2>, tokens: &[u32]) {
+        let (mut blocks, mut node) = pool.match_and_pin_prefix(tokens);
+        let mut cached = blocks.len();
+        pool.ensure_blocks_for_range(&mut blocks, tokens.len())
+            .unwrap();
+        pool.publish_completed_blocks(&mut blocks, tokens, &mut cached, &mut node);
+        pool.release_slot_blocks(blocks);
+        assert_eviction_index(pool);
+    }
 
     #[test]
     fn rejects_zero_blocks_or_zero_page_tokens() {
@@ -468,6 +490,70 @@ mod tests {
         assert_eq!(blocks_d.len(), 4);
         assert_eq!(pool.stats().cached_blocks, 0);
         assert_eq!(pool.stats().evictions, 2);
+    }
+
+    #[test]
+    fn exposing_an_ancestor_keeps_its_original_age() {
+        let mut pool = PagedBlockPool::<2>::new(4).unwrap();
+        publish_and_release(&mut pool, &[1, 2, 3, 4]); // parent 0, leaf 1
+        publish_and_release(&mut pool, &[5, 6]); // leaf 2
+        publish_and_release(&mut pool, &[7, 8]); // leaf 3
+
+        let mut replacement = Vec::new();
+        pool.ensure_blocks_for_range(&mut replacement, 8).unwrap();
+        assert_eq!(replacement, [1, 0, 2, 3]);
+        assert_eq!(pool.stats().evictions, 4);
+        assert_eviction_index(&pool);
+    }
+
+    #[test]
+    fn deduplicating_an_unpinned_leaf_removes_it_until_the_last_owner_releases() {
+        let mut pool = PagedBlockPool::<2>::new(2).unwrap();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        pool.ensure_blocks_for_range(&mut first, 2).unwrap();
+        pool.ensure_blocks_for_range(&mut second, 2).unwrap();
+        pool.publish_completed_blocks(&mut first, &[1, 2], &mut 0, &mut 0);
+        pool.release_slot_blocks(first);
+        assert_eviction_index(&pool);
+
+        pool.publish_completed_blocks(&mut second, &[1, 2], &mut 0, &mut 0);
+        assert_eq!(second, [0]);
+        assert_eviction_index(&pool);
+        let mut replacement = Vec::new();
+        assert_eq!(
+            pool.ensure_blocks_for_range(&mut replacement, 4),
+            Err(BlockPoolError::Exhausted)
+        );
+        assert!(replacement.is_empty());
+        assert_eq!(pool.stats().evictions, 0);
+        assert_eq!(pool.peek_prefix_match(&[1, 2, 3]), (1, 0));
+        assert_eviction_index(&pool);
+
+        pool.release_slot_blocks(second);
+        pool.ensure_blocks_for_range(&mut replacement, 4).unwrap();
+        assert_eq!(replacement, [1, 0]);
+        assert_eq!(pool.stats().evictions, 1);
+        assert_eviction_index(&pool);
+    }
+
+    #[test]
+    fn branch_churn_matches_a_scan_before_and_after_pinning_and_recycling() {
+        let mut pool = PagedBlockPool::<2>::new(8).unwrap();
+        for turn in 0..256 {
+            let prompt = [0, turn % 3, 4, turn % 9, 10, turn % 2];
+            let (mut blocks, mut node) = pool.match_and_pin_prefix(&prompt);
+            let mut published = blocks.len();
+            assert_eviction_index(&pool);
+            pool.ensure_blocks_for_range(&mut blocks, prompt.len())
+                .unwrap();
+            assert_eviction_index(&pool);
+            pool.publish_completed_blocks(&mut blocks, &prompt, &mut published, &mut node);
+            pool.release_slot_blocks(blocks);
+            assert_eviction_index(&pool);
+        }
+        assert!(pool.stats().evictions > 100);
+        assert!(pool.stats().prefix_hit_tokens > 200);
     }
 
     #[test]
