@@ -9,7 +9,7 @@ use engine_core::{
     ExecutionSegment, InferenceStateSet, LogicalStateManager, RecurrentMatrixShape,
     RecurrentStateSpec, WeightBinding,
 };
-use engine_gguf::GgufFile;
+use engine_gguf::{GgufFile, TensorDataReader};
 use engine_nvidia::NvidiaBackend;
 use engine_nvidia::QwenGemvKernel;
 use engine_nvidia::{
@@ -3135,53 +3135,38 @@ fn executes_gdn_gated_norm_and_residual_against_host_equations() {
     }
 }
 
+fn qwen_staging_source(reader: TensorDataReader) -> StagedTensorSource<'static> {
+    let value_type = reader.value_type();
+    if matches!(value_type, 0 | 1) {
+        StagedTensorSource::f32(reader)
+    } else {
+        StagedTensorSource::encoded(
+            reader.spec().clone(),
+            value_type,
+            reader.remaining(),
+            reader,
+        )
+    }
+}
+
 #[test]
-#[ignore = "requires the pinned Qwen GGUF"]
+#[ignore = "requires CUDA and ENGINE_QWEN_GGUF"]
 fn stages_qwen_tensors_with_budget_validation_and_gemv_lookup() {
+    let path = std::env::var_os("ENGINE_QWEN_GGUF").expect("pinned Qwen GGUF path");
+    let provider = QwenGguf::open(path).expect("open pinned Qwen GGUF");
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let provider = QwenGguf::open("/home/nick/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf")
-        .expect("open pinned Qwen GGUF");
 
-    let collect = |names: &[&str]| {
-        names
-            .iter()
-            .map(|name| {
-                let reader = provider.open_tensor(name).expect("open tensor");
-                let spec = reader.spec().clone();
-                let value_type = reader.value_type();
-                let encoded_bytes = reader.remaining();
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            })
-            .collect::<Vec<_>>()
-    };
-
-    // Budget below the requirement must be rejected before any upload.
-    // The norm tensors stage through the F32 path (wrap_f32_stream).
-    let norm_tensors: Vec<StagedTensorSource> = ["output_norm.weight", "blk.0.ssm_dt.bias"]
+    // Charge the decoded scalar view, not the checkpoint's encoded length.
+    let mut total = 0;
+    let norm_tensors = ["output_norm.weight", "blk.0.ssm_dt.bias"]
         .iter()
         .map(|name| {
             let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            let blocks = engine_nvidia::wrap_f32_stream(reader);
-            StagedTensorSource {
-                spec,
-                value_type,
-                encoded_bytes,
-                reader: Box::new(std::io::empty()),
-                f32_blocks: Some(Box::new(blocks)),
-            }
+            total += reader.spec().byte_size().expect("F32 byte length");
+            StagedTensorSource::f32(reader)
         })
         .collect();
-    let total: u64 = norm_tensors.iter().map(|tensor| tensor.encoded_bytes).sum();
     let undersized = CudaQwen35Weights::stage(&context, &stream, total - 1, norm_tensors)
         .err()
         .expect("undersized budget must be rejected before upload");
@@ -3192,11 +3177,17 @@ fn stages_qwen_tensors_with_budget_validation_and_gemv_lookup() {
 
     // A Q5_K tensor stages, finds its kernel family, and dispatches a real
     // GEMV against the staged device weights.
-    let q5_tensors = collect(&["blk.0.attn_qkv.weight"]);
-    // (The F32 norm path above already exercised wrap_f32_stream.)
-    let q5_bytes: u64 = q5_tensors.iter().map(|tensor| tensor.encoded_bytes).sum();
-    let staged = CudaQwen35Weights::stage(&context, &stream, q5_bytes + 1, q5_tensors)
-        .expect("stage Q5_K tensor");
+    let reader = provider
+        .open_tensor("blk.0.attn_qkv.weight")
+        .expect("open tensor");
+    let q5_bytes = reader.remaining();
+    let staged = CudaQwen35Weights::stage(
+        &context,
+        &stream,
+        q5_bytes + 1,
+        vec![qwen_staging_source(reader)],
+    )
+    .expect("stage Q5_K tensor");
     let weight = staged
         .quantized_tensor("blk.0.attn_qkv.weight")
         .expect("staged Q5_K weight");
@@ -3234,12 +3225,12 @@ fn stages_qwen_tensors_with_budget_validation_and_gemv_lookup() {
 }
 
 #[test]
-#[ignore = "requires the pinned Qwen GGUF"]
+#[ignore = "requires CUDA and ENGINE_QWEN_GGUF"]
 fn stages_the_full_pinned_qwen_text_path() {
+    let path = std::env::var_os("ENGINE_QWEN_GGUF").expect("pinned Qwen GGUF path");
+    let provider = QwenGguf::open(path).expect("open pinned Qwen GGUF");
     let context = CudaContext::new(0).expect("CUDA context");
     let stream = context.default_stream();
-    let provider = QwenGguf::open("/home/nick/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf")
-        .expect("open pinned Qwen GGUF");
 
     // Enumerate the full text path: globals plus every language layer's
     // validated binding. The pinned artifact has 64 language layers; the
@@ -3259,37 +3250,10 @@ fn stages_the_full_pinned_qwen_text_path() {
         }
     }
 
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                // Small raw F32/F16 tensors (norms, biases, conv weights)
-                // stage through the dequantized block stream.
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
-
-    let total: u64 = tensors.iter().map(|tensor| tensor.encoded_bytes).sum();
     let staged = CudaQwen35Weights::stage(&context, &stream, 20_u64 << 30, tensors)
         .expect("stage the full text path");
 
@@ -3308,10 +3272,7 @@ fn stages_the_full_pinned_qwen_text_path() {
     ] {
         assert!(staged.quantized_tensor(name).is_some(), "{name} missing");
     }
-    eprintln!(
-        "staged {} tensors, {total} encoded bytes across all families",
-        names.len()
-    );
+    eprintln!("staged {} tensors", names.len());
 }
 
 #[test]
@@ -3447,7 +3408,7 @@ fn decodes_four_layers_against_the_host_reference() {
         ConvolutionStateShape, DataType, KvStateSpec, RecurrentMatrixShape, RecurrentStateSpec,
     };
     use engine_nvidia::host_full_attn_ar_step;
-    use engine_nvidia::{CudaQwen35Decode, CudaQwen35Weights, QwenLayerKind, StagedTensorSource};
+    use engine_nvidia::{CudaQwen35Decode, CudaQwen35Weights, QwenLayerKind};
     use std::sync::Arc;
 
     const GGUF: &str = "/home/nick/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf";
@@ -3476,32 +3437,9 @@ fn decodes_four_layers_against_the_host_reference() {
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     let staged = Arc::new(
         CudaQwen35Weights::stage(&context, &stream, 4_u64 << 30, tensors)
@@ -3633,7 +3571,6 @@ fn same_sequence_prefill_chunk_matches_batch1_hybrid_prefix() {
     };
     use engine_nvidia::{
         CudaQwen35BatchDecode, CudaQwen35Decode, CudaQwen35Weights, QwenLayerKind,
-        StagedTensorSource,
     };
     use std::sync::Arc;
 
@@ -3662,32 +3599,9 @@ fn same_sequence_prefill_chunk_matches_batch1_hybrid_prefix() {
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     let staged = Arc::new(
         CudaQwen35Weights::stage(&context, &stream, 4_u64 << 30, tensors)
@@ -3801,7 +3715,6 @@ fn same_sequence_prefill_chunk_matches_batch1_full_model() {
     };
     use engine_nvidia::{
         CudaHybridState, CudaQwen35BatchDecode, CudaQwen35Decode, CudaQwen35Weights, QwenLayerKind,
-        StagedTensorSource,
     };
     use std::sync::Arc;
 
@@ -3830,32 +3743,9 @@ fn same_sequence_prefill_chunk_matches_batch1_full_model() {
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     let staged = Arc::new(
         CudaQwen35Weights::stage(&context, &stream, 20_u64 << 30, tensors)
@@ -4130,7 +4020,6 @@ fn bisects_four_layer_batched_divergence_by_prefix() {
     };
     use engine_nvidia::{
         CudaQwen35BatchDecode, CudaQwen35Decode, CudaQwen35Weights, QwenLayerKind,
-        StagedTensorSource,
     };
     use std::sync::Arc;
 
@@ -4160,32 +4049,9 @@ fn bisects_four_layer_batched_divergence_by_prefix() {
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     let staged = Arc::new(
         CudaQwen35Weights::stage(&context, &stream, 4_u64 << 30, tensors)
@@ -4728,32 +4594,9 @@ fn decodes_greedy_tokens_matching_llama_server() {
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     let staged = Arc::new(
         CudaQwen35Weights::stage(&context, &stream, 20_u64 << 30, tensors)
@@ -6209,32 +6052,9 @@ fn stage_full_text_path(
             names.push(spec.name().to_owned());
         }
     }
-    let tensors: Vec<StagedTensorSource> = names
+    let tensors = names
         .iter()
-        .map(|name| {
-            let reader = provider.open_tensor(name).expect("open tensor");
-            let spec = reader.spec().clone();
-            let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
-            if matches!(value_type, 0 | 1) {
-                let blocks = engine_nvidia::wrap_f32_stream(reader);
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(std::io::empty()),
-                    f32_blocks: Some(Box::new(blocks)),
-                }
-            } else {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
-            }
-        })
+        .map(|name| qwen_staging_source(provider.open_tensor(name).expect("open tensor")))
         .collect();
     Arc::new(
         CudaQwen35Weights::stage(context, stream, 20_u64 << 30, tensors)

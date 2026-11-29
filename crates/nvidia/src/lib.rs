@@ -75,10 +75,7 @@ pub use quantized::{
 };
 
 #[cfg(feature = "cuda")]
-pub use staging::{
-    CudaQwen35Weights, CudaWeightStagingError, F32SourceError, QwenGemvKernel, StagedTensorSource,
-    WrappingF32Stream, wrap_f32_stream,
-};
+pub use staging::{CudaQwen35Weights, CudaWeightStagingError, QwenGemvKernel, StagedTensorSource};
 
 #[cfg(feature = "cuda")]
 pub use decode::{

@@ -76,10 +76,11 @@ impl WeightTensorSpec {
 
 /// A bounded source of canonical F32 tensor blocks.
 ///
-/// The spec declares `ScalarType::F32` and the dimensions in stream order.
-/// Implementations must return exactly `spec().element_count()` values in that
-/// order before returning `None`. Blocks may be any non-zero size; consumers
-/// enforce the declared total and own the destination allocation.
+/// The spec declares `ScalarType::F32` and the dimensions in stream order and
+/// must stay fixed for the life of the stream. Implementations must return
+/// exactly `spec().element_count()` values in that order before returning `None`.
+/// Blocks may be any non-zero size; consumers enforce the declared total and
+/// own the destination allocation.
 pub trait F32BlockStream {
     type Error;
 

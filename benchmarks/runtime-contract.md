@@ -124,6 +124,26 @@ time). No competing compute process or residual compute allocation remained afte
 Raw logs/header/environment are retained outside Git at
 `desktop:~/ribn-qualification/dc4aed0-device/`.
 
+## Qwen weight staging source host gate (2026-11-29)
+
+The seven CUDA-feature host tests in `engine-nvidia` verify that staging
+budgets F32 from the uploaded stream's own spec and quantized tensors from
+their encoded length. They reject invalid sizes, dtypes and unsupported
+encodings without reading payloads, and preserve kernel first-use order.
+This is not CUDA upload or device-memory qualification.
+
+With `ENGINE_QWEN_GGUF` set to the pinned artifact as above, recheck the
+short staging/GEMV gate first and run the full-text-path gate separately:
+
+```sh
+cargo test --release -p engine-nvidia --features cuda --test cuda_reference --locked \
+  stages_qwen_tensors_with_budget_validation_and_gemv_lookup -- --ignored --exact --test-threads=1
+cargo test --release -p engine-nvidia --features cuda --test cuda_reference --locked \
+  stages_the_full_pinned_qwen_text_path -- --ignored --exact --test-threads=1
+```
+
+Neither device gate was rerun for the staging-source change.
+
 ## AR pre-submit preparation host gate
 
 The real `Engine` now negotiates aggregate work before submission through required

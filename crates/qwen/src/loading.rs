@@ -1,4 +1,3 @@
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,7 +8,7 @@ use engine_gguf::GgufTokenizer;
 use engine_nvidia::NvidiaBackend;
 use engine_nvidia::{
     CudaQwen35Decode, CudaQwen35ServingDispatcher, CudaQwen35Weights, GemvMode, QwenCudaProfile,
-    QwenLayerKind, StagedTensorSource, wrap_f32_stream,
+    QwenLayerKind, StagedTensorSource,
 };
 use ribn::{ExecutionError, ExecutorInfo, GenerationLimits};
 
@@ -306,25 +305,16 @@ fn stage_weights(
         .iter()
         .map(|name| {
             let reader = provider.open_tensor(name).map_err(model_error)?;
-            let spec = reader.spec().clone();
             let value_type = reader.value_type();
-            let encoded_bytes = reader.remaining();
             Ok(if matches!(value_type, 0 | 1) {
-                StagedTensorSource {
-                    spec,
-                    value_type,
-                    encoded_bytes,
-                    reader: Box::new(io::empty()),
-                    f32_blocks: Some(Box::new(wrap_f32_stream(reader))),
-                }
+                StagedTensorSource::f32(reader)
             } else {
-                StagedTensorSource {
-                    spec,
+                StagedTensorSource::encoded(
+                    reader.spec().clone(),
                     value_type,
-                    encoded_bytes,
-                    reader: Box::new(reader),
-                    f32_blocks: None,
-                }
+                    reader.remaining(),
+                    reader,
+                )
             })
         })
         .collect::<Result<Vec<_>, ExecutionError>>()?;
