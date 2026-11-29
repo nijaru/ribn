@@ -1,5 +1,7 @@
 //! Local artifact dispatch for ordinary text generation and serving.
 
+use std::num::NonZeroU64;
+
 /// An explicit Gemma weight-precision override. Omit it to use the package's
 /// native precision. The model loader validates the supported representations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,12 +24,16 @@ pub struct LocalModelOptions {
     pub max_sequences: Option<usize>,
     /// Gemma weight precision override.
     pub quantize: Option<WeightPrecision>,
+    /// Upper limit on native Gemma Metal's requested resident buffer lengths.
+    pub max_resident_bytes: Option<NonZeroU64>,
 }
 
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 mod dispatch {
     use std::{fs, path::PathBuf, sync::Arc};
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    use super::NonZeroU64;
     use super::{LocalModelOptions, WeightPrecision};
     use crate::{GemmaLoadReport, TextError, TextOwner};
 
@@ -54,7 +60,10 @@ mod dispatch {
         #[cfg(feature = "cuda")]
         Qwen(crate::QwenCudaLoadOptions),
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        GemmaMetal(Option<engine_gemma4::Gemma4MetalQuant>),
+        GemmaMetal {
+            quant: Option<engine_gemma4::Gemma4MetalQuant>,
+            max_resident_bytes: Option<NonZeroU64>,
+        },
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         GemmaCuda,
     }
@@ -110,11 +119,17 @@ mod dispatch {
                     ))
                 }
                 #[cfg(all(feature = "metal", target_os = "macos"))]
-                Backend::GemmaMetal(quant) => {
+                Backend::GemmaMetal {
+                    quant,
+                    max_resident_bytes,
+                } => {
+                    let authority = max_resident_bytes
+                        .map(|limit| ribn_foundation::BytePool::new(limit.get()).shared());
                     let (owner, report) = TextOwner::load_gemma_metal(
                         self.path,
                         engine_gemma4::Gemma4MetalFfn::Native,
                         quant,
+                        authority.as_ref(),
                     )?;
                     Ok((owner, LocalModelReport::Gemma(report)))
                 }
@@ -128,6 +143,11 @@ mod dispatch {
     }
 
     fn qwen(options: LocalModelOptions) -> Result<Backend, TextError> {
+        if options.max_resident_bytes.is_some() {
+            return Err(TextError::InvalidInput(
+                "--max-resident-bytes is supported only for native Gemma Metal packages",
+            ));
+        }
         if options.quantize.is_some() {
             return Err(TextError::InvalidInput(
                 "--quantize is not supported for GGUF files; use the artifact's existing encoding",
@@ -173,14 +193,22 @@ mod dispatch {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
             use engine_gemma4::Gemma4MetalQuant as Quant;
-            Ok(Backend::GemmaMetal(options.quantize.map(|q| match q {
-                WeightPrecision::Bf16 => Quant::Bf16,
-                WeightPrecision::Q8 => Quant::Q8,
-                WeightPrecision::Q4 => Quant::Q4,
-            })))
+            Ok(Backend::GemmaMetal {
+                quant: options.quantize.map(|q| match q {
+                    WeightPrecision::Bf16 => Quant::Bf16,
+                    WeightPrecision::Q8 => Quant::Q8,
+                    WeightPrecision::Q4 => Quant::Q4,
+                }),
+                max_resident_bytes: options.max_resident_bytes,
+            })
         }
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         {
+            if options.max_resident_bytes.is_some() {
+                return Err(TextError::InvalidInput(
+                    "--max-resident-bytes is supported only for native Gemma Metal packages",
+                ));
+            }
             if matches!(
                 options.quantize,
                 Some(WeightPrecision::Q4 | WeightPrecision::Q8)

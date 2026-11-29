@@ -7,13 +7,14 @@ use ribn::{Engine, GenerationExecutor};
 use ribn_hf::LocalModelPackage;
 use std::sync::Arc;
 
-/// Logical BF16 weight payload reported after a successful load.
-///
-/// Excludes duplicate representations, backend padding, loading overlap and workspace;
-/// this is neither a process-resident nor a peak-memory measurement.
+/// The selected Gemma 4 loader's byte counts, not process memory or peak usage.
 #[derive(Clone, Copy, Debug)]
 pub struct GemmaLoadReport {
+    /// Materialized weights, excluding runtime buffers and driver overhead.
     pub model_bytes: u64,
+    /// Total requested resident buffer lengths on native model-wide Metal.
+    /// Other paths do not provide this measurement.
+    pub resident_buffer_bytes: Option<u64>,
 }
 
 #[cfg(feature = "cuda")]
@@ -41,7 +42,7 @@ impl TextOwner {
         path: impl Into<std::path::PathBuf>,
         ffn: engine_gemma4::Gemma4MetalFfn,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, None)
+        Self::load_gemma_metal(path, ffn, None, None)
     }
 
     /// Load one unchanged Gemma 4 package on Metal with an explicit FFN policy and
@@ -62,7 +63,27 @@ impl TextOwner {
         ffn: engine_gemma4::Gemma4MetalFfn,
         quant: engine_gemma4::Gemma4MetalQuant,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, Some(quant))
+        Self::load_gemma_metal(path, ffn, Some(quant), None)
+    }
+
+    /// Load Gemma 4 on native model-wide Metal under a caller-supplied
+    /// resident buffer authority. Omit `quant` to use native package precision.
+    ///
+    /// # Errors
+    /// Rejects unsupported shapes, incompatible package precision, insufficient
+    /// authority, or preparation/assembly failure. Does not fall back.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    pub fn load_gemma_with_resident_authority(
+        path: impl Into<std::path::PathBuf>,
+        quant: Option<engine_gemma4::Gemma4MetalQuant>,
+        authority: &Arc<ribn_foundation::BytePool>,
+    ) -> Result<(Self, GemmaLoadReport), TextError> {
+        Self::load_gemma_metal(
+            path,
+            engine_gemma4::Gemma4MetalFfn::Native,
+            quant,
+            Some(authority),
+        )
     }
 
     #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -70,6 +91,7 @@ impl TextOwner {
         path: impl Into<std::path::PathBuf>,
         ffn: engine_gemma4::Gemma4MetalFfn,
         requested_quant: Option<engine_gemma4::Gemma4MetalQuant>,
+        authority: Option<&Arc<ribn_foundation::BytePool>>,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
         let package = LocalModelPackage::open(path).map_err(TextError::processor)?;
         let source = Gemma4Source::open(&package).map_err(TextError::processor)?;
@@ -80,18 +102,30 @@ impl TextOwner {
         let modelwide_eligible = ffn == engine_gemma4::Gemma4MetalFfn::Native
             && source.config().layers().iter().all(|l| l.head_dim <= 512);
         if modelwide_eligible {
-            let model = engine_gemma4::Gemma4MetalModelWide::load(
-                &source,
-                engine_gemma4::Gemma4MetalModelWideConfig {
-                    quant,
-                    ..engine_gemma4::Gemma4MetalModelWideConfig::default()
-                },
-            )
+            use engine_gemma4::{Gemma4MetalModelWide, Gemma4MetalModelWideConfig};
+            let config = Gemma4MetalModelWideConfig {
+                quant,
+                ..Gemma4MetalModelWideConfig::default()
+            };
+            let model = match authority {
+                Some(pool) => {
+                    Gemma4MetalModelWide::load_with_resident_authority(&source, config, pool)
+                }
+                None => Gemma4MetalModelWide::load(&source, config),
+            }
             .map_err(TextError::processor)?;
-            let loaded_bytes = model.weights_bytes();
+            let report = GemmaLoadReport {
+                model_bytes: model.weights_bytes(),
+                resident_buffer_bytes: Some(model.resident_bytes()),
+            };
             let executor = engine_gemma4::Gemma4MetalModelWideExecutor::new(model)
                 .map_err(TextError::processor)?;
-            return assemble_batched(&package, executor, loaded_bytes);
+            return assemble_batched(&package, executor, report);
+        }
+        if authority.is_some() {
+            return Err(TextError::InvalidInput(
+                "a resident buffer limit requires native model-wide Gemma Metal (head_dim <= 512)",
+            ));
         }
         if quant != engine_gemma4::Gemma4MetalQuant::Bf16 {
             return Err(TextError::InvalidInput(
@@ -163,7 +197,7 @@ impl TextOwner {
 fn assemble_batched<E>(
     package: &LocalModelPackage,
     executor: E,
-    model_bytes: u64,
+    report: GemmaLoadReport,
 ) -> Result<(TextOwner, GemmaLoadReport), TextError>
 where
     E: GenerationExecutor + 'static,
@@ -190,7 +224,7 @@ where
         GemmaProcessor::open(package, ProcessorLimits::default()).map_err(TextError::processor)?,
     );
     let owner = TextOwner::new(processor, shutdown, handle, TextConfig::default())?;
-    Ok((owner, GemmaLoadReport { model_bytes }))
+    Ok((owner, report))
 }
 
 fn assemble<E>(
@@ -208,5 +242,11 @@ where
         GemmaProcessor::open(package, ProcessorLimits::default()).map_err(TextError::processor)?,
     );
     let owner = TextOwner::new(processor, shutdown, handle, TextConfig::default())?;
-    Ok((owner, GemmaLoadReport { model_bytes }))
+    Ok((
+        owner,
+        GemmaLoadReport {
+            model_bytes,
+            resident_buffer_bytes: None,
+        },
+    ))
 }

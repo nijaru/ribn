@@ -55,6 +55,41 @@ fn a_regular_file_is_dispatched_without_requiring_a_gguf_suffix() {
 }
 
 #[test]
+fn resident_limit_is_not_ignored_by_other_loaders() {
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap().to_string();
+    let reasons = "--max-resident-bytes is supported only for native Gemma Metal packages";
+    #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+    let artifacts = [FILE, PACKAGE];
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let artifacts = [FILE];
+    for artifact in artifacts {
+        rejected(
+            &[
+                "run",
+                artifact,
+                "--prompt",
+                "hi",
+                "--max-resident-bytes",
+                "1",
+            ],
+            reasons,
+        );
+        rejected(
+            &[
+                "serve",
+                artifact,
+                "--bind",
+                &address,
+                "--max-resident-bytes",
+                "1",
+            ],
+            reasons,
+        );
+    }
+}
+
+#[test]
 fn unsupported_builds_reject_before_preparation() {
     #[cfg(all(feature = "metal", target_os = "macos", not(feature = "cuda")))]
     rejected(

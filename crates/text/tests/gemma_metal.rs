@@ -2,9 +2,8 @@
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
 use ribn::GenerationOptions;
-use ribn_text::{
-    Gemma4MetalFfn, LocalModelLoad, LocalModelOptions, LocalModelReport, TextInput, TextOwner,
-};
+use ribn_foundation::BytePool;
+use ribn_text::{Gemma4MetalFfn, TextInput, TextOwner};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -40,25 +39,27 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
         .map(|step| u32::try_from(step["chosen"].as_u64().unwrap()).unwrap())
         .collect();
 
+    let authority = BytePool::new(32 << 30).shared();
     for ffn in [Gemma4MetalFfn::Native, Gemma4MetalFfn::ExperimentalGraph] {
         // This ignored qualification gate targets the M3 Max Native ModelWide
         // and experimental Graph lanes. Unsupported preparation is a failure
         // here, never fallback evidence.
         let package = environment("RIBN_GEMMA_PACKAGE");
-        let mut owner = match ffn {
+        let (mut owner, report) = match ffn {
             Gemma4MetalFfn::Native => {
                 let (owner, report) =
-                    LocalModelLoad::resolve(package, LocalModelOptions::default())
-                        .expect("ordinary artifact dispatch")
-                        .load()
-                        .expect("ordinary package/text-owner assembly");
-                assert!(matches!(report, LocalModelReport::Gemma(r) if r.model_bytes > 0));
-                owner
+                    TextOwner::load_gemma_with_resident_authority(package, None, &authority)
+                        .expect("native package/text-owner assembly under a shared authority");
+                let charged = report.resident_buffer_bytes.expect("native backing grant");
+                assert!(charged > report.model_bytes);
+                assert_eq!(authority.granted(), charged);
+                (owner, report)
             }
             Gemma4MetalFfn::ExperimentalGraph => {
-                TextOwner::load_gemma(package, ffn)
-                    .expect("explicit experimental Graph assembly")
-                    .0
+                let (owner, report) = TextOwner::load_gemma(package, ffn)
+                    .expect("explicit experimental Graph assembly");
+                assert_eq!(report.resident_buffer_bytes, None);
+                (owner, report)
             }
         };
         for _ in 0..2 {
@@ -102,8 +103,13 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
             first.tokens, second.tokens,
             "{ffn:?}: repeated 16-token prefix must be deterministic"
         );
+        assert_eq!(
+            authority.granted(),
+            report.resident_buffer_bytes.unwrap_or(0)
+        );
         owner
             .shutdown()
             .expect("physical shutdown through the shared model owner");
+        assert_eq!(authority.granted(), 0);
     }
 }

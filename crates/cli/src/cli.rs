@@ -84,6 +84,13 @@ pub(crate) fn parse_load(
                     .map_err(|_| "--device expects a non-negative device ordinal".to_owned())?,
             );
         }
+        "--max-resident-bytes" => {
+            load.max_resident_bytes = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("{name} expects a positive byte count fitting u64"))?,
+            );
+        }
         "--quantize" => {
             load.quantize = Some(match value {
                 "bf16" => WeightPrecision::Bf16,
@@ -146,6 +153,8 @@ mod tests {
                 "q4",
                 "--context-length",
                 "8192",
+                "--max-resident-bytes",
+                "21474836480",
             ]),
             "usage",
         )
@@ -154,6 +163,13 @@ mod tests {
         // Compatibility is validated by the selected loader, not the parser.
         assert_eq!(options.load.context_tokens, Some(8192));
         assert_eq!(options.load.quantize, Some(WeightPrecision::Q4));
+        assert_eq!(
+            options
+                .load
+                .max_resident_bytes
+                .map(std::num::NonZeroU64::get),
+            Some(20 << 30)
+        );
     }
 
     #[test]
@@ -169,6 +185,9 @@ mod tests {
             vec!["m", "--context-length", "0"],
             vec!["m", "--device", "-1"],
             vec!["m", "--quantize", "q3"],
+            vec!["m", "--max-resident-bytes"],
+            vec!["m", "--max-resident-bytes", "0"],
+            vec!["m", "--max-resident-bytes", "18446744073709551616"],
             vec!["m", "--unknown", "1"],
         ] {
             assert!(parse(&args(&items), "usage").is_err(), "{items:?}");

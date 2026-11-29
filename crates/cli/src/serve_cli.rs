@@ -128,12 +128,20 @@ mod tests {
                 device: Some(1),
                 context_tokens: Some(512),
                 max_sequences: Some(2),
-                quantize: None,
+                ..LocalModelOptions::default()
             }
         );
         assert_eq!(
             parse(&args(&["pkg"])).unwrap().load,
             LocalModelOptions::default()
+        );
+        let capped = parse(&args(&["pkg", "--max-resident-bytes", "4294967296"])).unwrap();
+        assert_eq!(
+            capped
+                .load
+                .max_resident_bytes
+                .map(std::num::NonZeroU64::get),
+            Some(4 << 30)
         );
         for (flag, expected) in [
             ("bf16", WeightPrecision::Bf16),
@@ -156,6 +164,7 @@ mod tests {
             vec!["m", "other"],
             vec!["m", "--model-name", "a", "--model-name", "b"],
             vec!["pkg", "--quantize", "q3"],
+            vec!["pkg", "--max-resident-bytes", "0"],
         ] {
             assert!(parse(&args(&values)).is_err(), "{values:?}");
         }

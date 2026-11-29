@@ -14,10 +14,19 @@ pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
         } => eprintln!(
             "ready: active sequence limit={max_sequences}; application request capacity={capacity}; sequence state reservation={reserved_sequence_bytes} bytes; device free after preparation={free_after_preparation_bytes} bytes"
         ),
-        LocalModelReport::Gemma(report) => eprintln!(
-            "ready: application request capacity={capacity}; materialized model bytes={} (not resident or peak bytes)",
-            report.model_bytes
-        ),
+        LocalModelReport::Gemma(report) => {
+            if let Some(bytes) = report.resident_buffer_bytes {
+                eprintln!(
+                    "ready: application request capacity={capacity}; materialized weight bytes={}; resident buffer bytes={bytes} (requested lengths, not peak memory)",
+                    report.model_bytes
+                );
+            } else {
+                eprintln!(
+                    "ready: application request capacity={capacity}; materialized weight bytes={} (not resident or peak bytes)",
+                    report.model_bytes
+                );
+            }
+        }
     }
 }
 
