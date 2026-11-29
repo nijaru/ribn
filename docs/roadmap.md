@@ -87,12 +87,14 @@ Neither workload establishes a clean competitive ranking.
    [Q4 row-grid control](../benchmarks/gemma4-metal-baseline.md#q4-shared-row-grid-gemv-screen-2026-11-29)
    was bit-exact at widths 2–4 but slowed short width-4 decode, even with axes
    swapped. Register reuse and threadgroup staging changed the stock singleton
-   results; keep stock. Q8's fused FFN matched dual projection plus GeGLU, not two
-   separate projections on the captured real input. Test an explicit reduction
-   with real operands before more full-model timing. Specify the quantized
-   arithmetic contract for unpacking, accumulation, reduction order and rounding
-   across scalar, packed and fused forms. Qualify it across widths before promotion,
-   with separate cold and cached replay gates.
+   results. The [explicit reduction screen](../benchmarks/gemma4-metal-baseline.md#explicit-q4q8-reduction-on-captured-ffn-inputs-2026-11-29)
+   preserved projection and fused outputs across widths 1–4 on real layer-0
+   operands, but changed Q4 and Q8 stock singleton results. Stock shaders
+   compiled with fast math off agreed across the sampled Q8 split and fused
+   paths, but also changed stock results. Keep stock. A replacement must name
+   the serial control it preserves or qualify a new numerical baseline against
+   independent quality checks. Gate cold and cached replay separately before
+   considering promotion.
    Formal multi-process matched-quality external serving cohorts, quantized task
    QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
 3. **Native versus externally prepared executor, concurrently.**

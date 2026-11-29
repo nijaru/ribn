@@ -3174,3 +3174,53 @@ full-model timing. In particular, an internally exact packed kernel is not
 sufficient if its new width-1 path has already changed. Patches, numerical
 comparisons and raw timings are retained under `shared-weight/` alongside the
 ignored pressure evidence.
+
+#### Explicit Q4/Q8 reduction on captured FFN inputs (2026-11-29)
+
+**Not promoted.** On M3 Max at `0db2bc3`, a disposable tap captured layer 0's
+actual BF16 FFN inputs, packed gate and up weights, affine metadata, and stock
+fused output. The native group-64 packages rebuilt from the same E4B snapshot
+matched the archived SHA-256 manifests. The four Q4 rows came from the forced
+telescope history (positions 29, 34, 42 and 58); the four Q8 rows came from
+river cleanup (31, 36, 44 and 58). Both matrices were `10240 × 2560`. The tap
+left all 32 serial logit rows bit-identical to a fresh no-tap run in each
+encoding. It matched all 32 archived Q4 rows and all six saved Q8 rows. The
+standalone Metal replay also reproduced all eight captured stock fused rows
+exactly.
+
+The candidate unpacks each code once across up to four rows. It uses FP32
+`fma(q, scale, bias)` for each weight and FP32 `fma(w, x, acc)` in ascending
+inner-index order within each lane. Each lane visits 16 contiguous weights
+per 512-weight tile. A fixed shuffle-down tree at offsets 16, 8, 4, 2 and 1
+reduces the lanes before one BF16 round-to-nearest-even. With Metal fast math
+off, every singleton FP32 output matched an independent CPU implementation
+of that tree bit-for-bit. Rotating the four inputs through every position at
+widths 2–4 made no changes to the candidate's FP32 projection sums, BF16 gate
+and up words, or fused GeGLU outputs. Fused GeGLU matched separate projections
+followed by the same table and BF16 product. The previously exact Q4 row grid
+again matched stock singleton, but the candidate did not match either one.
+
+| Singleton comparison (differing BF16 words) | Q4 | Q8 |
+| --- | ---: | ---: |
+| Explicit projection vs. stock projection | 7 / 81,920 | 15 / 81,920 |
+| Explicit fused GeGLU vs. stock fused GeGLU | 6 / 40,960 | 13 / 40,960 |
+| Stock split GeGLU vs. stock fused GeGLU | 0 / 40,960 | 7 / 40,960 |
+| Same split/fused control with fast math off | 0 / 40,960 | 0 / 40,960 |
+
+The unchanged stock kernels in the fast-math-off diagnostic library also
+changed singleton projections (7 Q4 and 5 Q8 words) and fused outputs (7 Q4
+and 8 Q8 words) relative to default. The two libraries append different probe
+kernels, so this does not isolate a particular compiler transformation. Against
+independently computed FP64 affine dots rounded to BF16, the candidate differed
+in 5 Q4 and 8 Q8 words, compared with 6 and 12 for stock singleton. Those
+counts do not qualify replacement logits or task quality. With default fast
+math, the tested Q8 split and fused outputs disagree on identical inputs. A
+unified contract must name which serial control it preserves or qualify a new
+numerical baseline.
+
+No candidate full-model rollout, cold/cache replay, timing, or HTTP gate was
+run. Keep stock under the current serial-equivalence rule. Before considering
+a changed arithmetic baseline, require fixed-history full-model checks
+(including cold and cached replay) and independent quality acceptance. The
+capture patch, runner, operands, and log are under `explicit-reduction/`
+alongside the ignored pressure evidence.
