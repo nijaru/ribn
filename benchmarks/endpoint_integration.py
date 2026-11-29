@@ -310,7 +310,6 @@ class RealClientTests(unittest.TestCase):
         self.assertEqual(report["slo_attainment"]["failed_requests"], 1)
         self.assertEqual(report["slo_attainment"]["attempted_fraction"], 0.5)
         # Native successful-only totals exclude the empty response's one EOS.
-        # They cannot stand for all completed output work (2 + 1 tokens).
         self.assertEqual(report["completion_tokens"], 2)
         failed = [r for r in captured["raw"] if r.get("error")]
         self.assertEqual(len(failed), 1)
@@ -328,6 +327,20 @@ class RealClientTests(unittest.TestCase):
         )
         self.assertEqual(usage["usage"]["completion_tokens"], 1)
         self.assertEqual(data[-1], "[DONE]")
+        prompt_tokens = sum(captured["prompt_lengths"])
+        self.assertEqual(
+            report["terminal_usage"],
+            {
+                "verified_requests": 2,
+                "unverified_requests": 0,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 3,
+                "total_tokens": prompt_tokens + 3,
+                "empty_stop_usage_by_request": {
+                    failed[0]["metadata"]["x_request_id"]: usage["usage"],
+                },
+            },
+        )
 
     def test_single_token_response_has_no_itl_metric(self):
         captured = self.exercise("single-token", warmup=0)

@@ -650,6 +650,108 @@ class EndpointTests(unittest.TestCase):
                     export(directory, ordinary, changed, summary)
                     self.assertFalse(validate(directory)["protocol_valid"])
 
+    def test_empty_stop_adds_terminal_usage_not_native_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            ordinary, raw, summary = fixture(directory, slos=True)
+            provenance = directory / "invocation.json"
+            invocation = json.loads(provenance.read_text())
+            provenance.write_text(json.dumps({**invocation, "client_timezone": "UTC"}))
+            error = {
+                "type": "InvalidInferenceResultError",
+                "message": "InvalidInferenceResultError('Invalid inference result: "
+                "No responses with actual content were received from the server "
+                "(only usage/metadata, null/empty data, or [DONE] markers)')",
+            }
+            ordinary[0].update(error=error, metrics={})
+            raw[0]["error"] = error
+            empty_usage = {
+                "prompt_tokens": 16,
+                "completion_tokens": 1,
+                "total_tokens": 17,
+            }
+            choice = {"index": 0, "text": "", "finish_reason": "stop"}
+            finish = {"object": "text_completion", "choices": [choice]}
+            terminal = {
+                "object": "text_completion",
+                "choices": [],
+                "usage": empty_usage,
+            }
+            raw[0]["responses"][:2] = [message(finish), message(terminal)]
+            summary["error_request_count"] = {"avg": 1, "unit": "requests"}
+            for name in (
+                "request_count",
+                "total_osl",
+                "total_usage_prompt_tokens",
+                "total_usage_completion_tokens",
+                "total_usage_total_tokens",
+                "request_throughput",
+                "output_token_throughput",
+                "good_request_count",
+                "good_request_fraction",
+                "goodput",
+            ):
+                summary[name]["avg"] /= 2
+            for variant in (
+                "empty stop",
+                "truncated",
+                "bad usage",
+                "late error",
+                "visible text",
+                "cancelled",
+                "different error",
+            ):
+                with self.subTest(variant=variant):
+                    rows, requests = copy.deepcopy((ordinary, raw))
+                    responses = requests[0]["responses"]
+                    if variant == "truncated":
+                        responses.pop()
+                    elif variant == "bad usage":
+                        responses[1] = message(
+                            {**terminal, "usage": {**empty_usage, "total_tokens": 18}}
+                        )
+                    elif variant == "late error":
+                        responses.append(message({"error": {"message": "fault"}}))
+                    elif variant == "visible text":
+                        responses[0] = message(
+                            {**finish, "choices": [{**choice, "text": "hello"}]}
+                        )
+                    elif variant == "cancelled":
+                        rows[0]["metadata"]["was_cancelled"] = True
+                        requests[0]["metadata"]["was_cancelled"] = True
+                    elif variant == "different error":
+                        requests[0]["error"] = {"type": "TimeoutError"}
+                    export(directory, rows, requests, summary)
+                    report = validate(directory)
+                    self.assertTrue(report["protocol_valid"])
+                    self.assertEqual(report["successful_requests"], 1)
+                    self.assertEqual(report["failed_requests"], 1)
+                    self.assertEqual(report["completion_tokens"], 2)
+                    self.assertEqual(set(report["request_timing_ns"]), {"1"})
+                    self.assertEqual(
+                        report["slo_attainment"]["attempted_fraction"], 0.5
+                    )
+                    self.assertEqual(
+                        report["aggregate_rate_audit"]["rates_per_second"][
+                            "output_token_throughput"
+                        ],
+                        0.5,
+                    )
+                    recovered = variant == "empty stop"
+                    self.assertEqual(
+                        report["terminal_usage"],
+                        {
+                            "verified_requests": 2 if recovered else 1,
+                            "unverified_requests": 0 if recovered else 1,
+                            "prompt_tokens": 32 if recovered else 16,
+                            "completion_tokens": 3 if recovered else 2,
+                            "total_tokens": 35 if recovered else 18,
+                            "empty_stop_usage_by_request": {"0": empty_usage}
+                            if recovered
+                            else {},
+                        },
+                    )
+
     def test_failures_remain_in_attempted_work_and_do_not_inflate_tokens(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
