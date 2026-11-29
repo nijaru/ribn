@@ -3128,3 +3128,49 @@ screening a weight-reusing projection, not as grounds for a fallback that change
 numerical behavior again at width 4. No HTTP timing or task-quality gate was run;
 Q8 was not changed or rerun. The patch, fixed-history metrics and six raw timing
 runs are in `shared-row-grid/` alongside the ignored pressure evidence.
+
+#### Q4 weight reuse and grid-order screen (2026-11-29)
+
+Two disposable kernels at `89220b0` tried to keep the singleton projection's
+arithmetic while sharing weight loads across widths 1–4. The register variant
+loaded each packed chunk and its affine metadata outside the row loop, with one
+output column per SIMD group. The threadgroup variant staged four columns of
+packed weights and metadata once and assigned a separate pair of SIMD groups to
+each input row. Width 1 read global weights through the same shader without
+staging. Singleton fusions and the wider GEMM paths were unchanged.
+
+The hash-verified native Q4 package and all 32 forced steps of the telescope
+history were the first screen. Packed positions were tested with the target in
+both the first and last rows, against the fixed stock serial rows:
+
+| Candidate | Serial rows bit-identical to stock | Packed rows bit-identical to its own serial, per width and position |
+| --- | ---: | ---: |
+| Register reuse | 0/32 | 1/32 |
+| Threadgroup staging | 0/32 | 32/32 |
+| Row grid, input row in X | 32/32 | 32/32 |
+
+The register variant already selected `31099` instead of `12002` at serial
+step 15. Threadgroup staging selected `49757` instead of `47277` at serial
+step 7, even with staging off. Its intra-variant equality therefore does not
+preserve the stock numerical contract. Both explicitly shared-load variants
+stopped before timing. The observed changes do not establish a particular
+compiler transformation.
+
+The third arm only swapped the axes of the prior exact row grid: adjacent X
+coordinates now compute different input rows for the same weight tile. It
+passed the first numerical screen, but did not explicitly reduce the shader's
+weight loads. A fresh six-process timing comparison used the same interleaved
+method as the prior grid screen. Short width-2 medians moved from 13.67 to
+16.33 ms; short width-4 medians moved from 18.95 to 24.44 ms (+29.0%), with
+nonoverlapping process ranges at both widths. At width 4 the ranges were
+16.21–21.60 ms stock and 22.95–30.33 ms with the axes swapped. The 512-token
+width-4 medians were 23.79 and 29.83 ms, with overlapping ranges. Axis order
+alone did not recover performance; the test did not measure launch order or
+cache behavior. Broader numerics and serving gates were not run for this arm.
+
+**Keep stock.** The next arithmetic candidate needs an explicit reduction
+contract and an operator-level check on captured real activations before more
+full-model timing. In particular, an internally exact packed kernel is not
+sufficient if its new width-1 path has already changed. Patches, numerical
+comparisons and raw timings are retained under `shared-weight/` alongside the
+ignored pressure evidence.
