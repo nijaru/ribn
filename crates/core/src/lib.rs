@@ -12,7 +12,7 @@ pub mod state;
 pub mod tensor;
 pub mod weights;
 
-pub use backend::{BackendError, BackendSubmissionId, ComputeBackend};
+pub use backend::{BackendError, BackendSubmissionId, ComputeBackend, StateRelease};
 pub use device::DeviceId;
 pub use execution::{
     BatchError, ExecutionBatch, ExecutionBatchEvent, ExecutionEvent, ExecutionPhase,

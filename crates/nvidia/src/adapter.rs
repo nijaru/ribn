@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use engine_core::DeviceId;
-use engine_core::backend::{BackendError, BackendSubmissionId, ComputeBackend};
+use engine_core::backend::{BackendError, BackendSubmissionId, ComputeBackend, StateRelease};
 use engine_core::execution::{
     ExecutionBatch, ExecutionBatchEvent, ExecutionEvent, ExecutionSegment,
 };
@@ -30,14 +30,18 @@ pub trait NvidiaDispatcher: Send {
 
     /// Release dispatcher-owned physical state associated with one logical
     /// inference-state set. Stateless/reference dispatchers use the no-op.
+    /// Report [`StateRelease::Deferred`] if pending device work still references it.
     ///
     /// # Errors
     ///
     /// Returns a backend error when the dispatcher cannot release the state.
     /// Release must be idempotent after success: logical release can fail and
     /// cause a later retry. An error must retain resources still needed by work.
-    fn release_inference_state(&mut self, _state: &InferenceStateSet) -> Result<(), BackendError> {
-        Ok(())
+    fn release_inference_state(
+        &mut self,
+        _state: &InferenceStateSet,
+    ) -> Result<StateRelease, BackendError> {
+        Ok(StateRelease::Released)
     }
 
     /// Dispatch one scheduler-selected multi-request batch synchronously.
@@ -222,7 +226,10 @@ impl<D: NvidiaDispatcher> ComputeBackend for NvidiaBackend<D> {
         self.device
     }
 
-    fn release_inference_state(&mut self, state: &InferenceStateSet) -> Result<(), BackendError> {
+    fn release_inference_state(
+        &mut self,
+        state: &InferenceStateSet,
+    ) -> Result<StateRelease, BackendError> {
         self.dispatcher.release_inference_state(state)
     }
 
@@ -338,9 +345,9 @@ mod tests {
         fn release_inference_state(
             &mut self,
             _state: &InferenceStateSet,
-        ) -> Result<(), BackendError> {
+        ) -> Result<StateRelease, BackendError> {
             self.releases += 1;
-            Ok(())
+            Ok(StateRelease::Deferred)
         }
     }
 
@@ -511,9 +518,12 @@ mod tests {
         );
         let state = InferenceStateSet::new(Vec::new()).expect("state");
 
-        backend
-            .release_inference_state(&state)
-            .expect("release state");
+        assert_eq!(
+            backend
+                .release_inference_state(&state)
+                .expect("release state"),
+            StateRelease::Deferred
+        );
         assert_eq!(backend.dispatcher().releases, 1);
     }
 

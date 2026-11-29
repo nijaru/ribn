@@ -53,6 +53,17 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
+/// Outcome of releasing backend physical continuation state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StateRelease {
+    /// Physical storage is no longer referenced by queued device work and has
+    /// been released (or was absent). Callers may refund logical reservations.
+    Released,
+    /// Queued device work still references this state. Physical storage stays
+    /// owned until settlement, and callers must retain logical reservations.
+    Deferred,
+}
+
 pub trait ComputeBackend: Send {
     /// The device this backend executes on. Continuation state must be resident here.
     fn device(&self) -> DeviceId;
@@ -112,17 +123,20 @@ pub trait ComputeBackend: Send {
     /// Release backend-owned physical resources associated with one logical
     /// inference-state set. Stateless backends may keep the default no-op.
     ///
-    /// This is a lifecycle operation, not model execution. Callers must not
-    /// release state while a submission still owns it.
+    /// Only [`StateRelease::Released`] authorizes refunding logical reservations.
+    /// [`StateRelease::Deferred`] records release intent while retaining storage.
     ///
     /// # Errors
     ///
-    /// Returns a backend error when physical state cannot be released safely.
+    /// Returns a backend error when ownership is uncertain.
     /// Successful release must be idempotent across retries. When device
     /// ownership is uncertain, return an error and retain physical resources;
     /// the runtime then retains the terminal request and logical allocations.
-    fn release_inference_state(&mut self, _state: &InferenceStateSet) -> Result<(), BackendError> {
-        Ok(())
+    fn release_inference_state(
+        &mut self,
+        _state: &InferenceStateSet,
+    ) -> Result<StateRelease, BackendError> {
+        Ok(StateRelease::Released)
     }
 
     /// Submit a multi-request batch without requiring host synchronization

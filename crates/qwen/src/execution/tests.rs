@@ -22,6 +22,7 @@ enum BackendFault {
 struct Control {
     pending_polls: usize,
     fault: Option<BackendFault>,
+    defer_release: bool,
     probe_preparation: bool,
     releases: usize,
     admissions: Vec<SequenceId>,
@@ -100,7 +101,10 @@ impl ComputeBackend for Backend {
         }
         Ok(self.pending.take())
     }
-    fn release_inference_state(&mut self, _: &InferenceStateSet) -> Result<(), BackendError> {
+    fn release_inference_state(
+        &mut self,
+        _: &InferenceStateSet,
+    ) -> Result<StateRelease, BackendError> {
         assert!(self.pending.is_none(), "release precedes barrier");
         let mut control = self.control.lock().unwrap();
         if matches!(control.fault, Some(BackendFault::Release)) {
@@ -108,8 +112,11 @@ impl ComputeBackend for Backend {
                 "injected release failure".into(),
             ));
         }
+        if control.defer_release {
+            return Ok(StateRelease::Deferred);
+        }
         control.releases += 1;
-        Ok(())
+        Ok(StateRelease::Released)
     }
 }
 
@@ -410,6 +417,42 @@ fn adapter_release_failure_is_retryable_after_output_completion() {
     control.lock().unwrap().fault = None;
     engine.step().unwrap();
     assert_eq!(engine.status().requests, 0);
+    assert_eq!(control.lock().unwrap().releases, 1);
+}
+
+#[test]
+fn deferred_physical_release_keeps_the_sequence_and_its_full_charge_until_retry() {
+    const SEQUENCE_BYTES: u64 = 32;
+    let control = Arc::new(Mutex::new(Control {
+        defer_release: true,
+        ..Control::default()
+    }));
+    let pool = ribn_foundation::BytePool::new(SEQUENCE_BYTES).shared();
+    let model = model_with_requirements(control.clone(), Arc::clone(&pool), fixture_requirements());
+    let mut engine = engine_with_model(model);
+    let mut input = request(vec![1]);
+    input.options.max_output_tokens = 1;
+    engine.enqueue(input).unwrap();
+    engine.step().unwrap();
+    assert_eq!(pool.granted(), SEQUENCE_BYTES);
+    let wait = pool.capacity_wait();
+
+    let error = engine.step().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Qwen physical state release is deferred")
+    );
+    assert_eq!(engine.status().active_sequences, 1);
+    assert_eq!(pool.granted(), SEQUENCE_BYTES);
+    assert!(!wait.changed());
+    assert_eq!(control.lock().unwrap().releases, 0);
+
+    control.lock().unwrap().defer_release = false;
+    engine.step().unwrap();
+    assert_eq!(engine.status().active_sequences, 0);
+    assert_eq!(pool.granted(), 0);
+    assert!(wait.changed());
     assert_eq!(control.lock().unwrap().releases, 1);
 }
 

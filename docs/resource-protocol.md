@@ -232,7 +232,11 @@ allocation. Upload and initialization start only after all buffers have owners.
 A failure with workspace storage transfers it and the full request lease to the
 same retirement owner. BERT uses one private stream per encoder: all buffer
 accesses are ordered there, so request allocation does not attempt fallible
-cross-stream tracking-event creation after acquiring a pointer. The
+cross-stream tracking-event creation after acquiring a pointer. Enqueue and
+retirement drain serialize stream operations. They acquire the stream lock before
+the retirement-state lock and release both before returning pool leases. A submission
+waits on its own completion event. Encoder construction waits for the host weight
+uploads to finish before returning. The
 [device gate](../benchmarks/encoder-qualification.md#cuda-shutdown-and-consumer-retirement-2026-11-28)
 qualifies refund and retry after encoder shutdown and partial construction, with
 sibling pool pressure on another CUDA stream. This is request-workspace
@@ -662,13 +666,22 @@ multiple submissions without singleton overwrite.
   and temporary reorder capacity before launch; a stalled consumer cannot hold an
   unbounded reorder list. Unknown completion faults the owner across all dependent work.
 - A backend release acknowledgement must prove storage safely reusable/released, or
-  transfer storage **and its charge** to an executor-owned retirement record. Returning
-  success while deferring only the physical buffer cannot authorize a logical refund.
-  The current NVIDIA deferred-release/Qwen-refund seam must change before overlap enables
-  it as an ordinary path. Kernel completion alone does not prove queued frees completed.
+  transfer storage **and its charge** to an executor-owned retirement record.
+  `ComputeBackend::release_inference_state` reports `StateRelease::Released` when
+  the physical state has been removed from the registry or is already absent.
+  NVIDIA reports `StateRelease::Deferred` while a pending submission references the
+  state. Qwen keeps the sequence and its full `BytePool` charge until a release retry
+  returns `Released`. An unproven drain returns an error and also retains the charge.
+  Kernel completion alone does not prove queued frees completed.
 - Shutdown closes admission, abandons new unsubmitted preparation and drains/quarantines
   every submitted owner. Failed drain retains table/staging/output slots and charges for
   retry; no slot generation or pool charge recycles on cancellation, Drop or timeout.
+  After a Qwen partial enqueue or completion-event recording failure, the NVIDIA
+  dispatcher quarantines the offer's pinned slot leases and state references without
+  a completion event, faults execution and attempts one stream barrier. Successful
+  completion recycles the quarantined slots once and leaves execution faulted. A failed
+  barrier retains the resources for a later retry. Dispatcher Drop checks for unresolved
+  work and retains CUDA resources if its final barrier fails.
 
 ### Speculative settlement
 
