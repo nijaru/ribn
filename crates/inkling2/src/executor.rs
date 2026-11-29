@@ -236,30 +236,30 @@ impl GenerationExecutor for Inkling2Executor {
         }
         let sampling = request.options.sampling;
         if !sampling.temperature.is_finite() || sampling.temperature < 0.0 {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "sampling temperature must be finite and nonnegative",
             )));
         }
         if !sampling.top_p.is_finite() || sampling.top_p <= 0.0 || sampling.top_p > 1.0 {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "sampling top_p must be in (0, 1]",
             )));
         }
         let Ok(prompt_len) = u32::try_from(request.tokens.len()) else {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "prompt length exceeds u32",
             )));
         };
         let output_budget = request.options.max_output_tokens;
         if prompt_len == 0 || output_budget == 0 {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "prompt and max_output_tokens must be positive",
             )));
         }
         if u64::from(prompt_len) + u64::from(output_budget)
             > u64::from(self.info.limits.context_tokens)
         {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "prompt plus output exceeds prepared context capacity",
             )));
         }
@@ -267,10 +267,11 @@ impl GenerationExecutor for Inkling2Executor {
         if request
             .tokens
             .iter()
-            .any(|&tok| usize::try_from(tok).is_ok_and(|id| id >= vocab))
+            .chain(&request.options.stop_tokens)
+            .any(|&tok| usize::try_from(tok).map_or(true, |id| id >= vocab))
         {
-            return Ok(Admission::Rejected(ExecutionError::new(
-                "prompt contains token ID outside unpadded vocabulary",
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
+                "prompt or stop token ID outside unpadded vocabulary",
             )));
         }
 

@@ -18,6 +18,11 @@ mod scheduling;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXHAUST_NEXT_ID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StepStatus {
     pub submitted: bool,
@@ -555,36 +560,30 @@ impl Engine {
             );
             match admitted {
                 Ok(Admission::Ready) => {
-                    let seq_id = self.slots[index].as_ref().expect("waiting slot exists").id;
-                    let replay_tokens = self.slots[index]
-                        .as_ref()
-                        .expect("waiting slot exists")
-                        .replay_tokens;
+                    let sequence = self.slots[index].as_mut().expect("waiting slot exists");
+                    // Ready transfers a live continuation even if the prefix is invalid.
+                    sequence.admitted = true;
+                    sequence.resource_wait = None;
+                    self.active += 1;
+                    let input = sequence.input.take().expect("waiting input exists");
+                    self.queued_prompt_tokens -= u64::from(sequence.prompt_tokens);
+
                     let cached = self
                         .model
                         .as_ref()
                         .expect("engine owns model")
-                        .admitted_prefix(seq_id);
-                    if cached >= replay_tokens {
+                        .admitted_prefix(sequence.id);
+                    if cached >= sequence.replay_tokens {
                         let error = ExecutionError::new(
                             "executor reported an admitted prefix at or past prompt end",
                         );
                         self.fault_all(&error);
                         return Err(EngineError::Faulted(error));
                     }
-                    let sequence = self.slots[index].as_mut().expect("waiting slot exists");
-                    if self.capabilities.preemption
-                        && let Some(req) = &sequence.input
-                    {
-                        sequence.history.clear();
-                        sequence.history.extend_from_slice(&req.tokens);
+                    if self.capabilities.preemption {
+                        sequence.history.extend_from_slice(&input.tokens);
                     }
                     sequence.prefix = cached;
-                    sequence.admitted = true;
-                    sequence.resource_wait = None;
-                    sequence.input = None;
-                    self.queued_prompt_tokens -= u64::from(sequence.prompt_tokens);
-                    self.active += 1;
                     self.prefill.push_back(index);
                 }
                 Ok(Admission::Deferred(wait)) => {
@@ -638,35 +637,36 @@ impl Engine {
                 .max_output_tokens
                 .saturating_sub(sequence.generated);
             let replay_request = TokenRequest::new(sequence.history.clone(), replay_options);
-            let admitted = self.model.as_mut().expect("engine owns model").admit(
-                sequence.request,
-                sequence.id,
-                &replay_request,
-            );
+            let admitted = self
+                .model
+                .as_mut()
+                .expect("engine owns model")
+                .admit_replay(
+                    sequence.request,
+                    sequence.id,
+                    &replay_request,
+                    sequence.generated,
+                );
             match admitted {
                 Ok(Admission::Ready) => {
-                    let seq_id = self.slots[index].as_ref().expect("preempted slot").id;
-                    let replay_tokens = self.slots[index]
-                        .as_ref()
-                        .expect("preempted slot")
-                        .replay_tokens;
+                    let sequence = self.slots[index].as_mut().expect("preempted slot");
+                    sequence.admitted = true;
+                    sequence.resource_wait = None;
+                    self.active += 1;
+
                     let cached = self
                         .model
                         .as_ref()
                         .expect("engine owns model")
-                        .admitted_prefix(seq_id);
-                    if cached >= replay_tokens {
+                        .admitted_prefix(sequence.id);
+                    if cached >= sequence.replay_tokens {
                         let error = ExecutionError::new(
                             "executor reported an admitted prefix at or past replay end",
                         );
                         self.fault_all(&error);
                         return Err(EngineError::Faulted(error));
                     }
-                    let sequence = self.slots[index].as_mut().expect("preempted slot");
                     sequence.prefix = cached;
-                    sequence.admitted = true;
-                    sequence.resource_wait = None;
-                    self.active += 1;
                     self.prefill.push_back(index);
                 }
                 Ok(Admission::Deferred(wait)) => {
@@ -796,6 +796,10 @@ impl Drop for Engine {
 }
 
 fn next_id() -> Result<u64, EngineError> {
+    #[cfg(test)]
+    if EXHAUST_NEXT_ID.replace(false) {
+        return Err(EngineError::IdentityExhausted);
+    }
     NEXT_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)

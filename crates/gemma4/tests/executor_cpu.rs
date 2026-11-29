@@ -140,7 +140,7 @@ fn invalid_input_and_unsupported_sampling_leave_a_healthy_peer_running() {
     let streams = drive(&mut engine, &[(bad, 3), (unsupported, 3), (good, 3)]);
     for (tokens, reason) in &streams[..2] {
         assert!(tokens.is_empty());
-        assert!(matches!(reason, Some(FinishReason::Failed(_))));
+        assert!(matches!(reason, Some(FinishReason::InvalidRequest(_))));
     }
     assert_eq!(streams[2].0, expected);
     assert_eq!(streams[2].1, Some(FinishReason::Length));

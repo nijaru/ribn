@@ -37,6 +37,10 @@ impl PagedModelWideBackend for Gemma4MetalModelWide {
         self.prefix_cache_stats()
     }
 
+    fn published_prefix_pages(&self) -> usize {
+        self.published_prefix_pages()
+    }
+
     fn kv_pool_total_blocks(&self) -> usize {
         self.kv_pool_total_blocks()
     }
@@ -86,6 +90,10 @@ impl PagedModelWideBackend for Gemma4MetalModelWide {
         items: &[PackedStepItem<'_>],
     ) -> Result<PackedStepOutput<'_>, Gemma4Error> {
         self.step_packed(items)
+    }
+
+    fn release_all_slots_after_retire(&mut self) {
+        self.release_all_slots_after_retire();
     }
 
     fn retire_failure(&self) -> Result<(), Gemma4Error> {
@@ -138,6 +146,17 @@ impl GenerationExecutor for Gemma4MetalModelWideExecutor {
         request: &TokenRequest,
     ) -> Result<Admission, ExecutionError> {
         self.0.admit(request_id, sequence, request)
+    }
+
+    fn admit_replay(
+        &mut self,
+        request_id: RequestId,
+        sequence: SequenceId,
+        request: &TokenRequest,
+        committed_generated: u32,
+    ) -> Result<Admission, ExecutionError> {
+        self.0
+            .admit_replay(request_id, sequence, request, committed_generated)
     }
 
     fn prepare(&mut self, batch: &[BatchItem]) -> Result<BatchPreparation, ExecutionError> {

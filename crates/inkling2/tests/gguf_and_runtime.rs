@@ -618,7 +618,7 @@ fn executor_concurrent_continuation_cancellation_and_chat_preserve_isolation() {
     let bad_tok = text_model
         .generate_blocking(TextInput::Tokens(vec![999_999]), opts(2))
         .expect("request-local admission rejection returns a terminal response");
-    assert!(matches!(bad_tok.reason, FinishReason::Failed(_)));
+    assert!(matches!(bad_tok.reason, FinishReason::InvalidRequest(_)));
     assert_eq!(bad_tok.usage.completion_tokens, 0);
 
     // Chat path through real GgufProcessor using Inkling 2's {%- generation -%} chat template!
@@ -644,4 +644,35 @@ fn executor_concurrent_continuation_cancellation_and_chat_preserve_isolation() {
         [CTRL_USER, CTRL_MODEL, CTRL_SYSTEM, CTRL_TEXT, CTRL_END_MSG],
         [256, 257, 258, 259, 260]
     );
+}
+
+#[test]
+fn executor_rejects_out_of_vocabulary_stop_tokens() {
+    let path = temp_gguf_path("bad-stop-token");
+    write_synthetic_inkling2_gguf(&path, &SyntheticMutation::None);
+    let source = Inkling2Source::open(&path).unwrap();
+    let model = Arc::new(Inkling2CpuModel::load_from_source(&source).unwrap());
+    fs::remove_file(path).unwrap();
+
+    let executor = Inkling2Executor::new(model, 1, 48, KvCachePrecision::F16).unwrap();
+    let mut engine = Engine::with_defaults(executor).unwrap();
+    let request = engine
+        .enqueue(ribn::TokenRequest::new(
+            vec![u32::from(b'A')],
+            GenerationOptions {
+                stop_tokens: vec![999_999],
+                max_output_tokens: 2,
+                ..GenerationOptions::default()
+            },
+        ))
+        .unwrap();
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.pop_event_for(request),
+        Some(ribn::Event::Finished {
+            reason: FinishReason::InvalidRequest(_),
+            ..
+        })
+    ));
+    assert_eq!(engine.status().active_sequences, 0);
 }

@@ -100,27 +100,24 @@ impl<B: ComputeBackend> QwenExecution<B> {
                 .chain(&request.options.stop_tokens)
                 .any(|&token| token >= self.vocabulary_size)
         {
-            return Ok(Admission::Rejected(ExecutionError::new(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
                 "Qwen input/output limits or token IDs are invalid",
             )));
         }
-        if request.options.sampling.temperature != 0.0 {
-            return Ok(Admission::Rejected(ExecutionError::new(
-                "the experimental Qwen adapter currently supports greedy sampling only",
-            )));
-        }
+        let options = request.options.sampling;
         let sampling = match SamplingParams::new(
-            request.options.sampling.seed,
-            request.options.sampling.temperature,
-            request.options.sampling.top_p,
-            request.options.sampling.top_k,
+            options.seed,
+            options.temperature,
+            options.top_p,
+            options.top_k,
         ) {
             Ok(sampling) => sampling,
-            Err(error) => return Ok(Admission::Rejected(model_error(error))),
+            Err(error) => return Ok(Admission::InvalidRequest(model_error(error))),
         };
-        let wait = self.manager.capacity_wait();
-        if self.sequences.len() >= self.info.limits.max_sequences {
-            return Ok(Admission::Deferred(wait));
+        if sampling.temperature() != 0.0 || sampling.top_p() < 1.0 || sampling.top_k() > 0 {
+            return Ok(Admission::InvalidRequest(ExecutionError::new(
+                "the experimental Qwen adapter currently supports greedy sampling only",
+            )));
         }
         // Reserve the request-reachable bundle atomically. Permanent demand
         // refusal is local. Pool closure forbids new grants, not use of
@@ -135,9 +132,13 @@ impl<B: ComputeBackend> QwenExecution<B> {
             .ok_or_else(|| ExecutionError::new("Qwen continuation demand overflows"))?;
         let capacity = self.manager.capacity_bytes();
         if required > capacity {
-            return Ok(Admission::Rejected(ExecutionError::new(format!(
+            return Ok(Admission::InvalidRequest(ExecutionError::new(format!(
                 "Qwen needs {required} continuation bytes, above the {capacity}-byte authority"
             ))));
+        }
+        let wait = self.manager.capacity_wait();
+        if self.sequences.len() >= self.info.limits.max_sequences {
+            return Ok(Admission::Deferred(wait));
         }
         let state = match self.manager.allocate_set(&requirements) {
             Ok(state) => state,

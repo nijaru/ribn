@@ -146,7 +146,7 @@ impl<D: GemmaDecode> Gemma4Executor<D> {
             )));
         }
         let logical = LogicalSequence::new(&self.config, self.info.limits.context_tokens, request)
-            .map_err(AdmissionFailure::Rejected)?;
+            .map_err(AdmissionFailure::InvalidRequest)?;
         // Construction may retain partial storage or unwind. Only a clean
         // refusal or a complete continuation permits this owner to resume.
         owner.phase = Phase::Failed;
@@ -183,6 +183,7 @@ impl<D: GemmaDecode> GenerationExecutor for Gemma4Executor<D> {
     ) -> Result<Admission, ExecutionError> {
         match self.admit_sequence(sequence, request) {
             Ok(()) => Ok(Admission::Ready),
+            Err(AdmissionFailure::InvalidRequest(error)) => Ok(Admission::InvalidRequest(error)),
             Err(AdmissionFailure::Rejected(error)) => Ok(Admission::Rejected(error)),
             Err(AdmissionFailure::Failed(error)) => {
                 self.execution

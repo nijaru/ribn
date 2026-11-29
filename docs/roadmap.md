@@ -89,8 +89,10 @@ Neither workload establishes a clean competitive ranking.
    swapped. Register reuse and threadgroup staging changed the stock singleton
    results; keep stock. Q8's fused FFN matched dual projection plus GeGLU, not two
    separate projections on the captured real input. Test an explicit reduction
-   with real operands before more full-model timing. Qualify it across widths and
-   fused forms before promotion; gate cold and cached replay separately.
+   with real operands before more full-model timing. Specify the quantized
+   arithmetic contract for unpacking, accumulation, reduction order and rounding
+   across scalar, packed and fused forms. Qualify it across widths before promotion,
+   with separate cold and cached replay gates.
    Formal multi-process matched-quality external serving cohorts, quantized task
    QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
 3. **Native versus externally prepared executor, concurrently.**
@@ -176,6 +178,10 @@ now uses the real AR engine. Migrated linear/GGUF/8–9-row retirement fixtures 
 nine-row AR cancellation case passed device re-execution; see the [current Qwen gate](../benchmarks/runtime-contract.md#mixed-arrival-native-qwen-gate).
 Historical timings do not qualify the migrated harness.
 
+The remaining `engine-core` dependency for Qwen covers backend submission and
+continuation contracts. Dissolve it once the Qwen/NVIDIA seam owns those contracts
+and the migrated full-model continuation, cancellation and retirement gates pass.
+
 ## Immediate bounds and lifecycle repairs
 
 Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not cover:
@@ -230,10 +236,11 @@ Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not
    prepared-model bytes, pinned staging or allocator caching. Locked cudarc 0.19.9
    can lose an allocation pointer on tracking-event failure where tracking is
    enabled. Qualify the 0.19.10 pinned-allocation cleanup against the locked path
-   before editing the lockfile. NVIDIA's deferred-release acknowledgement and
-   Qwen's following logical refund must be reconciled before overlapping
-   submissions make that an ordinary path. No hard shared-device peak claim until
-   these owners qualify.
+   before editing the lockfile. Prove that NVIDIA deferred release acknowledges
+   safe reuse before Qwen refunds the logical charge. Inject partial enqueue and
+   failed drain to verify that pinned slots stay quarantined until acknowledgement.
+   On BERT, qualify enqueue and drain serialization on the same `CudaBertEncoder`
+   under concurrent retirement. A hard shared-device peak claim depends on these gates.
 
 The 2026-10-15 audit repaired preprocessing insertion racing final-worker exit,
 removed the unused charge-dropping `Completed::into_outcome` extraction, validated all
@@ -302,7 +309,9 @@ or post-enqueue tests as physical-release evidence.
 
 ### 4b. Block storage, preparation and prefix reuse
 
-Deliver storage/progress separately from cache policy:
+Gemma 4 Metal already provides bounded paged storage, exact prefix reuse and
+completion-safe recomputation under pressure. The remaining storage and
+qualification steps here apply to Qwen and other unqualified CUDA paged paths.
 
 1. **Bounded resident backing.** Use a bounded resident K/V arena per required backend
    layout, matching the qualified common-base reader. Charge physical arenas until safe
@@ -314,16 +323,12 @@ Deliver storage/progress separately from cache policy:
    transaction. Reserve whole accepted ranges, settle only valid committed growth, and
    retain old continuation plus new growth after partial enqueue. Gate abandoned/invalid
    preparation, positive shortening, waits with healthy-peer progress and local rejection.
-3. **Replay ownership and pressure progress.** Retain prompt plus committed generation
-   under one bounded sequence-history owner. Keep replay cursor separate from delivered
-   progress. Implement completion-safe recomputation preemption, with a protected survivor
-   and growth/workspace priority over victim readmission. Show the survivor can finish
-   after reclaiming safe victim/cache occupancy; reject individually impossible requests.
-   Select output-ready survivors. If delivery credits exhaust, completion-safely preempt
-   the stalled survivor, park it on output readiness and reselect a healthy peer; memory
-   feasibility alone is not eventual completion. Bound/age victims so fresh arrivals
-   cannot starve readmission. Readiness is not a solution to all-active-growth deadlock.
-   This gate precedes partial-envelope admission.
+3. **Replay ownership and pressure progress.** `ribn::Engine` retains bounded prompt
+   and committed generation history, protects an output-ready survivor during growth
+   and gives replay priority over fresh admission. Gemma 4 Metal uses these mechanisms
+   and preserves the sampling stream across replay. Qwen and other CUDA paged paths
+   must demonstrate the same forward progress, local rejection of impossible demand
+   and completion-safe retirement before adopting partial-envelope admission.
 4. **Storage qualification with reuse disabled.** Compare real Qwen common histories with
    contiguous versus paged execution, mixed reaches/positions, tails, pressure, cancellation,
    failed enqueue and failed retirement. Demonstrate progress and capacity recovery and
@@ -353,15 +358,15 @@ more elaborate overlap-aware retention when traces expose useful partial matches
 
 ### 4c. Eviction and preemption
 
-Implement live recomputation with 4b's progress gate, not as optional cleanup after
-partial admission. Evict unreferenced cached occupancy first where present; preempt live
-state only after completion-safe retirement. Resident arena bytes remain charged.
+Gemma 4 Metal evicts unreferenced prefix pages before the engine considers live
+recomputation. The resident arena remains allocated. The host and Metal pressure
+gates under [completed foundations](#completed-foundations) cover survivor progress,
+preempted cancellation, replay and recovery. The updated host tests also cover
+sampling continuity and a pool blocked by output credits.
 
-Gate all-active pressure, a stalled survivor beside healthy victims, preempted cancellation,
-survivor completion, aged readmission, replay without duplicated output/usage/sampling,
-uncertainty without early reuse and
-capacity recovery. Keep cancellation, cache eviction and live preemption distinct.
-Host swap/tiered caching follows measured replay/retention costs, not paging by default.
+For Qwen/CUDA, qualify the physical release, all-active pressure, stalled-consumer
+progress, aged readmission and replay contract with each backend's real continuation
+layout. Revisit swap or tiered caching only after measuring replay and retention costs.
 
 ### 4d. Scheduling with real costs
 
@@ -388,8 +393,8 @@ and speculation need their own qualified state dependencies.
 
 ### 4e. Model-local integration and composition
 
-Gemma 4 E4B text has an experimental CPU/Metal/CUDA greedy decoder.
-The scoped CUDA promotion does not establish competitive concurrent execution.
+Gemma 4 E4B text has CPU, Metal and CUDA decoders. The model-wide Metal path
+supports greedy and stochastic output. CPU and CUDA currently use greedy output.
 Keep its model-local processor/configuration,
 independent CPU oracle and qualified fallbacks. Retain historical
 experiment data in [Gemma CUDA](../benchmarks/gemma4-cuda-baseline.md),

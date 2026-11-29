@@ -41,6 +41,7 @@ impl std::error::Error for BlockPoolError {}
 pub struct PrefixCacheStats {
     pub num_blocks: usize,
     pub free_blocks: usize,
+    /// Published prefix blocks that are currently unpinned.
     pub cached_blocks: usize,
     pub pinned_blocks: usize,
     pub prefix_hit_tokens: u64,
@@ -79,7 +80,6 @@ pub struct PagedBlockPool<const PAGE_TOKENS: usize = 16> {
     tick: u64,
     next_node_id: u64,
     pinned_blocks: usize,
-    cached_blocks: usize,
     prefix_hit_tokens: u64,
     prefix_miss_tokens: u64,
     evictions: u64,
@@ -110,7 +110,6 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
             tick: 0,
             next_node_id: 1,
             pinned_blocks: 0,
-            cached_blocks: 0,
             prefix_hit_tokens: 0,
             prefix_miss_tokens: 0,
             evictions: 0,
@@ -139,12 +138,18 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
         PrefixCacheStats {
             num_blocks: self.blocks.len(),
             free_blocks: self.free_blocks.len(),
-            cached_blocks: self.cached_blocks,
+            cached_blocks: self.blocks.len() - self.free_blocks.len() - self.pinned_blocks,
             pinned_blocks: self.pinned_blocks,
             prefix_hit_tokens: self.prefix_hit_tokens,
             prefix_miss_tokens: self.prefix_miss_tokens,
             evictions: self.evictions,
         }
+    }
+
+    /// Number of published prefix pages, including pages pinned by active slots.
+    #[must_use]
+    pub fn published_prefix_pages(&self) -> usize {
+        self.prefix_map.len()
     }
 
     /// Inspect how many `PAGE_TOKENS`-aligned cached prefix pages match `prompt` without
@@ -297,7 +302,6 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
                 block.last_used = self.tick;
                 self.prefix_map.insert((*last_node, key), priv_block);
                 self.node_to_block.insert(nid, priv_block);
-                self.cached_blocks += 1;
                 *last_node = nid;
             }
             *cached_pages += 1;
@@ -375,7 +379,6 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
             let parent_block = self.node_to_block[&parent];
             self.blocks[parent_block].child_count -= 1;
         }
-        self.cached_blocks -= 1;
         self.evictions += 1;
         self.tick += 1;
 
@@ -422,7 +425,8 @@ mod tests {
         let mut cached_a = 0;
         pool.publish_completed_blocks(&mut blocks_a, &prompt, &mut cached_a, &mut node_a);
         assert_eq!(cached_a, 2);
-        assert_eq!(pool.stats().cached_blocks, 2);
+        assert_eq!(pool.published_prefix_pages(), 2);
+        assert_eq!(pool.stats().cached_blocks, 0);
 
         // Concurrent request with same prefix + different suffix hits both full pages (already pinned -> 0 newly pinned)
         let mut prompt_b = prompt[..32].to_vec();
@@ -481,7 +485,8 @@ mod tests {
         pool.publish_completed_blocks(&mut b1, &prompt, &mut c1, &mut n1);
         pool.publish_completed_blocks(&mut b2, &prompt, &mut c2, &mut n2);
         assert_eq!(b1[0], b2[0]);
-        assert_eq!(pool.stats().cached_blocks, 1);
+        assert_eq!(pool.published_prefix_pages(), 1);
+        assert_eq!(pool.stats().cached_blocks, 0);
         assert_eq!(pool.stats().free_blocks, 1);
         assert_eq!(pool.stats().pinned_blocks, 3);
     }

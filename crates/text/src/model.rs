@@ -449,7 +449,7 @@ impl TextOwner {
         &self.model
     }
 
-    /// Close preprocessing and establish device completion.
+    /// Close preprocessing, join its workers, and establish device completion.
     ///
     /// # Errors
     /// Reports cleanup failure; the same worker remains available for retry.
@@ -464,14 +464,14 @@ impl TextOwner {
     /// # Errors
     /// Reports cleanup failure; the same worker remains available for retry.
     pub async fn shutdown_async(&mut self) -> Result<(), TextError> {
-        self.pool.close();
+        self.pool.close_async().await;
         self.driver.shutdown_async().await.map_err(TextError::Owner)
     }
 }
 
 impl Drop for TextOwner {
     fn drop(&mut self) {
-        // Reject new preprocessing even while cloned handles still exist.
-        self.pool.close();
+        // Disconnect workers even while cloned handles still exist.
+        self.pool.close_admission();
     }
 }

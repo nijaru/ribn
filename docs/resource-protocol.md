@@ -359,7 +359,12 @@ Before exposing owned encoder access, establish these contracts through the real
   work settles independently of head feasibility, subject to delivery backpressure.
 - Every temporary wait carries registration/recheck or an explicit completion dependency.
   A reason enum alone is insufficient. Local wakeups cover submission, cancellation,
-  delivery-slot release and admission closure.
+  delivery-slot release, admission closure and owner fault.
+- An uncertain enqueue or malformed completion faults `BatchRuntime` and closes
+  admission. Later `submit` and `step` return `RuntimeError::Faulted`. Retained
+  entries remain deliverable or discardable, and the executor remains available for
+  abandonment and shutdown. Cancellation of a settled rejection or cancellation
+  preserves the entry and its position in the delivery queue.
 - `BatchRuntime::shutdown` is available only for executors that implement
   `BatchExecutorShutdown`. It abandons local delivery before asking the same executor
   to shut down; failure leaves admission closed and the executor available for retry.
@@ -376,8 +381,10 @@ implemented for the Qwen path (2026-09-15, roadmap 4a, device-qualified at `323f
 The backend block-table reader was qualified at `ee689d7`; production Qwen append and
 attention now use table addressing (`e36e097`). The host contract is page-granular —
 fixed page size per model, whole pages per sequence, capacity `pages * page_tokens` —
-while materialization is still one contiguous run per sequence with an identity-bound table. Paged block reuse, eviction and preemption are accepted design and remain
-unimplemented; this section states the contract they must satisfy.
+while Qwen still materializes one contiguous run per sequence with an identity-bound
+table. The Gemma 4 Metal model-wide path shares a resident pool of 16-token blocks,
+reuses exact prefix pages, evicts unpinned pages and opts into the AR engine's
+completion-safe recomputation preemption. Qwen's shared-arena work remains open.
 
 Continuation is the state a sequence must keep to continue: full-attention KV,
 sliding-window KV, recurrent matrices and convolution history, and hybrid combinations
@@ -544,15 +551,23 @@ partial-construction retirement must qualify before sharing it with the encoder.
 ### AR admission transaction
 
 `GenerationExecutor::admit` publishes `Admission::Ready` only after it owns a coherent
-initial continuation. `Deferred` registers a recoverable resource wait; `Rejected`
-is a clean request-local refusal. Neither retains new admission resources. An `Err`
+initial continuation. `Deferred` registers a recoverable resource wait,
+`InvalidRequest` reports invalid input or individually infeasible demand, and
+`Rejected` reports a clean backend refusal. These outcomes retain no new
+admission resources. An `Err`
 faults the execution owner immediately: no later admission, preparation or submission
 may proceed, and uncertain construction storage stays owned until synchronization
 establishes safe retirement. An allocation failure is not automatically request-local:
 failed cleanup can retain partial caches even before any sequence was admitted.
 Unsupported inputs and permanently infeasible demand must be rejected without touching
 healthy peers. Do not move ordinary capacity refusal into fatal preparation merely to
-hide an ambiguous constructor error; classify failure at the resource owner.
+hide an ambiguous constructor error. Classify failure at the resource owner.
+
+For recomputation preemption, `Engine` calls `GenerationExecutor::admit_replay`
+with the new sequence ID, retained prompt and generation history, remaining output
+budget and number of committed generated tokens. The default delegates to
+`admit`. Gemma 4's paged executor advances its initial SplitMix64 state by the
+committed output count, preserving the sampling stream across physical incarnations.
 
 ### AR preparation transaction
 
@@ -781,8 +796,9 @@ shutdown owner and the preprocessing pool. `TextModel` is a cloneable generation
 handle over the same worker. Assembly rejects a shutdown owner and generation handle
 that came from different workers, because that pair would shut down one worker while
 another served requests. `TextConfig` carries preprocessing worker count and batch
-window; `ProcessorLimits` carries the text byte bounds. CUDA/GGUF assembly is
-`TextOwner::load`, and it is the only part that needs a device.
+window. `ProcessorLimits` carries the text byte bounds. `TextOwner::load` assembles
+the CUDA/GGUF path, and the Gemma loaders assemble the CPU, Metal or CUDA text paths
+from local packages.
 
 For CUDA text loading, `LoadOptions::max_sequences` selects both prepared sequence
 capacity and the AR active-sequence limit; assembly must not silently apply the
@@ -918,11 +934,11 @@ above it and must be bounded independently:
 
 ### Shutdown
 
-Closing the preprocessing pool precedes driver shutdown; no new text work starts
-while cleanup runs. `TextOwner` keeps the driver's retry ownership, so a failed or
-cancelled shutdown leaves the same worker available and reports the earlier fault
-through the handle. Successful shutdown reports cleanup success, not recovery from
-an execution fault.
+`TextOwner` closes preprocessing admission, disconnects the queue and joins the
+preprocessing workers before shutting down the driver. In-progress preprocessing
+can finish, and queued jobs return their permits. Cloned text handles cannot keep
+preprocessing threads alive. The owner retains the driver's retry state across a
+failed or cancelled shutdown. Successful shutdown acknowledges cleanup.
 
 ## Text HTTP adapter
 
@@ -949,7 +965,9 @@ limits long generations too; it is not an idle timeout or proof of device comple
 Streaming pulls one bounded SSE frame at a time directly from the owned text stream;
 there is no producer task or unbounded response channel. Disconnect, deadline and server
 closure drop request interest, leaving retirement with the execution owner. Non-streaming
-collection has a separate byte limit, not the unbounded facade collect helper.
+collection has a separate byte limit. HTTP request metrics count each outcome once.
+The active count tracks requests awaiting an outcome, while the HTTP permit stays
+charged through response consumption.
 
 Normal streaming delivers ordered deltas, one finish chunk and `[DONE]`. A failure after
 headers yields one error frame then `[DONE]`, never fabricated successful usage. Before
@@ -962,7 +980,7 @@ peers serving. Readiness distinguishes loading, serving, closing and faulted.
 Metrics use fixed names and no request/model label cardinality.
 
 Shutdown closes transport admission and abandons connections before invoking text
-shutdown. A pending load must settle into an owner before cleanup, not be detached by
+shutdown. After successful text shutdown the server drops its model handle. A pending load must settle into an owner before cleanup, not be detached by
 cancelling a blocking load. Failed cleanup retains that same `TextOwner` for explicit
 retry; a network deadline never releases device-visible ownership.
 
@@ -1308,10 +1326,10 @@ this scope does not establish sampling fidelity, task quality or SLO goodput.
 
 ### Reordered cross-sequence CUDA decode
 
-Status: accepted **advancement contract**. The new two-member model-wide candidate
-passes component, own-produced-KV and common-history device gates, but its frozen QA
-and serving advancement remain pending. The original four-sequence prototype still
-fails its frozen bit-equality gate. A new experiment may
+Status: the loader selects the qualified RTX 4090/E4B/prepared-4K model-wide path
+described under [model-wide physical preparation](#model-wide-physical-preparation-and-result-mapping).
+The original reordered four-sequence prototype still fails its frozen bit-equality
+gate. A new experiment may
 qualify reordered decode without scalar-logit bit equality; it must not relabel that
 old result. The [frozen Gemma gate](../benchmarks/gemma4-cuda-baseline.md#reordered-four-sequence-decode-advancement-contract-2026-10-29)
 owns the concrete cohort and pass criteria.

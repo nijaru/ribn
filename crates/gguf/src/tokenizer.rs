@@ -698,14 +698,24 @@ impl GgufTokenizer {
                 "token and token-type arrays must have the same nonzero length",
             ));
         }
+        let eos_token_id = required_u32(metadata, "tokenizer.ggml.eos_token_id")?;
+        let declared_eos = optional_u32_array(metadata, "tokenizer.ggml.eos_token_ids")?;
+        let bos_token_id = optional_u32(metadata, "tokenizer.ggml.bos_token_id")?;
+        let padding_token_id = optional_u32(metadata, "tokenizer.ggml.padding_token_id")?;
+        if std::iter::once(eos_token_id)
+            .chain(declared_eos.iter().copied())
+            .chain(bos_token_id)
+            .chain(padding_token_id)
+            .any(|id| usize::try_from(id).map_or(true, |id| id >= tokens.len()))
+        {
+            return Err(GgufError::InvalidTokenizer(
+                "special token ID outside vocabulary",
+            ));
+        }
+        let additional_eos_token_ids = additional_eos_token_ids(eos_token_id, declared_eos);
         let token_ids = build_token_ids(&tokens)?;
         let merge_ranks = build_merge_ranks(&merges)?;
         let special_markers = build_special_markers(&tokens, &token_types)?;
-        let eos_token_id = required_u32(metadata, "tokenizer.ggml.eos_token_id")?;
-        let additional_eos_token_ids = additional_eos_token_ids(
-            eos_token_id,
-            optional_u32_array(metadata, "tokenizer.ggml.eos_token_ids")?,
-        );
         let chat_template = metadata
             .get("tokenizer.chat_template")
             .map(|value| {
@@ -724,10 +734,10 @@ impl GgufTokenizer {
             merges,
             token_types,
             special_markers,
-            bos_token_id: optional_u32(metadata, "tokenizer.ggml.bos_token_id")?,
+            bos_token_id,
             eos_token_id,
             additional_eos_token_ids,
-            padding_token_id: optional_u32(metadata, "tokenizer.ggml.padding_token_id")?,
+            padding_token_id,
             token_ids,
             merge_ranks,
         })
@@ -896,6 +906,58 @@ mod tests {
                 .expect("non-thinking generation prompt"),
             vec![0, 4, 5, 5, 6, 5, 7, 4, 8, 7, 9, 2, 9, 9, 3, 9, 9]
         );
+    }
+
+    #[test]
+    fn special_token_ids_must_be_inside_the_vocabulary() {
+        let metadata = BTreeMap::from([
+            (
+                "tokenizer.ggml.model".to_owned(),
+                MetadataValue::String("gpt2".into()),
+            ),
+            (
+                "tokenizer.ggml.pre".to_owned(),
+                MetadataValue::String("qwen35".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                MetadataValue::Array(vec![MetadataValue::String("a".into())]),
+            ),
+            (
+                "tokenizer.ggml.merges".to_owned(),
+                MetadataValue::Array(vec![]),
+            ),
+            (
+                "tokenizer.ggml.token_type".to_owned(),
+                MetadataValue::Array(vec![MetadataValue::I32(1)]),
+            ),
+            (
+                "tokenizer.ggml.eos_token_id".to_owned(),
+                MetadataValue::U32(0),
+            ),
+        ]);
+        assert!(GgufTokenizer::from_metadata(&metadata).is_ok());
+        for (key, invalid) in [
+            ("eos_token_id", MetadataValue::U32(1)),
+            (
+                "eos_token_ids",
+                MetadataValue::Array(vec![MetadataValue::U32(1)]),
+            ),
+            ("bos_token_id", MetadataValue::U32(1)),
+            ("padding_token_id", MetadataValue::U32(1)),
+        ] {
+            let mut mutated = metadata.clone();
+            mutated.insert(format!("tokenizer.ggml.{key}"), invalid);
+            assert!(
+                matches!(
+                    GgufTokenizer::from_metadata(&mutated),
+                    Err(GgufError::InvalidTokenizer(
+                        "special token ID outside vocabulary"
+                    ))
+                ),
+                "{key}"
+            );
+        }
     }
 
     #[test]

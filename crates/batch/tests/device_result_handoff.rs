@@ -591,3 +591,49 @@ fn output_the_runtime_cannot_commit_is_handed_back_to_the_executor() {
     assert_eq!(runtime.executor_mut().drain(), 2);
     assert_eq!(pool.granted(), 0);
 }
+
+#[test]
+fn uncertain_enqueue_stops_new_work_but_keeps_retirement_and_delivery_available() {
+    assert_faulted_runtime_can_retire(Misbehaviour::FailAfter(1));
+}
+
+#[test]
+fn malformed_completion_stops_new_work_but_keeps_retirement_and_delivery_available() {
+    assert_faulted_runtime_can_retire(Misbehaviour::ShortReturn);
+}
+
+fn assert_faulted_runtime_can_retire(fault: Misbehaviour) {
+    let pool = BytePool::new(5 * ENVELOPE).shared();
+    let mut runtime = BatchRuntime::new(DeferredEncoder::new(), pool.clone(), config()).unwrap();
+    let deliver = runtime.submit(1).unwrap();
+    let discard = runtime.submit(2).unwrap();
+    assert_eq!(
+        runtime.step().unwrap(),
+        StepOutcome::Executed { results: 2 }
+    );
+
+    runtime.executor_mut().misbehaviour = Some(fault);
+    for input in 3..6 {
+        runtime.submit(input).unwrap();
+    }
+    let wait = runtime.local_wait();
+    let error = runtime.step().unwrap_err();
+    assert!(matches!(
+        error,
+        RuntimeError::Uncertain { .. } | RuntimeError::MalformedCompletion { .. }
+    ));
+    assert!(runtime.is_faulted());
+    assert!(wait.changed());
+    assert!(matches!(runtime.submit(6), Err(RuntimeError::Faulted)));
+    assert!(matches!(runtime.step(), Err(RuntimeError::Faulted)));
+    assert_eq!(runtime.queued(), 1);
+    assert_eq!(runtime.cancel(discard), CancelOutcome::Discarded);
+    assert_eq!(runtime.pop_completed().unwrap().request(), deliver);
+    assert_eq!(runtime.pop_completed().unwrap().request(), discard);
+    runtime.abandon();
+    assert_eq!(runtime.queued(), 0);
+    assert!(runtime.shutdown().is_err(), "quarantine remains charged");
+    runtime.executor().complete_pending();
+    runtime.shutdown().unwrap();
+    assert_eq!(pool.granted(), 0);
+}

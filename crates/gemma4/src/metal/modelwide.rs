@@ -425,7 +425,8 @@ pub struct Gemma4MetalModelWideConfig {
     pub max_positions: usize,
     pub max_batch_tokens: usize,
     /// Number of physical `KV_PAGE_TOKENS`-token KV blocks in the shared pool.
-    /// `0` auto-sizes from `max_sequences` and `max_positions` (capped at `DEFAULT_METAL_KV_BLOCKS`).
+    /// `0` auto-sizes up to `DEFAULT_METAL_KV_BLOCKS`, with enough pages for at
+    /// least one full sequence.
     pub num_kv_blocks: usize,
     /// Weight quantization policy (`Bf16` default, or `Q8`/`Q4` affine group-64).
     pub quant: Gemma4MetalQuant,
@@ -441,6 +442,13 @@ impl Default for Gemma4MetalModelWideConfig {
             quant: Gemma4MetalQuant::Bf16,
         }
     }
+}
+
+fn default_kv_blocks(max_sequences: usize, max_pages_per_seq: usize) -> usize {
+    max_sequences
+        .saturating_mul(max_pages_per_seq)
+        .min(DEFAULT_METAL_KV_BLOCKS)
+        .max(max_pages_per_seq)
 }
 
 struct SlotState {
@@ -532,10 +540,7 @@ impl Gemma4MetalModelWide {
         limits.max_positions = limits.max_positions.min(config.max_position_embeddings());
         let max_pages_per_seq = limits.max_positions.div_ceil(KV_PAGE_TOKENS);
         if limits.num_kv_blocks == 0 {
-            limits.num_kv_blocks = limits
-                .max_sequences
-                .saturating_mul(max_pages_per_seq)
-                .clamp(max_pages_per_seq, DEFAULT_METAL_KV_BLOCKS);
+            limits.num_kv_blocks = default_kv_blocks(limits.max_sequences, max_pages_per_seq);
         }
         for (layer, geometry) in config.layers().iter().enumerate() {
             if geometry.kv_owner > layer {
@@ -699,7 +704,9 @@ impl Gemma4MetalModelWide {
     ///
     /// Returns `(slot, matched_prefix_tokens)`.
     /// # Errors
-    /// Rejects faulted model or exhausted slot capacity.
+    /// Rejects faulted model, exhausted slot capacity or a failed table upload.
+    /// # Panics
+    /// Panics if the newly installed slot is missing during rollback.
     pub fn allocate_slot_with_prefix(
         &mut self,
         prompt: &[u32],
@@ -720,7 +727,11 @@ impl Gemma4MetalModelWide {
             cached_pages,
             last_node,
         });
-        self.sync_slot_block_table(slot)?;
+        if let Err(error) = self.sync_slot_block_table(slot) {
+            let state = self.slots[slot].take().expect("newly occupied slot");
+            self.kv_pool.release_slot_blocks(state.blocks);
+            return Err(error);
+        }
         Ok((slot, matched))
     }
 
@@ -885,6 +896,16 @@ impl Gemma4MetalModelWide {
         self.executor.retire_failure().map_err(|e| metal_error(&e))
     }
 
+    pub(super) fn release_all_slots_after_retire(&mut self) {
+        for state in self.slots.iter_mut().filter_map(Option::take) {
+            self.kv_pool.release_slot_blocks(state.blocks);
+        }
+    }
+
+    pub(super) fn published_prefix_pages(&self) -> usize {
+        self.kv_pool.published_prefix_pages()
+    }
+
     fn check_healthy(&self) -> Result<(), Gemma4Error> {
         if self.faulted {
             return Err(Gemma4Error::new(
@@ -919,15 +940,65 @@ impl Gemma4MetalModelWide {
     /// Rejects invalid slots/tokens/overflows, KV block exhaustion, non-finite activations/logits, or Metal failure.
     /// # Panics
     /// Panics if an internal validated-slot invariant is violated.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "atomic whole-batch validation, paged block allocation, GPU submission and cache publish"
-    )]
     pub fn step_packed(
         &mut self,
         items: &[PackedStepItem<'_>],
     ) -> Result<PackedStepOutput<'_>, Gemma4Error> {
         self.check_healthy()?;
+        let (total_tokens, out_rows) = self.pack_rows(items)?;
+
+        // 2. Allocate physical KV pages for every item in the batch (atomic rollback on OOM).
+        let mut prev_block_lens: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+        for item in items {
+            let state = self.slots[item.slot].as_mut().expect("validated slot");
+            let old_len = state.blocks.len();
+            let end_pos = state.position + item.tokens.len();
+            if let Err(error) = self
+                .kv_pool
+                .ensure_blocks_for_range(&mut state.blocks, end_pos)
+            {
+                self.rollback_packed_growth(&prev_block_lens);
+                return Err(Gemma4Error::new("KV pool", error.to_string()));
+            }
+            prev_block_lens.push((item.slot, old_len));
+        }
+        // 3. Stage host metadata while the device is idle.
+        if let Err(error) = self.stage_packed(&prev_block_lens, total_tokens, out_rows) {
+            self.rollback_packed_growth(&prev_block_lens);
+            return Err(error);
+        }
+
+        // 4. Encode and execute the complete forward pass in ONE command buffer.
+        if let Err(error) = self.encode_and_submit(total_tokens, out_rows) {
+            self.faulted = true;
+            return Err(error);
+        }
+
+        let flags = self.scratch.error_flag.as_slice(1)[0];
+        if flags != 0 {
+            self.faulted = true;
+            return Err(Gemma4Error::new(
+                "Metal modelwide",
+                if flags & 1 != 0 {
+                    "non-finite activation encountered in GeGLU"
+                } else {
+                    "non-finite logit encountered before softcap"
+                },
+            ));
+        }
+
+        // 5. Commit positions and publish completed prefix pages.
+        self.commit_packed(items)?;
+
+        let vocab_size = self.weights.config().vocab_size();
+        Ok(PackedStepOutput {
+            argmax: self.scratch.argmax_out.as_slice(out_rows),
+            logits: self.scratch.logits.as_slice(out_rows * vocab_size),
+            vocab_size,
+        })
+    }
+
+    fn pack_rows(&mut self, items: &[PackedStepItem<'_>]) -> Result<(usize, usize), Gemma4Error> {
         if items.is_empty() {
             return Err(Gemma4Error::new("Metal modelwide", "empty packed batch"));
         }
@@ -940,7 +1011,7 @@ impl Gemma4MetalModelWide {
         self.host_out_slots.clear();
         self.host_out_pos.clear();
 
-        // 1. Whole-batch validation before allocating blocks or mutating GPU buffers.
+        // Whole-batch validation before allocating blocks or mutating GPU buffers.
         for (idx, item) in items.iter().enumerate() {
             if item.tokens.is_empty() {
                 return Err(Gemma4Error::new("Metal modelwide", "empty item tokens"));
@@ -1004,32 +1075,49 @@ impl Gemma4MetalModelWide {
                 "output rows exceed max_sequences",
             ));
         }
+        Ok((total_tokens, out_rows))
+    }
 
-        // 2. Allocate physical KV pages for every item in the batch (atomic rollback on OOM).
-        let mut prev_block_lens: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    fn commit_packed(&mut self, items: &[PackedStepItem<'_>]) -> Result<(), Gemma4Error> {
         for item in items {
             let state = self.slots[item.slot].as_mut().expect("validated slot");
-            let old_len = state.blocks.len();
-            let end_pos = state.position + item.tokens.len();
-            if let Err(error) = self
-                .kv_pool
-                .ensure_blocks_for_range(&mut state.blocks, end_pos)
+            state.position += item.tokens.len();
+            state.tokens.extend_from_slice(item.tokens);
+            let prev_cached = state.cached_pages;
+            self.kv_pool.publish_completed_blocks(
+                &mut state.blocks,
+                &state.tokens,
+                &mut state.cached_pages,
+                &mut state.last_node,
+            );
+            // Deduplication may have remapped a page to an existing cached block.
+            if state.cached_pages != prev_cached
+                && let Err(error) = self.sync_slot_block_table(item.slot)
             {
-                for (slot_idx, len) in prev_block_lens {
-                    if let Some(st) = self.slots[slot_idx].as_mut() {
-                        let extra: Vec<usize> = st.blocks.drain(len..).collect();
-                        self.kv_pool.release_slot_blocks(extra);
-                    }
-                }
-                return Err(Gemma4Error::new("KV pool", error.to_string()));
+                self.faulted = true;
+                return Err(error);
             }
-            prev_block_lens.push((item.slot, old_len));
         }
-        for &(slot_idx, _) in &prev_block_lens {
-            self.sync_slot_block_table(slot_idx)?;
-        }
+        Ok(())
+    }
 
-        // 3. Stage batch metadata into shared device buffers while GPU is idle.
+    fn rollback_packed_growth(&mut self, prev_block_lens: &[(usize, usize)]) {
+        for &(slot, old_len) in prev_block_lens.iter().rev() {
+            let state = self.slots[slot].as_mut().expect("validated slot");
+            let extra = state.blocks.drain(old_len..).collect();
+            self.kv_pool.release_slot_blocks(extra);
+        }
+    }
+
+    fn stage_packed(
+        &mut self,
+        slots: &[(usize, usize)],
+        total_tokens: usize,
+        out_rows: usize,
+    ) -> Result<(), Gemma4Error> {
+        for &(slot, _) in slots {
+            self.sync_slot_block_table(slot)?;
+        }
         self.scratch
             .token_ids
             .write(&self.host_tokens)
@@ -1061,56 +1149,7 @@ impl Gemma4MetalModelWide {
         self.scratch
             .error_flag
             .write(&[0_u32])
-            .map_err(|e| metal_error(&e))?;
-
-        // 4. Encode and execute the complete forward pass in ONE command buffer.
-        if let Err(error) = self.encode_and_submit(total_tokens, out_rows) {
-            self.faulted = true;
-            return Err(error);
-        }
-
-        let flags = self.scratch.error_flag.as_slice(1)[0];
-        if flags != 0 {
-            self.faulted = true;
-            return Err(Gemma4Error::new(
-                "Metal modelwide",
-                if flags & 1 != 0 {
-                    "non-finite activation encountered in GeGLU"
-                } else {
-                    "non-finite logit encountered before softcap"
-                },
-            ));
-        }
-
-        // 5. Commit positions and publish newly completed 16-token blocks into the radix cache.
-        for item in items {
-            let mut sync_needed = false;
-            if let Some(state) = self.slots[item.slot].as_mut() {
-                state.position += item.tokens.len();
-                state.tokens.extend_from_slice(item.tokens);
-                let prev_cached = state.cached_pages;
-                self.kv_pool.publish_completed_blocks(
-                    &mut state.blocks,
-                    &state.tokens,
-                    &mut state.cached_pages,
-                    &mut state.last_node,
-                );
-                if state.cached_pages != prev_cached {
-                    // Deduplication may have remapped a page to an existing cached block.
-                    sync_needed = true;
-                }
-            }
-            if sync_needed {
-                self.sync_slot_block_table(item.slot)?;
-            }
-        }
-
-        let vocab_size = self.weights.config().vocab_size();
-        Ok(PackedStepOutput {
-            argmax: self.scratch.argmax_out.as_slice(out_rows),
-            logits: self.scratch.logits.as_slice(out_rows * vocab_size),
-            vocab_size,
-        })
+            .map_err(|e| metal_error(&e))
     }
 
     #[expect(
@@ -1577,5 +1616,128 @@ impl Gemma4MetalModelWide {
             need_logits: true,
         }])?;
         Ok(out.argmax[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weight_fixtures::{Dir, inventory, package};
+
+    #[test]
+    fn automatic_pool_fits_a_single_context_larger_than_the_default_pool() {
+        let limits = Gemma4MetalModelWideConfig {
+            max_positions: 32_769,
+            num_kv_blocks: 0,
+            ..Gemma4MetalModelWideConfig::default()
+        };
+        let pages = limits.max_positions.div_ceil(KV_PAGE_TOKENS);
+        assert_eq!(default_kv_blocks(limits.max_sequences, pages), 2049);
+        assert_eq!(default_kv_blocks(2, 4), 8);
+    }
+
+    // These tests use real shared Metal buffers, but do no device submission.
+    fn host_model() -> Gemma4MetalModelWide {
+        let dir = Dir::new();
+        let pkg = package(&dir, &inventory(), false);
+        let source = Gemma4Source::open(&pkg).unwrap();
+        Gemma4MetalModelWide::load(
+            &source,
+            Gemma4MetalModelWideConfig {
+                max_sequences: 2,
+                max_positions: 32,
+                max_batch_tokens: 32,
+                num_kv_blocks: 4,
+                ..Gemma4MetalModelWideConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn prefix_slot_allocation_refunds_its_pin_when_table_upload_fails() {
+        let mut model = host_model();
+        let slot = model.allocate_slot().unwrap();
+        let tokens = [2; KV_PAGE_TOKENS];
+        model
+            .try_reserve_slot_blocks(slot, tokens.len())
+            .unwrap()
+            .unwrap();
+        model
+            .commit_packed(&[PackedStepItem {
+                slot,
+                tokens: &tokens,
+                need_logits: false,
+            }])
+            .unwrap();
+        model.scratch.block_table = model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
+        assert!(
+            model
+                .allocate_slot_with_prefix(&[2; KV_PAGE_TOKENS + 1])
+                .is_err()
+        );
+        assert_eq!(model.active_slots(), 1);
+        model.free_slot(slot).unwrap();
+        assert_eq!(model.kv_pool_pinned_blocks(), 0);
+    }
+
+    #[test]
+    fn prelaunch_table_and_scratch_errors_rollback_every_new_block() {
+        for table_error in [true, false] {
+            let mut model = host_model();
+            let first = model.allocate_slot().unwrap();
+            let second = model.allocate_slot().unwrap();
+            if table_error {
+                model.scratch.block_table =
+                    model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
+            } else {
+                model.scratch.token_ids = model.executor.alloc_u32(1).unwrap();
+            }
+            let items = [
+                PackedStepItem {
+                    slot: first,
+                    tokens: &[2],
+                    need_logits: false,
+                },
+                PackedStepItem {
+                    slot: second,
+                    tokens: &[3],
+                    need_logits: false,
+                },
+            ];
+            assert!(model.step_packed(&items).is_err());
+            assert_eq!(model.slot_allocated_blocks(first), 0);
+            assert_eq!(model.slot_allocated_blocks(second), 0);
+            assert_eq!(model.kv_pool_pinned_blocks(), 0);
+            assert!(!model.faulted);
+        }
+    }
+
+    #[test]
+    fn post_forward_table_upload_failure_faults_the_model_until_retirement() {
+        let mut model = host_model();
+        model.allocate_slot().unwrap();
+        let slot = model.allocate_slot().unwrap();
+        let tokens = [2; KV_PAGE_TOKENS];
+        model
+            .try_reserve_slot_blocks(slot, tokens.len())
+            .unwrap()
+            .unwrap();
+        model.scratch.block_table = model.executor.alloc_u32(model.max_pages_per_seq).unwrap();
+        assert!(
+            model
+                .commit_packed(&[PackedStepItem {
+                    slot,
+                    tokens: &tokens,
+                    need_logits: false
+                }])
+                .is_err()
+        );
+        assert!(model.free_slot(slot).is_err());
+        assert_eq!(model.kv_pool_pinned_blocks(), 1);
+        model.retire_failure().unwrap();
+        model.release_all_slots_after_retire();
+        assert_eq!(model.active_slots(), 0);
+        assert_eq!(model.kv_pool_pinned_blocks(), 0);
     }
 }

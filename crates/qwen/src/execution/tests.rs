@@ -361,7 +361,7 @@ fn adapter_rejects_unsupported_semantics_before_allocating() {
         assert!(matches!(
             engine.pop_event(),
             Some(Event::Finished {
-                reason: ribn::FinishReason::Failed(_),
+                reason: ribn::FinishReason::InvalidRequest(_),
                 ..
             })
         ));
@@ -572,9 +572,51 @@ fn continuation_demand_above_the_authority_is_rejected_without_waiting() {
     assert!(events.iter().any(|event| matches!(
         event,
         Event::Finished {
-            reason: FinishReason::Failed(diagnostic),
+            reason: FinishReason::InvalidRequest(diagnostic),
             ..
         } if diagnostic.to_string().contains("continuation bytes")
     )));
     assert!(control.lock().unwrap().kv_capacities.is_empty());
+}
+
+#[test]
+fn qwen_client_input_and_unsupported_sampling_are_invalid_requests() {
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut engine = engine(control.clone());
+    engine.enqueue(request(vec![1, 2, 3])).unwrap();
+    engine.step().unwrap();
+    let sequence = control.lock().unwrap().admissions[0];
+
+    let mut model = model_with_capacity(control, 64);
+    let mut bad_stop = request(vec![1, 2, 3]);
+    bad_stop.options.stop_tokens = vec![100];
+    let mut bad_top_p = request(vec![1, 2, 3]);
+    bad_top_p.options.sampling.top_p = 0.9;
+    let mut bad_top_k = request(vec![1, 2, 3]);
+    bad_top_k.options.sampling.top_k = 1;
+    let mut bad_temp = request(vec![1, 2, 3]);
+    bad_temp.options.sampling.temperature = 0.5;
+    let mut bad_sampling = request(vec![1, 2, 3]);
+    bad_sampling.options.sampling.top_p = f32::NAN;
+    let mut no_output = request(vec![1]);
+    no_output.options.max_output_tokens = 0;
+    for invalid in [
+        request(vec![]),
+        request(vec![1; 64]),
+        request(vec![100]),
+        no_output,
+        bad_stop,
+        bad_top_p,
+        bad_top_k,
+        bad_temp,
+        bad_sampling,
+    ] {
+        assert!(
+            matches!(
+                model.0.admit(sequence, &invalid).unwrap(),
+                Admission::InvalidRequest(_)
+            ),
+            "invalid input was not classified as a client error: {invalid:?}"
+        );
+    }
 }

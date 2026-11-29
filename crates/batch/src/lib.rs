@@ -555,6 +555,7 @@ pub struct BatchRuntime<E: BatchExecutor> {
     terminal: VecDeque<Completed<E::Output, E::Constraint>>,
     local_readiness: Readiness,
     admission_closed: bool,
+    faulted: bool,
     shutdown_complete: bool,
 }
 
@@ -588,8 +589,15 @@ impl<E: BatchExecutor> BatchRuntime<E> {
             terminal: VecDeque::new(),
             local_readiness: Readiness::default(),
             admission_closed: false,
+            faulted: false,
             shutdown_complete: false,
         })
+    }
+
+    /// Whether an execution failure permanently stopped admission and stepping.
+    #[must_use]
+    pub const fn is_faulted(&self) -> bool {
+        self.faulted
     }
 
     /// Permanently stop accepting new inputs on this runtime. Requests already
@@ -634,6 +642,9 @@ impl<E: BatchExecutor> BatchRuntime<E> {
     /// Rejects closed admission or pool, an over-budget input, a full waiting
     /// queue or identity exhaustion.
     pub fn submit(&mut self, input: E::Input) -> Result<RequestId, RuntimeError<E::Error>> {
+        if self.faulted {
+            return Err(RuntimeError::Faulted);
+        }
         if self.admission_closed {
             return Err(RuntimeError::AdmissionClosed);
         }
@@ -713,11 +724,9 @@ impl<E: BatchExecutor> BatchRuntime<E> {
             }
             return CancelOutcome::Queued;
         }
-        let Some(index) = self
-            .terminal
-            .iter()
-            .position(|entry| entry.request() == request)
-        else {
+        let Some(index) = self.terminal.iter().position(|entry| {
+            entry.request() == request && matches!(entry.outcome(), Terminal::Output(_))
+        }) else {
             return CancelOutcome::Unknown;
         };
         let Some(entry) = self.terminal.remove(index) else {
@@ -748,6 +757,9 @@ impl<E: BatchExecutor> BatchRuntime<E> {
     /// previous version, a malformed executor batch selection, malformed executor
     /// output, an internal queue invariant failure, or an executor failure.
     pub fn step(&mut self) -> Result<StepOutcome<E::Constraint>, RuntimeError<E::Error>> {
+        if self.faulted {
+            return Err(RuntimeError::Faulted);
+        }
         // Terminal entries all occupy delivery capacity until consumed.
         let free_slots = self
             .config
@@ -821,7 +833,17 @@ impl<E: BatchExecutor> BatchRuntime<E> {
         // The reservation granted for each accepted request travels into its job, so
         // an executor that fails after reaching the device owns that charge along with
         // the storage it covers instead of handing it back inside an error.
-        let executed = self.execute_selected(start, items, leases)?;
+        let executed = match self.execute_selected(start, items, leases) {
+            Err(
+                error @ (RuntimeError::Uncertain { .. } | RuntimeError::MalformedCompletion { .. }),
+            ) => {
+                self.faulted = true;
+                self.admission_closed = true;
+                self.publish_local_change();
+                return Err(error);
+            }
+            result => result?,
+        };
         let results = executed.len();
         self.terminal
             .extend(executed.into_iter().map(|output| Completed {
@@ -1063,7 +1085,7 @@ impl<E: BatchExecutor> BatchRuntime<E> {
     }
 
     /// Register before stepping. Successful submission, new queued cancellation,
-    /// terminal dequeue, admission closure and abandonment publish after updating state.
+    /// terminal dequeue, admission closure, owner fault and abandonment publish after updating state.
     /// This does not watch the byte pool or executor; arm those waits too when
     /// their resources block the step. Use a waker that schedules the driver
     /// without synchronously reentering the caller's lock. An unwinding callback
@@ -1156,7 +1178,7 @@ pub enum CancelOutcome {
     /// back to the executor, and the entry now reports cancellation.
     Discarded,
     /// No live request has this identity: it was never submitted, was already
-    /// consumed, or was cancelled earlier.
+    /// consumed, or already settled as rejected or cancelled.
     Unknown,
 }
 
@@ -1207,6 +1229,8 @@ pub enum RuntimeError<E> {
         requests: Vec<RequestId>,
         source: E,
     },
+    /// A prior execution failure permanently stopped this runtime.
+    Faulted,
     /// This runtime no longer accepts new submissions.
     AdmissionClosed,
     /// The shared byte pool is closed, so no new submission is accepted.
@@ -1217,6 +1241,7 @@ impl<E: fmt::Display> fmt::Display for RuntimeError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidConfig => f.write_str("batch runtime configuration is invalid"),
+            Self::Faulted => f.write_str("batch runtime is faulted after an execution failure"),
             Self::WaitingCapacityExhausted => {
                 f.write_str("batch runtime waiting capacity is exhausted")
             }

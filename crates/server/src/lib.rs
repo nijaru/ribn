@@ -19,7 +19,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ribn_text::{TextError, TextOwner};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 pub use config::ServerConfig;
@@ -147,21 +147,9 @@ impl Server {
                         None => std::future::pending().await,
                     }
                 } => {
-                    match accepted {
-                        Ok((socket, _)) => {
-                            if self.connections.len() >= self.config.max_connections {
-                                self.state.metrics.connections_rejected.fetch_add(1, Ordering::Relaxed);
-                                // No additional task/waiter/body allocation when saturated.
-                                drop(socket);
-                                continue;
-                            }
-                            if let Err(e) = socket.set_nodelay(true) {
-                                failure = Some(ServerError::Io(e));
-                                break;
-                            }
-                            self.spawn_connection(socket);
-                        }
-                        Err(e) => { failure = Some(ServerError::Io(e)); break; }
+                    if let Err(error) = self.handle_accepted(accepted, |socket| socket.set_nodelay(true)) {
+                        failure = Some(ServerError::Io(error));
+                        break;
                     }
                 }
             }
@@ -188,6 +176,38 @@ impl Server {
                 self.state.set_phase(Readiness::Faulted);
             }
         }
+    }
+
+    fn handle_accepted(
+        &mut self,
+        accepted: io::Result<(TcpStream, SocketAddr)>,
+        configure: impl FnOnce(&TcpStream) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::io::ErrorKind;
+        let (socket, _) = match accepted {
+            Ok(peer) => peer,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::Interrupted
+                        | ErrorKind::WouldBlock
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if self.connections.len() >= self.config.max_connections {
+            self.state
+                .metrics
+                .connections_rejected
+                .fetch_add(1, Ordering::Relaxed);
+        } else if configure(&socket).is_ok() {
+            self.spawn_connection(socket);
+        }
+        Ok(())
     }
 
     fn spawn_connection(&mut self, socket: tokio::net::TcpStream) {
@@ -257,6 +277,7 @@ impl Server {
                 self.state.set_phase(Readiness::Faulted);
                 return Err(ServerError::Model(error));
             }
+            self.state.clear_model();
             self.owner = None;
         }
         if let Some(error) = &self.load_error {
@@ -266,11 +287,63 @@ impl Server {
     }
 }
 
+fn buffer_capacity(current: usize, required: usize, limit: usize) -> usize {
+    current.saturating_mul(2).max(required).min(limit)
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.state.set_phase(Readiness::Closing);
         self.state.slots.close();
         self.connections.abort_all();
         // TextOwner Drop requests cleanup; it never proves device completion.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[tokio::test]
+    async fn a_peer_socket_error_does_not_stop_accepting_connections() {
+        let mut server = Server::bind(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..ServerConfig::default()
+        })
+        .await
+        .unwrap();
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::Interrupted,
+            ErrorKind::WouldBlock,
+        ] {
+            server
+                .handle_accepted(Err(kind.into()), |_| unreachable!())
+                .unwrap();
+        }
+        assert_eq!(
+            server
+                .handle_accepted(Err(ErrorKind::PermissionDenied.into()), |_| unreachable!())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+
+        let _peer = TcpStream::connect(server.local_addr()).await.unwrap();
+        let accepted = server.listener.as_ref().unwrap().accept().await;
+        server
+            .handle_accepted(accepted, |_| Err(ErrorKind::ConnectionReset.into()))
+            .unwrap();
+        assert!(server.connections.is_empty());
+
+        let _healthy = TcpStream::connect(server.local_addr()).await.unwrap();
+        let accepted = server.listener.as_ref().unwrap().accept().await;
+        server
+            .handle_accepted(accepted, |socket| socket.set_nodelay(true))
+            .unwrap();
+        assert_eq!(server.connections.len(), 1);
+        server.shutdown_async().await.unwrap();
     }
 }

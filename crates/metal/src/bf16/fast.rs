@@ -296,6 +296,29 @@ fn check_len(actual: usize, required: usize, label: &str) -> Result<(), MetalBf1
     }
 }
 
+// The fast paged kernels hard-code 16 tokens per physical block.
+fn check_paged_cache(
+    k_elements: usize,
+    v_elements: usize,
+    table_elements: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    max_pages: usize,
+) -> Result<(), MetalBf16Error> {
+    let block_elements = kv_heads
+        .checked_mul(16)
+        .and_then(|n| n.checked_mul(head_dim))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| MetalBf16Error::Shape("invalid paged KV block shape".into()))?;
+    if k_elements != v_elements || max_pages == 0 {
+        return Err(MetalBf16Error::Shape(
+            "invalid paged KV cache or table dimensions".into(),
+        ));
+    }
+    check_len(k_elements, block_elements, "paged KV cache")?;
+    check_len(table_elements, max_pages, "paged KV block table")
+}
+
 impl MetalBf16Executor {
     /// Allocate a zero-initialized shared BF16 buffer for persistent KV cache or scratch.
     /// # Errors
@@ -387,6 +410,7 @@ impl MetalFastSession<'_> {
             .ok_or_else(|| MetalBf16Error::Shape("embed_gather size overflow".into()))?;
         check_len(token_ids.elements, rows, "embed_gather token_ids")?;
         check_len(output.elements, total, "embed_gather output")?;
+        check_len(table.elements, width, "embed_gather table")?;
         let width_u32 = checked_u32(width, "embed_gather width")?;
         let total_u32 = checked_u32(total, "embed_gather total")?;
         self.encoder
@@ -855,10 +879,13 @@ impl MetalFastSession<'_> {
         check_len(v_in.elements, total, "kv_norm_rope_write v_in")?;
         check_len(row_slot.elements, rows, "kv_norm_rope_write row_slot")?;
         check_len(row_pos.elements, rows, "kv_norm_rope_write row_pos")?;
-        check_len(
+        check_paged_cache(
+            k_cache.elements,
+            v_cache.elements,
             block_table.elements,
+            kv_heads,
+            head_dim,
             max_pages,
-            "kv_norm_rope_write block_table",
         )?;
         if k_norm.elements != head_dim || inv_freq.elements != head_dim / 2 {
             return Err(MetalBf16Error::Shape(
@@ -928,10 +955,13 @@ impl MetalFastSession<'_> {
         check_len(output.elements, total, "flash_attention output")?;
         check_len(row_slot.elements, rows, "flash_attention row_slot")?;
         check_len(row_pos.elements, rows, "flash_attention row_pos")?;
-        check_len(
+        check_paged_cache(
+            k_cache.elements,
+            v_cache.elements,
             block_table.elements,
+            kv_heads,
+            head_dim,
             max_pages,
-            "flash_attention block_table",
         )?;
         let heads_u32 = checked_u32(heads, "flash_attention heads")?;
         let kv_heads_u32 = checked_u32(kv_heads, "flash_attention kv_heads")?;
@@ -1384,6 +1414,49 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn invalid_lookup_buffer_shapes_fail_before_submission() {
+        let exec = match MetalBf16Executor::new() {
+            Ok(exec) => exec,
+            Err(MetalBf16Error::Device) => return,
+            Err(error) => panic!("Metal init: {error}"),
+        };
+        let in_out = exec.alloc_bf16(2).unwrap();
+        let row = exec.alloc_u32(1).unwrap();
+        let short_embedding = exec.upload(&[0]).unwrap();
+        let norm = exec.upload(&[0, 0]).unwrap();
+        let inv_freq = exec.upload_f32(&[1.0]).unwrap();
+        let valid = exec.alloc_bf16(32).unwrap();
+        let short_cache = exec.alloc_bf16(31).unwrap();
+        let extra_block = exec.alloc_bf16(64).unwrap();
+        let mut session = exec.begin_fast_session().unwrap();
+        assert!(matches!(
+            session.embed_gather(&row, &short_embedding, &in_out, 1, 2, 1.0),
+            Err(MetalBf16Error::Shape(_))
+        ));
+        for (k_cache, v_cache, max_pages) in [
+            (&short_cache, &short_cache, 1),
+            (&valid, &extra_block, 1),
+            (&valid, &valid, 0),
+            (&valid, &valid, 2),
+        ] {
+            assert!(matches!(
+                session.kv_norm_rope_write(
+                    &in_out, &in_out, &norm, &inv_freq, &row, &row, &row, k_cache, v_cache, 1, 1,
+                    2, max_pages, 1e-6
+                ),
+                Err(MetalBf16Error::Shape(_))
+            ));
+            assert!(matches!(
+                session.flash_attention(
+                    &in_out, k_cache, v_cache, &in_out, &row, &row, &row, 1, 1, 1, 2, max_pages,
+                    None
+                ),
+                Err(MetalBf16Error::Shape(_))
+            ));
+        }
     }
 
     #[test]

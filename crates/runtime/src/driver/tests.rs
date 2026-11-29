@@ -48,6 +48,7 @@ struct Control {
     ready: AtomicBool,
     deferred: AtomicBool,
     deferred_preparation: AtomicBool,
+    preemptible: bool,
     preparations: AtomicUsize,
     readiness: crate::Readiness,
     fail_poll: AtomicBool,
@@ -68,6 +69,7 @@ impl Default for Control {
             ready: AtomicBool::new(true),
             deferred: AtomicBool::new(false),
             deferred_preparation: AtomicBool::new(false),
+            preemptible: false,
             preparations: AtomicUsize::new(0),
             readiness: crate::Readiness::default(),
             fail_poll: AtomicBool::new(false),
@@ -96,6 +98,10 @@ impl GenerationExecutor for Model {
     fn info(&self) -> &ExecutorInfo {
         &self.info
     }
+    fn supports_preemption(&self) -> bool {
+        self.control.preemptible
+    }
+
     fn admit(
         &mut self,
         _: RequestId,
@@ -840,4 +846,69 @@ fn diagnostic_payload_is_bounded_at_utf8_boundary() {
     let message = error.to_string();
     assert!(message.len() <= 4096);
     assert!(message.ends_with("… [truncated]"));
+}
+
+#[test]
+fn prefix_cache_telemetry_publishes_whole_snapshots() {
+    let telemetry = PrefixCacheTelemetry::default();
+    let a = PrefixCacheStats {
+        num_blocks: 128,
+        free_blocks: 116,
+        cached_blocks: 7,
+        pinned_blocks: 5,
+        prefix_hit_tokens: 10,
+        prefix_miss_tokens: 100,
+        evictions: 4,
+    };
+    let b = PrefixCacheStats {
+        num_blocks: 128,
+        free_blocks: 44,
+        cached_blocks: 64,
+        pinned_blocks: 20,
+        prefix_hit_tokens: 20,
+        prefix_miss_tokens: 140,
+        evictions: 8,
+    };
+    assert_eq!(telemetry.snapshot(), None);
+    telemetry.publish(Some(a));
+    let begin = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            begin.wait();
+            (0..50_000)
+                .all(|_| matches!(telemetry.snapshot(), Some(stats) if stats == a || stats == b))
+        });
+        begin.wait();
+        for _ in 0..50_000 {
+            telemetry.publish(Some(b));
+            telemetry.publish(Some(a));
+        }
+        assert!(reader.join().unwrap(), "reader observed a torn snapshot");
+    });
+    telemetry.publish(None);
+    assert_eq!(telemetry.snapshot(), None);
+}
+
+#[test]
+fn preemption_identity_exhaustion_keeps_both_live_continuations_parked() {
+    let control = Arc::new(Control {
+        preemptible: true,
+        deferred_preparation: AtomicBool::new(true),
+        ..Control::default()
+    });
+    let mut engine = test_engine(&control);
+    engine.enqueue(input(1, 2)).unwrap();
+    engine.enqueue(input(2, 2)).unwrap();
+    crate::engine::EXHAUST_NEXT_ID.set(true);
+    assert!(matches!(engine.step(), Err(EngineError::IdentityExhausted)));
+    assert_eq!(engine.status().active_sequences, 2);
+    assert_eq!(engine.status().waiting, 2);
+    assert_eq!(engine.preemptions(), 0);
+    assert_eq!(control.released.load(Ordering::SeqCst), 0);
+
+    control.deferred_preparation.store(false, Ordering::SeqCst);
+    control.readiness.publish();
+    assert!(engine.step().unwrap().submitted);
+    engine.shutdown().unwrap();
+    assert_eq!(control.released.load(Ordering::SeqCst), 2);
 }

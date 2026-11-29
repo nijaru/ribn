@@ -34,6 +34,7 @@ pub trait GemmaDecode: Send {
 }
 
 pub(super) enum AdmissionFailure {
+    InvalidRequest(ExecutionError),
     Rejected(ExecutionError),
     Failed(ExecutionError),
 }

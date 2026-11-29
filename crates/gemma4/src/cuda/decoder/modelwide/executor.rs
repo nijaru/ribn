@@ -218,7 +218,7 @@ impl GenerationExecutor for Gemma4CudaExecutor {
             request,
         ) {
             Ok(logical) => logical,
-            Err(error) => return Ok(Admission::Rejected(error)),
+            Err(error) => return Ok(Admission::InvalidRequest(error)),
         };
         let reach = logical.prompt.len() + logical.remaining as usize;
         owner.phase = Phase::Failed;

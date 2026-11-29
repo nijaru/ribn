@@ -906,7 +906,7 @@ async fn metrics_exports_live_prefix_cache_and_kv_pool_stats_when_supported() {
         prefix_cache_stats: Some(ribn::PrefixCacheStats {
             num_blocks: 2048,
             free_blocks: 1900,
-            cached_blocks: 140,
+            cached_blocks: 136,
             pinned_blocks: 12,
             prefix_hit_tokens: 4096,
             prefix_miss_tokens: 512,
@@ -919,7 +919,7 @@ async fn metrics_exports_live_prefix_cache_and_kv_pool_stats_when_supported() {
     for expected in [
         "ribn_kv_blocks_total 2048\n",
         "ribn_kv_blocks_free 1900\n",
-        "ribn_kv_blocks_cached 140\n",
+        "ribn_kv_blocks_cached 136\n",
         "ribn_kv_blocks_pinned 12\n",
         "ribn_prefix_cache_hit_tokens_total 4096\n",
         "ribn_prefix_cache_miss_tokens_total 512\n",
@@ -934,4 +934,72 @@ async fn metrics_exports_live_prefix_cache_and_kv_pool_stats_when_supported() {
     let unpaged_body = unpaged.get("/metrics").await.body;
     assert!(!unpaged_body.contains("ribn_kv_blocks_total"));
     assert!(unpaged.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn model_retrieval_strips_exactly_one_route_prefix() {
+    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 1).await;
+    assert_eq!(running.get("/v1/models/ribn").await.status, 200);
+    assert_eq!(running.get("/v1/models//v1/models/ribn").await.status, 404);
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn successful_server_shutdown_releases_the_processor_while_server_is_retained() {
+    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 1).await;
+    let processor = running.processor.clone();
+    assert!(processor.upgrade().is_some());
+    let (mut server, shutdown) = running.stop().await;
+    shutdown.unwrap();
+    server.shutdown_async().await.unwrap();
+    assert!(processor.upgrade().is_none());
+    assert_eq!(server.readiness(), Readiness::Closing);
+}
+
+#[tokio::test]
+async fn failed_generations_and_pre_start_rejections_each_settle_once() {
+    let plan = Arc::new(Plan::default());
+    let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
+    assert_eq!(running.post("/v1/completions", "{").await.status, 400);
+    assert_eq!(
+        running
+            .post("/v1/completions", &prompt(false, 1))
+            .await
+            .status,
+        200
+    );
+    // Valid HTTP input can fail during text preparation before a stream exists.
+    let long_prompt = json!({"model":"ribn", "prompt":"a".repeat(90_000), "max_tokens":1});
+    assert_eq!(
+        running
+            .post("/v1/completions", &long_prompt.to_string())
+            .await
+            .status,
+        413
+    );
+    // Polling an admitted request can fail after the stream has been created.
+    plan.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        running
+            .post("/v1/completions", &prompt(false, 1))
+            .await
+            .status,
+        503
+    );
+
+    let metrics = running.get("/metrics").await.body;
+    for expected in [
+        "ribn_requests_total 4\n",
+        "ribn_requests_rejected_total 1\n",
+        "ribn_requests_completed_total 1\n",
+        "ribn_requests_failed_total 2\n",
+        "ribn_requests_abandoned_total 0\n",
+        "ribn_requests_active 0\n",
+    ] {
+        assert!(
+            metrics.contains(expected),
+            "missing {expected:?} in:\n{metrics}"
+        );
+    }
+    assert!(running.stop().await.1.is_ok());
 }

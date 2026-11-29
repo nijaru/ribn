@@ -6,114 +6,79 @@ import sys
 import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FORBIDDEN = {
-    "foundation": {
+ALLOWED = {
+    "ribn-foundation": set(),
+    "ribn-safetensors": {"ribn-foundation"},
+    "ribn-hf": {"ribn-safetensors"},
+    "ribn-batch": {"ribn-foundation"},
+    "engine-bert": {"engine-nvidia", "ribn-batch", "ribn-foundation", "ribn-hf"},
+    "engine-gemma4": {
         "engine-core",
-        "engine-gguf",
+        "engine-metal",
         "engine-nvidia",
-        "engine-qwen",
         "ribn",
-        "ribn-batch",
+        "ribn-foundation",
+        "ribn-hf",
         "ribn-safetensors",
+    },
+    "engine-inkling2": {"engine-gguf", "ribn"},
+    "engine-core": {"ribn-foundation"},
+    "ribn": {"ribn-foundation"},
+    "ribn-text": {
+        "engine-gemma4",
+        "engine-gguf",
+        "engine-qwen",
+        "ribn",
+        "ribn-foundation",
         "ribn-hf",
-        "ribn-text",
-        "ribn-cli",
     },
-    "safetensors": {
+    "ribn-server": {"ribn-text"},
+    "engine-qwen": {
         "engine-core",
         "engine-gguf",
         "engine-nvidia",
-        "engine-qwen",
         "ribn",
-        "ribn-batch",
-        "ribn-hf",
-        "ribn-text",
-        "ribn-cli",
+        "ribn-foundation",
     },
-    "hf": {
-        "engine-core",
-        "engine-gguf",
-        "engine-nvidia",
-        "engine-qwen",
-        "ribn",
-        "ribn-batch",
-        "ribn-text",
-        "ribn-cli",
-    },
-    "bert": {
-        "engine-core",
-        "engine-gguf",
-        "engine-qwen",
-        "ribn",
-        "ribn-text",
-        "ribn-cli",
-    },
-    "batch": {
-        "engine-core",
-        "engine-gguf",
-        "engine-nvidia",
-        "engine-qwen",
-        "ribn",
-        "ribn-text",
-        "ribn-cli",
-    },
-    "runtime": {
-        "engine-core",
-        "engine-gguf",
-        "engine-nvidia",
-        "engine-qwen",
-        "ribn-text",
-        "ribn-cli",
-    },
-    "core": {
-        "engine-gguf",
-        "engine-nvidia",
-        "engine-qwen",
-        "ribn",
-        "ribn-text",
-        "ribn-cli",
-    },
-    "gguf": {"engine-nvidia", "engine-qwen", "ribn", "ribn-text", "ribn-cli"},
-    "qwen": {"ribn-text", "ribn-cli"},
-    "gemma4": {"engine-gguf", "engine-bert", "engine-qwen", "ribn-text", "ribn-cli"},
-    "inkling2": {"engine-bert", "engine-qwen", "ribn-text", "ribn-cli"},
-    "cli": {"engine-core", "engine-nvidia", "engine-qwen"},
-    "server": {
-        "engine-core",
-        "engine-nvidia",
-        "engine-qwen",
-        "engine-gguf",
-        "ribn-cli",
-    },
+    "engine-gguf": {"engine-core"},
+    "engine-nvidia": {"engine-core", "ribn-foundation"},
+    "engine-metal": set(),
+    "ribn-cli": {"engine-gguf", "ribn-server", "ribn-text"},
 }
-for crate, forbidden in FORBIDDEN.items():
-    if crate != "gemma4":
-        forbidden.add("engine-gemma4")
-    if crate != "inkling2":
-        forbidden.add("engine-inkling2")
-    if crate not in {"cli", "server"}:
-        forbidden.add("ribn-server")
 
 
-def dependency_names(manifest: dict) -> set[str]:
-    sections = [manifest, *manifest.get("target", {}).values()]
-    return {
-        spec.get("package", name) if isinstance(spec, dict) else name
-        for section in sections
-        for kind in ("dependencies", "build-dependencies")
-        for name, spec in section.get(kind, {}).items()
-    }
+def dependency_names(manifest: dict, inherited: dict) -> set[str]:
+    names = set()
+    for section in [manifest, *manifest.get("target", {}).values()]:
+        for kind in ("dependencies", "build-dependencies"):
+            for name, spec in section.get(kind, {}).items():
+                if isinstance(spec, dict) and spec.get("workspace"):
+                    spec = inherited[name]
+                names.add(spec.get("package", name) if isinstance(spec, dict) else name)
+    return names
 
 
 def main() -> int:
-    errors = []
-    for crate, forbidden in FORBIDDEN.items():
-        path = ROOT / "crates" / crate / "Cargo.toml"
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    members = {}
+    for member in workspace["members"]:
+        path = ROOT / member / "Cargo.toml"
         manifest = tomllib.loads(path.read_text())
-        invalid = dependency_names(manifest) & forbidden
+        members[manifest["package"]["name"]] = (path, manifest)
+    errors = [
+        f"{members[name][0].relative_to(ROOT)}: missing workspace dependency allowlist for {name}"
+        for name in sorted(members.keys() - ALLOWED.keys())
+    ]
+    errors.extend(
+        f"obsolete workspace dependency allowlist for {name}"
+        for name in sorted(ALLOWED.keys() - members.keys())
+    )
+    inherited = workspace.get("dependencies", {})
+    for name, (path, manifest) in members.items():
+        invalid = (dependency_names(manifest, inherited) & members.keys()) - ALLOWED.get(name, set())
         if invalid:
             errors.append(
-                f"{path.relative_to(ROOT)}: reversed dependency: {sorted(invalid)}"
+                f"{path.relative_to(ROOT)}: disallowed workspace dependency: {sorted(invalid)}"
             )
     for obsolete in (
         "crates/core/src/nvidia.rs",
@@ -140,7 +105,7 @@ def main() -> int:
         "struct BackendFeatures",
         "struct PolicyVersion",
     )
-    for path in sorted((ROOT / "crates" / "core" / "src").glob("*.rs")):
+    for path in sorted((ROOT / "crates" / "core" / "src").rglob("*.rs")):
         text = path.read_text()
         for symbol in removed_layer:
             if symbol in text:
