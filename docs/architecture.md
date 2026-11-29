@@ -373,8 +373,10 @@ slots while keeping loop core weights shared, and preflights the complete tensor
 inventory and embedded GPT-2/`inkling2` tokenizer over one retained descriptor.
 It includes a pure-Rust CPU reference forward over compact encoded `F32`/`F16`/`Q8_0`/`IQ4_NL`
 weights and a greedy `ribn::GenerationExecutor` sharing weights across concurrent
-sequences. Host fixtures qualify mixed-encoding GGUF loading, chunked/single-token
-looped continuation across the sliding-window boundary, concurrent cancellation, and
+sequences. CPU sliding slots retain only the next query's `window - 1` history
+rows; full-attention slots keep the complete prefix. Host fixtures check logits,
+layer taps and retained state bit-for-bit against append-only continuation across
+wraps. They also qualify mixed-encoding GGUF loading, concurrent cancellation, and
 exact 1,036-token oracle tokenization plus real chat-template rendering; full-checkpoint
 numerical qualification against the pinned GGUF oracle and GPU execution remain open.
 
