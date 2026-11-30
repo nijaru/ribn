@@ -507,8 +507,9 @@ is not HTTP EOF.
 Set `capture_server_timing = true` in `[run]` to opt into the
 [Ribn first-content receipt](../docs/serving.md#responses-and-limits).
 The runner sends `X-Ribn-Timing: capture`. Revalidation checks that header in the
-effective configuration and raw request, then requires the five ordered nanosecond
-marks on the first nonempty SSE frame of every successful stream. It rejects
+effective configuration and raw request, then requires the six ordered nanosecond
+marks, including first prefill submit, on the first nonempty SSE frame of every
+successful stream. Revalidate older five-mark runs with their recording revision. It rejects
 missing, duplicate, misplaced or malformed receipts and inconsistent response IDs.
 `server_timing.by_request` correlates the server response ID with the raw client
 request ID. Failed attempts count as unverified for timing, including hidden EOS

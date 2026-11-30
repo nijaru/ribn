@@ -58,9 +58,11 @@ Neither workload establishes a clean competitive ranking.
    actual Rust HTTP path with a host executor. A
    [single instrumented Metal run](../benchmarks/gemma4-metal-baseline.md#instrumented-ribn-mixed-c4-server-timing-2026-11-30)
    puts the largest interval after admission on 58/64 burst requests.
-   Isolate admission-to-first-prefill submission from submitted work
-   through first token before tuning; the slower historical pair's miss
-   count did not recur. Planned-arrival timing, overload admission,
+   The host-qualified receipt now marks entry to the first successful
+   prefill submission. Use that split to test whether the long interval
+   lies before the first submit or between submit and first token;
+   neither side alone measures GPU time. The slower historical pair's
+   miss count did not recur. Planned-arrival timing, overload admission,
    pressure, and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure

@@ -16,6 +16,7 @@ MARKS = {
     "body_ready_ns": 100,
     "enqueued_ns": 200,
     "admitted_ns": 300,
+    "first_prefill_submit_ns": 350,
     "first_token_ns": 400,
     "first_sse_ns": 500,
 }
@@ -72,6 +73,12 @@ class ServerTimingTests(unittest.TestCase):
         for label, change in (
             ("missing", lambda: self.mutate(0, 0, lambda e: e.pop("ribn_timing"))),
             (
+                "missing submit mark",
+                lambda: self.mutate(
+                    0, 0, lambda e: e["ribn_timing"].pop("first_prefill_submit_ns")
+                ),
+            ),
+            (
                 "bad field",
                 lambda: self.mutate(0, 0, lambda e: e["ribn_timing"].update(extra=0)),
             ),
@@ -84,7 +91,7 @@ class ServerTimingTests(unittest.TestCase):
             (
                 "regression",
                 lambda: self.mutate(
-                    0, 0, lambda e: e["ribn_timing"].update(first_token_ns=199)
+                    0, 0, lambda e: e["ribn_timing"].update(first_prefill_submit_ns=401)
                 ),
             ),
             (

@@ -3618,4 +3618,5 @@ wait from submitted work, measure kernel time, or attest physical batch width.
 
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T043608Z-server-timing/`
 contains the frozen input hash, native exports, revalidation, stage analysis
-and clean server retirement.
+and clean server retirement. This run used the five-mark receipt; revalidate
+it with `3b8273e` rather than inferring a submit mark.

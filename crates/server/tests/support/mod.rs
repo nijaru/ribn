@@ -34,6 +34,7 @@ pub struct Plan {
     pub rejected_prompt_byte: Option<u8>,
     pub live: AtomicUsize,
     pub produced: AtomicUsize,
+    pub submitted: AtomicUsize,
     pub supports_sampling: bool,
     pub prefix_cache_stats: Option<PrefixCacheStats>,
 }
@@ -100,6 +101,7 @@ impl GenerationExecutor for Fixture {
     }
     fn submit(&mut self, batch: &[BatchItem]) -> Result<SubmissionId, ExecutionError> {
         self.batch = batch.to_vec();
+        self.plan.submitted.fetch_add(1, Ordering::SeqCst);
         self.next += 1;
         Ok(SubmissionId::new(self.next))
     }

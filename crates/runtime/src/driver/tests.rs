@@ -50,6 +50,7 @@ struct Control {
     deferred_preparation: AtomicBool,
     preemptible: bool,
     preparations: AtomicUsize,
+    first_submit_entered: std::sync::OnceLock<Instant>,
     readiness: crate::Readiness,
     fail_poll: AtomicBool,
     panic_poll: AtomicBool,
@@ -71,6 +72,7 @@ impl Default for Control {
             deferred_preparation: AtomicBool::new(false),
             preemptible: false,
             preparations: AtomicUsize::new(0),
+            first_submit_entered: std::sync::OnceLock::new(),
             readiness: crate::Readiness::default(),
             fail_poll: AtomicBool::new(false),
             panic_poll: AtomicBool::new(false),
@@ -126,9 +128,10 @@ impl GenerationExecutor for Model {
         Ok(Admission::Ready)
     }
     fn prepare(&mut self, batch: &[BatchItem]) -> Result<crate::BatchPreparation, ExecutionError> {
-        self.control.preparations.fetch_add(1, Ordering::SeqCst);
         let wait = self.control.readiness.register();
-        if self.control.deferred_preparation.load(Ordering::SeqCst) {
+        let deferred = self.control.deferred_preparation.load(Ordering::SeqCst);
+        self.control.preparations.fetch_add(1, Ordering::SeqCst);
+        if deferred {
             return Ok(crate::BatchPreparation::Selected(
                 batch
                     .iter()
@@ -142,6 +145,7 @@ impl GenerationExecutor for Model {
         Ok(())
     }
     fn submit(&mut self, batch: &[BatchItem]) -> Result<SubmissionId, ExecutionError> {
+        self.control.first_submit_entered.get_or_init(Instant::now);
         assert!(self.pending.is_none());
         self.pending = Some(batch.to_vec());
         self.next += 1;
@@ -324,11 +328,20 @@ fn permits_cover_preparation_and_unconsumed_terminal_output() {
 
 #[test]
 fn first_output_timing_includes_hidden_stop_and_does_not_retain_capacity() {
-    let (_, mut owner, handle) = fixture();
+    let (control, mut owner, handle) = fixture();
+    control.deferred_preparation.store(true, Ordering::SeqCst);
     let mut request = input(7, 8);
+    // More tokens than the batch budget: a later submit must not replace the first.
+    request.tokens = vec![7; 17].into();
     request.options.stop_tokens.push(7);
     let permit = handle.try_reserve().unwrap();
     let (mut stream, timing) = run(permit.stream_timed(request)).unwrap();
+    wait(|| control.preparations.load(Ordering::SeqCst) > 0);
+    assert!(control.first_submit_entered.get().is_none());
+    assert!(timing.first_output().is_none());
+    let release = Instant::now();
+    control.deferred_preparation.store(false, Ordering::SeqCst);
+    control.readiness.publish();
     assert!(matches!(
         collect(&mut stream).as_slice(),
         [Event::Finished {
@@ -337,7 +350,13 @@ fn first_output_timing_includes_hidden_stop_and_does_not_retain_capacity() {
         }]
     ));
     let marks = timing.first_output().unwrap();
-    assert!(marks.enqueued <= marks.admitted && marks.admitted <= marks.first_token);
+    let first_submit_entered = *control.first_submit_entered.get().unwrap();
+    assert!(control.preparations.load(Ordering::SeqCst) >= 4);
+    assert!(marks.enqueued <= marks.admitted && marks.admitted <= marks.first_prefill_submit);
+    assert!(
+        release <= marks.first_prefill_submit && marks.first_prefill_submit <= first_submit_entered
+    );
+    assert!(first_submit_entered <= marks.first_token);
     let a = handle.try_reserve().unwrap();
     let b = handle.try_reserve().unwrap();
     assert!(timing.first_output().is_some());
