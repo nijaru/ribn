@@ -180,6 +180,10 @@ impl RequestGuard {
             settled: false,
         }
     }
+    pub(crate) const fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
     pub fn record_ttft(&mut self) {
         if self.ttft_recorded {
             return;

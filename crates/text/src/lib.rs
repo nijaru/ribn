@@ -33,5 +33,5 @@ pub use local::{LocalModelLoad, LocalModelReport};
 pub use local::{LocalModelOptions, WeightPrecision};
 pub use model::{TextBatch, TextConfig, TextModel, TextOwner, TextRequest, TextResponse};
 pub use process::{EncodedInput, ProcessorLimits, TextDecoder, TextProcessor};
-pub use ribn::{FinishReason, GenerationOptions, Sampling, Usage};
+pub use ribn::{FinishReason, GenerationOptions, RequestTiming, Sampling, Usage};
 pub use stream::{MAX_STOP_BYTES, MAX_STOP_SEQUENCES, TextEvent, TextStream};

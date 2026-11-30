@@ -9,7 +9,7 @@ use std::time::Duration;
 use ribn_server::{Readiness, Server, ServerConfig, ServerError};
 use ribn_text::TextError;
 use serde_json::{Value, json};
-use support::{Plan, Running, exchange, first_delta, owner, wait_until};
+use support::{Plan, Running, exchange, first_delta, owner, post, read_reply, wait_until};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
@@ -142,6 +142,172 @@ async fn completion_chat_streaming_and_usage_have_one_ordered_terminal() {
             .contains("ribn_requests_completed_total 3\n")
     );
     assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
+    let plan = Arc::new(Plan::default());
+    plan.defer.store(true, Ordering::SeqCst);
+    plan.hold_prefill.store(true, Ordering::SeqCst);
+    let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
+    let timed = |body: &str| {
+        post("/v1/completions", body).replacen("Host:", "X-Ribn-Timing: 1\r\nHost:", 1)
+    };
+    let request = timed(&prompt(true, 3));
+    let mut socket = tokio::net::TcpStream::connect(running.address)
+        .await
+        .unwrap();
+    let (partial, remainder) = request.split_at(request.len() - 1);
+    socket.write_all(partial.as_bytes()).await.unwrap();
+    wait_until(|| async {
+        running
+            .get("/metrics")
+            .await
+            .body
+            .contains("ribn_requests_active 1\n")
+    })
+    .await;
+    let pause = Duration::from_millis(25);
+    tokio::time::sleep(pause).await;
+    socket.write_all(remainder.as_bytes()).await.unwrap();
+
+    wait_until(|| async { plan.deferred_attempts.load(Ordering::SeqCst) > 0 }).await;
+    assert_eq!(plan.live.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(pause).await;
+    plan.defer.store(false, Ordering::SeqCst);
+    plan.admission.publish();
+
+    wait_until(|| async { plan.live.load(Ordering::SeqCst) == 1 }).await;
+    assert_eq!(plan.produced.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(pause).await;
+    plan.hold_prefill.store(false, Ordering::SeqCst);
+
+    let reply = read_reply(&mut socket).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body.matches("\"ribn_timing\"").count(), 1);
+    let first: Value = serde_json::from_str(
+        reply
+            .body
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["choices"][0]["text"], "x");
+    assert!(first["id"].as_str().unwrap().starts_with("ribn-"));
+    let t = &first["ribn_timing"];
+    let marks = [
+        "body_ready_ns",
+        "enqueued_ns",
+        "admitted_ns",
+        "first_token_ns",
+        "first_sse_ns",
+    ]
+    .map(|name| t[name].as_u64().unwrap());
+    assert!(marks.is_sorted(), "{marks:?}");
+    let min = 20_000_000;
+    assert!(marks[0] >= min, "slot-to-body {marks:?}");
+    assert!(marks[2] - marks[1] >= min, "enqueue-to-admit {marks:?}");
+    assert!(marks[3] - marks[2] >= min, "admit-to-output {marks:?}");
+    assert!(reply.body.ends_with("data: [DONE]\n\n"));
+
+    let untimed = running.post("/v1/completions", &prompt(true, 2)).await;
+    let collected = exchange(running.address, &timed(&prompt(false, 2))).await;
+    let hidden_eos = exchange(
+        running.address,
+        &timed(
+            &json!({"model":"ribn","prompt":"e","stream":true,"max_tokens":2,
+            "stream_options":{"include_usage":true}})
+            .to_string(),
+        ),
+    )
+    .await;
+    for response in [&untimed, &collected, &hidden_eos] {
+        assert_eq!(response.status, 200);
+        assert!(!response.body.contains("ribn_timing"));
+    }
+    assert!(hidden_eos.body.contains("\"finish_reason\":\"stop\""));
+    assert!(hidden_eos.body.ends_with("data: [DONE]\n\n"));
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn timing_receipt_does_not_confuse_first_token_with_visible_sse() {
+    let plan = Arc::new(Plan::default());
+    plan.hold.store(true, Ordering::SeqCst);
+    let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
+    let body = json!({"model":"ribn","prompt":"a","stream":true,"max_tokens":2,"stop":["xy"]});
+    let timed = post("/v1/completions", &body.to_string()).replacen(
+        "Host:",
+        "X-Ribn-Timing: 1\r\nHost:",
+        1,
+    );
+    let address = running.address;
+    let task = tokio::spawn(async move { exchange(address, &timed).await });
+    wait_until(|| async { plan.produced.load(Ordering::SeqCst) == 1 }).await;
+    // The first `x` is held as a possible stop prefix. A second `x` reveals
+    // visible content; the receipt must measure that later event.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    plan.hold.store(false, Ordering::SeqCst);
+    let reply = task.await.unwrap();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body.matches("\"ribn_timing\"").count(), 1);
+    let first: Value = serde_json::from_str(
+        reply
+            .body
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["choices"][0]["text"], "x");
+    let t = &first["ribn_timing"];
+    let gap = t["first_sse_ns"].as_u64().unwrap() - t["first_token_ns"].as_u64().unwrap();
+    assert!(gap >= 20_000_000, "token-to-visible-SSE gap: {gap}");
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn timing_receipt_yields_to_the_original_frame_limit() {
+    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 1).await;
+    let body = json!({"model":"ribn","prompt":"b","stream":true,"max_tokens":1}).to_string();
+    let ordinary = running.post("/v1/completions", &body).await;
+    let first = ordinary.body.lines().next().unwrap();
+    let content: Value = serde_json::from_str(first.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(content["choices"][0]["text"].as_str().unwrap().len(), 4096);
+    assert!(running.stop().await.1.is_ok());
+
+    let capped = Running::start(
+        ServerConfig {
+            max_response_bytes: first.len() + 32,
+            ..ServerConfig::default()
+        },
+        Arc::new(Plan::default()),
+        1,
+    )
+    .await;
+    let timed = post("/v1/completions", &body).replacen("Host:", "X-Ribn-Timing: 1\r\nHost:", 1);
+    let reply = exchange(capped.address, &timed).await;
+    assert_eq!(reply.status, 200);
+    let first: Value = serde_json::from_str(
+        reply
+            .body
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("data: ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(first["choices"][0]["text"], content["choices"][0]["text"]);
+    assert!(!reply.body.contains("ribn_timing"));
+    assert!(reply.body.contains("\"finish_reason\":\"length\""));
+    assert!(reply.body.ends_with("data: [DONE]\n\n"));
+    assert!(capped.stop().await.1.is_ok());
 }
 
 #[tokio::test]

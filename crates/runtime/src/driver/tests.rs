@@ -323,6 +323,29 @@ fn permits_cover_preparation_and_unconsumed_terminal_output() {
 }
 
 #[test]
+fn first_output_timing_includes_hidden_stop_and_does_not_retain_capacity() {
+    let (_, mut owner, handle) = fixture();
+    let mut request = input(7, 8);
+    request.options.stop_tokens.push(7);
+    let permit = handle.try_reserve().unwrap();
+    let (mut stream, timing) = run(permit.stream_timed(request)).unwrap();
+    assert!(matches!(
+        collect(&mut stream).as_slice(),
+        [Event::Finished {
+            reason: FinishReason::Stop,
+            ..
+        }]
+    ));
+    let marks = timing.first_output().unwrap();
+    assert!(marks.enqueued <= marks.admitted && marks.admitted <= marks.first_token);
+    let a = handle.try_reserve().unwrap();
+    let b = handle.try_reserve().unwrap();
+    assert!(timing.first_output().is_some());
+    drop((a, b));
+    owner.shutdown().unwrap();
+}
+
+#[test]
 fn encoded_byte_envelope_includes_stop_vector_capacity_and_runtime_copy() {
     let (_, mut owner, handle) = fixture();
     let mut request = input(7, 1);

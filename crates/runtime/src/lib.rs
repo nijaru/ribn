@@ -17,6 +17,7 @@ mod executor;
 mod output;
 mod request;
 mod sampling;
+mod timing;
 
 pub use config::{EngineConfig, PrefillScheduling, SchedulePolicy};
 pub use engine::{Engine, EngineStatus, StepStatus};
@@ -30,3 +31,4 @@ pub use request::{
 };
 pub use ribn_foundation::{PrefixCacheStats, Readiness, ReadinessWait};
 pub use sampling::{advance_rng_state, init_rng_state, sample_bf16_logits, sample_f32_logits};
+pub use timing::{FirstOutputTiming, RequestTiming};

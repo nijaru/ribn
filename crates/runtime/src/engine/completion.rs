@@ -1,5 +1,5 @@
 //! Validate the entire submitted batch before committing any output or prefix.
-use super::{Engine, WorkState};
+use super::{Engine, TimingMarks, WorkState};
 use crate::{EngineError, Event, ExecutionError, FinishReason, StepCompletion, StepKind};
 
 impl Engine {
@@ -104,6 +104,11 @@ impl Engine {
         }
         let track_history = self.capabilities.preemption;
         let mut reason = None;
+        if !row.tokens.is_empty()
+            && let Some(timing) = sequence.timing.take()
+        {
+            TimingMarks::mark(&timing.first_token);
+        }
         for token in row.tokens {
             sequence.generated += 1;
             if sequence.options.stop_tokens.contains(&token) {

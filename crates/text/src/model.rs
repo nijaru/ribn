@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use ribn::driver::{DriverOwner, GenerationHandle};
-use ribn::{FinishReason, GenerationOptions, Usage};
+use ribn::{FinishReason, GenerationOptions, RequestTiming, Usage};
 
 use crate::error::TextError;
 use crate::input::TextInput;
@@ -179,6 +179,23 @@ impl TextModel {
             .await
             .map_err(TextError::Admission)?;
         Ok(TextStream::new(prepared.decoder, stream))
+    }
+
+    /// Like [`Self::stream_request`], with a bounded first-output timing receipt.
+    ///
+    /// # Errors
+    /// As [`Self::stream_request`].
+    pub async fn stream_request_timed(
+        &self,
+        request: TextRequest,
+    ) -> Result<(TextStream, RequestTiming), TextError> {
+        let prepared = self.prepare_request(request).await?;
+        let (stream, timing) = prepared
+            .permit
+            .stream_timed(prepared.request)
+            .await
+            .map_err(TextError::Admission)?;
+        Ok((TextStream::new(prepared.decoder, stream), timing))
     }
 
     /// Blocking counterpart of [`Self::stream`]. Not for async executor tasks.

@@ -1030,6 +1030,23 @@ An initial load error closes transport and returns to the caller: there is no
 model to serve or retry. Metrics use fixed names and no request/model label
 cardinality.
 
+For a streaming request with `X-Ribn-Timing: 1`, Ribn can attach one
+`ribn_timing` object to the first nonempty SSE content frame. Its nanosecond
+marks are relative to the HTTP request slot grant, on one server monotonic
+clock. They mark request-body validation and HTTP preparation, actual runtime
+enqueue, first successful model admission, first committed token (which is
+not necessarily visible text), and the first nonempty SSE frame before
+serialization. The enqueue mark is not the later acknowledgement observed by
+HTTP. Deferral does not record admission, and readmission does not overwrite
+it. No clock is joined to a client clock, and the final mark is not socket
+delivery.
+
+The receipt retains only fixed-size marks with the existing bounded request;
+it opens no additional queue or output credit. It contains no prompt or
+server wall-clock time. Requests without visible output or a complete receipt
+emit no receipt. A receipt that does not fit the frame envelope is omitted
+rather than changing delivery. Non-streaming and ordinary streams are unchanged.
+
 Shutdown closes transport admission and abandons connections before invoking text
 shutdown. After successful text shutdown the server drops its model handle. A pending load must settle into an owner before cleanup, not be detached by
 cancelling a blocking load. Failed cleanup retains that same `TextOwner` for explicit

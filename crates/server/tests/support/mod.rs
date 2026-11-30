@@ -7,15 +7,15 @@ use engine_gguf::{GgufTokenizer, MetadataValue, byte_token_symbol};
 use ribn::driver::{Driver, DriverConfig};
 use ribn::{
     Admission, BatchItem, BatchPreparation, Engine, EngineConfig, ExecutionError, ExecutorInfo,
-    GenerationExecutor, GenerationLimits, PrefixCacheStats, RequestId, SchedulePolicy, SequenceId,
-    StepCompletion, StepKind, SubmissionId, TokenRequest,
+    GenerationExecutor, GenerationLimits, PrefixCacheStats, Readiness, RequestId, SchedulePolicy,
+    SequenceId, StepCompletion, StepKind, SubmissionId, TokenRequest,
 };
 use ribn_server::{Server, ServerConfig};
 use ribn_text::{GgufProcessor, ProcessorLimits, TextConfig, TextOwner};
 pub mod sdk;
 mod wire;
-use wire::{Reply, post};
-pub use wire::{exchange, first_delta, wait_until};
+use wire::Reply;
+pub use wire::{exchange, first_delta, post, read_reply, wait_until};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -25,6 +25,10 @@ use tokio::task::JoinHandle;
 #[derive(Default)]
 pub struct Plan {
     pub hold: AtomicBool,
+    pub hold_prefill: AtomicBool,
+    pub defer: AtomicBool,
+    pub deferred_attempts: AtomicUsize,
+    pub admission: Readiness,
     pub fail: AtomicBool,
     pub fail_sync: AtomicBool,
     pub rejected_prompt_byte: Option<u8>,
@@ -58,6 +62,11 @@ impl GenerationExecutor for Fixture {
         sequence: SequenceId,
         request: &TokenRequest,
     ) -> Result<Admission, ExecutionError> {
+        let wait = self.plan.admission.register();
+        if self.plan.defer.load(Ordering::SeqCst) {
+            self.plan.deferred_attempts.fetch_add(1, Ordering::SeqCst);
+            return Ok(Admission::Deferred(wait));
+        }
         if self
             .plan
             .rejected_prompt_byte
@@ -98,8 +107,9 @@ impl GenerationExecutor for Fixture {
         if self.plan.fail.load(Ordering::SeqCst) {
             return Err(ExecutionError::new("fixture fault"));
         }
-        if self.plan.hold.load(Ordering::SeqCst)
-            && self.batch.iter().any(|b| b.kind == StepKind::Decode)
+        if self.plan.hold_prefill.load(Ordering::SeqCst)
+            || (self.plan.hold.load(Ordering::SeqCst)
+                && self.batch.iter().any(|b| b.kind == StepKind::Decode))
         {
             return Ok(None);
         }
