@@ -55,9 +55,13 @@ Neither workload establishes a clean competitive ranking.
    [optional server receipt](serving.md#responses-and-limits) separates
    preparation/enqueue, admission/first token and first visible SSE in host
    TCP tests. Pinned AIPerf captures and revalidates those receipts on the
-   actual Rust HTTP path with a host executor. Use them for a separate
-   device-attribution diagnostic, not as client or planned-arrival clocks.
-   Overload admission, pressure, and recovery remain open.
+   actual Rust HTTP path with a host executor. A
+   [single instrumented Metal run](../benchmarks/gemma4-metal-baseline.md#instrumented-ribn-mixed-c4-server-timing-2026-11-30)
+   puts the largest interval after admission on 58/64 burst requests.
+   Isolate admission-to-first-prefill submission from submitted work
+   through first token before tuning; the slower historical pair's miss
+   count did not recur. Planned-arrival timing, overload admission,
+   pressure, and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host

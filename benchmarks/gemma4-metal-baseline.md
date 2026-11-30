@@ -3581,3 +3581,41 @@ Local offline evidence:
 `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T040653Z-offline-ttft/`
 contains the analyzer, input digests and paired per-request intervals. No new
 device run was used.
+
+#### Instrumented Ribn mixed-c4 server timing (2026-11-30)
+
+One fresh Ribn E4B BF16 server at `3b8273e` served the identical 128-request
+mixed schedule with `capture_server_timing = true`. The two uninstrumented
+pairs were kept unchanged; no incumbent was run. AIPerf 0.13.0 revalidation
+verifies 128 terminals and 128 first-content receipts. Text, usage and finish
+match both frozen Ribn runs on every question. The client again reaches four
+overlapping request lifetimes, with at most 4.31 ms between the first and
+last launch in a burst.
+
+| Server stage (median ms) | Burst (64) | Spaced (64) |
+| --- | ---: | ---: |
+| HTTP slot to body ready | 0.017 | 0.020 |
+| Body ready to runtime enqueue | 1.81 | 10.67 |
+| Enqueue to first admission | 29.55 | 30.34 |
+| Admission to first committed token | 235.63 | 104.55 |
+| First token to first nonempty SSE | 0.052 | 0.041 |
+
+Admission-to-first-token is the largest stage on 58/64 burst requests and
+both observed TTFT misses. The two misses record 454 and 471 ms in that
+stage; one also spends 231 ms before runtime enqueue. The median does not
+show that enqueue tail: its burst p95 is 231 ms, including more than
+tokenization alone. The first-token-to-SSE stage never exceeds 0.26 ms in a
+burst. All stage differences use the receipt's server clock, not a join with
+client timestamps.
+
+The large historical miss count did not recur: the capture has two burst
+TTFT misses, versus four and 26 in the uninstrumented pairs. The receipt
+localizes the largest interval in this run, not the cause of the historical
+variation or the effect of enabling instrumentation. The next attribution
+boundary is first actual prefill submission after admission, then completion
+through first token commit. The current receipt does not separate scheduling
+wait from submitted work, measure kernel time, or attest physical batch width.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T043608Z-server-timing/`
+contains the frozen input hash, native exports, revalidation, stage analysis
+and clean server retirement.
