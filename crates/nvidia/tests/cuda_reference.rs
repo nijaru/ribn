@@ -6761,7 +6761,7 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
         .lines()
         .skip(1)
         .flat_map(str::split_whitespace)
-        .take(PREFIX as usize + WIDE + 1)
+        .take(PREFIX as usize + 2 * WIDE + 1)
         .map(|id| id.parse().expect("fixture token ID"))
         .collect();
     let (prefix, suffix) = tokens.split_at(PREFIX as usize);
@@ -6778,7 +6778,7 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
             },
         )
         .collect::<Vec<_>>();
-    let kv_spec = KvStateSpec::new(16, 4, 256, 96, DataType::F16).expect("KV spec");
+    let kv_spec = KvStateSpec::new(16, 4, 256, 112, DataType::F16).expect("KV spec");
     let recurrent_spec = RecurrentStateSpec::new(
         48,
         RecurrentMatrixShape::new(48, 128, 128).expect("matrix shape"),
@@ -6843,51 +6843,77 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
 
         let mut oracle_state = with_prefix();
         let mut lane_state = with_prefix();
-        lane.prefill_chunk(&mut lane_state, &suffix[..width], PREFIX)
-            .expect("exact-width tail");
-        for (row, &token) in suffix[..width].iter().enumerate() {
-            let position = PREFIX + u32::try_from(row).expect("row fits u32");
-            let selected = if row + 1 == width {
-                Some(
+        let tested_tokens = if width == WIDE { 2 * width } else { width };
+        let mut end = PREFIX;
+        for tokens in suffix[..tested_tokens].chunks_exact(width) {
+            lane.prefill_chunk(&mut lane_state, tokens, end)
+                .expect("exact-width tile");
+            for (row, &token) in tokens.iter().enumerate() {
+                let position = end + u32::try_from(row).expect("row fits u32");
+                let selected = if row + 1 == width {
+                    Some(
+                        serial
+                            .decode_step(&mut oracle_state, token, position)
+                            .expect("serial final step"),
+                    )
+                } else {
                     serial
-                        .decode_step(&mut oracle_state, token, position)
-                        .expect("serial final step"),
-                )
-            } else {
-                serial
-                    .prefill_step(&mut oracle_state, token, position)
-                    .expect("serial tail row");
-                None
-            };
-            oracle_state
-                .advance_to(position + 1)
-                .expect("advance oracle");
-            assert_bits(
-                &lane.copy_hidden_member(row).expect("tail residual"),
-                &serial.copy_hidden().expect("serial residual"),
-                width,
-                row,
-            );
-            if let Some(expected) = selected {
-                assert_eq!(
-                    serial
-                        .sample_prefill_chunk_row(&lane, row)
-                        .expect("sample tail"),
-                    expected,
-                    "sampled token at width {width}"
+                        .prefill_step(&mut oracle_state, token, position)
+                        .expect("serial tile row");
+                    None
+                };
+                oracle_state
+                    .advance_to(position + 1)
+                    .expect("advance oracle");
+                assert_bits(
+                    &lane.copy_hidden_member(row).expect("tile residual"),
+                    &serial.copy_hidden().expect("serial residual"),
+                    width,
+                    row,
+                );
+                if let Some(expected) = selected {
+                    assert_eq!(
+                        serial
+                            .sample_prefill_chunk_row(&lane, row)
+                            .expect("sample tile"),
+                        expected,
+                        "sampled token at width {width}"
+                    );
+                }
+            }
+            end += u32::try_from(width).expect("width fits u32");
+            lane_state.advance_to(end).expect("advance tile");
+        }
+        if width == WIDE {
+            let expected = oracle_state.recurrent().expect("oracle recurrence");
+            let actual = lane_state.recurrent().expect("tile recurrence");
+            for layer in 0..48 {
+                let copy = |state: Option<&engine_nvidia::CudaStateBuffer>| {
+                    stream
+                        .clone_dtoh(state.unwrap().as_f32().unwrap())
+                        .expect("recurrent state")
+                };
+                assert_bits(
+                    &copy(actual.layer_matrix(layer)),
+                    &copy(expected.layer_matrix(layer)),
+                    width,
+                    layer as usize,
+                );
+                assert_bits(
+                    &copy(actual.layer_convolution(layer)),
+                    &copy(expected.layer_convolution(layer)),
+                    width,
+                    layer as usize,
                 );
             }
         }
-
-        let end = PREFIX + u32::try_from(width).expect("width fits u32");
-        lane_state.advance_to(end).expect("advance tail");
         serial
-            .prefill_step(&mut oracle_state, suffix[width], end)
+            .prefill_step(&mut oracle_state, suffix[tested_tokens], end)
             .expect("serial continuation");
         let expected = serial.copy_hidden().expect("serial continuation residual");
         serial
-            .prefill_step(&mut lane_state, suffix[width], end)
-            .expect("tail continuation");
+            .prefill_step(&mut lane_state, suffix[tested_tokens], end)
+            .expect("tile continuation");
         assert_bits(
             &serial.copy_hidden().expect("tail continuation residual"),
             &expected,

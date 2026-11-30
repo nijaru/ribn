@@ -28,6 +28,7 @@ use crate::cuda::{CudaF32Weight, CudaQuantizedWeight};
 use crate::member_descriptor::DescriptorLayout;
 use crate::model_ops::member::MemberOps;
 use crate::model_ops::{CudaModelKernelError, CudaQwen35Ops};
+use crate::ordered_gdn::OrderedGdnPrefill;
 use crate::quantized::{
     CudaIq4XsQ8_1Gemv, CudaQ4KEmbedding, CudaQ4KQ8_1Gemv, CudaQ5KQ8_1Gemv, CudaQ6KQ8_1Gemv,
     CudaQ8_0Q8_1Gemv, CudaQuantizedKernelError, MAX_BATCH_MEMBERS, WIDE_PREFILL_MEMBERS,
@@ -1633,14 +1634,18 @@ fn gemv_batch(
     }
 }
 
-// W16 changes only the quantized projection launch. Norms, ordered recurrent
-// updates, KV append and attention still use the same prefill path.
+struct WidePrefill {
+    projection: WidePrefillProjector,
+    recurrence: OrderedGdnPrefill,
+}
+
+// W16 changes the projection tile, not the sequence-local KV path.
 #[allow(
     clippy::too_many_arguments,
     reason = "same operands and policies as gemv_batch"
 )]
 fn prefill_gemv_batch(
-    wide: Option<&WidePrefillProjector>,
+    wide: Option<&WidePrefill>,
     weights: &CudaQwen35Weights,
     name: &str,
     input: &CudaSlice<f32>,
@@ -1654,7 +1659,7 @@ fn prefill_gemv_batch(
         let weight = weights
             .quantized_tensor(name)
             .ok_or_else(|| CudaDecodeError::MissingTensor(name.to_owned()))?;
-        wide.execute(weight, input, output)?;
+        wide.projection.execute(weight, input, output)?;
         return Ok(());
     }
     gemv_batch(
@@ -1771,7 +1776,7 @@ pub struct CudaQwen35BatchDecode {
     sampled_final_chunk: bool,
     /// Experimental indirect state access; absent on the qualified path.
     member_decode: Option<MemberDecode>,
-    wide_prefill: Option<WidePrefillProjector>,
+    wide_prefill: Option<WidePrefill>,
     /// Lazily built integer-dot state for [`GemvMode::IntegerDot`], shared
     /// shape with the batch-1 projector but holding batch-major scratch:
     /// one packed `[members][K/32*9]` buffer per distinct projection width.
@@ -1836,14 +1841,17 @@ impl CudaQwen35BatchDecode {
             return Self::from_decode(single, members);
         }
         validate_wide_prefill_mode(single.gemv_mode, single.gdn_chunk_scan)?;
-        let wide = WidePrefillProjector::new(Arc::clone(single.stream()))?;
+        let wide = WidePrefill {
+            projection: WidePrefillProjector::new(Arc::clone(single.stream()))?,
+            recurrence: OrderedGdnPrefill::new(Arc::clone(single.stream()))?,
+        };
         Self::prepare_from_decode(single, members, Some(wide))
     }
 
     fn prepare_from_decode(
         single: &CudaQwen35Decode,
         members: usize,
-        wide_prefill: Option<WidePrefillProjector>,
+        wide_prefill: Option<WidePrefill>,
     ) -> Result<Self, CudaDecodeError> {
         let plan = ValidatedModelPlan {
             tensor_names: Arc::clone(&single.tensor_names),
@@ -1881,7 +1889,7 @@ impl CudaQwen35BatchDecode {
         embedding: Arc<CudaQ4KEmbedding>,
         gemv_mode: GemvMode,
         gdn_chunk_scan: bool,
-        wide_prefill: Option<WidePrefillProjector>,
+        wide_prefill: Option<WidePrefill>,
     ) -> Result<Self, CudaDecodeError> {
         let ValidatedModelPlan {
             tensor_names,
@@ -2698,7 +2706,17 @@ impl CudaQwen35BatchDecode {
             let matrix = matrix_buffer.as_f32_mut().ok_or_else(|| {
                 CudaDecodeError::InvalidPlan("recurrent matrix must be F32".to_owned())
             })?;
-            if self.gdn_chunk_scan {
+            if let Some(wide) = &self.wide_prefill {
+                wide.recurrence.execute(
+                    matrix,
+                    &self.scratch.gdn_q,
+                    &self.scratch.gdn_k,
+                    &self.scratch.conv_out,
+                    &self.scratch.decay,
+                    &self.scratch.beta,
+                    &mut self.scratch.state_out,
+                )?;
+            } else if self.gdn_chunk_scan {
                 // One launch for the whole chunk. Its rows share this
                 // sequence's matrix, so the intra-chunk triangular solve
                 // replaces the per-token chain; the summation order differs
