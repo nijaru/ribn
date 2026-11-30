@@ -539,6 +539,16 @@ async fn permanent_admission_rejection_is_a_client_error_in_both_modes() {
             .status,
         200
     );
+    let metrics = running.get("/metrics").await.body;
+    for (name, expected) in [
+        ("ribn_requests_total", 3),
+        ("ribn_requests_rejected_total", 2),
+        ("ribn_requests_failed_total", 0),
+        ("ribn_requests_completed_total", 1),
+        ("ribn_requests_active", 0),
+    ] {
+        assert_eq!(counter(&metrics, name), expected, "{metrics}");
+    }
     assert!(running.stop().await.1.is_ok());
 }
 

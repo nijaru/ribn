@@ -31,6 +31,18 @@ quality differences before choosing a kernel or scheduler change.
 Neither workload establishes a clean competitive ranking.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
+### Local daily-use gate
+
+Qualify the documented loopback workflow on the pinned Qwen CUDA and Gemma 4
+E4B BF16 Metal/CUDA paths before calling them ready for routine use. Require
+the ordinary CLI to start, report its backend and API model ID, serve
+discovery and real streamed usage, refuse invalid or overloaded requests
+without poisoning peers, recover after disconnect, and shut down cleanly.
+Use the independent model references for the supported continuation
+shapes. Device KV pressure, transport admission and numerical quality are
+separate checks. This gate does not imply production exposure, general model
+support, or competitive serving acceptance.
+
 ### Active deliveries
 
 1. **Matched quality/serving baseline, in parallel.** Preserve all offered,

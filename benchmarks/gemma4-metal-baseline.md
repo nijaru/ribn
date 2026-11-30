@@ -3024,6 +3024,30 @@ from this screen. Earlier runs, including a matching Q4 burst and a Q8 repeated
 recovery text mismatch, are retained with the script, patch, raw token traces
 and manifests under the ignored `benchmarks/results/qualification/gemma4-metal-pressure/`.
 
+#### Public CLI BF16 pressure recheck (2026-11-30)
+
+The ordinary release `serve MODEL --kv-blocks 6` path now runs the BF16
+lifecycle check without a private loader patch. A separate default-pool
+server supplies the serial control. Four concurrent 32-token streams match
+the serial text, usage and finish; the small pool reaches six pinned pages
+with four HTTP requests active. A permanent oversized request returns
+HTTP 400. Abandoning a stream after its first delta is counted as
+abandonment and drains pinned pages; fresh and repeated recovery streams
+match serial. Both servers exit zero on SIGTERM.
+
+The first run exposed an adapter bug: the HTTP 400 was counted as generation
+failure. The receipt-free repeat after the fix ends with eight attempts
+(six completions, one rejection, one abandonment and no generation
+failures), no active requests and no pinned pages. The host fixture also
+checks the same outcome classification for an SSE error after HTTP 200.
+These counters show real KV pressure and recovery, not individual
+preemption events or a production capacity limit.
+
+Local evidence:
+`benchmarks/results/qualification/metal-cli-daily/20261130T070320Z/` (before)
+and `benchmarks/results/qualification/metal-cli-daily/20261130T070543Z-metrics-fixed/`
+(after).
+
 #### Fixed-history packing and replay isolation
 
 A release probe at `30814a0` on the same M3 Max reproduced each selected HTTP

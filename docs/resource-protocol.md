@@ -1022,10 +1022,12 @@ Normal streaming delivers ordered deltas, one finish chunk and `[DONE]`. A failu
 headers yields one error frame then `[DONE]`, never fabricated successful usage. Before
 headers, malformed/unsupported input and initial admission reported as `InvalidRequest`
 are 400, oversize is 413 and temporary overload is 503. After SSE headers, the same
-invalid request uses the `invalid_request` code in the error frame. It does not expose
-backend diagnostics on the wire. A failure during execution or readmission is not an
-initial refusal. Owner failure makes readiness faulted; request-local rejection leaves
-peers serving. Readiness distinguishes loading, serving, closing and faulted.
+invalid request uses the `invalid_request` code in the error frame. Both forms count
+a typed initial admission refusal as rejected, even after SSE headers have committed
+HTTP 200. Neither exposes backend diagnostics on the wire. A failure during execution
+or readmission is not an initial refusal. Owner failure makes readiness faulted;
+request-local rejection leaves peers serving. Readiness distinguishes loading,
+serving, closing and faulted.
 An initial load error closes transport and returns to the caller: there is no
 model to serve or retry. Metrics use fixed names and no request/model label
 cardinality.
