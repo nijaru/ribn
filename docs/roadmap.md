@@ -46,11 +46,13 @@ Neither workload establishes a clean competitive ranking.
    completes 128/128 at c1/c4 for both engines, but retains two native lexical
    losses against SGLang. The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
    shows no per-question loss to pinned MLX-LM at c1 or c4. Ribn's 128 c4
-   terminal results match its c1 control; MLX-LM changes two answers. Use
-   BF16 c4 for the first matched mixed-arrival SLO comparison, with a
-   checked admission envelope and dispatch-based timing kept distinct from
-   planned-arrival timing. The quality screen does not qualify physical
-   packing, pressure, or competitive serving.
+   terminal results match its c1 control; MLX-LM changes two answers.
+   The [first mixed-arrival BF16 c4 pair](../benchmarks/gemma4-metal-baseline.md#bf16-c4-mixed-arrival-dispatch-slo-diagnostic-2026-11-30)
+   completes without rejection, retains the quality result, and shows
+   123/128 versus 73/128 joint dispatch SLO passes. Repeat in
+   counterbalanced order and separate burst TTFT from dispatch deferral
+   before ranking. Planned-arrival timing, overload admission, pressure,
+   and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host

@@ -3452,3 +3452,67 @@ screen does not qualify c8, lower precision, pressure, or a speed ranking.
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T034056Z/`
 retains the raw runs, scoring receipt, asset and executable identities, and
 the c1/c4 control in `decision.json`.
+
+### BF16 c4 mixed-arrival dispatch SLO diagnostic (2026-11-30)
+
+Ribn meets the joint dispatch objective on **123/128** attempts and stock
+MLX-LM on **73/128** in one matched-offer pair. Both verify all 128 terminals.
+Ribn has no per-question quality loss on this schedule. This is a bounded
+diagnostic, not a measured capacity or competitive ranking.
+
+Use the same servers, builds, pinned package, frozen prompts and c4 envelope
+as the [c4 quality screen](#frozen-endpoint-qa-at-concurrency-four-2026-11-30).
+Run Ribn then MLX-LM, with a fresh process each. Change only the trace offsets
+and add the SLOs. Divide the original ordered trace into four-request groups.
+Group `g` starts at `2,000 × g` ms. Even groups offer all four at that offset;
+odd groups add `0, 200, 400, 700` ms, respectively. Preserve order, session IDs,
+prompts, and cap 64. The 32 groups cover 62.7 s of declared arrivals. There is
+no warmup. Both use a 120 s client timeout.
+
+```toml
+[slo]
+ttft_ms = 500
+last_content_ms = 2000
+itl_ms = 125
+```
+
+These diagnostic objectives were set before collection, using the prior c4
+controls as context. They start at **actual client dispatch**. AIPerf's ITL is
+the average decoded-content window per completion token after the first, not
+individual token gaps. The last-content objective excludes terminal delivery.
+Goodput divides joint passes by the whole profiling phase, including idle
+and drain.
+
+| Engine | Verified terminals | Burst passes / 64 | Spaced passes / 64 | Joint passes / 128 | Audited goodput (req/s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MLX-LM | 128/128 | 27 | 46 | 73 | 1.152 |
+| Ribn | 128/128 | 59 | 64 | 123 | 1.950 |
+
+Every trace row was issued once. Both runs reached four overlapping
+client-start-through-`[DONE]` lifetimes without exceeding the cap. There were
+no observed rejections or cancellations and no undefined SLO outcomes.
+This checks the admission envelope below rejection; it does not equate
+server-side queues, scheduler policies, or physical batch widths. TTFT
+accounts for 53 of MLX-LM's 55 joint misses and four of Ribn's five. All
+five Ribn misses occur on burst groups.
+
+The report retains declared offsets, monotonic request clocks, and the
+epoch-based send-offset diagnostic separately. The diagnostic's upper
+extrema are about 12 ms for Ribn and 937 ms for MLX-LM, not qualified
+planned-arrival lateness. The validator does not align the worker and
+controller monotonic clocks. Do not add these offsets to TTFT or reuse
+dispatch attainment as intended-arrival attainment.
+
+Ribn matches its zero-offset c4 text, usage and finish reason on every
+question (69/128 exact matches, 78.333390% mean token F1). MLX-LM scores 68/128
+and 77.942765%. The only mixed-schedule answer difference is `journalism`
+against `the profession of journalism` (Ribn first), using the same whole-answer
+scorer. Both runs report 26,421 prompt tokens; Ribn and MLX-LM report 1,224
+and 1,226 completion tokens respectively. The two server groups retired
+cleanly. This single pair does not qualify repeatability, overload admission,
+pressure, or recovery. Repeat in counterbalanced order before making a
+comparative serving claim; keep burst TTFT and dispatch deferral distinct.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T034836Z/`
+contains the predeclared plan, exact schedule, native exports, offer check,
+SLO partition and frozen scores.
