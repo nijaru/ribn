@@ -136,13 +136,27 @@ fn serialize(value: &Value, limit: usize, sse: bool) -> Result<Bytes, ApiError> 
     Ok(Bytes::from(writer.bytes))
 }
 
-fn finish_reason(reason: &FinishReason) -> Result<&'static str, ApiError> {
+fn finish_reason(
+    reason: &FinishReason,
+    guard: &mut RequestGuard,
+) -> Result<&'static str, ApiError> {
     match reason {
         FinishReason::Length => Ok("length"),
         FinishReason::Stop => Ok("stop"),
-        FinishReason::InvalidRequest(_) => Err(ApiError::bad("request rejected by text model")),
-        FinishReason::Cancelled | FinishReason::Failed(_) => Err(ApiError::failed()),
+        FinishReason::InvalidRequest(_) => {
+            guard.reject();
+            Err(ApiError::bad("request rejected by text model"))
+        }
+        FinishReason::Cancelled | FinishReason::Failed(_) => {
+            guard.fail();
+            Err(ApiError::failed())
+        }
     }
+}
+
+fn error_frame(error: &ApiError) -> Frame<Bytes> {
+    // Error payloads are fixed, smaller than the minimum frame envelope.
+    Frame::data(Bytes::from(format!("data: {}\n\n", error.value())))
 }
 
 fn content_frame(
@@ -229,11 +243,18 @@ pub(crate) fn streaming(
                     }
                 }
                 Some(Ok(TextEvent::Finished { reason, usage })) => {
-                    let terminal = finish_reason(&reason).and_then(|reason| {
-                        let finish = serialize(&output.chunk("", Some(reason)), frame_limit, true)?;
-                        let usage = include_usage.then(|| serialize(&output.usage(usage), frame_limit, true)).transpose()?;
-                        Ok((finish, usage))
-                    });
+                    let reason = match finish_reason(&reason, &mut guard) {
+                        Ok(reason) => reason,
+                        Err(error) => {
+                            yield Ok(error_frame(&error));
+                            break;
+                        }
+                    };
+                    let terminal = serialize(&output.chunk("", Some(reason)), frame_limit, true)
+                        .and_then(|finish| {
+                            let usage = include_usage.then(|| serialize(&output.usage(usage), frame_limit, true)).transpose()?;
+                            Ok((finish, usage))
+                        });
                     match terminal {
                         Ok((finish, usage_frame)) => {
                             guard.complete(usage);
@@ -253,8 +274,7 @@ pub(crate) fn streaming(
         }
         if let Some(error) = error {
             guard.fail();
-            // Error payloads are fixed, smaller than the minimum frame envelope.
-            yield Ok(Frame::data(Bytes::from(format!("data: {}\n\n", error.value()))));
+            yield Ok(error_frame(&error));
         }
         yield Ok(Frame::data(Bytes::from_static(b"data: [DONE]\n\n")));
     };
@@ -295,10 +315,8 @@ pub(crate) async fn collected(
                 text.push_str(&delta);
             }
             Ok(TextEvent::Finished { reason, usage }) => {
-                let bytes = finish_reason(&reason)
-                    .and_then(|reason| {
-                        serialize(&output.complete(&text, reason, usage), limit, false)
-                    })
+                let reason = finish_reason(&reason, &mut guard)?;
+                let bytes = serialize(&output.complete(&text, reason, usage), limit, false)
                     .inspect_err(|_| guard.fail())?;
                 guard.complete(usage);
                 let frames = async_stream::stream! {

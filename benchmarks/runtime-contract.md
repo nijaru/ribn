@@ -153,6 +153,20 @@ qualification. The full-text-path, unified CLI and CUDA HTTP gates were not
 run in this window. Local evidence:
 `benchmarks/results/qualification/qwen-cuda-staging/20261130T065205Z/staging-gemv.log`.
 
+A separate window at `3352081` staged the full pinned Qwen text path: 851
+tensors, excluding the MTP block, using the 20 GiB staging ceiling. The release
+CLI's ordinary GGUF load delivered identical four-token chat output through
+`run` and HTTP SSE, with usage, a length finish, `[DONE]` and clean SIGTERM.
+The CUDA HTTP test also passed direct/HTTP text and usage parity, stream
+disconnect, healthy peer progress and shutdown. The same Fedora 44/4090
+host, driver, toolkit and artifact hash were used. Each process returned
+reported GPU memory to the 39 MiB baseline with no remaining compute
+process. This is a correctness check, not a performance or broad-quality
+qualification. Logs:
+`benchmarks/results/qualification/qwen-cuda-daily/20261130T065723Z/device.log`;
+CLI payloads are in `benchmarks/results/qualification/qwen-cuda-daily/20261130T065811Z-cli/`
+in the desktop checkout.
+
 ## AR pre-submit preparation host gate
 
 The real `Engine` now negotiates aggregate work before submission through required
@@ -383,13 +397,14 @@ python3 benchmarks/local_cli_smoke.py target/release/ribn \
 ```
 
 The same command accepts a Gemma package directory (`--features metal` for
-an Apple GPU). It loads `run` and `serve` serially, checks `/ready` and exact
-four-token chat output and usage, then requires a clean SIGTERM exit. It
-retains stdout, stderr and the SSE stream in a new evidence directory. Use
-`--timeout` for slow cold loads and `--prompt` if a different pinned model
-stops before four tokens. This does not replace numerical, cancellation, or
-throughput gates. The maintained checker passed against the same Metal CLI
-build and E4B artifact described above.
+an Apple GPU). It loads `run` and `serve` serially, checks `/ready`, model
+discovery and exact four-token chat output and usage, then requires a clean
+SIGTERM exit. It retains stdout, stderr, the model list and the SSE stream
+in a new evidence directory. Use `--timeout` for slow cold loads and `--prompt`
+if a different pinned model stops before four tokens. This smoke does not
+replace numerical, cancellation or throughput gates. At `b779292` the checker
+also discovered the configured model ID on the pinned Gemma E4B BF16 Metal
+path; evidence: `benchmarks/results/qualification/cli-first-use/20261130T065959Z/`.
 
 ### GGUF chat template preparation (2026-11-29)
 
@@ -2758,6 +2773,17 @@ loopback smoke passed model discovery and four concurrent greedy SSE requests
 with matching content, length terminals, `[DONE]`, four TTFT observations and
 clean SIGTERM. Raw logs: `benchmarks/results/qualification/gemma4-cuda-loader-recheck-20261126T012810Z/`
 on desktop. Neither recheck measured competitive serving or ran CUDA sanitizers.
+
+At `3352081` on native Fedora 44/RTX 4090, both CUDA BF16 weight-storage
+tests passed, including injected late-reader failure and retirement. The
+ordinary Gemma CUDA loader passed against the same hash-verified E4B package
+and archived BF16 chat reference. Four concurrent callers matched the
+archived output after one abandoned stream; an over-context request was
+refused, the next request completed, and shutdown retired the owner. No
+compute process remained and memory returned to the 39 MiB pre-run reading.
+The pinned package tests and the synthetic weight tests measure different
+surfaces; neither requalifies the public CUDA CLI in this run. Log:
+`benchmarks/results/qualification/gemma-cuda-daily/20261130T070132Z/device.log`.
 
 ### State-only prefill Metal fallback (2026-10-30)
 
