@@ -26,13 +26,13 @@ fn piped_input(raw: bool, bytes: &[u8]) -> std::process::Output {
 fn oversized_stdin_is_rejected_before_model_loading() {
     for (raw, limit) in [(true, INPUT_BYTES), (false, INPUT_BYTES - 4)] {
         let output = piped_input(raw, &vec![b'x'; limit + 1]);
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(
             stderr.contains(&format!("{limit}-byte text limit")),
             "{stderr}"
         );
-        assert!(!stderr.contains("preparing model"), "{stderr}");
+        assert!(!stderr.contains("loading model"), "{stderr}");
     }
 }
 
@@ -40,7 +40,7 @@ fn oversized_stdin_is_rejected_before_model_loading() {
 fn exact_limit_reaches_model_loading_in_raw_and_chat_modes() {
     for (raw, limit) in [(true, INPUT_BYTES), (false, INPUT_BYTES - 4)] {
         let output = piped_input(raw, &vec![b'x'; limit]);
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("cannot inspect model artifact"), "{stderr}");
         assert!(!stderr.contains("text limit"), "{stderr}");

@@ -3306,8 +3306,8 @@ On the pinned E4B BF16 package, the default native prepared layout reported
 `serve`: four output tokens matched byte-for-byte over stdout and chat SSE,
 and SIGTERM exited zero. One byte below the layout, `run` rejected the load;
 `serve` logged the refusal before reporting faulted `/ready` (503) and
-exited with an error on SIGTERM. Faulted health intentionally stays observable
-until shutdown.
+exited with an error on SIGTERM. This records the old startup behavior;
+see [serving](../docs/serving.md) for the current exit contract.
 
 The real text-facade archive also passed with a caller-supplied authority:
 its grant matched the native report while the model served and returned to

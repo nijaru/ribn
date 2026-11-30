@@ -4,15 +4,15 @@
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 
-use crate::cli::RunOptions;
+use crate::cli::RunArgs;
 
-pub(crate) fn read(options: &mut RunOptions, max_bytes: usize) -> Result<String, String> {
+pub(crate) fn read(options: &mut RunArgs, max_bytes: usize) -> Result<String, String> {
     let stdin = io::stdin();
     read_with_stdin(options, max_bytes, stdin.is_terminal(), stdin.lock())
 }
 
 fn read_with_stdin(
-    options: &mut RunOptions,
+    options: &mut RunArgs,
     max_bytes: usize,
     terminal: bool,
     stdin: impl Read,
@@ -30,15 +30,12 @@ fn read_with_stdin(
             .map_err(|error| format!("failed to read {}: {error}", path.display()));
     }
     if terminal {
-        return Err(
-            "no input supplied; use --prompt, --file, or pipe text on stdin (interactive mode is not implemented yet)"
-                .to_owned(),
-        );
+        return Err("no prompt supplied; use --prompt, --file, or pipe text on stdin".to_owned());
     }
     let text =
         read_bounded(stdin, max_bytes).map_err(|error| format!("failed to read stdin: {error}"))?;
     if text.is_empty() {
-        return Err("stdin contained no input".to_owned());
+        return Err("stdin contained no prompt".to_owned());
     }
     Ok(text)
 }
@@ -69,12 +66,21 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn options(extra: &[&str]) -> RunOptions {
-        let args: Vec<_> = std::iter::once("unused.gguf")
-            .chain(extra.iter().copied())
-            .map(str::to_owned)
-            .collect();
-        crate::cli::parse(&args, "usage").unwrap()
+    fn options(extra: &[&str]) -> RunArgs {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+
+        match Cli::try_parse_from(
+            ["ribn", "run", "unused.gguf"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .unwrap()
+        .command
+        {
+            Command::Run(args) => args,
+            _ => unreachable!("parsed the run command"),
+        }
     }
 
     #[test]
@@ -144,12 +150,12 @@ mod tests {
         assert!(
             read_with_stdin(&mut options(&[]), 4, false, io::empty())
                 .unwrap_err()
-                .contains("no input")
+                .contains("no prompt")
         );
         assert!(
             read_with_stdin(&mut options(&[]), 4, true, io::empty())
                 .unwrap_err()
-                .contains("interactive")
+                .contains("--prompt")
         );
         assert!(
             read_with_stdin(&mut options(&[]), 4, false, io::repeat(b'x'))

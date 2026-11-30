@@ -2,10 +2,10 @@ use std::io;
 
 use ribn_text::{GenerationOptions, LocalModelLoad, Message, ProcessorLimits, TextInput};
 
+use crate::cli::RunArgs;
 use crate::output::{display, ready, stream};
 
-pub(crate) fn run(arguments: &[String], usage: &str) -> Result<(), String> {
-    let mut options = crate::cli::parse(arguments, usage)?;
+pub(crate) fn run(mut options: RunArgs) -> Result<(), String> {
     let mut message = Message::user("");
     let role_bytes = if options.raw { 0 } else { message.role.len() };
     let max_text_bytes = ProcessorLimits::default()
@@ -20,13 +20,13 @@ pub(crate) fn run(arguments: &[String], usage: &str) -> Result<(), String> {
         TextInput::chat(vec![message])
     };
 
-    eprintln!("preparing model (experimental Ribn runtime)");
-    let load = LocalModelLoad::resolve(options.model, options.load).map_err(display)?;
+    let load = LocalModelLoad::resolve(options.model, options.load.into()).map_err(display)?;
+    eprintln!("loading model");
     let (mut owner, report) = load.load().map_err(display)?;
     ready(owner.model(), report);
 
     let generation = GenerationOptions {
-        max_output_tokens: options.max_tokens,
+        max_output_tokens: options.max_tokens.get(),
         ..GenerationOptions::default()
     };
     let result = stream(owner.model(), input, generation, &mut io::stdout().lock());

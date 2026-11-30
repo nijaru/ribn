@@ -12,25 +12,45 @@ pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
             reserved_sequence_bytes,
             free_after_preparation_bytes,
         } => eprintln!(
-            "ready: active sequence limit={max_sequences}; application request capacity={capacity}; sequence state reservation={reserved_sequence_bytes} bytes; device free after preparation={free_after_preparation_bytes} bytes"
+            "ready: {max_sequences} active sequences max; request capacity {capacity}; {} reserved for sequence state; {} GPU memory free",
+            byte_size(reserved_sequence_bytes),
+            byte_size(free_after_preparation_bytes),
         ),
         LocalModelReport::Gemma(report) => {
             if let Some(resident) = report.metal_residency {
                 eprintln!(
-                    "ready: application request capacity={capacity}; materialized weight bytes={}; resident buffer bytes={} (requested lengths, not peak memory); KV blocks={} (16 tokens each); KV bytes={}",
-                    report.model_bytes,
-                    resident.buffer_bytes,
+                    "ready: weights {}; requested GPU buffers {}; KV cache {} across {} blocks; request capacity {capacity}",
+                    byte_size(report.model_bytes),
+                    byte_size(resident.buffer_bytes),
+                    byte_size(resident.kv_bytes),
                     resident.kv_blocks,
-                    resident.kv_bytes
                 );
             } else {
                 eprintln!(
-                    "ready: application request capacity={capacity}; materialized weight bytes={} (not resident or peak bytes)",
-                    report.model_bytes
+                    "ready: weights {}; request capacity {capacity}",
+                    byte_size(report.model_bytes),
                 );
             }
         }
     }
+}
+
+pub(crate) fn byte_size(bytes: u64) -> String {
+    let (unit, label) = if bytes >= 1 << 30 {
+        (1 << 30, "GiB")
+    } else if bytes >= 1 << 20 {
+        (1 << 20, "MiB")
+    } else if bytes == 1 {
+        return "1 byte".to_owned();
+    } else {
+        return format!("{bytes} bytes");
+    };
+    let hundredths = (bytes / unit) * 100 + ((bytes % unit) * 100 + unit / 2) / unit;
+    format!(
+        "{}.{:02} {label} ({bytes} bytes)",
+        hundredths / 100,
+        hundredths % 100
+    )
 }
 
 pub(crate) fn stream(
