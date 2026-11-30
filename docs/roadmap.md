@@ -50,9 +50,10 @@ Neither workload establishes a clean competitive ranking.
    The [two BF16 c4 mixed-arrival pairs](../benchmarks/gemma4-metal-baseline.md#reverse-order-bf16-c4-mixed-arrival-repeat-2026-11-30)
    retain that quality result without rejection. Joint dispatch passes are
    123/128 and 100/128 for Ribn versus 73/128 and 72/128 for MLX-LM.
-   Before tuning execution, isolate Ribn's burst TTFT variation from
-   dispatch deferral. Planned-arrival timing, overload admission,
-   pressure, and recovery remain open.
+   The [frozen transport split](../benchmarks/gemma4-metal-baseline.md#offline-attribution-of-the-ribn-burst-ttft-change)
+   places the Ribn burst TTFT change after client send completion. Qualify
+   request-correlated server timing before choosing an execution change.
+   Planned-arrival timing, overload admission, pressure, and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host
