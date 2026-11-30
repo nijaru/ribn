@@ -144,9 +144,7 @@ async fn completion_chat_streaming_and_usage_have_one_ordered_terminal() {
     assert!(running.stop().await.1.is_ok());
 }
 
-#[tokio::test]
-#[ignore = "requires pinned RIBN_AIPERF_PYTHON and a new RIBN_AIPERF_OUTPUT directory"]
-async fn aiperf_captures_ribn_server_timing() {
+fn aiperf_capture(running: &Running, case: &str) -> (tokio::process::Command, std::path::PathBuf) {
     let python = std::path::PathBuf::from(
         std::env::var_os("RIBN_AIPERF_PYTHON").expect("RIBN_AIPERF_PYTHON"),
     );
@@ -155,22 +153,176 @@ async fn aiperf_captures_ribn_server_timing() {
         std::env::var_os("RIBN_AIPERF_OUTPUT").expect("RIBN_AIPERF_OUTPUT"),
     );
     assert!(output.is_absolute() && !output.exists());
-    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 2).await;
     let mut command = tokio::process::Command::new(python);
     command
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../benchmarks/endpoint_timing_integration.py"
         ))
+        .arg(case)
         .arg(format!("http://{}", running.address))
-        .arg(output)
+        .arg(&output)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env_remove("HF_HUB_OFFLINE")
         .env_remove("TRANSFORMERS_OFFLINE")
         .kill_on_drop(true);
+    (command, output)
+}
+
+#[tokio::test]
+#[ignore = "requires pinned RIBN_AIPERF_PYTHON and a new RIBN_AIPERF_OUTPUT directory"]
+async fn aiperf_captures_ribn_server_timing() {
+    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 2).await;
+    let (mut command, _) = aiperf_capture(&running, "timing");
     let result = tokio::time::timeout(Duration::from_secs(130), command.status()).await;
     assert!(running.stop().await.1.is_ok());
     assert!(result.expect("AIPerf timing deadline").unwrap().success());
+}
+
+fn counter(metrics: &str, metric: &str) -> u64 {
+    metrics
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(key, value)| (key == metric).then_some(value))
+        .unwrap_or_else(|| panic!("missing {metric} in {metrics}"))
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires pinned RIBN_AIPERF_PYTHON and a new RIBN_AIPERF_OUTPUT directory"]
+async fn aiperf_reconciles_adapter_overload_and_recovery() {
+    let plan = Arc::new(Plan::default());
+    plan.defer.store(true, Ordering::SeqCst);
+    // Four runtime permits, one HTTP generation slot. Hold actual model
+    // admission so the transport slot stays charged until all four arrive.
+    let running = Running::start(
+        ServerConfig {
+            max_requests: 1,
+            ..ServerConfig::default()
+        },
+        plan.clone(),
+        4,
+    )
+    .await;
+    let (mut command, output) = aiperf_capture(&running, "overload");
+    let mut client = command.spawn().unwrap();
+    let blocked = tokio::select! {
+        status = client.wait() => panic!("AIPerf exited before overload was observed: {status:?}"),
+        snapshot = tokio::time::timeout(Duration::from_secs(85), async {
+            loop {
+                let metrics = running.get("/metrics").await.body;
+                if counter(&metrics, "ribn_requests_rejected_total") >= 3
+                    && plan.deferred_attempts.load(Ordering::SeqCst) > 0
+                {
+                    return metrics;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }) => snapshot,
+    };
+    let deferred = plan.deferred_attempts.load(Ordering::SeqCst);
+    let admitted_while_blocked = plan.admitted.load(Ordering::SeqCst);
+    plan.defer.store(false, Ordering::SeqCst);
+    plan.admission.publish();
+    let status = tokio::time::timeout(Duration::from_secs(45), client.wait()).await;
+    let blocked = blocked.expect("adapter never reached saturated state");
+    std::fs::write(output.join("saturated.prom"), &blocked).unwrap();
+    assert!(status.expect("AIPerf exit deadline").unwrap().success());
+    assert_eq!(counter(&blocked, "ribn_ready"), 1);
+    assert_eq!(counter(&blocked, "ribn_requests_total"), 4);
+    assert_eq!(counter(&blocked, "ribn_requests_active"), 1);
+    assert_eq!(counter(&blocked, "ribn_requests_rejected_total"), 3);
+    assert_eq!(counter(&blocked, "ribn_requests_completed_total"), 0);
+    assert_eq!(admitted_while_blocked, 0);
+
+    let settled = running.get("/metrics").await.body;
+    std::fs::write(output.join("settled.prom"), &settled).unwrap();
+    let audited: Value =
+        serde_json::from_slice(&std::fs::read(output.join("revalidated.json")).unwrap()).unwrap();
+    for (name, expected) in [
+        ("requests_total", &audited["attempted_requests"]),
+        ("requests_rejected_total", &audited["failed_requests"]),
+        (
+            "requests_completed_total",
+            &audited["terminal_usage"]["verified_requests"],
+        ),
+        (
+            "prompt_tokens_total",
+            &audited["terminal_usage"]["prompt_tokens"],
+        ),
+        (
+            "completion_tokens_total",
+            &audited["terminal_usage"]["completion_tokens"],
+        ),
+    ] {
+        assert_eq!(
+            counter(&settled, &format!("ribn_{name}")),
+            expected.as_u64().unwrap(),
+            "{name}"
+        );
+    }
+    let admitted_after_burst = plan.admitted.load(Ordering::SeqCst);
+    assert_eq!(admitted_after_burst, 1);
+    assert_eq!(plan.live.load(Ordering::SeqCst), 0);
+
+    check_overload_recovery(&running, &output, &settled).await;
+    let admitted_after_recovery = plan.admitted.load(Ordering::SeqCst);
+    assert_eq!(admitted_after_recovery, 2);
+    assert_eq!(plan.live.load(Ordering::SeqCst), 0);
+    assert!(running.stop().await.1.is_ok());
+    std::fs::write(
+        output.join("engine-admission.json"),
+        json!({
+            "deferrals_while_blocked": deferred,
+            "admitted_while_blocked": admitted_while_blocked,
+            "admitted_after_burst": admitted_after_burst,
+            "admitted_after_recovery": admitted_after_recovery,
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+async fn check_overload_recovery(running: &Running, output: &std::path::Path, settled: &str) {
+    // Recovery is outside the profiled burst and charged separately.
+    let body = json!({"model":"ribn","prompt":"a","stream":true,"max_tokens":3,
+        "stream_options":{"include_usage":true}});
+    let recovered = running.post("/v1/completions", &body.to_string()).await;
+    std::fs::write(output.join("recovery.sse"), &recovered.body).unwrap();
+    assert_eq!(recovered.status, 200);
+    assert!(recovered.body.contains("\"text\":\"x\""));
+    assert!(recovered.body.contains("\"finish_reason\":\"length\""));
+    assert!(recovered.body.contains("\"completion_tokens\":3"));
+    assert!(recovered.body.ends_with("data: [DONE]\n\n"));
+    let final_metrics = running.get("/metrics").await.body;
+    std::fs::write(output.join("recovered.prom"), &final_metrics).unwrap();
+    for metrics in [settled, &final_metrics] {
+        for name in [
+            "requests_active",
+            "requests_failed_total",
+            "requests_abandoned_total",
+            "connections_rejected_total",
+            "connection_deadlines_total",
+        ] {
+            assert_eq!(counter(metrics, &format!("ribn_{name}")), 0, "{name}");
+        }
+        assert_eq!(counter(metrics, "ribn_ready"), 1);
+    }
+    for (name, delta) in [
+        ("requests_total", 1),
+        ("requests_rejected_total", 0),
+        ("requests_completed_total", 1),
+        ("prompt_tokens_total", 1),
+        ("completion_tokens_total", 3),
+    ] {
+        let name = format!("ribn_{name}");
+        assert_eq!(
+            counter(&final_metrics, &name),
+            counter(settled, &name) + delta,
+            "{name}"
+        );
+    }
 }
 
 fn timed_post(body: &str) -> String {
