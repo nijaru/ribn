@@ -645,6 +645,16 @@ same server after saturation clears. The snapshots distinguish transport
 rejection, actual model admission and terminal usage. They do not qualify
 device KV pressure, sustained overload or planned-arrival latency.
 
+The pinned 0.13.0 gate passed at `6cd6950`. Later macOS repeats for the
+initial-model-refusal fix did not reproduce that result: two timed out before
+a client capture, and a copy-mode environment reported `records_manager`
+exiting before registration. The fixture never reached saturation in those
+attempts, so they do not requalify overload with AIPerf. The default host
+HTTP tests, including initial refusal counters in both response modes, passed.
+Evidence is under
+`benchmarks/results/qualification/ribn-http-overload/20261130T053633Z-final/`
+and `benchmarks/results/qualification/metal-cli-daily/20261130T070543Z-metrics-fixed/`.
+
 Leave `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` unset for this integration gate:
 the pinned client's offline resolver treats its generated local tokenizer directory
 as a Hub repository ID and fails during setup. Normal local-path loading needs no

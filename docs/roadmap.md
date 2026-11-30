@@ -40,8 +40,16 @@ discovery and real streamed usage, refuse invalid or overloaded requests
 without poisoning peers, recover after disconnect, and shut down cleanly.
 Use the independent model references for the supported continuation
 shapes. Device KV pressure, transport admission and numerical quality are
-separate checks. This gate does not imply production exposure, general model
-support, or competitive serving acceptance.
+separate checks.
+
+**Passed 2026-11-30 for the documented loopback workflow** on the pinned Qwen
+and Gemma BF16 artifacts with RTX 4090 CUDA, and Gemma BF16 with M3 Max Metal.
+See the [CUDA recheck](../benchmarks/runtime-contract.md#pinned-cuda-cli-and-correctness-recheck-2026-11-30),
+[Metal pressure and oracle checks](../benchmarks/gemma4-metal-baseline.md#public-cli-bf16-pressure-recheck-2026-11-30),
+and [host overload check](../benchmarks/README.md#host-verification).
+The device checks cover the exercised histories and failure modes, not every
+long context or quantized variant. This gate does not qualify production
+exposure, general model support, or competitive serving.
 
 ### Active deliveries
 
