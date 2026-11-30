@@ -662,7 +662,10 @@ mutation of a live model are not. Failed enqueue after any device
 access enters the model-wide uncertain-retirement envelope. Validated
 completion may produce device-selected token IDs; full logits and
 logprobs are separately bounded outputs. Cancellation or client
-disinterest is never a completion fence.
+disinterest is never a completion fence. Gemma's paged executor checks the
+packed output row count, vocabulary width, logit extent and token IDs before
+publishing any logical completion. A malformed result faults the execution
+owner and retains its slots for retirement; it is not a request-local refusal.
 
 ### Bounded overlap and submission ownership
 
