@@ -16,6 +16,10 @@ pub struct Reply {
 pub async fn exchange(address: std::net::SocketAddr, request: &str) -> Reply {
     let mut socket = TcpStream::connect(address).await.unwrap();
     socket.write_all(request.as_bytes()).await.unwrap();
+    read_reply(&mut socket).await
+}
+
+pub async fn read_reply(socket: &mut TcpStream) -> Reply {
     let mut bytes = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut bytes))
         .await

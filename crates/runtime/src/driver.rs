@@ -25,8 +25,10 @@ use std::time::Duration;
 
 use flume::{Receiver, Sender};
 
+use crate::timing::TimingMarks;
 use crate::{
-    Engine, EngineError, Event, GenerationOptions, PrefixCacheStats, RequestId, TokenRequest,
+    Engine, EngineError, Event, GenerationOptions, PrefixCacheStats, RequestId, RequestTiming,
+    TokenRequest,
 };
 
 #[cfg(test)]
@@ -240,6 +242,7 @@ struct Interest {
 struct Submission {
     input: TokenRequest,
     interest: Arc<Interest>,
+    timing: Option<Arc<TimingMarks>>,
     events: Sender<Event>,
     accepted: Sender<Result<RequestId, DriverError>>,
 }
@@ -573,7 +576,11 @@ impl RequestPermit {
         Ok(())
     }
 
-    fn start(self, input: TokenRequest) -> Result<PendingStream, DriverError> {
+    fn start(
+        self,
+        input: TokenRequest,
+        timing: Option<Arc<TimingMarks>>,
+    ) -> Result<PendingStream, DriverError> {
         self.handle.shared.check_open()?;
         self.check_input(input.tokens.len(), &input.options)?;
         let (events, rx) = flume::bounded(self.handle.config.events_per_request);
@@ -593,6 +600,7 @@ impl RequestPermit {
             Submission {
                 input,
                 interest,
+                timing,
                 events,
                 accepted,
             },
@@ -606,7 +614,28 @@ impl RequestPermit {
     /// # Errors
     /// Input envelope violation, enqueue rejection or owner failure.
     pub async fn stream(self, input: TokenRequest) -> Result<GenerationStream, DriverError> {
-        let (mut stream, ack) = self.start(input)?;
+        self.stream_inner(input, None).await
+    }
+
+    /// Submit and observe first runtime transitions without using output credit.
+    ///
+    /// # Errors
+    /// As [`Self::stream`].
+    pub async fn stream_timed(
+        self,
+        input: TokenRequest,
+    ) -> Result<(GenerationStream, RequestTiming), DriverError> {
+        let timing = Arc::new(TimingMarks::default());
+        let stream = self.stream_inner(input, Some(timing.clone())).await?;
+        Ok((stream, RequestTiming(timing)))
+    }
+
+    async fn stream_inner(
+        self,
+        input: TokenRequest,
+        timing: Option<Arc<TimingMarks>>,
+    ) -> Result<GenerationStream, DriverError> {
+        let (mut stream, ack) = self.start(input, timing)?;
         stream.request = Some(
             ack.recv_async()
                 .await
@@ -620,7 +649,7 @@ impl RequestPermit {
     /// # Errors
     /// Input envelope violation, enqueue rejection or owner failure.
     pub fn stream_blocking(self, input: TokenRequest) -> Result<GenerationStream, DriverError> {
-        let (mut stream, ack) = self.start(input)?;
+        let (mut stream, ack) = self.start(input, None)?;
         stream.request = Some(ack.recv().map_err(|_| stream.shared.error())??);
         Ok(stream)
     }

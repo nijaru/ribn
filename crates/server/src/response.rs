@@ -1,10 +1,11 @@
 use std::convert::Infallible;
 use std::io::{self, Write};
+use std::time::Instant;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{Response, StatusCode, body::Frame};
-use ribn_text::{FinishReason, TextError, TextEvent, TextStream};
+use ribn_text::{FinishReason, RequestTiming, TextError, TextEvent, TextStream};
 use serde_json::{Value, json};
 
 use crate::protocol::{Operation, Output};
@@ -144,12 +145,62 @@ fn finish_reason(reason: &FinishReason) -> Result<&'static str, ApiError> {
     }
 }
 
+fn content_frame(
+    mut value: Value,
+    limit: usize,
+    start: Instant,
+    probe: Option<(Instant, RequestTiming)>,
+) -> Result<Bytes, ApiError> {
+    if let Some((body_ready, timing)) = probe
+        && let Some(marks) = timing.first_output()
+    {
+        let stamps = [
+            start,
+            body_ready,
+            marks.enqueued,
+            marks.admitted,
+            marks.first_token,
+            Instant::now(),
+        ];
+        let nanos =
+            stamps.map(|stamp| u64::try_from(stamp.checked_duration_since(start)?.as_nanos()).ok());
+        if stamps.is_sorted()
+            && let [
+                _,
+                Some(body),
+                Some(enqueue),
+                Some(admit),
+                Some(token),
+                Some(sse),
+            ] = nanos
+        {
+            value["ribn_timing"] = json!({
+                "body_ready_ns": body,
+                "enqueued_ns": enqueue,
+                "admitted_ns": admit,
+                "first_token_ns": token,
+                "first_sse_ns": sse,
+            });
+            if let Ok(frame) = serialize(&value, limit, true) {
+                return Ok(frame);
+            }
+            // Diagnostics must not turn a fitting content frame into an error.
+            value
+                .as_object_mut()
+                .expect("content object")
+                .remove("ribn_timing");
+        }
+    }
+    serialize(&value, limit, true)
+}
+
 pub(crate) fn streaming(
     mut events: TextStream,
     output: Output,
     include_usage: bool,
     frame_limit: usize,
     mut guard: RequestGuard,
+    mut timing: Option<(Instant, RequestTiming)>,
 ) -> Response<Body> {
     let frames = async_stream::stream! {
         let mut error = None;
@@ -164,7 +215,12 @@ pub(crate) fn streaming(
                 Some(Ok(TextEvent::Delta { text, .. })) => {
                     if text.is_empty() { continue; }
                     guard.record_ttft();
-                    match serialize(&output.chunk(&text, None), frame_limit, true) {
+                    match content_frame(
+                        output.chunk(&text, None),
+                        frame_limit,
+                        guard.started_at(),
+                        timing.take(),
+                    ) {
                         Ok(bytes) => yield Ok(Frame::data(bytes)),
                         Err(e) => error = Some(e),
                     }

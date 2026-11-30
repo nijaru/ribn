@@ -1,7 +1,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -134,6 +134,10 @@ async fn generation(
         .try_acquire_owned()
         .map_err(|_| ApiError::unavailable())?;
     let mut guard = RequestGuard::new(state.clone(), permit);
+    let wants_timing = request
+        .headers()
+        .get("x-ribn-timing")
+        .is_some_and(|value| value == "1");
     let prepared = async {
         let request = read_generation(request, config, body_done).await?;
         let model = state.model().ok_or_else(ApiError::unavailable)?;
@@ -150,8 +154,20 @@ async fn generation(
             return Ok(error.response());
         }
     };
-    let events = match model.stream_request(text_request).await {
-        Ok(events) => events,
+    let generation = if stream && wants_timing {
+        let body_ready = Instant::now();
+        model
+            .stream_request_timed(text_request)
+            .await
+            .map(|(events, timing)| (events, Some((body_ready, timing))))
+    } else {
+        model
+            .stream_request(text_request)
+            .await
+            .map(|events| (events, None))
+    };
+    let (events, timing) = match generation {
+        Ok(pair) => pair,
         Err(error) => {
             guard.observe_owner();
             guard.fail();
@@ -181,6 +197,7 @@ async fn generation(
             include_usage,
             frame_limit,
             guard,
+            timing,
         ))
     } else {
         Ok(

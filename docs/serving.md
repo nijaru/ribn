@@ -76,6 +76,23 @@ Usage counts committed tokens, including suppressed stop tokens. A failure after
 headers sends an error frame then `[DONE]` without successful finish or usage;
 a broken connection or deadline can end delivery without a final frame.
 
+For local diagnostics, send `X-Ribn-Timing: 1` on a streaming request.
+The first nonempty delta can carry a `ribn_timing` object, correlated by the
+existing response `id`. The marks are elapsed nanoseconds from the server's
+HTTP request slot grant:
+
+| Mark | Boundary |
+| --- | --- |
+| `body_ready_ns` | Body validated and HTTP request prepared |
+| `enqueued_ns` | Encoded request queued by the runtime |
+| `admitted_ns` | Runtime finished first successful model admission |
+| `first_token_ns` | First runtime-committed token, including a suppressed stop |
+| `first_sse_ns` | First nonempty SSE content ready for serialization |
+
+This is neither a device clock nor client receipt timing. Immediate EOS,
+errors before any visible delta, and frames without room for the extra
+fields omit the receipt. Ordinary requests do not emit these fields.
+
 Before streaming headers: 400 for invalid input (including prompt plus output
 beyond context or beyond the paged Gemma model's total KV-pool capacity), 413 for byte limits,
 503 with `Retry-After: 1` for unavailable or overloaded admission, 500 for

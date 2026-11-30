@@ -10,6 +10,7 @@ use crate::{
 
 use crate::config::validate_policy;
 use crate::output::{Output, OutputId};
+use crate::timing::TimingMarks;
 
 mod completion;
 mod preemption;
@@ -54,6 +55,7 @@ struct Sequence {
     // An owned driver can pin its admission charge through runtime retirement,
     // including after stream/route abandonment. Direct calls retain nothing extra.
     _retention: Option<Arc<dyn Send + Sync>>,
+    timing: Option<Arc<TimingMarks>>,
     request: RequestId,
     id: SequenceId,
     input: Option<TokenRequest>,
@@ -263,21 +265,23 @@ impl Engine {
     /// # Errors
     /// Rejects invalid input, exhausted queue bounds, or a closed/faulted engine.
     pub fn enqueue(&mut self, input: TokenRequest) -> Result<RequestId, EngineError> {
-        self.enqueue_inner(input, None)
+        self.enqueue_inner(input, None, None)
     }
 
     pub(crate) fn enqueue_retained(
         &mut self,
         input: TokenRequest,
         retention: Arc<dyn Send + Sync>,
+        timing: Option<Arc<TimingMarks>>,
     ) -> Result<RequestId, EngineError> {
-        self.enqueue_inner(input, Some(retention))
+        self.enqueue_inner(input, Some(retention), timing)
     }
 
     fn enqueue_inner(
         &mut self,
         input: TokenRequest,
         retention: Option<Arc<dyn Send + Sync>>,
+        timing: Option<Arc<TimingMarks>>,
     ) -> Result<RequestId, EngineError> {
         self.check_open()?;
         input.options.sampling.validate()?;
@@ -310,6 +314,7 @@ impl Engine {
         let output = self.output.register(request);
         self.slots[index] = Some(Sequence {
             _retention: retention,
+            timing,
             output,
             request,
             id,
@@ -329,6 +334,12 @@ impl Engine {
         self.queued_prompt_tokens = queued;
         self.requests.insert(request, index);
         self.waiting.push_back(index);
+        if let Some(timing) = self.slots[index]
+            .as_ref()
+            .and_then(|slot| slot.timing.as_ref())
+        {
+            TimingMarks::mark(&timing.enqueued);
+        }
         Ok(request)
     }
 
@@ -584,6 +595,9 @@ impl Engine {
                         sequence.history.extend_from_slice(&input.tokens);
                     }
                     sequence.prefix = cached;
+                    if let Some(timing) = &sequence.timing {
+                        TimingMarks::mark(&timing.admitted);
+                    }
                     self.prefill.push_back(index);
                 }
                 Ok(Admission::Deferred(wait)) => {

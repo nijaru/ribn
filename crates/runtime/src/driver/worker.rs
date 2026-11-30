@@ -162,7 +162,11 @@ fn accept(
         if submission.interest.discard.load(Ordering::SeqCst) {
             continue;
         }
-        match engine.enqueue_retained(submission.input, submission.interest.clone()) {
+        match engine.enqueue_retained(
+            submission.input,
+            submission.interest.clone(),
+            submission.timing,
+        ) {
             Ok(request) => {
                 if submission.accepted.try_send(Ok(request)).is_err() {
                     engine.discard(request);

@@ -51,9 +51,12 @@ Neither workload establishes a clean competitive ranking.
    retain that quality result without rejection. Joint dispatch passes are
    123/128 and 100/128 for Ribn versus 73/128 and 72/128 for MLX-LM.
    The [frozen transport split](../benchmarks/gemma4-metal-baseline.md#offline-attribution-of-the-ribn-burst-ttft-change)
-   places the Ribn burst TTFT change after client send completion. Qualify
-   request-correlated server timing before choosing an execution change.
-   Planned-arrival timing, overload admission, pressure, and recovery remain open.
+   places the Ribn burst TTFT change after client send completion. The
+   [optional server receipt](serving.md#responses-and-limits) separates
+   preparation/enqueue, admission/first token and first visible SSE in host
+   TCP tests. Qualify benchmark capture of those receipts before using them
+   for device attribution. Planned-arrival timing, overload admission,
+   pressure, and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host
