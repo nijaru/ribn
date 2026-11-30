@@ -35,6 +35,7 @@ class ReplayClientTests(unittest.TestCase):
         expected = {row["session_id"]: row for row in rows}
         with tempfile.TemporaryDirectory(prefix="ribn replay ") as tmp:
             directory = Path(tmp)
+            shared_tokenizer = None
             for mode, concurrency in (("timing", 4), ("timing", 1), ("overload", 1)):
                 with self.subTest(mode=mode, concurrency=concurrency):
                     case = directory / f"{mode}-c{concurrency}"
@@ -45,11 +46,14 @@ class ReplayClientTests(unittest.TestCase):
                         )
                     )
                     with local_endpoint(case, mode) as (tokenizer, server):
+                        if shared_tokenizer is None:
+                            shared_tokenizer = tokenizer
                         client = case / "run" / "client"
                         manifest = case / "manifest.toml"
                         manifest.write_text(
                             TRACE_MANIFEST.replace(
-                                'tokenizer = "fixture"', f'tokenizer = "{tokenizer}"'
+                                'tokenizer = "fixture"',
+                                f'tokenizer = "{shared_tokenizer}"',
                             )
                             .replace(
                                 "http://127.0.0.1:18000",
@@ -224,6 +228,33 @@ class ReplayClientTests(unittest.TestCase):
                         )
                         # No speed threshold: the cohort must survive either cap,
                         # even if an overloaded test host delays the control too.
+
+            command = [sys.executable, str(ROOT / "endpoint.py"), "compare"]
+            control = directory / "timing-c1" / "run"
+            result = subprocess.run(
+                [*command, control, directory / "overload-c1" / "run"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            pair = json.loads(result.stdout)
+            self.assertTrue(pair["matched_offered_workload"])
+            self.assertEqual(pair["matched_attempts_per_run"], 4)
+            self.assertEqual(pair["left"]["failed_requests"], 0)
+            self.assertEqual(pair["right"]["failed_requests"], 1)
+            self.assertEqual(pair["right"]["terminal_usage"]["unverified_requests"], 1)
+
+            mismatch = subprocess.run(
+                [*command, control, directory / "timing-c4" / "run"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(mismatch.returncode, 1, mismatch.stdout + mismatch.stderr)
+            self.assertIn("workload.max_concurrency differs", mismatch.stderr)
 
 
 if __name__ == "__main__":
