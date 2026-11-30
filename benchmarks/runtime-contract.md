@@ -1869,6 +1869,68 @@ RMSE ranged from 0.00260 to 0.00623 and forward KL (Warp‖MMVQ) from 3.61e-6 to
 Warp selected; no serving timing or promotion. Preregistered screen, patch,
 shim and raw pair: `benchmarks/results/qualification/qwen-mmvq-model/` (local).
 
+### Qwen equal-artifact answer-quality pilot (2026-11-30)
+
+The earlier issued-request diagnostic did not compare answers against human
+labels. This pilot uses the first 16 questions of the frozen SQuAD v1.1
+selection in [`gemma4_decode_quality.py`](gemma4_decode_quality.py), with no
+selection by prompt length or output. Use the verified passage and question
+verbatim in a raw completion:
+
+```text
+Answer the question with only the exact span from the passage.
+
+Passage: {context}
+
+Question: {question}
+Answer:
+```
+
+AIPerf 0.13.0 uses this zero-offset trace at c1 with 64 output tokens, greedy
+sampling, EOS enabled and no warmup. Both ordinary loopback servers use one
+active sequence and 1,536 context tokens. The same hash-verified Qwen3.8-27B
+UD-Q4_K_M GGUF runs on the RTX 4090 under Fedora 44/driver 620.70.10. The
+frozen trace SHA-256 is
+`487a6b98ac1013e859e0fa6750fb87f5f83d22f1a00c06a12786044f39cf3252`.
+Reaudit native exports and score the **whole** visible stream against human
+aliases using SQuAD exact match and token F1; refuse to score an incomplete
+pair or unequal prompt-token counts. Counts do not attest input token IDs.
+
+The original pair (`65e6957` Ribn, `6050b467c` llama.cpp) completes 16/16 per
+engine with matching reported prompt-token counts. Ribn loses on seven rows:
+7/16 exact match, mean F1 66.34%, and four length finishes, compared with
+11/16, 91.84%, and no length finishes for llama.cpp. A separate direct-facade
+probe reproduces all seven original Ribn texts. In each case token 248044
+(`<|endoftext|>`) appears immediately after the answer tokens; it decodes to
+no bytes but does not stop the original build. Adding just that token to the
+caller's stop list preserves the generated prefix and makes all seven visible
+answers exactly match the incumbent. All seven now finish with `Stop`, before
+the spurious continuation.
+
+The GGUF declares token 248046 (`<|im_end|>`) as its single EOS and token
+248044 as BOS. The frozen publisher generation configuration lists both as
+EOS. `ce5fa0f` uses both only when the Qwen tokenizer declares those exact
+control roles and has no explicit EOS list. It does not stop on arbitrary BOS,
+strip answer text, or change the numerical path. A host fixture failed before
+the fix and passes after, including the explicit-list and unrelated-BOS
+cases.
+
+The reverse-order rerun at `ce5fa0f` again completes 16/16 per engine. The
+llama.cpp texts are unchanged. Ribn matches 15/16 texts exactly, restores
+all seven previous losses and keeps one gain. It scores 12/16 exact match
+and 93.92% mean F1, with no length finishes. Both still report 3,155 input
+tokens; Ribn's reported completion total falls from 406 to 117. The new
+usage is not a same-work latency comparison against the original build.
+The pinned CUDA HTTP parity/disconnect/peer-progress gate also passes
+(1/1, 20.44 s); the device retires to its 39 MiB baseline.
+
+This is a targeted stop-policy repair, not independent validation on unseen
+questions. Pin a held-out quality cohort and check c1/c4 before using Qwen
+timings for a replacement decision. Logs, scripts and raw exports are in
+`benchmarks/results/qualification/qwen-squad-pilot/20261130T074757Z/`
+and `benchmarks/results/qualification/qwen-squad-pilot/20261130T075634Z-document-stop/`
+in the desktop checkout.
+
 ### Current-source equal-artifact endpoint diagnostic (2026-11-04)
 
 One fixed 32-request episode per engine establishes issued-request latency, usage
