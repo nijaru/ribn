@@ -86,6 +86,7 @@ HTTP request slot grant:
 | `body_ready_ns` | Body validated and HTTP request prepared |
 | `enqueued_ns` | Encoded request queued by the runtime |
 | `admitted_ns` | Runtime finished first successful model admission |
+| `first_prefill_submit_ns` | Entry to the first successful executor submit containing this request's prefill |
 | `first_token_ns` | First runtime-committed token, including a suppressed stop |
 | `first_sse_ns` | First nonempty SSE content ready for serialization |
 

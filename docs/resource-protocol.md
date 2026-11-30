@@ -1034,12 +1034,15 @@ For a streaming request with `X-Ribn-Timing: capture`, Ribn can attach one
 `ribn_timing` object to the first nonempty SSE content frame. Its nanosecond
 marks are relative to the HTTP request slot grant, on one server monotonic
 clock. They mark request-body validation and HTTP preparation, actual runtime
-enqueue, first successful model admission, first committed token (which is
-not necessarily visible text), and the first nonempty SSE frame before
-serialization. The enqueue mark is not the later acknowledgement observed by
-HTTP. Deferral does not record admission, and readmission does not overwrite
-it. No clock is joined to a client clock, and the final mark is not socket
-delivery.
+enqueue, first successful model admission, entry to the first successful
+executor submit call containing this request's prefill row, first committed
+token (which is not necessarily visible text), and the first nonempty SSE
+frame before serialization. The enqueue mark is not the later HTTP
+acknowledgement. Deferral does not record admission, and readmission does
+not overwrite it. A prefill offer omitted by preparation does not record
+submit, and later chunks do not replace the first mark. Submit is the runtime
+executor boundary, not a driver/kernel timestamp. No clock is joined to a
+client clock, and the final mark is not socket delivery.
 
 The receipt retains only fixed-size marks with the existing bounded request;
 it opens no additional queue or output credit. It contains no prompt or

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::{
     Admission, BatchItem, EngineConfig, EngineError, Event, ExecutionError, ExecutorInfo,
@@ -445,14 +446,19 @@ impl Engine {
             // bounding this loop without resource retries.
             self.flush_terminals()?;
         }
-        self.record_scheduled_batch();
+        let submit_started = self.record_scheduled_batch().then(Instant::now);
         match self
             .model
             .as_mut()
             .expect("engine owns model")
             .submit(&self.batch)
         {
-            Ok(submission) => self.pending = Some(submission),
+            Ok(submission) => {
+                self.pending = Some(submission);
+                if let Some(started) = submit_started {
+                    self.record_first_prefill_submissions(started);
+                }
+            }
             Err(error) => {
                 self.fault_all(&error);
                 self.flush_terminals()?;

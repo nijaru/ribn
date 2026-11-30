@@ -1,4 +1,6 @@
 //! Selection over engine-owned queues; no duplicate request or resource owner.
+use std::time::Instant;
+
 use super::Engine;
 use crate::{BatchItem, PrefillScheduling, StepKind};
 
@@ -72,11 +74,41 @@ impl Engine {
         }
     }
 
-    pub(super) fn record_scheduled_batch(&mut self) {
-        if self.batch.iter().any(|item| item.kind == StepKind::Prefill) {
+    /// Scan only the final batch, after negotiation. Return whether any
+    /// submitted prefill needs its first timing mark.
+    pub(super) fn record_scheduled_batch(&mut self) -> bool {
+        let mut has_prefill = false;
+        let needs_stamp = self
+            .batch
+            .iter()
+            .zip(&self.batch_slots)
+            .any(|(item, &index)| {
+                if item.kind != StepKind::Prefill {
+                    return false;
+                }
+                has_prefill = true;
+                self.slots[index]
+                    .as_ref()
+                    .expect("submitted slot")
+                    .timing
+                    .as_ref()
+                    .is_some_and(|timing| timing.first_prefill_submit.get().is_none())
+            });
+        if has_prefill {
             self.decode_only_steps = 0;
         } else if !self.batch.is_empty() && !self.prefill.is_empty() {
             self.decode_only_steps = self.decode_only_steps.saturating_add(1);
+        }
+        needs_stamp
+    }
+
+    pub(super) fn record_first_prefill_submissions(&self, started: Instant) {
+        for (item, &index) in self.batch.iter().zip(&self.batch_slots) {
+            if item.kind == StepKind::Prefill
+                && let Some(timing) = &self.slots[index].as_ref().expect("submitted slot").timing
+            {
+                timing.first_prefill_submit.get_or_init(|| started);
+            }
         }
     }
 

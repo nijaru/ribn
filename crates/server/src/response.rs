@@ -159,6 +159,7 @@ fn content_frame(
             body_ready,
             marks.enqueued,
             marks.admitted,
+            marks.first_prefill_submit,
             marks.first_token,
             Instant::now(),
         ];
@@ -170,6 +171,7 @@ fn content_frame(
                 Some(body),
                 Some(enqueue),
                 Some(admit),
+                Some(prefill),
                 Some(token),
                 Some(sse),
             ] = nanos
@@ -178,6 +180,7 @@ fn content_frame(
                 "body_ready_ns": body,
                 "enqueued_ns": enqueue,
                 "admitted_ns": admit,
+                "first_prefill_submit_ns": prefill,
                 "first_token_ns": token,
                 "first_sse_ns": sse,
             });

@@ -207,7 +207,8 @@ async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
     plan.defer.store(false, Ordering::SeqCst);
     plan.admission.publish();
 
-    wait_until(|| async { plan.live.load(Ordering::SeqCst) == 1 }).await;
+    wait_until(|| async { plan.submitted.load(Ordering::SeqCst) == 1 }).await;
+    assert_eq!(plan.live.load(Ordering::SeqCst), 1);
     assert_eq!(plan.produced.load(Ordering::SeqCst), 0);
     tokio::time::sleep(pause).await;
     plan.hold_prefill.store(false, Ordering::SeqCst);
@@ -232,6 +233,7 @@ async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
         "body_ready_ns",
         "enqueued_ns",
         "admitted_ns",
+        "first_prefill_submit_ns",
         "first_token_ns",
         "first_sse_ns",
     ]
@@ -240,7 +242,7 @@ async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
     let min = 20_000_000;
     assert!(marks[0] >= min, "slot-to-body {marks:?}");
     assert!(marks[2] - marks[1] >= min, "enqueue-to-admit {marks:?}");
-    assert!(marks[3] - marks[2] >= min, "admit-to-output {marks:?}");
+    assert!(marks[4] - marks[3] >= min, "submit-to-output {marks:?}");
     assert!(reply.body.ends_with("data: [DONE]\n\n"));
 
     let untimed = running.post("/v1/completions", &prompt(true, 2)).await;

@@ -16,6 +16,7 @@ SERVER_MARKS = (
     "body_ready_ns",
     "enqueued_ns",
     "admitted_ns",
+    "first_prefill_submit_ns",
     "first_token_ns",
     "first_sse_ns",
 )

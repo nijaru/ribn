@@ -9,6 +9,8 @@ pub struct RequestTiming(pub(crate) Arc<TimingMarks>);
 pub struct FirstOutputTiming {
     pub enqueued: Instant,
     pub admitted: Instant,
+    /// Entry to the first successful executor submit containing a prefill row.
+    pub first_prefill_submit: Instant,
     /// First committed token, including a token suppressed by a stop rule.
     pub first_token: Instant,
 }
@@ -21,6 +23,7 @@ impl RequestTiming {
         Some(FirstOutputTiming {
             enqueued: *self.0.enqueued.get()?,
             admitted: *self.0.admitted.get()?,
+            first_prefill_submit: *self.0.first_prefill_submit.get()?,
             first_token,
         })
     }
@@ -30,6 +33,7 @@ impl RequestTiming {
 pub(crate) struct TimingMarks {
     pub(crate) enqueued: OnceLock<Instant>,
     pub(crate) admitted: OnceLock<Instant>,
+    pub(crate) first_prefill_submit: OnceLock<Instant>,
     pub(crate) first_token: OnceLock<Instant>,
 }
 
