@@ -1979,13 +1979,104 @@ with the same answers and reported work, rather than being an artifact of
 Ribn continuing past EOS. Ribn's c4 drain barely changes from the single c1
 check, and a large first-content gap already exists at c1.
 
-Next, separate actual Qwen prefill cost from scheduling and decode interference
-on this cohort. Start with the serial first-content gap; use measured device
-work to select a projection or layout change, then repeat at c4. Do not infer
-a cause from the timing table or revive the failed MMVQ candidate without a
-new numerical gate. Scripts, raw exports and manifests are on desktop under
+The timing table alone does not distinguish execution cost from stalls. The
+[serial trace below](#qwen-serial-first-content-attribution-2026-11-30)
+isolates the first target before c4 attribution or policy changes. Scripts,
+raw exports and manifests are on desktop under
 `benchmarks/results/qualification/qwen-squad-heldout/20261130T181935Z/`
 and `benchmarks/results/qualification/qwen-squad-heldout/20261130T183156Z-reverse-c4/`.
+
+### Qwen serial first-content attribution (2026-11-30)
+
+On the native RTX 4090, reuse the held-out binaries and c1 setup, changing
+only the ephemeral port and using a separate serial loopback client. Select
+the minimum, 16th and maximum prompt by token count and ID, not by latency.
+After one excluded warmup, each process serves the three prompts in both
+orders. All 24 traced and untraced responses match the archived text, finish
+and core usage. Startup and warmup are outside the reported intervals.
+
+Read Ribn's six relative HTTP marks and trace CUDA using Nsight Systems
+2026.3.2, with sampling and context-switch tracing off. Client NVTX marks
+define each start-to-first-visible interval in the same trace timeline as the
+device activities. The union of kernel/copy/memset spans avoids double-counting
+overlap. It includes any next-token device work already launched before first
+delivery; it is not an exact prompt-only span, measured occupancy, or a
+measurement of why a gap occurred.
+
+| Input tokens | Engine | Untraced first content | CUDA activity coverage (ms of traced window) |
+| ---: | --- | ---: | ---: |
+| 121 | Ribn | 855–858 ms | 831–835 of 862–866 |
+| 121 | llama.cpp | 52–92 ms | 47.8 of 55–147 |
+| 179 | Ribn | 1,314–1,317 ms | 1,278–1,279 of 1,325–1,326 |
+| 179 | llama.cpp | 67–74 ms | 62.4–62.6 of 71–74 |
+| 569 | Ribn | 4,323–4,325 ms | 4,219–4,220 of 4,359–4,360 |
+| 569 | llama.cpp | 177–189 ms | 168.3–168.4 of 188–189 |
+
+Ribn shows CUDA activity for 96–97% of its first-content window and takes
+1.2–4.8 ms to reach the first such activity after the client start. The
+untraced marks put over 98% of time between first prefill submit entry and
+first token commit. Thus none of HTTP admission, initial tokenization or
+first-event delivery can account for the multi-hundred-millisecond gap in
+these serial cases. The client trace perturbs at least one short llama.cpp
+sample, so use the earlier uninstrumented runs for serving comparison.
+
+Ranked device spans (sums of named kernels, not additive wall-time bounds):
+
+- IQ4_XS, Q5_K, Q4_K and Q8_0 batched Warp projections sum to 497–499,
+  728–729 and 2,352–2,353 ms respectively. llama.cpp is instead dominated
+  by `mul_mat_q` with packed-activation and fixup kernels. The first
+  candidate should test better projection weight reuse on captured real
+  operands against the existing arithmetic; the faster packed MMVQ
+  experiment previously failed the full-model residual gate.
+- `gdn_state_update` accounts for 130, 193 and 606 ms. Treat this as a separate
+  recurrent-path cost; the earlier chunk scan remains unqualified.
+- `attn_score_gqa_paged` grows from 28 to 66 to 539 ms. The long-prompt
+  attention share needs its own scaling and common-history checks.
+
+A separate host regression found committed output could wait behind the next
+submit. `8245e3c` adds a bounded delivery opportunity before scheduling more
+work after a completion. The old worker fails the gated-next-submit test;
+the fixed host workspace passes 517 tests (standalone Metal excluded) and
+strict workspace/affected-feature Clippy. The pinned CUDA HTTP
+parity/disconnect/peer-progress gate also passes (1/1, 24.93 s) at `8245e3c`.
+The traces above use the old binary. Its untraced first-commit-to-first-SSE
+mark spans 6.1–8.3 ms; do not claim that entire interval as a gain or confuse
+this fix with the CUDA cost. Metal and post-fix throughput were not rerun.
+c4 physical packing, fallback and peer delays still require attribution.
+
+Traces, exact request/response payloads and the SQLite export/replay script
+are retained under `benchmarks/results/qualification/qwen-c1-prefill-attribution/20261130T185812Z/`.
+The shared device was returned to 241 MiB, no compute apps and no service
+changes. This trace does not report SM occupancy, GPU counters, or device
+bandwidth.
+
+#### Width-16 projection component screen
+
+At `8245e3c` on the same 4090, compile the unmodified IQ4_XS Warp projection
+source with different input widths and output rows per warp. Use three real
+`ffn_down` tensors (layers 0, 16 and 47, K=17,408 by N=5,120) from the pinned
+GGUF. Join the two previously captured eight-row F32 matrices per layer
+(positions 0 and 64) for a 16-input projection. Cycle across the three
+resident weights between calls, rather than benchmarking a single repeated
+weight matrix. Host timing covers 240 iterations and a final stream sync,
+following 16 warmup iterations; allocation and transfer are outside the
+window. Four comparison groups alternate the variant order.
+
+| Variant | µs per 16 inputs across three tensors | Registers / local bytes per thread |
+| --- | ---: | ---: |
+| Two width-8 launches, two output rows/warp | 1,284–1,303 | 56 / 16 |
+| One width-16 launch, two output rows/warp | 1,130–1,132 | 72 / 16 |
+| One width-16 launch, one output row/warp | 960–961 | 64 / 16 |
+
+Both candidates match all 245,760 F32 output bit patterns of the two-launch
+control. The best variant takes about 25% less time for this projection
+shape. This is not a model timing: activations are captured operands, not
+recomputed state, and neither other quantized projections nor a 16-token
+recurrent/attention continuation ran. Do not widen the unrelated decode or
+scheduler limits. Advance a separately bounded prefill experiment only
+with the other dominant formats, full state and common-history tests, and
+an ordinary CLI c1/c4 comparison. No backend selection changed. Probe and
+logs: `benchmarks/results/qualification/qwen-wide-projection/20261130T191330Z/`.
 
 ### Current-source equal-artifact endpoint diagnostic (2026-11-04)
 
