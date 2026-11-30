@@ -3545,3 +3545,39 @@ overload, pressure or recovery.
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T035725Z/`
 includes the native exports, clean retirement, and `repeats.json` with the
 verified same-engine comparisons.
+
+#### Offline attribution of the Ribn burst TTFT change
+
+Re-auditing the two frozen pairs places the change after the client finishes
+sending the request, not in later launches within a burst. The 64 Ribn burst
+requests have 4 then 26 TTFT misses. Matched by trace session, 23 newly miss
+and one recovers. Among the 23 new misses, median TTFT rises by 209.8 ms;
+median time from the client send-body callback to its first received body
+chunk rises by 210.8 ms. That interval rises by 41.7–458.9 ms per request,
+while the rest of TTFT changes by at most 3.2 ms in magnitude.
+
+The widest observed launch spread in any Ribn burst is 4.0 ms in the first
+pair and 3.4 ms in the repeat. For each new miss its start relative to the
+first peer's start changes by at most 3.2 ms. No Ribn burst starts with a
+different group's client stream still outstanding through `[DONE]`. This
+rules out large staggered client launches or cross-group client carry-in as
+the measured explanation, not an effect of launch order on the server.
+
+The HTTP trace timestamps are projected from one monotonic origin per
+request in pinned AIPerf. Differencing marks **within** that trace cancels
+the projection offset. No controller epoch is joined to a worker clock.
+Across the new misses, send-end→headers grows on 14 requests and
+headers→first body on 22; both grow on 13. Neither interval is an internal
+server clock. The traces cannot assign the increase to ingress/tokenization,
+runtime admission, device prefill, SSE emission or client receive scheduling.
+
+The next gate is request-correlated server timing: separate body handling and
+text preparation/enqueue, runtime admission and first committed output, and
+first nonempty SSE emission. Enqueue is not admission. Qualify the receipt's
+boundaries on the host before using it on a device. Do not infer a kernel or
+scheduler change from the client intervals alone.
+
+Local offline evidence:
+`benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T040653Z-offline-ttft/`
+contains the analyzer, input digests and paired per-request intervals. No new
+device run was used.
