@@ -798,12 +798,30 @@ class EndpointTests(unittest.TestCase):
                     self.assertEqual(changed["successful_requests"], 1)
                     self.assertEqual(changed["invalid_requests"][0]["request_id"], "0")
             raw[0]["responses"] = []
+            original = raw[0]["payload"]
+            for fields, diagnostic in (
+                ({"temperature": 0.5}, "not one-choice greedy"),
+                ({"max_tokens": 1}, "output cap differs"),
+                ({"stop": ["early"]}, "custom generation stops"),
+                ({"ignore_eos": True}, "bypasses EOS"),
+                ({"stream_options": None}, "usage was not requested"),
+            ):
+                with self.subTest(failed_request_policy=fields):
+                    raw[0]["payload"] = {**original, **fields}
+                    export(directory, ordinary, raw, summary)
+                    changed = validate(directory)
+                    self.assertFalse(changed["protocol_valid"])
+                    self.assertEqual(changed["attempted_requests"], 2)
+                    self.assertEqual(changed["successful_requests"], 1)
+                    self.assertEqual(changed["failed_requests"], 1)
+                    self.assertEqual(changed["prompt_cohort"], complete_cohort)
+                    self.assertIn(diagnostic, changed["invalid_requests"][0]["error"])
             for payload in (
                 None,
                 {},
-                {"prompt": None},
-                {"prompt": ["a"]},
-                {"prompt": "\ud800"},
+                {**original, "prompt": None},
+                {**original, "prompt": ["a"]},
+                {**original, "prompt": "\ud800"},
             ):
                 with self.subTest(unavailable_failed_payload=payload):
                     raw[0]["payload"] = payload
