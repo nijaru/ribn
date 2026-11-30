@@ -1030,7 +1030,7 @@ An initial load error closes transport and returns to the caller: there is no
 model to serve or retry. Metrics use fixed names and no request/model label
 cardinality.
 
-For a streaming request with `X-Ribn-Timing: 1`, Ribn can attach one
+For a streaming request with `X-Ribn-Timing: capture`, Ribn can attach one
 `ribn_timing` object to the first nonempty SSE content frame. Its nanosecond
 marks are relative to the HTTP request slot grant, on one server monotonic
 clock. They mark request-body validation and HTTP preparation, actual runtime

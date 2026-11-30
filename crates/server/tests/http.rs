@@ -145,15 +145,45 @@ async fn completion_chat_streaming_and_usage_have_one_ordered_terminal() {
 }
 
 #[tokio::test]
+#[ignore = "requires pinned RIBN_AIPERF_PYTHON and a new RIBN_AIPERF_OUTPUT directory"]
+async fn aiperf_captures_ribn_server_timing() {
+    let python = std::path::PathBuf::from(
+        std::env::var_os("RIBN_AIPERF_PYTHON").expect("RIBN_AIPERF_PYTHON"),
+    );
+    assert!(python.is_absolute() && python.is_file());
+    let output = std::path::PathBuf::from(
+        std::env::var_os("RIBN_AIPERF_OUTPUT").expect("RIBN_AIPERF_OUTPUT"),
+    );
+    assert!(output.is_absolute() && !output.exists());
+    let running = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 2).await;
+    let mut command = tokio::process::Command::new(python);
+    command
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../benchmarks/endpoint_timing_integration.py"
+        ))
+        .arg(format!("http://{}", running.address))
+        .arg(output)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("HF_HUB_OFFLINE")
+        .env_remove("TRANSFORMERS_OFFLINE")
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(130), command.status()).await;
+    assert!(running.stop().await.1.is_ok());
+    assert!(result.expect("AIPerf timing deadline").unwrap().success());
+}
+
+fn timed_post(body: &str) -> String {
+    post("/v1/completions", body).replacen("Host:", "X-Ribn-Timing: capture\r\nHost:", 1)
+}
+
+#[tokio::test]
 async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
     let plan = Arc::new(Plan::default());
     plan.defer.store(true, Ordering::SeqCst);
     plan.hold_prefill.store(true, Ordering::SeqCst);
     let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
-    let timed = |body: &str| {
-        post("/v1/completions", body).replacen("Host:", "X-Ribn-Timing: 1\r\nHost:", 1)
-    };
-    let request = timed(&prompt(true, 3));
+    let request = timed_post(&prompt(true, 3));
     let mut socket = tokio::net::TcpStream::connect(running.address)
         .await
         .unwrap();
@@ -214,10 +244,10 @@ async fn timing_receipt_separates_body_wait_actual_admission_and_first_token() {
     assert!(reply.body.ends_with("data: [DONE]\n\n"));
 
     let untimed = running.post("/v1/completions", &prompt(true, 2)).await;
-    let collected = exchange(running.address, &timed(&prompt(false, 2))).await;
+    let collected = exchange(running.address, &timed_post(&prompt(false, 2))).await;
     let hidden_eos = exchange(
         running.address,
-        &timed(
+        &timed_post(
             &json!({"model":"ribn","prompt":"e","stream":true,"max_tokens":2,
             "stream_options":{"include_usage":true}})
             .to_string(),
@@ -239,11 +269,7 @@ async fn timing_receipt_does_not_confuse_first_token_with_visible_sse() {
     plan.hold.store(true, Ordering::SeqCst);
     let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
     let body = json!({"model":"ribn","prompt":"a","stream":true,"max_tokens":2,"stop":["xy"]});
-    let timed = post("/v1/completions", &body.to_string()).replacen(
-        "Host:",
-        "X-Ribn-Timing: 1\r\nHost:",
-        1,
-    );
+    let timed = timed_post(&body.to_string());
     let address = running.address;
     let task = tokio::spawn(async move { exchange(address, &timed).await });
     wait_until(|| async { plan.produced.load(Ordering::SeqCst) == 1 }).await;
@@ -290,7 +316,7 @@ async fn timing_receipt_yields_to_the_original_frame_limit() {
         1,
     )
     .await;
-    let timed = post("/v1/completions", &body).replacen("Host:", "X-Ribn-Timing: 1\r\nHost:", 1);
+    let timed = timed_post(&body);
     let reply = exchange(capped.address, &timed).await;
     assert_eq!(reply.status, 200);
     let first: Value = serde_json::from_str(

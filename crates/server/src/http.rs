@@ -137,7 +137,7 @@ async fn generation(
     let wants_timing = request
         .headers()
         .get("x-ribn-timing")
-        .is_some_and(|value| value == "1");
+        .is_some_and(|value| value == "capture");
     let prepared = async {
         let request = read_generation(request, config, body_done).await?;
         let model = state.model().ok_or_else(ApiError::unavailable)?;

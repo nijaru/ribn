@@ -18,6 +18,7 @@ from aiperf_stream import (
 from endpoint_config import (
     AIPERF_VERSION,
     SLOS,
+    captures_server_timing,
     check_config,
     number,
     parse_manifest,
@@ -327,6 +328,8 @@ def _audit(directory):
     warmup_errors = []
     totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     empty_stop_usage = {}
+    server_timing = {}
+    seen_response_ids = set()
     successful = 0
     for key, record in ordinary.items():
         request = raw[key]
@@ -389,6 +392,16 @@ def _audit(directory):
                 == usage["completion_tokens"],
                 "OSL/usage mismatch",
             )
+            receipt = timing.pop("server_timing", None)
+            if receipt is not None:
+                response_id = receipt["response_id"]
+                require(
+                    response_id not in seen_response_ids,
+                    "duplicate server timing response id",
+                )
+                seen_response_ids.add(response_id)
+                if phase == "profiling":
+                    server_timing[key] = receipt
             if phase == "profiling":
                 timings[key] = timing
                 if slos:
@@ -470,6 +483,14 @@ def _audit(directory):
         "readiness": "Automatic probes disabled; endpoint must already be ready. Zero warmup does not prove cold state.",
         "limitations": "Protocol/usage, prompt multiset, specified raw-clock/usage-ratio, UTC single-phase aggregate request/output-token/goodput rates and configured joint SLO count/fraction audit only; not observed token intervals, aggregate percentiles, planned arrivals, HTTP EOF, numerical, GPU or physical-memory qualification.",
     }
+    if captures_server_timing(manifest):
+        report["server_timing"] = {
+            "clock": "server monotonic, relative to HTTP slot grant",
+            "source": report["timing_source"],
+            "verified_requests": len(server_timing),
+            "unverified_requests": expected - len(server_timing),
+            "by_request": server_timing,
+        }
     return manifest, provenance, report
 
 

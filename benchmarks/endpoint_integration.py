@@ -100,9 +100,7 @@ class EndpointFixture(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
-@contextmanager
-def local_endpoint(directory, mode):
-    """Own the local tokenizer, loopback socket and serving thread together."""
+def fixture_tokenizer(directory):
     tokenizer_dir = directory / "tokenizer"
     tokenizer_dir.mkdir()
     tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
@@ -117,6 +115,13 @@ def local_endpoint(directory, mode):
             }
         )
     )
+    return tokenizer_dir, tokenizer
+
+
+@contextmanager
+def local_endpoint(directory, mode):
+    """Own the local tokenizer, loopback socket and serving thread together."""
+    tokenizer_dir, tokenizer = fixture_tokenizer(directory)
     with ThreadingHTTPServer(("127.0.0.1", 0), EndpointFixture) as server:
         server.mode = mode
         server.requests = 0

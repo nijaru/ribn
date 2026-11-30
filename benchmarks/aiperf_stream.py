@@ -1,8 +1,25 @@
 """Protocol and monotonic content/terminal clocks from normalized AIPerf SSE exports."""
 
 import json
+import re
 
-from endpoint_config import count, number, require
+from endpoint_config import (
+    TIMING_HEADER,
+    TIMING_HEADER_VALUE,
+    captures_server_timing,
+    count,
+    number,
+    require,
+)
+
+SERVER_MARKS = (
+    "body_ready_ns",
+    "enqueued_ns",
+    "admitted_ns",
+    "first_token_ns",
+    "first_sse_ns",
+)
+U64_LIMIT = 1 << 64
 
 
 def timestamp(value):
@@ -23,6 +40,14 @@ def validate_clocks(raw):
 
 def validate_payload(raw, manifest):
     """Validate request policy independently of whether the transport succeeded."""
+    if captures_server_timing(manifest):
+        headers = raw.get("request_headers")
+        require(
+            isinstance(headers, dict)
+            and [v for k, v in headers.items() if k.lower() == TIMING_HEADER.lower()]
+            == [TIMING_HEADER_VALUE],
+            "missing or ambiguous server timing request header",
+        )
     payload = raw["payload"]
     require(isinstance(payload, dict), "missing request payload")
     require(
@@ -60,6 +85,19 @@ def validate_payload(raw, manifest):
     )
 
 
+def timing_marks(value):
+    require(
+        isinstance(value, dict) and value.keys() == set(SERVER_MARKS),
+        "missing or malformed first-content server timing receipt",
+    )
+    stamps = [value[k] for k in SERVER_MARKS]
+    require(
+        all(count(t) and t < U64_LIMIT for t in stamps) and stamps == sorted(stamps),
+        "invalid server timing nanosecond marks",
+    )
+    return value
+
+
 def completion_stream(raw, manifest, *, empty_stop=False):
     """Audit normalized completion events, not SSE wire framing or HTTP EOF.
 
@@ -70,6 +108,8 @@ def completion_stream(raw, manifest, *, empty_stop=False):
     start = validate_clocks(raw)
     first = last = done = None
     finish = usage = None
+    capture = captures_server_timing(manifest)
+    response_id = receipt = None
     for response in raw["responses"]:
         received = response["perf_ns"]
         packets = response["packets"]
@@ -116,6 +156,20 @@ def completion_stream(raw, manifest, *, empty_stop=False):
             ),
             "unexpected completion object",
         )
+        if capture:
+            frame_id = event.get("id")
+            require(
+                isinstance(frame_id, str)
+                and re.fullmatch(r"ribn-[1-9][0-9]{0,19}", frame_id)
+                and int(frame_id[5:]) < U64_LIMIT,
+                "invalid Ribn response id in timing capture",
+            )
+            require(
+                response_id is None or frame_id == response_id,
+                "Ribn response id changed during timing capture",
+            )
+            response_id = frame_id
+        first_visible = False
         if choices:
             require(
                 finish is None and usage is None, "choice after terminal finish/usage"
@@ -128,10 +182,22 @@ def completion_stream(raw, manifest, *, empty_stop=False):
             )
             if choice["text"]:
                 if first is None:
+                    first_visible = True
                     first = received
                 last = received
             finish = choice.get("finish_reason")
             require(finish in (None, "stop", "length"), "unsupported finish reason")
+        if capture:
+            if first_visible:
+                receipt = {
+                    "response_id": response_id,
+                    **timing_marks(event.get("ribn_timing")),
+                }
+            else:
+                require(
+                    "ribn_timing" not in event,
+                    "server timing receipt is not on first content",
+                )
         if event.get("usage") is not None:
             require(
                 finish is not None and usage is None,
@@ -165,4 +231,5 @@ def completion_stream(raw, manifest, *, empty_stop=False):
         "first_content": first - start,
         "last_content": last - start,
         "done_receipt": done - start,
+        **({"server_timing": receipt} if capture else {}),
     }

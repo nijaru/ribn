@@ -76,7 +76,7 @@ Usage counts committed tokens, including suppressed stop tokens. A failure after
 headers sends an error frame then `[DONE]` without successful finish or usage;
 a broken connection or deadline can end delivery without a final frame.
 
-For local diagnostics, send `X-Ribn-Timing: 1` on a streaming request.
+For local diagnostics, send `X-Ribn-Timing: capture` on a streaming request.
 The first nonempty delta can carry a `ribn_timing` object, correlated by the
 existing response `id`. The marks are elapsed nanoseconds from the server's
 HTTP request slot grant:
