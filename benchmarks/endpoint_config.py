@@ -6,6 +6,8 @@ import tomllib
 from urllib.parse import urlsplit
 
 AIPERF_VERSION = "0.13.0"
+TIMING_HEADER = "X-Ribn-Timing"
+TIMING_HEADER_VALUE = "capture"
 SLOS = {
     "ttft_ms": "time_to_first_token",
     "itl_ms": "inter_token_latency",
@@ -25,6 +27,10 @@ def number(value, minimum=0):
 
 def count(value):
     return type(value) is int and value >= 0
+
+
+def captures_server_timing(manifest):
+    return manifest.get("run", {}).get("capture_server_timing", False)
 
 
 def parse_manifest(contents):
@@ -62,6 +68,10 @@ def parse_manifest(contents):
     require(
         type(manifest["run"].get("gpu_telemetry")) is bool,
         "gpu_telemetry must be boolean",
+    )
+    require(
+        type(manifest["run"].setdefault("capture_server_timing", False)) is bool,
+        "capture_server_timing must be boolean",
     )
     digest = manifest["model"]["artifact_sha256"]
     require(
@@ -248,6 +258,8 @@ def check_config(actual, manifest, trace_path=None):
             "wait_for_model_timeout": 0,
         },
     }
+    if captures_server_timing(manifest):
+        expected["endpoint"]["headers"] = {TIMING_HEADER: TIMING_HEADER_VALUE}
     for section, value in expected.items():
         require(
             actual.get(section, {}) == value,
@@ -339,6 +351,8 @@ def command(manifest, executable, output):
         ]
     if workload["warmup_requests"]:
         args += ["--warmup-request-count", str(workload["warmup_requests"])]
+    if captures_server_timing(manifest):
+        args += ["--header", f"{TIMING_HEADER}:{TIMING_HEADER_VALUE}"]
     if workload.get("request_rate"):
         args += [
             "--request-rate",

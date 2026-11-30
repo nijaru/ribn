@@ -504,6 +504,17 @@ This audits the client's average-ratio formula, not actual token delivery interv
 durations from actual request start for validated profiling successes. DONE receipt
 is not HTTP EOF.
 
+Set `capture_server_timing = true` in `[run]` to opt into the
+[Ribn first-content receipt](../docs/serving.md#responses-and-limits).
+The runner sends `X-Ribn-Timing: capture`. Revalidation checks that header in the
+effective configuration and raw request, then requires the five ordered nanosecond
+marks on the first nonempty SSE frame of every successful stream. It rejects
+missing, duplicate, misplaced or malformed receipts and inconsistent response IDs.
+`server_timing.by_request` correlates the server response ID with the raw client
+request ID. Failed attempts count as unverified for timing, including hidden EOS
+with verified terminal usage. The server-relative marks are not aligned to client
+clocks and cannot establish planned-arrival timing or socket delivery.
+
 `issued_load` reports the configured rate/concurrency separately from actual profiling
 start span and minimum/median/maximum start intervals, in nanoseconds. It includes
 failed issued requests and excludes warmup; a single start has zero span and null
@@ -608,7 +619,15 @@ uv pip install --python /tmp/ribn-benchmark-tests/bin/python -r benchmarks/requi
 PYTHONDONTWRITEBYTECODE=1 /tmp/ribn-benchmark-tests/bin/python -m unittest discover -s benchmarks -p 'test_*.py'
 # Explicit integration gate: real AIPerf plus a CPU-only HTTP fixture, no model/GPU.
 PYTHONDONTWRITEBYTECODE=1 /tmp/ribn-aiperf/bin/python -m unittest discover -s benchmarks -p '*_integration.py'
+# Real AIPerf + Ribn TCP/HTTP, with only device execution substituted:
+RIBN_AIPERF_PYTHON=/tmp/ribn-aiperf/bin/python \
+RIBN_AIPERF_OUTPUT=/tmp/ribn-timing-capture \
+  cargo test --locked -p ribn-server --test http aiperf_captures_ribn_server_timing \
+    -- --ignored --exact
 ```
+
+`RIBN_AIPERF_OUTPUT` must be a new directory. This gate checks the original raw
+SSE export and an offline revalidation of the same run; no model or GPU is required.
 
 Leave `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` unset for this integration gate:
 the pinned client's offline resolver treats its generated local tokenizer directory

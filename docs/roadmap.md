@@ -54,9 +54,10 @@ Neither workload establishes a clean competitive ranking.
    places the Ribn burst TTFT change after client send completion. The
    [optional server receipt](serving.md#responses-and-limits) separates
    preparation/enqueue, admission/first token and first visible SSE in host
-   TCP tests. Qualify benchmark capture of those receipts before using them
-   for device attribution. Planned-arrival timing, overload admission,
-   pressure, and recovery remain open.
+   TCP tests. Pinned AIPerf captures and revalidates those receipts on the
+   actual Rust HTTP path with a host executor. Use them for a separate
+   device-attribution diagnostic, not as client or planned-arrival clocks.
+   Overload admission, pressure, and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host

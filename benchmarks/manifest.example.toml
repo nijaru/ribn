@@ -11,6 +11,8 @@ seed = 42
 quality_scope = "REPLACE_ME"
 # Enable on the measured GPU host. False also permits CPU-only protocol smokes.
 gpu_telemetry = false
+# Opt into first-content timing receipts on a Ribn endpoint.
+# capture_server_timing = true
 
 [model]
 # The model identifier accepted by the endpoint, not necessarily its upstream name.
