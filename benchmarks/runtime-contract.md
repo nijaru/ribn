@@ -142,7 +142,16 @@ cargo test --release -p engine-nvidia --features cuda --test cuda_reference --lo
   stages_the_full_pinned_qwen_text_path -- --ignored --exact --test-threads=1
 ```
 
-Neither device gate was rerun for the staging-source change.
+The short gate passed at `6cd6950` on a native Fedora 44 RTX 4090
+(driver 620.70.10, CUDA toolkit 13.3.73) with the SHA-256-verified GGUF.
+It rejected a budget one byte below two F32 tensor lengths, staged the
+checkpoint's Q5_K attention QKV tensor, and ran its GEMV against the host
+GGUF decoder for 256 output columns at the existing absolute bound. Test
+time was 7.14 s; no compute process remained and reported device memory
+returned to its 39 MiB pre-run reading. This is not peak-memory or full-model
+qualification. The full-text-path, unified CLI and CUDA HTTP gates were not
+run in this window. Local evidence:
+`benchmarks/results/qualification/qwen-cuda-staging/20261130T065205Z/staging-gemv.log`.
 
 ## AR pre-submit preparation host gate
 
