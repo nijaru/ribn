@@ -344,6 +344,16 @@ impl Default for Gemma4MetalModelWideConfig {
     }
 }
 
+/// Requested lengths of resident buffers for a native Metal layout. This
+/// calculation makes no device allocation or availability guarantee.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Gemma4MetalLayoutReport {
+    pub limits: Gemma4MetalModelWideConfig,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub resident_bytes: u64,
+}
+
 fn default_kv_blocks(max_sequences: usize, max_pages_per_seq: usize) -> usize {
     max_sequences
         .saturating_mul(max_pages_per_seq)
@@ -420,11 +430,28 @@ impl Gemma4MetalModelWide {
         Self::load_inner(source, limits, Some(authority))
     }
 
-    fn load_inner(
+    /// Compute the same resident layout used by the native loader, without
+    /// reading weight payloads, initializing Metal, or reserving bytes.
+    ///
+    /// # Errors
+    /// Rejects unsupported geometry, precision, or invalid buffer dimensions.
+    pub fn plan_layout(
+        source: &Gemma4Source,
+        limits: Gemma4MetalModelWideConfig,
+    ) -> Result<Gemma4MetalLayoutReport, Gemma4Error> {
+        let (limits, _, layout) = Self::prepare_layout(source, limits)?;
+        Ok(Gemma4MetalLayoutReport {
+            limits,
+            weights_bytes: layout.weights_bytes(),
+            kv_bytes: layout.kv_bytes(),
+            resident_bytes: layout.bytes,
+        })
+    }
+
+    fn prepare_layout(
         source: &Gemma4Source,
         mut limits: Gemma4MetalModelWideConfig,
-        authority: Option<&Arc<BytePool>>,
-    ) -> Result<Self, Gemma4Error> {
+    ) -> Result<(Gemma4MetalModelWideConfig, usize, ResidentLayout<'_>), Gemma4Error> {
         let config = source.config();
         if limits.max_sequences == 0 || limits.max_positions == 0 || limits.max_batch_tokens == 0 {
             return Err(Gemma4Error::new(
@@ -453,6 +480,15 @@ impl Gemma4MetalModelWide {
         }
 
         let layout = ResidentLayout::new(source, limits, max_pages_per_seq)?;
+        Ok((limits, max_pages_per_seq, layout))
+    }
+
+    fn load_inner(
+        source: &Gemma4Source,
+        limits: Gemma4MetalModelWideConfig,
+        authority: Option<&Arc<BytePool>>,
+    ) -> Result<Self, Gemma4Error> {
+        let (limits, max_pages_per_seq, layout) = Self::prepare_layout(source, limits)?;
         let lease = match authority {
             Some(authority) => authority.reserve(layout.bytes),
             None => BytePool::new(layout.bytes).shared().reserve(layout.bytes),
@@ -1654,6 +1690,32 @@ mod tests {
             assert_eq!(pool.granted(), 0);
             assert!(pool.reserve(pool.capacity()).is_ok());
         }
+    }
+
+    #[test]
+    fn metadata_layout_does_not_read_weight_payloads_or_initialize_metal() {
+        let dir = Dir::new();
+        let pkg = package(&dir, &inventory(), false);
+        let source = Gemma4Source::open(&pkg).unwrap();
+        // In a disposable fixture, make the retained reader unreadable after
+        // metadata validation. A planner must not attempt any payload read.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("model.safetensors"))
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let report = Gemma4MetalModelWide::plan_layout(&source, BACKING_LIMITS).unwrap();
+        assert_eq!(report.limits, BACKING_LIMITS);
+        assert_eq!(
+            report.weights_bytes,
+            u64::try_from(source.encoded_bytes()).unwrap()
+        );
+        assert_eq!(report.kv_bytes, 3072);
+        assert_eq!(
+            report.resident_bytes,
+            report.weights_bytes + 19_004 + 131_120
+        );
     }
 
     #[test]

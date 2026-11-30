@@ -35,6 +35,21 @@ const CUDA_MAX_POSITIONS: usize = 4096;
 // A 2 MiB BF16 attention-scratch ceiling; preparation charges only its chosen lane.
 const CUDA_SCRATCH_ENTRIES: usize = 1 << 20;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub(crate) fn native_metal_config(
+    quant: engine_gemma4::Gemma4MetalQuant,
+    kv_blocks: Option<std::num::NonZeroU32>,
+) -> engine_gemma4::Gemma4MetalModelWideConfig {
+    let mut config = engine_gemma4::Gemma4MetalModelWideConfig {
+        quant,
+        ..engine_gemma4::Gemma4MetalModelWideConfig::default()
+    };
+    if let Some(blocks) = kv_blocks {
+        config.num_kv_blocks = blocks.get() as usize;
+    }
+    config
+}
+
 impl TextOwner {
     /// Load one unchanged Gemma 4 package with an explicit model-local FFN policy.
     ///
@@ -114,14 +129,8 @@ impl TextOwner {
         let modelwide_eligible = ffn == engine_gemma4::Gemma4MetalFfn::Native
             && source.config().layers().iter().all(|l| l.head_dim <= 512);
         if modelwide_eligible {
-            use engine_gemma4::{Gemma4MetalModelWide, Gemma4MetalModelWideConfig};
-            let mut config = Gemma4MetalModelWideConfig {
-                quant,
-                ..Gemma4MetalModelWideConfig::default()
-            };
-            if let Some(blocks) = kv_blocks {
-                config.num_kv_blocks = blocks.get() as usize;
-            }
+            use engine_gemma4::Gemma4MetalModelWide;
+            let config = native_metal_config(quant, kv_blocks);
             let model = match authority {
                 Some(pool) => {
                     Gemma4MetalModelWide::load_with_resident_authority(&source, config, pool)

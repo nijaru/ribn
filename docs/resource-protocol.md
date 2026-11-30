@@ -409,7 +409,9 @@ loading uses a private authority; a caller can supply a shared one with
 The ordinary CLI can supply a private upper limit with `--max-resident-bytes`
 and choose the fixed page count with `--kv-blocks`. These controls require
 the native model-wide Metal path and never fall back to an uncharged loader.
-The byte cap checks the chosen layout; it does not choose or resize the pool. On failure `serve` reports the load error to stderr and
+The byte cap checks the chosen layout; it does not choose or resize the pool.
+`ribn inspect` calculates the same layout without reserving bytes or loading
+the weights; it is not a device admission decision. On failure `serve` reports the load error to stderr and
 keeps faulted readiness until shutdown. The buffers and lease stay together
 until terminal retirement and backing release. Slot release, prefix eviction and
 reuse within that backing do not refund the lease. Packed Metal staging checks

@@ -101,6 +101,51 @@ mod dispatch {
             Ok(Self { path, backend })
         }
 
+        /// Calculate the native Gemma Metal layout without opening a device,
+        /// reading weight payloads or assembling a tokenizer/owner.
+        ///
+        /// # Errors
+        /// Rejects other backends, packages not eligible for native model-wide
+        /// Metal, invalid layouts and plans beyond an explicitly supplied cap.
+        #[cfg(all(feature = "metal", target_os = "macos"))]
+        pub fn plan_metal(&self) -> Result<engine_gemma4::Gemma4MetalLayoutReport, TextError> {
+            use engine_gemma4::{Gemma4MetalModelWide, Gemma4MetalQuant, Gemma4Source};
+            let (quant, max_resident_bytes, kv_blocks) = match self.backend {
+                Backend::GemmaMetal {
+                    quant,
+                    max_resident_bytes,
+                    kv_blocks,
+                } => (quant, max_resident_bytes, kv_blocks),
+                #[cfg(feature = "cuda")]
+                Backend::Qwen(_) => {
+                    return Err(TextError::InvalidInput(
+                        "layout planning requires a Gemma Metal package",
+                    ));
+                }
+            };
+            let package =
+                ribn_hf::LocalModelPackage::open(&self.path).map_err(TextError::processor)?;
+            let source = Gemma4Source::open(&package).map_err(TextError::processor)?;
+            let quant = Gemma4MetalQuant::resolve_for_source(quant, source.encoding())
+                .map_err(TextError::processor)?;
+            let report = Gemma4MetalModelWide::plan_layout(
+                &source,
+                crate::gemma_load::native_metal_config(quant, kv_blocks),
+            )
+            .map_err(TextError::processor)?;
+            if let Some(cap) = max_resident_bytes
+                && report.resident_bytes > cap.get()
+            {
+                return Err(TextError::processor(
+                    ribn_foundation::ReserveError::TooLarge {
+                        requested: report.resident_bytes,
+                        capacity: cap.get(),
+                    },
+                ));
+            }
+            Ok(report)
+        }
+
         /// Prepare the selected device and start the one owning text runtime.
         /// A preparation failure never triggers another backend or a second
         /// load of the artifact.

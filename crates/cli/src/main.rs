@@ -12,7 +12,7 @@ mod serve;
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos"), test))]
 mod serve_cli;
 
-const USAGE: &str = "ribn <command>\n\ncommands:\n  inspect  inspect a GGUF artifact without GPU initialization\n  run      stream one local text generation request\n  serve    serve a local model over bounded loopback completion/chat HTTP";
+const USAGE: &str = "ribn <command>\n\ncommands:\n  inspect  inspect a GGUF artifact or plan a Gemma Metal layout without a GPU\n  run      stream one local text generation request\n  serve    serve a local model over bounded loopback completion/chat HTTP";
 const RUN_USAGE: &str = "ribn run <model.gguf|package-dir> [--prompt <text> | --file <path>] [--raw] [--max-tokens <n>] [model options]";
 const SERVE_USAGE: &str = "ribn serve <model.gguf|package-dir> [model options] [--bind <loopback-ip:port>] [--model-name <name>] [--max-connections <n>] [--max-requests <n>] [--max-body-bytes <n>] [--max-response-bytes <n>] [--max-output-tokens <n>] [--connection-deadline-secs <n>]";
 const MODEL_OPTIONS: &str = "Model options:\n  Qwen GGUF (CUDA): --device <ordinal>, --context-length <n>, --max-sequences <n>\n  Gemma 4 package (Metal or CUDA): --quantize bf16|q8|q4 (q8/q4 require Metal)\n  Native Gemma Metal only: --kv-blocks <n> (16-token pages), --max-resident-bytes <n> (requested lengths, not peak memory)\nOmit --quantize to use the package's native precision.";
