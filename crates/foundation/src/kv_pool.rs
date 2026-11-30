@@ -219,10 +219,10 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
     }
 
     /// Ensure `slot_blocks` has enough physical blocks to cover `0..end_pos`.
-    /// On exhaustion, rolls back any newly allocated blocks in this call.
+    /// Refuses insufficient available pages before pinning or evicting any blocks.
     ///
     /// # Errors
-    /// Returns [`BlockPoolError::Exhausted`] when all physical blocks are pinned by active sequences.
+    /// Returns [`BlockPoolError::Exhausted`] if the requested growth exceeds available pages.
     pub fn ensure_blocks_for_range(
         &mut self,
         slot_blocks: &mut Vec<usize>,
@@ -233,6 +233,9 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
             return Ok(());
         }
         let start_len = slot_blocks.len();
+        if needed - start_len > self.available_blocks() {
+            return Err(BlockPoolError::Exhausted);
+        }
         while slot_blocks.len() < needed {
             match self.alloc_private_block() {
                 Ok(block_id) => slot_blocks.push(block_id),
@@ -394,6 +397,26 @@ impl<const PAGE_TOKENS: usize> PagedBlockPool<PAGE_TOKENS> {
 #[cfg(test)]
 mod tests {
     use super::{BlockPoolError, PagedBlockPool};
+
+    #[test]
+    fn impossible_growth_does_not_evict_a_cached_prefix() {
+        let mut pool = PagedBlockPool::<2>::new(2).unwrap();
+        publish_and_release(&mut pool, &[1, 2]);
+        let mut pinned = Vec::new();
+        pool.ensure_blocks_for_range(&mut pinned, 2).unwrap();
+        let before = pool.stats();
+        let mut refused = Vec::new();
+        assert_eq!(
+            pool.ensure_blocks_for_range(&mut refused, 4),
+            Err(BlockPoolError::Exhausted)
+        );
+        assert!(refused.is_empty());
+        assert_eq!(pool.stats(), before);
+        assert_eq!(pool.peek_prefix_match(&[1, 2, 3]), (1, 1));
+
+        pool.ensure_blocks_for_range(&mut refused, 2).unwrap();
+        assert_eq!(pool.stats().evictions, before.evictions + 1);
+    }
 
     fn assert_eviction_index<const N: usize>(pool: &PagedBlockPool<N>) {
         // This is the old scan, independent of the index's transition helpers.

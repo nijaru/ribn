@@ -880,7 +880,9 @@ impl Gemma4MetalModelWide {
         self.host_out_slots.clear();
         self.host_out_pos.clear();
 
-        // Whole-batch validation before allocating blocks or mutating GPU buffers.
+        let mut available_pages = self.kv_pool.available_blocks();
+        // Bound host staging before copying tokens. No slot or GPU buffer is
+        // changed until the entire batch fits the token and page envelopes.
         for (idx, item) in items.iter().enumerate() {
             if item.tokens.is_empty() {
                 return Err(Gemma4Error::new("Metal modelwide", "empty item tokens"));
@@ -906,8 +908,28 @@ impl Gemma4MetalModelWide {
                     "sequence exceeds prepared KV capacity",
                 ));
             }
-            config.validate_text_tokens(item.tokens)?;
+            let total_tokens = self
+                .host_tokens
+                .len()
+                .checked_add(item.tokens.len())
+                .ok_or_else(|| Gemma4Error::new("Metal modelwide", "batch token count overflow"))?;
+            if total_tokens > self.limits.max_batch_tokens {
+                return Err(Gemma4Error::new(
+                    "Metal modelwide",
+                    format!(
+                        "batch tokens {total_tokens} exceeds max_batch_tokens {}",
+                        self.limits.max_batch_tokens
+                    ),
+                ));
+            }
+            let growth = end
+                .div_ceil(KV_PAGE_TOKENS)
+                .saturating_sub(state.blocks.len());
+            available_pages = available_pages.checked_sub(growth).ok_or_else(|| {
+                Gemma4Error::new("KV pool", BlockPoolError::Exhausted.to_string())
+            })?;
 
+            config.validate_text_tokens(item.tokens)?;
             let slot_u32 = u32::try_from(item.slot)
                 .map_err(|_| Gemma4Error::new("Metal modelwide", "slot exceeds u32"))?;
             for (offset, &tok) in item.tokens.iter().enumerate() {
@@ -927,24 +949,9 @@ impl Gemma4MetalModelWide {
             }
         }
 
-        let total_tokens = self.host_tokens.len();
-        let out_rows = self.host_out_rows.len();
-        if total_tokens > self.limits.max_batch_tokens {
-            return Err(Gemma4Error::new(
-                "Metal modelwide",
-                format!(
-                    "batch tokens {total_tokens} exceeds max_batch_tokens {}",
-                    self.limits.max_batch_tokens
-                ),
-            ));
-        }
-        if out_rows > self.limits.max_sequences {
-            return Err(Gemma4Error::new(
-                "Metal modelwide",
-                "output rows exceed max_sequences",
-            ));
-        }
-        Ok((total_tokens, out_rows))
+        // Each output refers to one validated, distinct occupied slot.
+        debug_assert!(self.host_out_rows.len() <= self.limits.max_sequences);
+        Ok((self.host_tokens.len(), self.host_out_rows.len()))
     }
 
     fn commit_packed(&mut self, items: &[PackedStepItem<'_>]) -> Result<(), Gemma4Error> {
@@ -1675,20 +1682,93 @@ mod tests {
 
     // These tests use real shared Metal buffers, but do no device submission.
     fn host_model() -> Gemma4MetalModelWide {
+        host_model_with_limits(Gemma4MetalModelWideConfig {
+            max_positions: 32,
+            max_batch_tokens: 32,
+            ..BACKING_LIMITS
+        })
+    }
+
+    fn host_model_with_limits(limits: Gemma4MetalModelWideConfig) -> Gemma4MetalModelWide {
         let dir = Dir::new();
         let pkg = package(&dir, &inventory(), false);
         let source = Gemma4Source::open(&pkg).unwrap();
-        Gemma4MetalModelWide::load(
-            &source,
-            Gemma4MetalModelWideConfig {
-                max_sequences: 2,
-                max_positions: 32,
-                max_batch_tokens: 32,
-                num_kv_blocks: 4,
-                ..Gemma4MetalModelWideConfig::default()
-            },
-        )
-        .unwrap()
+        Gemma4MetalModelWide::load(&source, limits).unwrap()
+    }
+
+    #[test]
+    fn oversized_mixed_batch_does_not_grow_host_staging() {
+        let mut model = host_model();
+        let first = model.allocate_slot().unwrap();
+        let second = model.allocate_slot().unwrap();
+        let cap = model.host_tokens.capacity();
+        let rows = |s, t| PackedStepItem {
+            slot: s,
+            tokens: t,
+            need_logits: true,
+        };
+        let error = model
+            .step_packed(&[rows(first, &[2; 16]), rows(second, &[3; 17])])
+            .err()
+            .unwrap();
+        assert!(error.reason.contains("batch tokens 33"), "{error}");
+        assert_eq!(model.host_tokens.capacity(), cap);
+        assert_eq!(model.host_slots.capacity(), cap);
+        assert_eq!(model.host_pos.capacity(), cap);
+        assert_eq!(model.kv_pool_pinned_blocks(), 0);
+        assert_eq!(
+            model
+                .pack_rows(&[rows(first, &[2; 16]), rows(second, &[3; 16])])
+                .unwrap(),
+            (32, 2)
+        );
+    }
+
+    #[test]
+    fn impossible_mixed_batch_does_not_evict_a_cached_prefix() {
+        let mut model = host_model_with_limits(BACKING_LIMITS);
+        let commit = |model: &mut Gemma4MetalModelWide, tokens: &[u32]| {
+            let slot = model.allocate_slot().unwrap();
+            model
+                .try_reserve_slot_blocks(slot, tokens.len())
+                .unwrap()
+                .unwrap();
+            model
+                .commit_packed(&[PackedStepItem {
+                    slot,
+                    tokens,
+                    need_logits: false,
+                }])
+                .unwrap();
+            slot
+        };
+        let cached = commit(&mut model, &[4; 16]);
+        model.free_slot(cached).unwrap();
+        let first = commit(&mut model, &[2; 32]);
+        let second = commit(&mut model, &[3; 16]);
+        assert_eq!(model.kv_pool_available_blocks(), 1);
+        let before = model.prefix_cache_stats();
+        let error = model
+            .step_packed(&[
+                PackedStepItem {
+                    slot: first,
+                    tokens: &[2],
+                    need_logits: true,
+                },
+                PackedStepItem {
+                    slot: second,
+                    tokens: &[3],
+                    need_logits: true,
+                },
+            ])
+            .err()
+            .unwrap();
+        assert_eq!(error.field, "KV pool");
+        assert_eq!(model.prefix_cache_stats(), before);
+        assert_eq!(model.peek_prefix_pages(&[4; 17]), (1, 1));
+        assert_eq!(model.slot_position(first), Some(32));
+        assert_eq!(model.slot_position(second), Some(16));
+        model.check_healthy().unwrap();
     }
 
     #[test]

@@ -411,7 +411,10 @@ This setting requires the native model-wide Metal path and never falls back to
 an uncharged loader. On failure `serve` reports the load error to stderr and
 keeps faulted readiness until shutdown. The buffers and lease stay together
 until terminal retirement and backing release. Slot release, prefix eviction and
-reuse within that backing do not refund the lease. A defensive drop without
+reuse within that backing do not refund the lease. Packed Metal staging checks
+its token bound before copying a row range. An offer whose combined KV growth
+exceeds currently available pages is rejected before eviction or pinning; this
+is a prelaunch capacity refusal, not an owner fault. A defensive drop without
 terminal proof quarantines the buffers and their charge. Host staging, pipeline
 state, driver overhead and a whole-device memory bound are outside this grant.
 
