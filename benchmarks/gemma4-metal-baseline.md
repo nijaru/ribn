@@ -3041,7 +3041,10 @@ failure. The receipt-free repeat after the fix ends with eight attempts
 failures), no active requests and no pinned pages. The host fixture also
 checks the same outcome classification for an SSE error after HTTP 200.
 These counters show real KV pressure and recovery, not individual
-preemption events or a production capacity limit.
+preemption events or a production capacity limit. Separately,
+`metal_decoder_reproduces_the_archived_greedy_tokens` passed on M3 Max
+(26.51 s) against the pinned BF16 oracle with seven package assets checked
+against their SHA-256 pins.
 
 Local evidence:
 `benchmarks/results/qualification/metal-cli-daily/20261130T070320Z/` (before)

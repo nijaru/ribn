@@ -406,6 +406,50 @@ replace numerical, cancellation or throughput gates. At `b779292` the checker
 also discovered the configured model ID on the pinned Gemma E4B BF16 Metal
 path; evidence: `benchmarks/results/qualification/cli-first-use/20261130T065959Z/`.
 
+### Pinned CUDA CLI and correctness recheck (2026-11-30)
+
+On native Fedora 44 / RTX 4090 at `b779292`, the ordinary release CLI passed
+this smoke for both Qwen3.8-27B-UD-Q4_K_M and Gemma 4 E4B BF16. Both loads
+reported the expected CUDA backend and `ribn-smoke` alias; discovery, exact
+four-token `run`/SSE text and usage, and clean SIGTERM passed. The Qwen GGUF,
+seven Gemma assets and archived BF16 reference were checked against their
+SHA-256 pins before executing. The driver was 620.70.10 and the toolkit
+13.3.73. The [initial-refusal accounting fix](../docs/resource-protocol.md#text-http-adapter)
+was verified separately with host HTTP and real Metal pressure; it did not
+change any CUDA backend calls.
+
+With `RIBN_GEMMA_PACKAGE` and `RIBN_GEMMA_REFERENCE` set to the pinned package
+and reference, the following release tests ran one at a time:
+
+```sh
+cargo test --release --locked -p engine-gemma4 --features cuda --test cuda_modelwide \
+  -- --ignored --test-threads=1
+cargo test --release --locked -p engine-gemma4 --features cuda --test cuda_pressure \
+  -- --ignored --test-threads=1
+```
+
+Gemma passed `cuda_modelwide` (3/3, 64.88 s): archived greedy winners on
+common history, reordered unequal histories, paired decode to 4096/4095
+without an overrun, and all-width prefill with late-construction retirement.
+The near-4K case compares against a matched-width serial control, not an
+independent long-context reference. `cuda_pressure` (1/1, 4.61 s) checked
+partial-cache allocation failure without affecting peers and reuse of
+cancelled capacity.
+
+The [Qwen reference and continuation suite](#device-re-execution-2026-10-16-dc4aed0)
+passed 5/5 in 653.74 s. It exercised widths 1–9, heterogeneous reaches and
+distinct histories, device cancellation, stalled and abandoned delivery,
+and constrained continuation capacity. It checks the independent 18-token
+agreed continuation for a 257-token prompt, not numerical quality at 4K.
+
+The GPU returned to its 39 MiB baseline. The post-run check found 0%
+utilization, no compute apps, the shared device lock free, and the usual
+services unchanged. This is local correctness evidence, not a comparison,
+a sanitizer run or a sustained overload test. Local logs and commands:
+`benchmarks/results/qualification/cuda-local-readiness/20261130T071013Z/`;
+CLI payloads: `benchmarks/results/qualification/cuda-local-readiness/20261130T071045Z/`
+in the desktop checkout.
+
 ### GGUF chat template preparation (2026-11-29)
 
 The tokenizer now compiles its embedded template once, at construction.
