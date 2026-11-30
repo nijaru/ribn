@@ -4,7 +4,7 @@ use ribn_text::{
     FinishReason, GenerationOptions, LocalModelReport, TextEvent, TextInput, TextModel,
 };
 
-pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
+pub(crate) fn loaded(model: &TextModel, report: LocalModelReport) {
     let capacity = model.request_capacity();
     match report {
         LocalModelReport::Qwen {
@@ -12,14 +12,14 @@ pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
             reserved_sequence_bytes,
             free_after_preparation_bytes,
         } => eprintln!(
-            "ready: {max_sequences} active sequences max; request capacity {capacity}; {} reserved for sequence state; {} GPU memory free",
+            "loaded: {max_sequences} active sequences max; request capacity {capacity}; {} reserved for sequence state; {} GPU memory free",
             byte_size(reserved_sequence_bytes),
             byte_size(free_after_preparation_bytes),
         ),
         LocalModelReport::Gemma(report) => {
             if let Some(resident) = report.metal_residency {
                 eprintln!(
-                    "ready: weights {}; requested GPU buffers {}; KV cache {} across {} blocks; request capacity {capacity}",
+                    "loaded: weights {}; requested GPU buffers {}; KV cache {} across {} blocks; request capacity {capacity}",
                     byte_size(report.model_bytes),
                     byte_size(resident.buffer_bytes),
                     byte_size(resident.kv_bytes),
@@ -27,7 +27,7 @@ pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
                 );
             } else {
                 eprintln!(
-                    "ready: weights {}; request capacity {capacity}",
+                    "loaded: weights {}; request capacity {capacity}",
                     byte_size(report.model_bytes),
                 );
             }

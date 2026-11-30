@@ -101,6 +101,19 @@ mod dispatch {
             Ok(Self { path, backend })
         }
 
+        /// Label of the selected loader, before model validation or device work.
+        #[must_use]
+        pub const fn backend_name(&self) -> &'static str {
+            match self.backend {
+                #[cfg(feature = "cuda")]
+                Backend::Qwen(_) => "Qwen CUDA",
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                Backend::GemmaMetal { .. } => "Gemma 4 Metal",
+                #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+                Backend::GemmaCuda => "Gemma 4 CUDA",
+            }
+        }
+
         /// Calculate the native Gemma Metal layout without opening a device,
         /// reading weight payloads or assembling a tokenizer/owner.
         ///

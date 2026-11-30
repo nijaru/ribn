@@ -5,7 +5,7 @@ use ribn_server::{Server, ServerConfig, ServerError};
 use ribn_text::{LocalModelLoad, TextError};
 
 use crate::cli::ServeArgs;
-use crate::output::{display, ready};
+use crate::output::{display, loaded};
 
 pub(crate) fn run(options: ServeArgs) -> Result<(), String> {
     let load = LocalModelLoad::resolve(options.model, options.load.into()).map_err(display)?;
@@ -34,6 +34,8 @@ pub(crate) fn run(options: ServeArgs) -> Result<(), String> {
                 Duration::from_secs(u64::from(n.get()))
             }),
     };
+    let model_name = config.model_name.clone();
+    let backend = load.backend_name();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -43,11 +45,14 @@ pub(crate) fn run(options: ServeArgs) -> Result<(), String> {
         // device load settles that load into an owner and then cleans it up.
         let shutdown = shutdown_signal()?;
         let mut server = Server::bind(config).await.map_err(display)?;
-        eprintln!("listening on http://{}; loading model", server.local_addr());
+        eprintln!(
+            "listening on http://{}; loading {backend} as model {model_name:?}; check /ready before sending requests",
+            server.local_addr()
+        );
         let loading = async move {
             tokio::task::spawn_blocking(move || {
                 let (owner, report) = load.load()?;
-                ready(owner.model(), report);
+                loaded(owner.model(), report);
                 Ok(owner)
             })
             .await

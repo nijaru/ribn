@@ -3,7 +3,7 @@ use std::io;
 use ribn_text::{GenerationOptions, LocalModelLoad, Message, ProcessorLimits, TextInput};
 
 use crate::cli::RunArgs;
-use crate::output::{display, ready, stream};
+use crate::output::{display, loaded, stream};
 
 pub(crate) fn run(mut options: RunArgs) -> Result<(), String> {
     let mut message = Message::user("");
@@ -21,9 +21,9 @@ pub(crate) fn run(mut options: RunArgs) -> Result<(), String> {
     };
 
     let load = LocalModelLoad::resolve(options.model, options.load.into()).map_err(display)?;
-    eprintln!("loading model");
+    eprintln!("loading {}", load.backend_name());
     let (mut owner, report) = load.load().map_err(display)?;
-    ready(owner.model(), report);
+    loaded(owner.model(), report);
 
     let generation = GenerationOptions {
         max_output_tokens: options.max_tokens.get(),
