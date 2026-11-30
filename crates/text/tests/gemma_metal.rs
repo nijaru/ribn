@@ -3,7 +3,9 @@
 
 use ribn::GenerationOptions;
 use ribn_foundation::BytePool;
-use ribn_text::{Gemma4MetalFfn, TextInput, TextOwner};
+use ribn_text::{
+    Gemma4MetalFfn, GemmaLoadReport, LocalModelLoad, LocalModelOptions, TextInput, TextOwner,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -12,6 +14,18 @@ fn environment(name: &str) -> PathBuf {
         std::env::var_os(name)
             .unwrap_or_else(|| panic!("{name} must name the archived evidence file")),
     )
+}
+
+fn check_native_layout(package: &std::path::Path, report: GemmaLoadReport) {
+    let planned = LocalModelLoad::resolve(package, LocalModelOptions::default())
+        .unwrap()
+        .plan_metal()
+        .unwrap();
+    let resident = report.metal_residency.expect("native backing grant");
+    assert_eq!(resident.kv_blocks, planned.limits.num_kv_blocks);
+    assert_eq!(resident.kv_bytes, planned.kv_bytes);
+    assert_eq!(resident.buffer_bytes, planned.resident_bytes);
+    assert_eq!(report.model_bytes, planned.weights_bytes);
 }
 
 #[test]
@@ -48,8 +62,9 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
         let (mut owner, report) = match ffn {
             Gemma4MetalFfn::Native => {
                 let (owner, report) =
-                    TextOwner::load_gemma_with_resident_authority(package, None, &authority)
+                    TextOwner::load_gemma_with_resident_authority(&package, None, &authority)
                         .expect("native package/text-owner assembly under a shared authority");
+                check_native_layout(&package, report);
                 let resident = report.metal_residency.expect("native backing grant");
                 assert_eq!(resident.kv_blocks, 2048);
                 assert!(resident.kv_bytes > 0);

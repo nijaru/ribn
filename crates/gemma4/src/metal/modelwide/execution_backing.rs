@@ -27,6 +27,10 @@ impl ExecutionLayout {
         Ok(Self { kv, scratch, bytes })
     }
 
+    pub(super) const fn kv_bytes(&self) -> u64 {
+        self.kv.bytes
+    }
+
     pub(super) const fn last_kv_owner(&self) -> usize {
         self.kv.last_owner
     }

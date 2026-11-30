@@ -49,6 +49,14 @@ impl<'a> ResidentLayout<'a> {
         })
     }
 
+    pub(super) const fn weights_bytes(&self) -> u64 {
+        self.weights.bytes
+    }
+
+    pub(super) const fn kv_bytes(&self) -> u64 {
+        self.execution.kv_bytes()
+    }
+
     pub(super) const fn last_kv_owner(&self) -> usize {
         self.execution.last_kv_owner()
     }

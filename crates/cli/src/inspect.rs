@@ -1,24 +1,73 @@
-//! Artifact inspection uses the format reader, not model preparation or CUDA.
+//! Artifact inspection and host-only resident layout calculation.
 use std::path::Path;
 
 use engine_gguf::{GgufFile, MetadataValue};
 
-const USAGE: &str = "ribn inspect <model.gguf>";
+const USAGE: &str = "ribn inspect <model.gguf|package-dir> [--quantize bf16|q8|q4] [--kv-blocks <n>] [--max-resident-bytes <n>]";
 
 pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
     match arguments {
         [help] if matches!(help.as_str(), "-h" | "--help") => {
             println!(
-                "{USAGE}\nRead artifact metadata without loading weights or initializing a GPU."
+                "{USAGE}\nRead metadata without loading weights or initializing a GPU.\nThe layout options require a native Gemma package and a macOS Metal build."
             );
             Ok(())
         }
-        [path] => {
-            print!("{}", describe(Path::new(path))?);
+        [path, options @ ..] => {
+            let path = Path::new(path);
+            if path.is_dir() {
+                return describe_package(path, options);
+            }
+            if !options.is_empty() {
+                return Err(format!(
+                    "layout options require a Gemma package directory; usage: {USAGE}"
+                ));
+            }
+            print!("{}", describe(path)?);
             Ok(())
         }
-        _ => Err(format!("expected one artifact path; usage: {USAGE}")),
+        [] => Err(format!("expected an artifact path; usage: {USAGE}")),
     }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn describe_package(path: &Path, arguments: &[String]) -> Result<(), String> {
+    let mut options = ribn_text::LocalModelOptions::default();
+    let mut seen = std::collections::HashSet::new();
+    for pair in arguments.chunks(2) {
+        let [flag, value] = pair else {
+            return Err(format!("expected an option and value; usage: {USAGE}"));
+        };
+        if !matches!(
+            flag.as_str(),
+            "--quantize" | "--kv-blocks" | "--max-resident-bytes"
+        ) {
+            return Err(format!(
+                "unknown inspection option {flag:?}; usage: {USAGE}"
+            ));
+        }
+        if !seen.insert(flag) {
+            return Err(format!("duplicate option {flag}"));
+        }
+        crate::cli::parse_load(&mut options, flag, value)?;
+    }
+    let plan = ribn_text::LocalModelLoad::resolve(path, options)
+        .and_then(|load| load.plan_metal())
+        .map_err(|error| error.to_string())?;
+    println!(
+        "architecture: Gemma 4\nlayout: native model-wide Metal ({:?})\nweight bytes: {}\nKV blocks: {} (16 tokens each)\nKV bytes: {}\nresident buffer bytes: {}\nexecution: not assessed; requested lengths only, not free or peak memory",
+        plan.limits.quant,
+        plan.weights_bytes,
+        plan.limits.num_kv_blocks,
+        plan.kv_bytes,
+        plan.resident_bytes,
+    );
+    Ok(())
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn describe_package(_path: &Path, _arguments: &[String]) -> Result<(), String> {
+    Err("Gemma package inspection requires a macOS build with --features metal".into())
 }
 
 #[allow(

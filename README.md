@@ -31,7 +31,9 @@ cargo run --locked --release -p ribn-cli --features cuda -- \
 Use the `google/gemma-4-E4B-it` BF16 SafeTensors snapshot specified in the
 [artifact manifest](benchmarks/gemma4-reference/model.toml). Pass the local
 snapshot directory, not the individual weights file. The BF16 weights file
-alone is about 16 GB; allow additional memory for execution.
+alone is about 16 GB; allow additional memory for execution. On macOS, use
+`inspect /path/to/package` with `--features metal` to calculate the requested
+resident layout without loading weights or initializing Metal.
 
 ```sh
 cargo run --locked --release -p ribn-cli --features metal -- \

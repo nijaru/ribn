@@ -3354,3 +3354,18 @@ and the Graph archive control also passed. This is not a peak memory test.
 python3 benchmarks/local_cli_smoke.py target/release/ribn "$package" "$new_results_dir" \
   --kv-blocks 8 --max-resident-bytes 15014851416
 ```
+
+### Host-only resident layout inspection (2026-11-30)
+
+`ribn inspect` uses the native loader's layout checks without transferring
+weights or obtaining a device. With the same pinned package, it calculated
+15,014,851,416 requested bytes at eight KV pages and rejected a cap one byte
+lower. Online Q4 and Q8 plans at eight pages reported 4,287,574,872 and
+8,018,801,496 requested bytes; these were metadata calculations, not device
+loads. A synthetic source remained plannable after its open weight file was
+truncated. The pinned BF16 text gate matched the inspection report to the actual
+grant, and eight-page exact-cap CLI/HTTP parity passed again.
+
+```sh
+target/release/ribn inspect "$package" --kv-blocks 8 --max-resident-bytes 15014851416
+```

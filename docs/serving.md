@@ -35,7 +35,11 @@ an individual request. Requests that cannot fit even in an empty pool are
 rejected; temporary pressure still uses deferral and preemption. Nothing
 resizes the pool automatically to fit the byte cap. Successful loads report
 total resident bytes, KV blocks, and KV bytes to stderr. Other loaders reject
-both controls rather than falling back.
+both controls rather than falling back. To calculate the same layout on the
+host before loading, run `ribn inspect /path/to/gemma-package` with the same
+`--quantize` and `--kv-blocks` options. Pass `--max-resident-bytes` to check
+a cap without reserving it. Inspection does not read weights or establish
+device availability, free memory, or allocation success.
 
 The adapter binds only to loopback. It has no authentication, TLS or authorization
 boundary; do not expose it through a proxy. This is an experimental OpenAI-style
