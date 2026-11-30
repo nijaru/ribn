@@ -116,7 +116,9 @@ fn drive(
         if shared.check_open().is_err() {
             continue;
         }
-        let step = match engine.step() {
+        let step = match engine.step_with_delivery(|engine| {
+            progress |= deliver(engine, &mut routes);
+        }) {
             Ok(step) => step,
             Err(error) => {
                 shared.stop(DriverError::Owner(error));

@@ -407,10 +407,22 @@ impl Engine {
     /// # Panics
     /// Panics if an internal sequence or model-ownership invariant is broken.
     pub fn step(&mut self) -> Result<StepStatus, EngineError> {
+        self.step_with_delivery(|_| {})
+    }
+
+    /// The owning driver can transfer committed output to its bounded stream
+    /// channels before an unrelated backend call holds the worker again.
+    pub(crate) fn step_with_delivery(
+        &mut self,
+        deliver_completion: impl FnOnce(&mut Self),
+    ) -> Result<StepStatus, EngineError> {
         let completed = self.poll_completion()?;
         self.flush_terminals()?;
         if let Some(error) = &self.fault {
             return Err(EngineError::Faulted(error.clone()));
+        }
+        if completed {
+            deliver_completion(self);
         }
         if self.closed || self.pending.is_some() {
             return Ok(StepStatus {
