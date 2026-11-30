@@ -40,11 +40,13 @@ finds CUDA activity across 96–97% of Ribn's first-content window, led by
 quantized projections, with recurrent updates and long-prompt attention
 also material. A [width-16 IQ4_XS screen](../benchmarks/runtime-contract.md#width-16-projection-component-screen)
 reduces time on captured FFN down-projection operands by about 25% without
-changing output bits. Advance the independently bounded prefill lane only
-after screening the remaining dominant formats and common histories. The
-driver now offers already-committed events before its next submit; that host
-fix does not address the device gap. Recurrent/attention work and c4 physical
-packing and peer waits have separate gates. No competitive acceptance yet.
+changing output bits. The [full W16 lane with ordered recurrence](../benchmarks/runtime-contract.md#ordered-recurrence-in-the-width-16-lane)
+matches the serial state and continuation on the pinned artifact and cuts
+the equal-work c1/c4 request window by about 16%. It is opt-in; W8 remains
+the default. The driver now offers already-committed events before its next
+submit. Neither gain closes the external gap. Further quantized projection
+work remains the first target; long-prompt attention, c4 physical packing
+and peer waits have separate gates. No competitive acceptance yet.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness

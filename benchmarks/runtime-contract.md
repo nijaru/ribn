@@ -2078,6 +2078,83 @@ with the other dominant formats, full state and common-history tests, and
 an ordinary CLI c1/c4 comparison. No backend selection changed. Probe and
 logs: `benchmarks/results/qualification/qwen-wide-projection/20261130T191330Z/`.
 
+#### Width-16 full-model projection gate
+
+`8fab060` adds a separately prepared same-sequence Warp lane. It uses one
+output row per warp at width 16 for the eight existing quantized projection
+formats, without packing activations. Remainders use a qualified eight-token
+chunk if it fits, then scalar tokens. Decode stays at up to eight members,
+and integer dot, reordered recurrence and exact short tails are incompatible
+with this experimental lane. The public model-load selection is
+`QwenLoadOptions::prefill_chunk_members = Some(16)` with the default Warp,
+sampled-full-chunk path. Width 8 remains the default.
+
+On the pinned desktop GGUF, the sampled row test checks finite bit-identical
+residuals, sampled tokens and a serial continuation at widths 2–8 and 16.
+A build opting into W16 also passes the independent nonadjacent-reach runtime
+check and native CUDA HTTP parity/abandonment/peer progress (1/1 each). Two
+opposite-order CLI pairs at each concurrency use the exact held-out 32 Qwen
+requests. The builds use the same source and policy except for the preparation
+width; no changes to decode grouping, context (1,536) or scheduling.
+
+| Client cap | First-content median W8 → W16 | Request window W8 → W16 |
+| ---: | ---: | ---: |
+| 1 | 1,325–1,326 → 1,238–1,242 ms | 60.44–60.51 → 57.00–57.08 s |
+| 4 | 4,277–4,278 → 4,015–4,020 ms | 59.28–59.29 → 55.89–55.98 s |
+
+All 256 responses match the frozen answers, finish reasons and core token
+usage (6,648 input and 374 output tokens per run). The request window is
+first request start through last observed `[DONE]`, not an arrival or device
+clock. W16 reduces median first content by 6–7% and time to drain the same
+work by 5.5–5.8%; the relative improvements do not establish parity with
+llama.cpp or a broad serving default. Patch, test logs, binary hashes and
+raw AIPerf 0.13.0 runs:
+`benchmarks/results/qualification/qwen-wide-prefill/20261130T194019Z/`.
+
+#### Ordered recurrence in the width-16 lane
+
+The W16 lane can retain a matrix column inside one CUDA launch across all
+sixteen tokens. This still computes the recurrence in token order and each dot
+product in the same key-row order. It is not the triangular chunk scan. The
+implicit-expression prototype failed bitwise comparison. With explicit F32
+multiplication, subtraction and fused multiply-add, the register candidate
+matched every output and carried-matrix bit after each of two consecutive
+synthetic tiles, including zero/unity gates. On the pinned 48×128×128
+matrix geometry, a 16-token tile took 22.75–22.76 µs in the 32-thread candidate
+versus 326.28–326.31 µs for sixteen single-token launches. This is a resident
+synthetic kernel screen, not measured inference speed or HBM traffic. Sources,
+failed and passing logs:
+`benchmarks/results/qualification/qwen-ordered-gdn/20261130T194615Z/`.
+
+The W16-only integration compiles the ordered kernel on demand, checks exact
+buffer lengths and stream ownership, and leaves convolution, KV, attention,
+W8 remainders and decode unchanged. The whole-model bit gate checks two W16
+tiles after a populated 64-token prefix, including every residual and sampled
+token, carried recurrent matrices and convolution histories of all 48 layers,
+and the serial continuation. It passes in 29.03 s. The independent runtime
+check for nonadjacent histories and the native CUDA HTTP check for parity,
+disconnect and peer progress pass (24.20 s and 21.59 s). These use the
+pinned GGUF and a disposable build selecting W16. Device logs:
+`benchmarks/results/qualification/qwen-wide-ordered/20261130T195929Z/`.
+
+`ribn run` and `ribn serve` expose the combined lane as
+`--experimental-wide-prefill` for CUDA Qwen GGUF. The default is still W8.
+The endpoint comparison uses one release executable for both paths; the
+flag is the only execution option that varies. One pair at each cap, reversing
+the variant order at cap four, gives:
+
+| Client cap | First-content median W8 → W16 + ordered GDN | Request window W8 → W16 + ordered GDN |
+| ---: | ---: | ---: |
+| 1 | 1,326 → 1,070 ms (−19.4%) | 60.44 → 50.94 s (−15.7%) |
+| 4 | 4,286 → 3,575 ms (−16.6%) | 59.24 → 49.81 s (−15.9%) |
+
+All 128 responses match the held-out answers, finish reasons and core token
+counts. The memory report shows 32 MiB less free at preparation, not a
+measured peak. Neither this isolated workload nor the kernel screen
+qualifies automatic selection on other GPUs, models or context sizes.
+Exact patch, executable hash and raw endpoint results:
+`benchmarks/results/qualification/qwen-wide-ordered/20261130T200647Z-cli/`.
+
 ### Current-source equal-artifact endpoint diagnostic (2026-11-04)
 
 One fixed 32-request episode per engine establishes issued-request latency, usage
