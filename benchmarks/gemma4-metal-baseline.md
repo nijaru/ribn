@@ -3369,3 +3369,53 @@ grant, and eight-page exact-cap CLI/HTTP parity passed again.
 ```sh
 target/release/ribn inspect "$package" --kv-blocks 8 --max-resident-bytes 15014851416
 ```
+
+### Frozen endpoint QA at concurrency one (2026-11-30)
+
+The current model-wide Metal BF16 path passes the
+[frozen 128-question endpoint screen](README.md#frozen-gemma-endpoint-qa)
+against stock MLX-LM at client concurrency one. Both complete all 128 streams.
+Only one whole answer differs; Ribn gains on it and loses on none.
+
+| Engine | Verified terminals | Stop / length | Completion tokens | Exact matches | Mean token F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MLX-LM | 128/128 | 127 / 1 | 1,226 | 68/128 | 77.942765% |
+| Ribn | 128/128 | 127 / 1 | 1,224 | 69/128 | 78.333390% |
+
+On `5730005db2c2fd1400568704`, MLX-LM returns `the profession of journalism`
+(EM false, F1 1/2) and Ribn returns `journalism` (EM true, F1 1). Keep the whole
+answers and frozen scoring policy. This is not a rerun of the
+[CUDA comparison](gemma4-cuda-baseline.md#frozen-corpus-http-qa-2026-11-11).
+
+Both used the same pinned Gemma 4 E4B BF16 snapshot on one M3 Max (macOS 26.7.3).
+All seven runtime files matched the [package manifest](gemma4-reference/model.toml).
+The pinned tokenizer JSON in raw mode and MLX-LM's default raw encoder both
+reproduced all frozen prompt IDs offline; the HTTP usage audit separately verifies
+the per-request counts, totaling 26,421 prompt tokens per engine. The client was
+AIPerf 0.13.0 with Python 3.13.11, Transformers 5.24.1 and tokenizers 0.23.3.
+Ribn was built from `3eacddb` with `--release --locked --features metal`; the
+incumbent was MLX-LM 0.32.2 with MLX 0.32.4.
+
+Run the servers serially using the prepared fixed schedule (greedy, EOS enabled,
+cap 64, no warmup, client c1, 120-second client timeout):
+
+```sh
+ribn serve "$package" --bind 127.0.0.1:8000 --model-name ribn \
+  --max-requests 1 --max-connections 8 --max-output-tokens 64 \
+  --connection-deadline-secs 120
+# In a separate model process, after Ribn exits:
+python -m mlx_lm.server --model "$package" --host 127.0.0.1 --port 8000 \
+  --prompt-cache-size 0 --temp 0
+```
+
+Use API model ID `ribn` or `default_model`, respectively. Ribn used its default KV
+pool and prefix cache; MLX-LM's retained prompt cache was disabled. Both processes
+exited zero on shutdown and their process groups were absent before reuse of the
+GPU. The [offered-workload gate](README.md#timestamped-text-replay) passed on the
+native exports. The pair matches declared inputs and client caps, not server
+admission, cache behavior or physical work. There are no c4, pressure, cancellation,
+SLO, performance ranking or broader quality claims from this single pair.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T033059Z/`.
+The first preparation selected a different archived corpus and was rejected before
+server startup. The completed pair uses the sealed corpus with no replaced runs.
