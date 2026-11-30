@@ -49,9 +49,8 @@ pub struct QwenLoadOptions {
     /// preserves serial/same-sequence prefill and the ordinary single-row path.
     pub member_descriptors: bool,
     /// Same-sequence prefill chunk size, or `None` for the serial prefill
-    /// path. Enabled by default: the lane is backend-local, and its parity and
-    /// serving-effect gates are recorded in
-    /// `benchmarks/qwen-prefill-qualification.md`.
+    /// path. The qualified default is 8. Width 16 is an experimental Warp-only
+    /// lane with an eight-token remainder and no exact short-tail selection.
     pub prefill_chunk_members: Option<usize>,
     pub prefill_tail: PrefillTail,
     /// Optional upper bound for staged weights. Automatic mode uses observed

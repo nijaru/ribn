@@ -6755,12 +6755,13 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
     const EPS: f32 = 1.0e-6;
     const MEMBERS: usize = 8;
     const PREFIX: u32 = 64;
+    const WIDE: usize = 16;
     const FIXTURE: &str = include_str!("../../qwen/tests/fixtures/qwen38-code-fill4096-257.tokens");
     let tokens: Vec<u32> = FIXTURE
         .lines()
         .skip(1)
         .flat_map(str::split_whitespace)
-        .take(PREFIX as usize + MEMBERS + 1)
+        .take(PREFIX as usize + WIDE + 1)
         .map(|id| id.parse().expect("fixture token ID"))
         .collect();
     let (prefix, suffix) = tokens.split_at(PREFIX as usize);
@@ -6829,8 +6830,13 @@ fn sampled_final_chunk_row_matches_serial_hidden_bits() {
             "non-finite or different residual at width {width}, row {row}"
         );
     };
-    for width in 2..=MEMBERS {
-        let mut lane = CudaQwen35BatchDecode::from_decode(&serial, width).expect("tail lane");
+    for width in (2..=MEMBERS).chain([WIDE]) {
+        let mut lane =
+            CudaQwen35BatchDecode::from_decode_prefill(&serial, width).expect("prefill lane");
+        if width == WIDE {
+            assert!(CudaQwen35BatchDecode::from_decode(&serial, width).is_err());
+            assert!(lane.decode_step_batch(&mut [], &[], &[]).is_err());
+        }
         assert!(!lane.can_sample_final_chunk());
         lane.set_sampled_final_chunk(true);
         assert!(lane.can_sample_final_chunk());

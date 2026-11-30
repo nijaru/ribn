@@ -30,7 +30,8 @@ use crate::model_ops::member::MemberOps;
 use crate::model_ops::{CudaModelKernelError, CudaQwen35Ops};
 use crate::quantized::{
     CudaIq4XsQ8_1Gemv, CudaQ4KEmbedding, CudaQ4KQ8_1Gemv, CudaQ5KQ8_1Gemv, CudaQ6KQ8_1Gemv,
-    CudaQ8_0Q8_1Gemv, CudaQuantizedKernelError, MAX_BATCH_MEMBERS,
+    CudaQ8_0Q8_1Gemv, CudaQuantizedKernelError, MAX_BATCH_MEMBERS, WIDE_PREFILL_MEMBERS,
+    WidePrefillProjector,
 };
 use crate::staging::{CudaQwen35Weights, QwenGemvKernel};
 use crate::state::descriptor::DescriptorWorkspace;
@@ -1632,6 +1633,42 @@ fn gemv_batch(
     }
 }
 
+// W16 changes only the quantized projection launch. Norms, ordered recurrent
+// updates, KV append and attention still use the same prefill path.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "same operands and policies as gemv_batch"
+)]
+fn prefill_gemv_batch(
+    wide: Option<&WidePrefillProjector>,
+    weights: &CudaQwen35Weights,
+    name: &str,
+    input: &CudaSlice<f32>,
+    output: &mut CudaSlice<f32>,
+    members: usize,
+    per_row_input: usize,
+    mode: GemvMode,
+    int_dot: Option<&mut CudaIntDotProjector>,
+) -> Result<(), CudaDecodeError> {
+    if let Some(wide) = wide {
+        let weight = weights
+            .quantized_tensor(name)
+            .ok_or_else(|| CudaDecodeError::MissingTensor(name.to_owned()))?;
+        wide.execute(weight, input, output)?;
+        return Ok(());
+    }
+    gemv_batch(
+        weights,
+        name,
+        input,
+        output,
+        members,
+        per_row_input,
+        mode,
+        int_dot,
+    )
+}
+
 fn copy_range(
     stream: &Arc<CudaStream>,
     source: &CudaSlice<f32>,
@@ -1734,6 +1771,7 @@ pub struct CudaQwen35BatchDecode {
     sampled_final_chunk: bool,
     /// Experimental indirect state access; absent on the qualified path.
     member_decode: Option<MemberDecode>,
+    wide_prefill: Option<WidePrefillProjector>,
     /// Lazily built integer-dot state for [`GemvMode::IntegerDot`], shared
     /// shape with the batch-1 projector but holding batch-major scratch:
     /// one packed `[members][K/32*9]` buffer per distinct projection width.
@@ -1770,6 +1808,7 @@ impl CudaQwen35BatchDecode {
             embedding,
             GemvMode::default(),
             false,
+            None,
         )
     }
 
@@ -1780,6 +1819,32 @@ impl CudaQwen35BatchDecode {
     /// Returns an error for an unsupported member count or allocation failure.
     pub fn from_decode(single: &CudaQwen35Decode, members: usize) -> Result<Self, CudaDecodeError> {
         validate_batch_members(members)?;
+        Self::prepare_from_decode(single, members, None)
+    }
+
+    /// Prepare a same-sequence prefill lane. Width 16 is experimental and
+    /// prefill-only; it requires Warp projections and the ordered recurrence.
+    /// Smaller widths use the ordinary lanes.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported width/mode or failed preparation.
+    pub fn from_decode_prefill(
+        single: &CudaQwen35Decode,
+        members: usize,
+    ) -> Result<Self, CudaDecodeError> {
+        if members != WIDE_PREFILL_MEMBERS {
+            return Self::from_decode(single, members);
+        }
+        validate_wide_prefill_mode(single.gemv_mode, single.gdn_chunk_scan)?;
+        let wide = WidePrefillProjector::new(Arc::clone(single.stream()))?;
+        Self::prepare_from_decode(single, members, Some(wide))
+    }
+
+    fn prepare_from_decode(
+        single: &CudaQwen35Decode,
+        members: usize,
+        wide_prefill: Option<WidePrefillProjector>,
+    ) -> Result<Self, CudaDecodeError> {
         let plan = ValidatedModelPlan {
             tensor_names: Arc::clone(&single.tensor_names),
             kv_slot: single.kv_slot.clone(),
@@ -1798,6 +1863,7 @@ impl CudaQwen35BatchDecode {
             Arc::clone(&single.embedding),
             gemv_mode,
             gdn_chunk_scan,
+            wide_prefill,
         )
     }
 
@@ -1815,6 +1881,7 @@ impl CudaQwen35BatchDecode {
         embedding: Arc<CudaQ4KEmbedding>,
         gemv_mode: GemvMode,
         gdn_chunk_scan: bool,
+        wide_prefill: Option<WidePrefillProjector>,
     ) -> Result<Self, CudaDecodeError> {
         let ValidatedModelPlan {
             tensor_names,
@@ -1861,7 +1928,11 @@ impl CudaQwen35BatchDecode {
             selected: stream
                 .alloc_zeros::<u32>(m)
                 .map_err(|error| CudaDecodeError::Driver(error.to_string()))?,
-            gdn_matrix_pads: (0..MAX_BATCH_MEMBERS)
+            gdn_matrix_pads: (0..if wide_prefill.is_some() {
+                0
+            } else {
+                MAX_BATCH_MEMBERS
+            })
                 .map(|_| alloc(1))
                 .collect::<Result<Vec<_>, _>>()?,
             scores: None,
@@ -1892,6 +1963,7 @@ impl CudaQwen35BatchDecode {
             gdn_chunk_scan,
             sampled_final_chunk: false,
             member_decode: None,
+            wide_prefill,
             int_dot: None,
         })
     }
@@ -2164,6 +2236,11 @@ impl CudaQwen35BatchDecode {
         tokens: &[u32],
         positions: &[u32],
     ) -> Result<(), CudaDecodeError> {
+        if self.wide_prefill.is_some() {
+            return Err(CudaDecodeError::InvalidPlan(
+                "width-16 lane is for same-sequence prefill only".to_owned(),
+            ));
+        }
         if states.len() != self.members || tokens.len() != self.members {
             return Err(CudaDecodeError::InvalidPlan(format!(
                 "batch step requires {} states and tokens, got {} and {}",
@@ -2363,6 +2440,9 @@ impl CudaQwen35BatchDecode {
         tokens: &[u32],
         positions: &[u32],
     ) -> Result<(), CudaDecodeError> {
+        if self.wide_prefill.is_some() {
+            validate_wide_prefill_mode(self.gemv_mode, self.gdn_chunk_scan)?;
+        }
         if tokens.len() != self.members || positions.len() != self.members {
             return Err(CudaDecodeError::InvalidPlan(format!(
                 "prefill chunk requires {} tokens and positions, got {} and {}",
@@ -2424,7 +2504,8 @@ impl CudaQwen35BatchDecode {
                 N_EMBD,
                 self.epsilon,
             )?;
-            gemv_batch(
+            prefill_gemv_batch(
+                self.wide_prefill.as_ref(),
                 &self.weights,
                 &names.common.ffn_gate,
                 &self.scratch.normed,
@@ -2434,7 +2515,8 @@ impl CudaQwen35BatchDecode {
                 self.gemv_mode,
                 self.int_dot.as_mut(),
             )?;
-            gemv_batch(
+            prefill_gemv_batch(
+                self.wide_prefill.as_ref(),
                 &self.weights,
                 &names.common.ffn_up,
                 &self.scratch.normed,
@@ -2449,7 +2531,8 @@ impl CudaQwen35BatchDecode {
                 &self.scratch.ffn_up_buf,
                 &mut self.scratch.ffn_act,
             )?;
-            gemv_batch(
+            prefill_gemv_batch(
+                self.wide_prefill.as_ref(),
                 &self.weights,
                 &names.common.ffn_down,
                 &self.scratch.ffn_act,
@@ -2480,7 +2563,8 @@ impl CudaQwen35BatchDecode {
         names: &RecurrentLayerTensorNames,
     ) -> Result<(), CudaDecodeError> {
         let m = self.members;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.attn_qkv,
             &self.scratch.normed,
@@ -2490,7 +2574,8 @@ impl CudaQwen35BatchDecode {
             self.gemv_mode,
             self.int_dot.as_mut(),
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.attn_gate,
             &self.scratch.normed,
@@ -2500,7 +2585,8 @@ impl CudaQwen35BatchDecode {
             self.gemv_mode,
             self.int_dot.as_mut(),
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.ssm_beta,
             &self.scratch.normed,
@@ -2510,7 +2596,8 @@ impl CudaQwen35BatchDecode {
             self.gemv_mode,
             self.int_dot.as_mut(),
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.ssm_alpha,
             &self.scratch.normed,
@@ -2682,7 +2769,8 @@ impl CudaQwen35BatchDecode {
             GDN_HEAD_DIM,
             self.epsilon,
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.ssm_out,
             &self.scratch.gated,
@@ -2712,7 +2800,8 @@ impl CudaQwen35BatchDecode {
         positions: &[u32],
     ) -> Result<(), CudaDecodeError> {
         let m = self.members;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.q,
             &self.scratch.normed,
@@ -2731,7 +2820,8 @@ impl CudaQwen35BatchDecode {
             ATTN_HEAD_DIM,
             self.epsilon,
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.k,
             &self.scratch.normed,
@@ -2750,7 +2840,8 @@ impl CudaQwen35BatchDecode {
             ATTN_HEAD_DIM,
             self.epsilon,
         )?;
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.v,
             &self.scratch.normed,
@@ -2869,7 +2960,8 @@ impl CudaQwen35BatchDecode {
             ATTN_HEAD_DIM,
         )?;
 
-        gemv_batch(
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
             &self.weights,
             &names.output,
             &self.scratch.attn_out,
@@ -3125,6 +3217,15 @@ fn member_row_mut(
     let start = member.checked_mul(row_length)?;
     let end = start.checked_add(row_length)?;
     slice.try_slice_mut(start..end)
+}
+
+fn validate_wide_prefill_mode(mode: GemvMode, chunk_scan: bool) -> Result<(), CudaDecodeError> {
+    if mode != GemvMode::Warp || chunk_scan {
+        return Err(CudaDecodeError::InvalidPlan(
+            "width-16 prefill requires Warp projections and ordered recurrence".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_batch_members(members: usize) -> Result<(), CudaDecodeError> {
