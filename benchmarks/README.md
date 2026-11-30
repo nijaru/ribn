@@ -625,10 +625,25 @@ RIBN_AIPERF_PYTHON=/tmp/ribn-aiperf/bin/python \
 RIBN_AIPERF_OUTPUT=/tmp/ribn-timing-capture \
   cargo test --locked -p ribn-server --test http aiperf_captures_ribn_server_timing \
     -- --ignored --exact
+RIBN_AIPERF_PYTHON=/tmp/ribn-aiperf/bin/python \
+RIBN_AIPERF_OUTPUT=/tmp/ribn-adapter-overload \
+  cargo test --locked -p ribn-server --test http aiperf_reconciles_adapter_overload_and_recovery \
+    -- --ignored --exact
 ```
 
-`RIBN_AIPERF_OUTPUT` must be a new directory. This gate checks the original raw
-SSE export and an offline revalidation of the same run; no model or GPU is required.
+`RIBN_AIPERF_OUTPUT` must be a new directory for each test. Both tests
+check the original raw export and offline revalidation. No model or GPU is
+required.
+
+The overload test offers four trace rows at the same scheduled offset to an
+adapter with one HTTP request slot and four runtime permits. The host executor
+defers model admission for the request holding the slot while the adapter
+returns HTTP 503 for the other three. Once the test releases the admission
+gate, the remaining stream completes and its
+audited usage matches server counters. A separate request completes on the
+same server after saturation clears. The snapshots distinguish transport
+rejection, actual model admission and terminal usage. They do not qualify
+device KV pressure, sustained overload or planned-arrival latency.
 
 Leave `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` unset for this integration gate:
 the pinned client's offline resolver treats its generated local tokenizer directory

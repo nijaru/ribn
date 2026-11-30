@@ -63,7 +63,11 @@ Neither workload establishes a clean competitive ranking.
    in 14/16 long burst requests, but two spent 230–237 ms before submit.
    Distinguish time in submitted batches from time between them before tuning
    the larger interval; executor submit is not device launch. Planned-arrival
-   timing, overload admission, pressure, and recovery remain open.
+   timing remains open.
+   The [host fixed-schedule overload gate](../benchmarks/README.md#host-verification)
+   reconciles three adapter 503s and one completed stream with server counters.
+   It observes model admission separately and verifies recovery on the same
+   server. Matched device overload, pressure and recovery remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host

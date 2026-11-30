@@ -32,6 +32,7 @@ pub struct Plan {
     pub fail: AtomicBool,
     pub fail_sync: AtomicBool,
     pub rejected_prompt_byte: Option<u8>,
+    pub admitted: AtomicUsize,
     pub live: AtomicUsize,
     pub produced: AtomicUsize,
     pub submitted: AtomicUsize,
@@ -91,6 +92,7 @@ impl GenerationExecutor for Fixture {
             ),
         );
         self.plan.live.fetch_add(1, Ordering::SeqCst);
+        self.plan.admitted.fetch_add(1, Ordering::SeqCst);
         Ok(Admission::Ready)
     }
     fn prepare(&mut self, _: &[BatchItem]) -> Result<BatchPreparation, ExecutionError> {
