@@ -12,9 +12,19 @@ use std::sync::Arc;
 pub struct GemmaLoadReport {
     /// Materialized weights, excluding runtime buffers and driver overhead.
     pub model_bytes: u64,
-    /// Total requested resident buffer lengths on native model-wide Metal.
-    /// Other paths do not provide this measurement.
-    pub resident_buffer_bytes: Option<u64>,
+    /// Present only for the native model-wide Metal path.
+    pub metal_residency: Option<GemmaMetalResidency>,
+}
+
+/// Requested buffer lengths and page capacity on native model-wide Metal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GemmaMetalResidency {
+    /// Total charged bytes, including the KV arena.
+    pub buffer_bytes: u64,
+    /// Charged KV arena bytes, independent of page occupancy.
+    pub kv_bytes: u64,
+    /// Maximum number of shared 16-token KV pages.
+    pub kv_blocks: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -42,7 +52,7 @@ impl TextOwner {
         path: impl Into<std::path::PathBuf>,
         ffn: engine_gemma4::Gemma4MetalFfn,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, None, None)
+        Self::load_gemma_metal(path, ffn, None, None, None)
     }
 
     /// Load one unchanged Gemma 4 package on Metal with an explicit FFN policy and
@@ -63,7 +73,7 @@ impl TextOwner {
         ffn: engine_gemma4::Gemma4MetalFfn,
         quant: engine_gemma4::Gemma4MetalQuant,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, Some(quant), None)
+        Self::load_gemma_metal(path, ffn, Some(quant), None, None)
     }
 
     /// Load Gemma 4 on native model-wide Metal under a caller-supplied
@@ -83,6 +93,7 @@ impl TextOwner {
             engine_gemma4::Gemma4MetalFfn::Native,
             quant,
             Some(authority),
+            None,
         )
     }
 
@@ -92,6 +103,7 @@ impl TextOwner {
         ffn: engine_gemma4::Gemma4MetalFfn,
         requested_quant: Option<engine_gemma4::Gemma4MetalQuant>,
         authority: Option<&Arc<ribn_foundation::BytePool>>,
+        kv_blocks: Option<std::num::NonZeroU32>,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
         let package = LocalModelPackage::open(path).map_err(TextError::processor)?;
         let source = Gemma4Source::open(&package).map_err(TextError::processor)?;
@@ -103,10 +115,13 @@ impl TextOwner {
             && source.config().layers().iter().all(|l| l.head_dim <= 512);
         if modelwide_eligible {
             use engine_gemma4::{Gemma4MetalModelWide, Gemma4MetalModelWideConfig};
-            let config = Gemma4MetalModelWideConfig {
+            let mut config = Gemma4MetalModelWideConfig {
                 quant,
                 ..Gemma4MetalModelWideConfig::default()
             };
+            if let Some(blocks) = kv_blocks {
+                config.num_kv_blocks = blocks.get() as usize;
+            }
             let model = match authority {
                 Some(pool) => {
                     Gemma4MetalModelWide::load_with_resident_authority(&source, config, pool)
@@ -116,15 +131,19 @@ impl TextOwner {
             .map_err(TextError::processor)?;
             let report = GemmaLoadReport {
                 model_bytes: model.weights_bytes(),
-                resident_buffer_bytes: Some(model.resident_bytes()),
+                metal_residency: Some(GemmaMetalResidency {
+                    buffer_bytes: model.resident_bytes(),
+                    kv_bytes: model.kv_resident_bytes(),
+                    kv_blocks: model.kv_pool_total_blocks(),
+                }),
             };
             let executor = engine_gemma4::Gemma4MetalModelWideExecutor::new(model)
                 .map_err(TextError::processor)?;
             return assemble_batched(&package, executor, report);
         }
-        if authority.is_some() {
+        if authority.is_some() || kv_blocks.is_some() {
             return Err(TextError::InvalidInput(
-                "a resident buffer limit requires native model-wide Gemma Metal (head_dim <= 512)",
+                "resident buffer and KV block controls require native model-wide Gemma Metal (head_dim <= 512)",
             ));
         }
         if quant != engine_gemma4::Gemma4MetalQuant::Bf16 {
@@ -246,7 +265,7 @@ where
         owner,
         GemmaLoadReport {
             model_bytes,
-            resident_buffer_bytes: None,
+            metal_residency: None,
         },
     ))
 }

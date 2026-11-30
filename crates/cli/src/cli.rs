@@ -84,6 +84,13 @@ pub(crate) fn parse_load(
                     .map_err(|_| "--device expects a non-negative device ordinal".to_owned())?,
             );
         }
+        "--kv-blocks" => {
+            load.metal_kv_blocks = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("{name} expects a positive block count fitting u32"))?,
+            );
+        }
         "--max-resident-bytes" => {
             load.max_resident_bytes = Some(
                 value
@@ -155,6 +162,8 @@ mod tests {
                 "8192",
                 "--max-resident-bytes",
                 "21474836480",
+                "--kv-blocks",
+                "128",
             ]),
             "usage",
         )
@@ -163,6 +172,10 @@ mod tests {
         // Compatibility is validated by the selected loader, not the parser.
         assert_eq!(options.load.context_tokens, Some(8192));
         assert_eq!(options.load.quantize, Some(WeightPrecision::Q4));
+        assert_eq!(
+            options.load.metal_kv_blocks.map(std::num::NonZeroU32::get),
+            Some(128)
+        );
         assert_eq!(
             options
                 .load
@@ -188,6 +201,8 @@ mod tests {
             vec!["m", "--max-resident-bytes"],
             vec!["m", "--max-resident-bytes", "0"],
             vec!["m", "--max-resident-bytes", "18446744073709551616"],
+            vec!["m", "--kv-blocks", "0"],
+            vec!["m", "--kv-blocks", "4294967296"],
             vec!["m", "--unknown", "1"],
         ] {
             assert!(parse(&args(&items), "usage").is_err(), "{items:?}");

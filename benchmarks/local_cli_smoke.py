@@ -108,12 +108,23 @@ def read_chat(port, prompt, timeout, evidence):
         connection.close()
 
 
-def smoke(binary, artifact, output, prompt, timeout, *, max_resident_bytes=None):
-    load_flags = (
-        ["--max-resident-bytes", str(max_resident_bytes)]
-        if max_resident_bytes is not None
-        else []
-    )
+def smoke(
+    binary,
+    artifact,
+    output,
+    prompt,
+    timeout,
+    *,
+    max_resident_bytes=None,
+    kv_blocks=None,
+):
+    load_flags = []
+    for flag, value in [
+        ("--max-resident-bytes", max_resident_bytes),
+        ("--kv-blocks", kv_blocks),
+    ]:
+        if value is not None:
+            load_flags.extend([flag, str(value)])
     output.mkdir(parents=True, exist_ok=False)
     text_path = output / "run.stdout"
     with text_path.open("wb") as stdout, (output / "run.stderr").open("wb") as stderr:
@@ -182,7 +193,12 @@ def main():
     )
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument(
-        "--max-resident-bytes", type=int, help="requested-byte cap for native Gemma Metal"
+        "--kv-blocks", type=int, help="16-token pages on native Gemma Metal"
+    )
+    parser.add_argument(
+        "--max-resident-bytes",
+        type=int,
+        help="requested-byte cap for native Gemma Metal",
     )
     parser.add_argument(
         "--timeout", type=int, default=180, help="seconds per load/request"
@@ -198,6 +214,7 @@ def main():
             args.prompt,
             args.timeout,
             max_resident_bytes=args.max_resident_bytes,
+            kv_blocks=args.kv_blocks,
         )
     except (
         OSError,

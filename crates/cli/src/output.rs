@@ -15,10 +15,13 @@ pub(crate) fn ready(model: &TextModel, report: LocalModelReport) {
             "ready: active sequence limit={max_sequences}; application request capacity={capacity}; sequence state reservation={reserved_sequence_bytes} bytes; device free after preparation={free_after_preparation_bytes} bytes"
         ),
         LocalModelReport::Gemma(report) => {
-            if let Some(bytes) = report.resident_buffer_bytes {
+            if let Some(resident) = report.metal_residency {
                 eprintln!(
-                    "ready: application request capacity={capacity}; materialized weight bytes={}; resident buffer bytes={bytes} (requested lengths, not peak memory)",
-                    report.model_bytes
+                    "ready: application request capacity={capacity}; materialized weight bytes={}; resident buffer bytes={} (requested lengths, not peak memory); KV blocks={} (16 tokens each); KV bytes={}",
+                    report.model_bytes,
+                    resident.buffer_bytes,
+                    resident.kv_blocks,
+                    resident.kv_bytes
                 );
             } else {
                 eprintln!(
