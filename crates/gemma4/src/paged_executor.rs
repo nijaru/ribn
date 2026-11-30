@@ -31,6 +31,23 @@ pub struct PackedStepOutput<'a> {
 }
 
 impl PackedStepOutput<'_> {
+    fn validate(&self, output_rows: usize, vocab_size: usize) -> Result<(), ExecutionError> {
+        if self.vocab_size != vocab_size
+            || self.argmax.len() != output_rows
+            || output_rows.checked_mul(vocab_size) != Some(self.logits.len())
+        {
+            return Err(ExecutionError::new("invalid paged output shape"));
+        }
+        if self
+            .argmax
+            .iter()
+            .any(|&token| token as usize >= vocab_size)
+        {
+            return Err(ExecutionError::new("paged output token outside vocabulary"));
+        }
+        Ok(())
+    }
+
     /// Borrow the soft-capped BF16 logits row for the `index`-th output-producing item.
     #[must_use]
     pub fn logits_row(&self, index: usize) -> &[u16] {
@@ -368,7 +385,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         } = owner;
 
         prepared_growth.clear();
-        let mut bound = Vec::with_capacity(batch.len());
+        let mut bound = Vec::with_capacity(batch.len().min(self.info.limits.max_sequences));
         bind_batch(
             batch,
             self.info.limits,
@@ -520,10 +537,6 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         Ok(id)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "atomic packed-batch execution, sampling, commit, and deduplication wakeup"
-    )]
     fn poll(
         &mut self,
         submission: SubmissionId,
@@ -541,76 +554,63 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
             states,
             rows,
             prepared_growth,
-            readiness,
             phase,
             ..
         } = owner;
 
-        // Build packed items borrowing token slices from bound logical sequences.
-        let mut decode_tokens: Vec<u32> = Vec::with_capacity(rows.len());
-        let mut packed_specs: Vec<(usize, SequenceId, u32, bool)> = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            let work = row.work();
-            let entry = states.get(&work.sequence).expect("bound sequence");
-            let need_logits = work.output_budget != 0;
-            if let RowInput::Decode(tok) = row.input() {
-                decode_tokens.push(*tok);
-            }
-            packed_specs.push((entry.slot, work.sequence, row.end(), need_logits));
-        }
+        let vocab_size = model.config().vocab_size();
+        let output_rows = rows
+            .iter()
+            .filter(|row| row.work().output_budget != 0)
+            .count();
+        let output = {
+            let packed: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let work = row.work();
+                    let entry = states.get(&work.sequence).expect("bound sequence");
+                    let tokens = match row.input() {
+                        RowInput::Prefill(range) => &entry.logical.prompt[range.clone()],
+                        RowInput::Decode(token) => std::slice::from_ref(token),
+                    };
+                    PackedStepItem {
+                        slot: entry.slot,
+                        tokens,
+                        need_logits: work.output_budget != 0,
+                    }
+                })
+                .collect();
+            model
+                .step_packed(&packed)
+                .map_err(|error| execution_error(&error))?
+        };
+        output.validate(output_rows, vocab_size)?;
 
         let mut completions = Vec::with_capacity(rows.len());
-        {
-            let mut decode_cursor = 0_usize;
-            let mut packed_items: Vec<PackedStepItem<'_>> = Vec::with_capacity(rows.len());
-            for (idx, row) in rows.iter().enumerate() {
-                let (slot, sequence, _, need_logits) = packed_specs[idx];
-                let tokens: &[u32] = match row.input() {
-                    RowInput::Prefill(range) => {
-                        let entry = states.get(&sequence).expect("bound sequence");
-                        &entry.logical.prompt[range.clone()]
-                    }
-                    RowInput::Decode(_) => {
-                        let slice = &decode_tokens[decode_cursor..=decode_cursor];
-                        decode_cursor += 1;
-                        slice
-                    }
-                };
-                packed_items.push(PackedStepItem {
-                    slot,
-                    tokens,
-                    need_logits,
-                });
-            }
-
-            let output = model
-                .step_packed(&packed_items)
-                .map_err(|error| execution_error(&error))?;
-
-            let mut out_idx = 0_usize;
-            for &(_, sequence, end, need_logits) in &packed_specs {
-                let tokens = if need_logits {
-                    let entry = states.get_mut(&sequence).expect("bound sequence");
-                    let token = if entry.sampling.temperature == 0.0 {
-                        output.argmax[out_idx]
-                    } else {
-                        sample_bf16_logits(
-                            output.logits_row(out_idx),
-                            entry.sampling,
-                            &mut entry.rng_state,
-                        )?
-                    };
-                    out_idx += 1;
-                    vec![token]
+        let mut output_index = 0;
+        for row in rows.iter() {
+            let work = row.work();
+            let tokens = if work.output_budget != 0 {
+                let entry = states.get_mut(&work.sequence).expect("bound sequence");
+                let token = if entry.sampling.temperature == 0.0 {
+                    output.argmax[output_index]
                 } else {
-                    Vec::new()
+                    sample_bf16_logits(
+                        output.logits_row(output_index),
+                        entry.sampling,
+                        &mut entry.rng_state,
+                    )?
                 };
-                completions.push(StepCompletion {
-                    sequence,
-                    prefix: end,
-                    tokens,
-                });
-            }
+                output_index += 1;
+                vec![token]
+            } else {
+                Vec::new()
+            };
+            completions.push(StepCompletion {
+                sequence: work.sequence,
+                prefix: row.end(),
+                tokens,
+            });
         }
 
         // Validate physical/logical sync and commit all rows atomically.
@@ -631,20 +631,13 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
         prepared_growth.clear();
         *phase = Phase::Idle;
 
-        let after = model.prefix_cache_stats();
-        let reserved_after: usize = states
-            .values()
-            .map(|entry| {
-                entry
-                    .prompt_pages
-                    .saturating_sub(model.slot_allocated_blocks(entry.slot))
-            })
-            .sum();
-        if after.pinned_blocks + reserved_after < before.pinned_blocks + reserved_before
+        let after = owner.model.prefix_cache_stats();
+        if after.pinned_blocks + owner.reserved_prompt_blocks()
+            < before.pinned_blocks + reserved_before
             || after.cached_blocks > before.cached_blocks
-            || model.published_prefix_pages() > published_before
+            || owner.model.published_prefix_pages() > published_before
         {
-            readiness.publish();
+            owner.readiness.publish();
         }
         Ok(Some(completions))
     }
@@ -711,6 +704,10 @@ mod tests {
     enum InjectedFailure {
         Admission,
         Step,
+        ShortArgmax,
+        ShortLogits,
+        WrongVocab,
+        InvalidToken,
     }
 
     /// Pure-host backend exercising the real `PagedBlockPool<16>` and `Gemma4Config`
@@ -946,10 +943,24 @@ mod tests {
                     self.logits_buf[start + tok as usize] = 0x3f80;
                 }
             }
+            let mut reported_vocab = vocab;
+            match self.next_failure.take() {
+                Some(InjectedFailure::ShortArgmax) => {
+                    self.argmax_buf.pop();
+                }
+                Some(InjectedFailure::ShortLogits) => {
+                    self.logits_buf.pop();
+                }
+                Some(InjectedFailure::WrongVocab) => reported_vocab += 1,
+                Some(InjectedFailure::InvalidToken) => {
+                    *self.argmax_buf.last_mut().unwrap() = u32::try_from(vocab).unwrap();
+                }
+                _ => {}
+            }
             Ok(PackedStepOutput {
                 argmax: &self.argmax_buf,
                 logits: &self.logits_buf,
-                vocab_size: vocab,
+                vocab_size: reported_vocab,
             })
         }
         fn release_all_slots_after_retire(&mut self) {
@@ -1387,6 +1398,75 @@ mod tests {
         let model = &exec.execution.as_ref().unwrap().model;
         assert_eq!(model.active_slots(), 0);
         assert_eq!(model.kv_pool_pinned_blocks(), 0);
+    }
+
+    #[test]
+    fn malformed_packed_output_faults_before_committing_any_row() {
+        for failure in [
+            InjectedFailure::ShortArgmax,
+            InjectedFailure::ShortLogits,
+            InjectedFailure::WrongVocab,
+            InjectedFailure::InvalidToken,
+        ] {
+            let mut backend = HostPagedBackend::new(3, 64, 64, 4);
+            backend.next_failure = Some(failure);
+            backend.fail_retire = true;
+            let mut exec = PagedModelWideExecutor::new(backend).unwrap();
+
+            let ids = crate::modelwide_ids::issued::<3>();
+            let mut input = make_req(vec![2; 16], 4);
+            // Sampling a valid first row would advance the RNG if validation
+            // happened a row at a time instead of before any outputs are used.
+            input.options.sampling.temperature = 1.0;
+            let batch = ids.map(|(request, sequence)| {
+                assert_eq!(
+                    exec.admit(request, sequence, &input).unwrap(),
+                    Admission::Ready
+                );
+                BatchItem {
+                    sequence,
+                    kind: StepKind::Prefill,
+                    prefix: 0,
+                    token_budget: 16,
+                    output_budget: 1,
+                }
+            });
+            // Incomplete prefill between the two output-producing rows.
+            let mut batch = batch;
+            batch[1].token_budget = 8;
+            batch[1].output_budget = 0;
+            assert!(matches!(
+                exec.prepare(&batch).unwrap(),
+                BatchPreparation::Ready
+            ));
+            let initial_rng =
+                ids.map(|(_, seq)| exec.execution.as_ref().unwrap().states[&seq].rng_state);
+            let submission = exec.submit(&batch).unwrap();
+            let error = exec
+                .poll(submission)
+                .expect_err("malformed output must not publish");
+            let diagnostic = if failure == InjectedFailure::InvalidToken {
+                "paged output token outside vocabulary"
+            } else {
+                "invalid paged output shape"
+            };
+            assert_eq!(error.to_string(), diagnostic);
+            let owner = exec.execution.as_ref().unwrap();
+            for ((_, seq), rng) in ids.into_iter().zip(initial_rng) {
+                let state = &owner.states[&seq];
+                assert_eq!(state.logical.cursor, 0);
+                assert_eq!(state.logical.remaining, 4);
+                assert_eq!(state.rng_state, rng);
+            }
+            assert!(exec.release(ids[0].1).is_err());
+            assert!(exec.synchronize().is_err());
+            assert_eq!(exec.execution.as_ref().unwrap().model.active_slots(), 3);
+            assert!(exec.prefix_cache_stats().unwrap().pinned_blocks > 0);
+            exec.execution.as_mut().unwrap().model.fail_retire = false;
+            exec.synchronize().unwrap();
+            assert_eq!(exec.execution.as_ref().unwrap().model.active_slots(), 0);
+            assert_eq!(exec.prefix_cache_stats().unwrap().pinned_blocks, 0);
+        }
     }
 
     #[test]

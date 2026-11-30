@@ -142,13 +142,13 @@ pub(crate) fn bind_batch<'a>(
     rows: &mut Vec<BoundRow>,
 ) -> Result<(), ExecutionError> {
     rows.clear();
+    if items.is_empty() || items.len() > limits.max_sequences {
+        return Err(ExecutionError::new("Gemma batch exceeds prepared limits"));
+    }
     let tokens = items
         .iter()
         .try_fold(0_u32, |sum, item| sum.checked_add(item.token_budget));
-    if items.is_empty()
-        || items.len() > limits.max_sequences
-        || tokens.is_none_or(|n| n > limits.max_batch_tokens)
-    {
+    if tokens.is_none_or(|n| n > limits.max_batch_tokens) {
         return Err(ExecutionError::new("Gemma batch exceeds prepared limits"));
     }
     let result = (|| {

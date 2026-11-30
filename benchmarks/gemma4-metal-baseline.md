@@ -3326,3 +3326,15 @@ fitting offers or roll back cache evictions after an unrelated staging error.
 The Metal synthetic pressure, preemption/replay and prefix parity tests passed.
 Pinned E4B matched the text archive and passed the four-token CLI/SSE smoke
 at the same resident cap. No new throughput measurement ran.
+
+### Packed completion validation (2026-11-30)
+
+A three-row host fixture interleaves incomplete prefill with two output rows.
+Short argmax and logit buffers, a wrong vocabulary width and an out-of-range
+token all fault the paged executor before it samples or commits any logical
+row. The fixture withholds retirement, verifies slot pins are retained, then
+admits cleanup on retry. These faults are injected at the host backend seam,
+not in a full device command.
+
+The five synthetic Metal model-wide tests and the pinned E4B BF16 text and
+decoder archive checks passed. Submission is still synchronous and depth one.
