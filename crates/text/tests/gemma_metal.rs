@@ -50,15 +50,17 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
                 let (owner, report) =
                     TextOwner::load_gemma_with_resident_authority(package, None, &authority)
                         .expect("native package/text-owner assembly under a shared authority");
-                let charged = report.resident_buffer_bytes.expect("native backing grant");
-                assert!(charged > report.model_bytes);
-                assert_eq!(authority.granted(), charged);
+                let resident = report.metal_residency.expect("native backing grant");
+                assert_eq!(resident.kv_blocks, 2048);
+                assert!(resident.kv_bytes > 0);
+                assert!(resident.buffer_bytes > report.model_bytes + resident.kv_bytes);
+                assert_eq!(authority.granted(), resident.buffer_bytes);
                 (owner, report)
             }
             Gemma4MetalFfn::ExperimentalGraph => {
                 let (owner, report) = TextOwner::load_gemma(package, ffn)
                     .expect("explicit experimental Graph assembly");
-                assert_eq!(report.resident_buffer_bytes, None);
+                assert_eq!(report.metal_residency, None);
                 (owner, report)
             }
         };
@@ -105,7 +107,9 @@ fn gemma_text_facade_reproduces_the_archived_greedy_tokens() {
         );
         assert_eq!(
             authority.granted(),
-            report.resident_buffer_bytes.unwrap_or(0)
+            report
+                .metal_residency
+                .map_or(0, |resident| resident.buffer_bytes)
         );
         owner
             .shutdown()

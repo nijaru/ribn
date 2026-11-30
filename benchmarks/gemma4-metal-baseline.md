@@ -3338,3 +3338,19 @@ not in a full device command.
 
 The five synthetic Metal model-wide tests and the pinned E4B BF16 text and
 decoder archive checks passed. Submission is still synchronous and depth one.
+
+### Explicit KV page count through the CLI (2026-11-30)
+
+On the pinned E4B BF16 package, `--kv-blocks 8` reduced the requested resident
+layout from 16,886,559,576 to 15,014,851,416 bytes, with 7,340,032 bytes of KV.
+The default layout refused the lower cap, and the eight-page layout refused
+one byte below its exact cap. At the exact cap, `run` and `serve` matched four
+output tokens, including SSE usage and clean SIGTERM. An HTTP request whose
+reachable continuation exceeded the 128-token pool returned 400; the healthy
+request immediately after it still passed. The default 2,048-page text facade
+and the Graph archive control also passed. This is not a peak memory test.
+
+```sh
+python3 benchmarks/local_cli_smoke.py target/release/ribn "$package" "$new_results_dir" \
+  --kv-blocks 8 --max-resident-bytes 15014851416
+```

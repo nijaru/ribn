@@ -1,6 +1,6 @@
 //! Local artifact dispatch for ordinary text generation and serving.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 /// An explicit Gemma weight-precision override. Omit it to use the package's
 /// native precision. The model loader validates the supported representations.
@@ -26,15 +26,17 @@ pub struct LocalModelOptions {
     pub quantize: Option<WeightPrecision>,
     /// Upper limit on native Gemma Metal's requested resident buffer lengths.
     pub max_resident_bytes: Option<NonZeroU64>,
+    /// Fixed number of shared 16-token KV pages on native Gemma Metal.
+    pub metal_kv_blocks: Option<NonZeroU32>,
 }
 
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 mod dispatch {
     use std::{fs, path::PathBuf, sync::Arc};
 
-    #[cfg(all(feature = "metal", target_os = "macos"))]
-    use super::NonZeroU64;
     use super::{LocalModelOptions, WeightPrecision};
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    use super::{NonZeroU32, NonZeroU64};
     use crate::{GemmaLoadReport, TextError, TextOwner};
 
     /// What the selected loader measured during preparation. These values are
@@ -63,6 +65,7 @@ mod dispatch {
         GemmaMetal {
             quant: Option<engine_gemma4::Gemma4MetalQuant>,
             max_resident_bytes: Option<NonZeroU64>,
+            kv_blocks: Option<NonZeroU32>,
         },
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         GemmaCuda,
@@ -122,6 +125,7 @@ mod dispatch {
                 Backend::GemmaMetal {
                     quant,
                     max_resident_bytes,
+                    kv_blocks,
                 } => {
                     let authority = max_resident_bytes
                         .map(|limit| ribn_foundation::BytePool::new(limit.get()).shared());
@@ -130,6 +134,7 @@ mod dispatch {
                         engine_gemma4::Gemma4MetalFfn::Native,
                         quant,
                         authority.as_ref(),
+                        kv_blocks,
                     )?;
                     Ok((owner, LocalModelReport::Gemma(report)))
                 }
@@ -142,12 +147,22 @@ mod dispatch {
         }
     }
 
-    fn qwen(options: LocalModelOptions) -> Result<Backend, TextError> {
+    fn reject_metal_controls(options: LocalModelOptions) -> Result<(), TextError> {
         if options.max_resident_bytes.is_some() {
             return Err(TextError::InvalidInput(
                 "--max-resident-bytes is supported only for native Gemma Metal packages",
             ));
         }
+        if options.metal_kv_blocks.is_some() {
+            return Err(TextError::InvalidInput(
+                "--kv-blocks is supported only for native Gemma Metal packages",
+            ));
+        }
+        Ok(())
+    }
+
+    fn qwen(options: LocalModelOptions) -> Result<Backend, TextError> {
+        reject_metal_controls(options)?;
         if options.quantize.is_some() {
             return Err(TextError::InvalidInput(
                 "--quantize is not supported for GGUF files; use the artifact's existing encoding",
@@ -200,15 +215,12 @@ mod dispatch {
                     WeightPrecision::Q4 => Quant::Q4,
                 }),
                 max_resident_bytes: options.max_resident_bytes,
+                kv_blocks: options.metal_kv_blocks,
             })
         }
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         {
-            if options.max_resident_bytes.is_some() {
-                return Err(TextError::InvalidInput(
-                    "--max-resident-bytes is supported only for native Gemma Metal packages",
-                ));
-            }
+            reject_metal_controls(options)?;
             if matches!(
                 options.quantize,
                 Some(WeightPrecision::Q4 | WeightPrecision::Q8)

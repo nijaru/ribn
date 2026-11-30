@@ -135,7 +135,18 @@ mod tests {
             parse(&args(&["pkg"])).unwrap().load,
             LocalModelOptions::default()
         );
-        let capped = parse(&args(&["pkg", "--max-resident-bytes", "4294967296"])).unwrap();
+        let capped = parse(&args(&[
+            "pkg",
+            "--max-resident-bytes",
+            "4294967296",
+            "--kv-blocks",
+            "128",
+        ]))
+        .unwrap();
+        assert_eq!(
+            capped.load.metal_kv_blocks.map(std::num::NonZeroU32::get),
+            Some(128)
+        );
         assert_eq!(
             capped
                 .load
@@ -165,6 +176,8 @@ mod tests {
             vec!["m", "--model-name", "a", "--model-name", "b"],
             vec!["pkg", "--quantize", "q3"],
             vec!["pkg", "--max-resident-bytes", "0"],
+            vec!["pkg", "--kv-blocks", "0"],
+            vec!["pkg", "--kv-blocks", "128", "--kv-blocks", "256"],
         ] {
             assert!(parse(&args(&values)).is_err(), "{values:?}");
         }

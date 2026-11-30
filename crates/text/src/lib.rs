@@ -24,7 +24,7 @@ pub use cuda::{MemoryReport, QwenCudaLoadOptions};
 pub use engine_gemma4::{Gemma4MetalFfn, Gemma4MetalQuant};
 pub use error::TextError;
 #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cuda"))]
-pub use gemma_load::GemmaLoadReport;
+pub use gemma_load::{GemmaLoadReport, GemmaMetalResidency};
 pub use gemma4::GemmaProcessor;
 pub use gguf::GgufProcessor;
 pub use input::{Message, TextInput};
