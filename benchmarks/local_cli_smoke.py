@@ -77,6 +77,28 @@ def waiting_port(server, log, timeout):
     raise TimeoutError("ribn serve did not become ready")
 
 
+def check_model_discovery(port, timeout, evidence):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("GET", "/v1/models")
+        response = connection.getresponse()
+        body = response.read(WIRE_LIMIT + 1)
+        evidence.write_bytes(body)
+        if response.status != 200 or len(body) > WIRE_LIMIT:
+            raise ValueError(
+                f"expected a bounded HTTP 200 model list, got HTTP {response.status}"
+            )
+        result = json.loads(body)
+        if result["object"] != "list" or [
+            (entry["id"], entry["object"]) for entry in result["data"]
+        ] != [(MODEL, "model")]:
+            raise ValueError(
+                "model discovery did not return the configured API model ID"
+            )
+    finally:
+        connection.close()
+
+
 def read_chat(port, prompt, timeout, evidence):
     body = json.dumps(
         {
@@ -164,6 +186,7 @@ def smoke(
         )
         try:
             port = waiting_port(server, log, timeout)
+            check_model_discovery(port, timeout, output / "models.json")
             streamed = read_chat(port, prompt, timeout, output / "serve.sse")
             if streamed != text_path.read_bytes():
                 raise ValueError("ribn run stdout differs from the HTTP chat stream")

@@ -1,9 +1,18 @@
 # Local text serving
 
 ```sh
-cargo run --release -p ribn-cli --features cuda -- serve /path/qwen.gguf \
+cargo run --locked --release -p ribn-cli --features cuda -- serve /path/qwen.gguf \
   --bind 127.0.0.1:8000 --model-name ribn --context-length 4096
+```
 
+The first line reports the bound URL, selected backend and API model ID.
+A listening socket does not mean the model is ready. From another terminal,
+check that `/ready` returns HTTP 200, then use the ID in `/v1/models` as the
+request's `model` (here, `ribn`, not the GGUF filename):
+
+```sh
+curl -fsS http://127.0.0.1:8000/ready
+curl -fsS http://127.0.0.1:8000/v1/models
 curl -N http://127.0.0.1:8000/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"ribn","messages":[{"role":"user","content":"Explain a mutex."}],"max_tokens":64,"stream":true}'

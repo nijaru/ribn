@@ -23,7 +23,13 @@ fn rejected(args: &[&str], diagnostic: &str) {
 #[test]
 fn serve_exits_on_invalid_package_with_one_load_error() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ribn"))
-        .args(["serve", PACKAGE, "--bind=127.0.0.1:0"])
+        .args([
+            "serve",
+            PACKAGE,
+            "--bind=127.0.0.1:0",
+            "--model-name",
+            "local-chat",
+        ])
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -40,6 +46,21 @@ fn serve_exits_on_invalid_package_with_one_load_error() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
+    let backend = if cfg!(all(feature = "metal", target_os = "macos")) {
+        "Gemma 4 Metal"
+    } else {
+        "Gemma 4 CUDA"
+    };
+    assert!(
+        stderr.contains(&format!("loading {backend} as model \"local-chat\"")),
+        "{stderr}"
+    );
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.starts_with("loaded:") || line.starts_with("ready:")),
+        "{stderr}"
+    );
     assert_eq!(stderr.matches("config.json").count(), 1, "{stderr}");
     assert!(stderr.contains("could not load model"), "{stderr}");
     assert!(!stderr.contains("retry"), "{stderr}");
