@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+    CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 use cudarc::nvrtc::{Ptx, compile_ptx};
 
@@ -20,6 +20,9 @@ pub use crate::profile::MAX_BATCH_MEMBERS;
 /// see the same batched entry points, and the grid covers
 /// `output_size / MAX_BATCH_ROWS` warps.
 const MAX_BATCH_ROWS: usize = 2;
+
+pub(crate) const WIDE_PREFILL_MEMBERS: usize = 16;
+const WIDE_PREFILL_ROWS_PER_WARP: usize = 1;
 
 const Q8_0_VALUE_TYPE: u32 = 8;
 const Q3_K_VALUE_TYPE: u32 = 11;
@@ -75,6 +78,7 @@ fn iq3_grid_values() -> Vec<u8> {
 }
 
 static PTX: OnceLock<Result<Ptx, String>> = OnceLock::new();
+static WIDE_PREFILL_PTX: OnceLock<Result<Ptx, String>> = OnceLock::new();
 
 const Q_K_GEMV_SOURCE: &str = concat!(
     include_str!("kernels/quantized/common.cu"),
@@ -134,6 +138,104 @@ impl fmt::Display for CudaQuantizedKernelError {
 
 impl std::error::Error for CudaQuantizedKernelError {}
 
+fn load_quantized_module(
+    context: &Arc<CudaContext>,
+    cache: &OnceLock<Result<Ptx, String>>,
+    members: usize,
+    rows_per_warp: usize,
+) -> Result<Arc<CudaModule>, CudaQuantizedKernelError> {
+    // PTX for each fixed configuration is context-independent. The loaded
+    // module and its functions belong to the stream's context.
+    let ptx = cache
+        .get_or_init(|| {
+            compile_ptx(format!(
+                "#define MAX_BATCH_MEMBERS {members}\n\
+                 #define MAX_BATCH_ROWS {rows_per_warp}\n{Q_K_GEMV_SOURCE}"
+            ))
+            .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| CudaQuantizedKernelError::Nvrtc(error.clone()))?
+        .clone();
+    context
+        .load_module(ptx)
+        .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))
+}
+
+struct QuantizedGeometry {
+    value_type: u32,
+    block_elements: usize,
+    block_bytes: usize,
+    label: &'static str,
+}
+
+impl QuantizedGeometry {
+    fn validate(
+        &self,
+        weight: &CudaQuantizedWeight,
+    ) -> Result<(usize, usize), CudaQuantizedKernelError> {
+        validate_quantized_geometry(
+            weight,
+            self.value_type,
+            self.block_elements,
+            self.block_bytes,
+            self.label,
+        )
+    }
+
+    /// Each batch member contributes one input row and one output row.
+    fn validate_batch(
+        &self,
+        stream: &CudaStream,
+        weight: &CudaQuantizedWeight,
+        input: &CudaSlice<f32>,
+        output: &CudaSlice<f32>,
+        members: usize,
+        rows_per_warp: usize,
+    ) -> Result<(u32, u32, u32, LaunchConfig), CudaQuantizedKernelError> {
+        if stream.context().as_ref() != weight.encoded_data().context().as_ref()
+            || stream.context().as_ref() != input.context().as_ref()
+            || stream.context().as_ref() != output.context().as_ref()
+        {
+            return Err(CudaQuantizedKernelError::ContextMismatch);
+        }
+        let (input_size, output_size) = self.validate(weight)?;
+        let expected_input = input_size
+            .checked_mul(members)
+            .ok_or(CudaQuantizedKernelError::ShapeOverflow)?;
+        let expected_output = output_size
+            .checked_mul(members)
+            .ok_or(CudaQuantizedKernelError::ShapeOverflow)?;
+        if input.len() != expected_input {
+            return Err(CudaQuantizedKernelError::InputLength {
+                expected: expected_input,
+                actual: input.len(),
+            });
+        }
+        if output.len() != expected_output {
+            return Err(CudaQuantizedKernelError::OutputLength {
+                expected: expected_output,
+                actual: output.len(),
+            });
+        }
+        let members =
+            u32::try_from(members).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
+        // Each warp covers `rows_per_warp` weight rows for every member.
+        let total_warps = u32::try_from(output_size.div_ceil(rows_per_warp))
+            .map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
+        let input_size =
+            u32::try_from(input_size).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
+        let output_size =
+            u32::try_from(output_size).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
+        let config = LaunchConfig {
+            grid_dim: (total_warps.div_ceil(4), 1, 1),
+            block_dim: (4 * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        Ok((input_size, output_size, members, config))
+    }
+}
+
 /// Shared launch and validation state for the block-quantized GEMV kernels.
 ///
 /// The kernels follow GGML's column-major tensor ordering: the first tensor
@@ -146,10 +248,7 @@ struct CudaQuantizedGemv {
     kernel: CudaFunction,
     warp_kernel: Option<CudaFunction>,
     batch_kernel: Option<CudaFunction>,
-    value_type: u32,
-    block_elements: usize,
-    block_bytes: usize,
-    label: &'static str,
+    geometry: QuantizedGeometry,
 }
 
 impl CudaQuantizedGemv {
@@ -165,22 +264,7 @@ impl CudaQuantizedGemv {
         if context.as_ref() != stream.context().as_ref() {
             return Err(CudaQuantizedKernelError::ContextMismatch);
         }
-        // Fixed source and default NVRTC options produce context-independent PTX.
-        // Device modules and stream-bound launch handles remain context-owned.
-        let ptx = PTX
-            .get_or_init(|| {
-                compile_ptx(format!(
-                    "#define MAX_BATCH_MEMBERS {MAX_BATCH_MEMBERS}\n\
-                     #define MAX_BATCH_ROWS {MAX_BATCH_ROWS}\n{Q_K_GEMV_SOURCE}"
-                ))
-                .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| CudaQuantizedKernelError::Nvrtc(error.clone()))?
-            .clone();
-        let module = context
-            .load_module(ptx)
-            .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
+        let module = load_quantized_module(context, &PTX, MAX_BATCH_MEMBERS, MAX_BATCH_ROWS)?;
         let kernel = module
             .load_function(function_name)
             .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
@@ -241,81 +325,13 @@ impl CudaQuantizedGemv {
             kernel,
             warp_kernel,
             batch_kernel,
-            value_type,
-            block_elements,
-            block_bytes,
-            label,
+            geometry: QuantizedGeometry {
+                value_type,
+                block_elements,
+                block_bytes,
+                label,
+            },
         })
-    }
-
-    /// Validate the quantized weight geometry shared by every variant:
-    /// rank-2, block-aligned input extent, exact encoded length.
-    fn validate_geometry(
-        &self,
-        weight: &CudaQuantizedWeight,
-    ) -> Result<(usize, usize), CudaQuantizedKernelError> {
-        validate_quantized_geometry(
-            weight,
-            self.value_type,
-            self.block_elements,
-            self.block_bytes,
-            self.label,
-        )
-    }
-
-    /// Validate a batch-major launch over `members` concurrent inputs and
-    /// outputs: each member contributes one `[input_size]` input row and one
-    /// `[output_size]` output row.
-    fn validate_batch(
-        &self,
-        weight: &CudaQuantizedWeight,
-        input: &CudaSlice<f32>,
-        output: &CudaSlice<f32>,
-        members: usize,
-    ) -> Result<(u32, u32, u32, LaunchConfig), CudaQuantizedKernelError> {
-        if self.stream.context().as_ref() != weight.encoded_data().context().as_ref()
-            || self.stream.context().as_ref() != input.context().as_ref()
-            || self.stream.context().as_ref() != output.context().as_ref()
-        {
-            return Err(CudaQuantizedKernelError::ContextMismatch);
-        }
-        let (input_size, output_size) = self.validate_geometry(weight)?;
-        let expected_input = input_size
-            .checked_mul(members)
-            .ok_or(CudaQuantizedKernelError::ShapeOverflow)?;
-        let expected_output = output_size
-            .checked_mul(members)
-            .ok_or(CudaQuantizedKernelError::ShapeOverflow)?;
-        if input.len() != expected_input {
-            return Err(CudaQuantizedKernelError::InputLength {
-                expected: expected_input,
-                actual: input.len(),
-            });
-        }
-        if output.len() != expected_output {
-            return Err(CudaQuantizedKernelError::OutputLength {
-                expected: expected_output,
-                actual: output.len(),
-            });
-        }
-        let members_u32 =
-            u32::try_from(members).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
-        // One warp per MAX_BATCH_ROWS weight rows (not per (row, member)):
-        // the kernel decodes each weight element once, accumulates all
-        // members, and reuses each member's activation load across the
-        // blocked rows.
-        let total_warps = u32::try_from(output_size.div_ceil(MAX_BATCH_ROWS))
-            .map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
-        let input_size =
-            u32::try_from(input_size).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
-        let output_size =
-            u32::try_from(output_size).map_err(|_| CudaQuantizedKernelError::ShapeOverflow)?;
-        let config = LaunchConfig {
-            grid_dim: (total_warps.div_ceil(4), 1, 1),
-            block_dim: (4 * 32, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        Ok((input_size, output_size, members_u32, config))
     }
 
     fn validate(
@@ -330,7 +346,7 @@ impl CudaQuantizedGemv {
         {
             return Err(CudaQuantizedKernelError::ContextMismatch);
         }
-        let (input_size, output_size) = self.validate_geometry(weight)?;
+        let (input_size, output_size) = self.geometry.validate(weight)?;
         if input.len() != input_size {
             return Err(CudaQuantizedKernelError::InputLength {
                 expected: input_size,
@@ -409,7 +425,7 @@ impl CudaQuantizedGemv {
         let warp_kernel = self.warp_kernel.as_ref().ok_or_else(|| {
             CudaQuantizedKernelError::InvalidWeight(format!(
                 "{} has no warp-cooperative variant",
-                self.label
+                self.geometry.label
             ))
         })?;
         let (input_size, output_size, _) = self.validate(weight, input, output)?;
@@ -453,7 +469,7 @@ impl CudaQuantizedGemv {
         let batch_kernel = self.batch_kernel.as_ref().ok_or_else(|| {
             CudaQuantizedKernelError::InvalidWeight(format!(
                 "{} has no batched warp variant",
-                self.label
+                self.geometry.label
             ))
         })?;
         if members == 0 {
@@ -465,11 +481,17 @@ impl CudaQuantizedGemv {
         if members > MAX_BATCH_MEMBERS {
             return Err(CudaQuantizedKernelError::InvalidWeight(format!(
                 "{} weights-read-once batch variant supports at most {MAX_BATCH_MEMBERS} members",
-                self.label
+                self.geometry.label
             )));
         }
-        let (input_size, output_size, members, config) =
-            self.validate_batch(weight, input, output, members)?;
+        let (input_size, output_size, members, config) = self.geometry.validate_batch(
+            &self.stream,
+            weight,
+            input,
+            output,
+            members,
+            MAX_BATCH_ROWS,
+        )?;
         // Safety: same slices/validation as the warp path; the batch kernel
         // writes only [member][row] outputs once each from lane 0.
         unsafe {
@@ -484,6 +506,138 @@ impl CudaQuantizedGemv {
                 .launch(config)
                 .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
         }
+        Ok(())
+    }
+}
+
+/// Experimental Qwen same-sequence prefill projection, separate from decode.
+/// The kernels consume exactly 16 batch-major input and output rows per call.
+pub(crate) struct WidePrefillProjector {
+    stream: Arc<CudaStream>,
+    kernels: Vec<(QuantizedGeometry, CudaFunction)>,
+    iq3_grid: CudaSlice<u8>,
+}
+
+impl WidePrefillProjector {
+    pub(crate) fn new(stream: Arc<CudaStream>) -> Result<Self, CudaQuantizedKernelError> {
+        const FORMATS: [(&str, u32, usize, usize); 8] = [
+            (
+                "q8_0",
+                Q8_0_VALUE_TYPE,
+                Q8_0_BLOCK_ELEMENTS,
+                Q8_0_BLOCK_BYTES,
+            ),
+            (
+                "q3_k",
+                Q3_K_VALUE_TYPE,
+                Q3_K_BLOCK_ELEMENTS,
+                Q3_K_BLOCK_BYTES,
+            ),
+            (
+                "q4_k",
+                Q4_K_VALUE_TYPE,
+                Q4_K_BLOCK_ELEMENTS,
+                Q4_K_BLOCK_BYTES,
+            ),
+            (
+                "q5_k",
+                Q5_K_VALUE_TYPE,
+                Q5_K_BLOCK_ELEMENTS,
+                Q5_K_BLOCK_BYTES,
+            ),
+            (
+                "q6_k",
+                Q6_K_VALUE_TYPE,
+                Q6_K_BLOCK_ELEMENTS,
+                Q6_K_BLOCK_BYTES,
+            ),
+            (
+                "iq3_s",
+                IQ3_S_VALUE_TYPE,
+                IQ3_S_BLOCK_ELEMENTS,
+                IQ3_S_BLOCK_BYTES,
+            ),
+            (
+                "iq4_nl",
+                IQ4_NL_VALUE_TYPE,
+                IQ4_NL_BLOCK_ELEMENTS,
+                IQ4_NL_BLOCK_BYTES,
+            ),
+            (
+                "iq4_xs",
+                IQ4_XS_VALUE_TYPE,
+                IQ4_XS_BLOCK_ELEMENTS,
+                IQ4_XS_BLOCK_BYTES,
+            ),
+        ];
+        let module = load_quantized_module(
+            stream.context(),
+            &WIDE_PREFILL_PTX,
+            WIDE_PREFILL_MEMBERS,
+            WIDE_PREFILL_ROWS_PER_WARP,
+        )?;
+        let mut kernels = Vec::with_capacity(FORMATS.len());
+        for (label, value_type, block_elements, block_bytes) in FORMATS {
+            let kernel = module
+                .load_function(&format!("{label}_gemv_warp_batch"))
+                .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
+            kernels.push((
+                QuantizedGeometry {
+                    value_type,
+                    block_elements,
+                    block_bytes,
+                    label,
+                },
+                kernel,
+            ));
+        }
+        let iq3_grid = stream
+            .clone_htod(&iq3_grid_values())
+            .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
+        Ok(Self {
+            stream,
+            kernels,
+            iq3_grid,
+        })
+    }
+
+    /// Enqueue a projection over one full same-sequence prefill tile.
+    pub(crate) fn execute(
+        &self,
+        weight: &CudaQuantizedWeight,
+        input: &CudaSlice<f32>,
+        output: &mut CudaSlice<f32>,
+    ) -> Result<(), CudaQuantizedKernelError> {
+        let value_type = weight.value_type();
+        let (geometry, kernel) = self
+            .kernels
+            .iter()
+            .find(|(geometry, _)| geometry.value_type == value_type)
+            .ok_or_else(|| {
+                CudaQuantizedKernelError::InvalidWeight(format!(
+                    "wide prefill does not support GGML value type {value_type}"
+                ))
+            })?;
+        let (input_size, output_size, members, config) = geometry.validate_batch(
+            &self.stream,
+            weight,
+            input,
+            output,
+            WIDE_PREFILL_MEMBERS,
+            WIDE_PREFILL_ROWS_PER_WARP,
+        )?;
+        let mut launch = self.stream.launch_builder(kernel);
+        launch.arg(weight.encoded_data()).arg(input).arg(output);
+        if value_type == IQ3_S_VALUE_TYPE {
+            launch.arg(&self.iq3_grid);
+        }
+        launch.arg(&input_size).arg(&output_size).arg(&members);
+        // SAFETY: Geometry validation checks the encoded size, activation
+        // lengths and all contexts. IQ3_S alone takes the canonical grid
+        // allocated on this stream. The fixed batch width and checked grid
+        // cover each [member][row] output once, and cudarc tracks slice use.
+        unsafe { launch.launch(config) }
+            .map_err(|error| CudaQuantizedKernelError::Driver(error.to_string()))?;
         Ok(())
     }
 }
@@ -737,8 +891,14 @@ impl CudaIq3SGemv {
                 actual: 0,
             });
         }
-        let (input_size, output_size, members_u32, config) =
-            self.inner.validate_batch(weight, input, output, members)?;
+        let (input_size, output_size, members_u32, config) = self.inner.geometry.validate_batch(
+            &self.inner.stream,
+            weight,
+            input,
+            output,
+            members,
+            MAX_BATCH_ROWS,
+        )?;
         // Safety: same slices/validation as the warp path; the batch kernel
         // writes only [member][row] outputs once each from lane 0.
         unsafe {

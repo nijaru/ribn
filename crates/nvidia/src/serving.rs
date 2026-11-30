@@ -11,6 +11,7 @@ use engine_core::{
 };
 
 use crate::decode::{CudaQwen35BatchDecode, CudaQwen35Decode};
+use crate::quantized::{MAX_BATCH_MEMBERS, WIDE_PREFILL_MEMBERS};
 use crate::state::{CudaHybridState, CudaStateKey, CudaStateRegistry};
 
 /// Which dispatcher-owned pinned output slot backs one scheduler row.
@@ -117,6 +118,8 @@ struct ServingResources {
     /// one long prompt benefits even when only one request is live. Exact
     /// tails can reuse the shorter decode lanes on this same stream.
     prefill_lane: Option<CudaQwen35BatchDecode>,
+    /// Dedicated width-8 remainder of the experimental width-16 lane.
+    prefill_remainder: Option<CudaQwen35BatchDecode>,
 }
 
 /// How many leading tokens of one prefill segment can run through a
@@ -154,7 +157,8 @@ fn chunked_prefix_len(
 /// The full lane and, when enabled, prepared shorter lanes on the same stream.
 struct PrefillLanes<'a> {
     full: Option<&'a mut CudaQwen35BatchDecode>,
-    tails: Option<&'a mut HashMap<usize, CudaQwen35BatchDecode>>,
+    remainder: Option<&'a mut CudaQwen35BatchDecode>,
+    exact_tails: Option<&'a mut HashMap<usize, CudaQwen35BatchDecode>>,
 }
 
 impl PrefillLanes<'_> {
@@ -170,17 +174,21 @@ impl PrefillLanes<'_> {
             return Ok((0, 0, None));
         };
         let width = full.members();
-        let (mut consumed, mut sample) = chunked_prefix_len(
-            tokens.len(),
-            width,
-            segment.requests_sampling(),
-            full.can_sample_final_chunk(),
-        );
-        let tail_width = tokens.len() - consumed;
-        let tail = if full.can_sample_final_chunk() && (2..width).contains(&tail_width) {
-            self.tails
+        let can_sample = full.can_sample_final_chunk();
+        let must_leave_final = segment.requests_sampling() && !can_sample;
+        let (mut consumed, mut sample) =
+            chunked_prefix_len(tokens.len(), width, segment.requests_sampling(), can_sample);
+        let available = (tokens.len() - consumed).saturating_sub(usize::from(must_leave_final));
+        let tail = if width == WIDE_PREFILL_MEMBERS && available >= MAX_BATCH_MEMBERS {
+            Some(
+                self.remainder
+                    .as_deref_mut()
+                    .expect("wide prefill owns an eight-row remainder"),
+            )
+        } else if can_sample && (2..width).contains(&available) {
+            self.exact_tails
                 .as_deref_mut()
-                .and_then(|lanes| lanes.get_mut(&tail_width))
+                .and_then(|lanes| lanes.get_mut(&available))
         } else {
             None
         };
@@ -191,9 +199,10 @@ impl PrefillLanes<'_> {
             chunks += 1;
         }
         let last_lane = if let Some(tail) = tail {
-            run_one_prefill_chunk(tail, physical, segment, consumed, &tokens[consumed..])?;
-            consumed = tokens.len();
-            sample = segment.requests_sampling();
+            let end = consumed + tail.members();
+            run_one_prefill_chunk(tail, physical, segment, consumed, &tokens[consumed..end])?;
+            consumed = end;
+            sample = can_sample && consumed == tokens.len() && segment.requests_sampling();
             chunks += 1;
             tail
         } else {
@@ -460,6 +469,7 @@ impl CudaQwen35ServingDispatcher {
                 pinned_outputs,
                 batched,
                 prefill_lane: None,
+                prefill_remainder: None,
             }),
             stream,
             free_outputs: (0..max_pending_rows).rev().collect(),
@@ -533,8 +543,9 @@ impl CudaQwen35ServingDispatcher {
     /// still one segment with one outcome, and only the leading whole chunks
     /// leave the serial path.
     ///
-    /// Chunk sizes above the backend's `MAX_BATCH_MEMBERS` limit are rejected
-    /// because no qualified lane exists for them.
+    /// Width 16 is an experimental same-sequence Warp lane. Its remainder
+    /// uses an ordinary width-8 chunk if it fits, then scalar tokens. Other
+    /// widths above the decode-lane limit are not supported.
     ///
     /// # Errors
     ///
@@ -548,9 +559,14 @@ impl CudaQwen35ServingDispatcher {
             ));
         }
         let resources = self.resources_mut();
-        let lane = CudaQwen35BatchDecode::from_decode(&resources.executor, members)
+        let lane = CudaQwen35BatchDecode::from_decode_prefill(&resources.executor, members)
+            .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
+        let remainder = (members == WIDE_PREFILL_MEMBERS)
+            .then(|| CudaQwen35BatchDecode::from_decode(&resources.executor, MAX_BATCH_MEMBERS))
+            .transpose()
             .map_err(|error| BackendError::ExecutionFailed(error.to_string()))?;
         resources.prefill_lane = Some(lane);
+        resources.prefill_remainder = remainder;
         self.exact_prefill_tail = false;
         Ok(self)
     }
@@ -584,6 +600,11 @@ impl CudaQwen35ServingDispatcher {
             .ok_or(BackendError::Unsupported(
                 "exact prefill tail requires warp sampled-final prefill",
             ))?;
+        if lane.members() == WIDE_PREFILL_MEMBERS {
+            return Err(BackendError::Unsupported(
+                "width-16 prefill does not support exact short tails",
+            ));
+        }
         for width in 2..lane.members() {
             if let std::collections::hash_map::Entry::Vacant(entry) = resources.batched.entry(width)
             {
@@ -713,6 +734,7 @@ impl CudaQwen35ServingDispatcher {
         let ServingResources {
             executor,
             prefill_lane,
+            prefill_remainder,
             batched,
             states: registry,
             ..
@@ -721,7 +743,8 @@ impl CudaQwen35ServingDispatcher {
             executor,
             PrefillLanes {
                 full: prefill_lane.as_mut(),
-                tails: exact_prefill_tail.then_some(batched),
+                remainder: prefill_remainder.as_mut(),
+                exact_tails: exact_prefill_tail.then_some(batched),
             },
             registry,
             segment,
@@ -1017,6 +1040,7 @@ impl CudaQwen35ServingDispatcher {
             let ServingResources {
                 executor,
                 prefill_lane,
+                prefill_remainder,
                 batched,
                 states: registry,
                 pinned_outputs,
@@ -1042,7 +1066,8 @@ impl CudaQwen35ServingDispatcher {
                 executor,
                 PrefillLanes {
                     full: prefill_lane.as_mut(),
-                    tails: exact_prefill_tail.then_some(batched),
+                    remainder: prefill_remainder.as_mut(),
+                    exact_tails: exact_prefill_tail.then_some(batched),
                 },
                 registry,
                 segment,
