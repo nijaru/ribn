@@ -411,9 +411,9 @@ and choose the fixed page count with `--kv-blocks`. These controls require
 the native model-wide Metal path and never fall back to an uncharged loader.
 The byte cap checks the chosen layout; it does not choose or resize the pool.
 `ribn inspect` calculates the same layout without reserving bytes or loading
-the weights; it is not a device admission decision. On failure `serve` reports the load error to stderr and
-keeps faulted readiness until shutdown. The buffers and lease stay together
-until terminal retirement and backing release. Slot release, prefix eviction and
+the weights; it is not a device admission decision. If startup fails, `serve`
+closes the listener, reports the load error and exits nonzero. The buffers and
+lease stay together until terminal retirement and backing release. Slot release, prefix eviction and
 reuse within that backing do not refund the lease. Packed Metal staging checks
 its token bound before copying a row range. An offer whose combined KV growth
 exceeds currently available pages is rejected before eviction or pinning; this
@@ -1026,7 +1026,9 @@ invalid request uses the `invalid_request` code in the error frame. It does not 
 backend diagnostics on the wire. A failure during execution or readmission is not an
 initial refusal. Owner failure makes readiness faulted; request-local rejection leaves
 peers serving. Readiness distinguishes loading, serving, closing and faulted.
-Metrics use fixed names and no request/model label cardinality.
+An initial load error closes transport and returns to the caller: there is no
+model to serve or retry. Metrics use fixed names and no request/model label
+cardinality.
 
 Shutdown closes transport admission and abandons connections before invoking text
 shutdown. After successful text shutdown the server drops its model handle. A pending load must settle into an owner before cleanup, not be detached by

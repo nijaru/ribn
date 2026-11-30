@@ -1,31 +1,37 @@
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
-use ribn_server::{Server, ServerConfig};
+use ribn_server::{Server, ServerConfig, ServerError};
 use ribn_text::{LocalModelLoad, TextError};
 
+use crate::cli::ServeArgs;
 use crate::output::{display, ready};
-use crate::serve_cli;
 
-pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
-    let options = serve_cli::parse(arguments)?;
-    let load = LocalModelLoad::resolve(options.model, options.load).map_err(display)?;
+pub(crate) fn run(options: ServeArgs) -> Result<(), String> {
+    let load = LocalModelLoad::resolve(options.model, options.load.into()).map_err(display)?;
     let defaults = ServerConfig::default();
     let config = ServerConfig {
-        bind: options.bind,
-        model_name: options.model_name,
-        max_connections: options.max_connections.unwrap_or(defaults.max_connections),
-        max_requests: options.max_requests.unwrap_or(defaults.max_requests),
-        max_body_bytes: options.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+        bind: options.bind.unwrap_or(defaults.bind),
+        model_name: options.model_name.unwrap_or(defaults.model_name),
+        max_connections: options
+            .max_connections
+            .map_or(defaults.max_connections, NonZeroUsize::get),
+        max_requests: options
+            .max_requests
+            .map_or(defaults.max_requests, NonZeroUsize::get),
+        max_body_bytes: options
+            .max_body_bytes
+            .map_or(defaults.max_body_bytes, NonZeroUsize::get),
         max_response_bytes: options
             .max_response_bytes
-            .unwrap_or(defaults.max_response_bytes),
+            .map_or(defaults.max_response_bytes, NonZeroUsize::get),
         max_output_tokens: options
             .max_output_tokens
-            .unwrap_or(defaults.max_output_tokens),
+            .map_or(defaults.max_output_tokens, NonZeroU32::get),
         connection_deadline: options
-            .deadline_secs
+            .connection_deadline_secs
             .map_or(defaults.connection_deadline, |n| {
-                Duration::from_secs(u64::from(n))
+                Duration::from_secs(u64::from(n.get()))
             }),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -36,38 +42,28 @@ pub(crate) fn run(arguments: &[String]) -> Result<(), String> {
         // Register signal handlers before loading so shutdown during a blocking
         // device load settles that load into an owner and then cleans it up.
         let shutdown = shutdown_signal()?;
-        let http_slots = config.max_requests;
-        let mut server = Server::bind(config).await.map_err(|e| e.to_string())?;
-        eprintln!(
-            "listening on http://{}; HTTP request slots={http_slots}; loading model (experimental Ribn runtime)",
-            server.local_addr()
-        );
+        let mut server = Server::bind(config).await.map_err(display)?;
+        eprintln!("listening on http://{}; loading model", server.local_addr());
         let loading = async move {
-            let result = tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let (owner, report) = load.load()?;
                 ready(owner.model(), report);
                 Ok(owner)
             })
             .await
-            .map_err(|_| TextError::InvalidInput("model loading task panicked"))
-            .flatten();
-            if let Err(error) = &result {
-                // Keep the server faulted for health checks, but give the
-                // operator the cause without waiting for shutdown.
-                eprintln!("model load failed: {error}");
-            }
-            result
+            .map_err(|_| TextError::InvalidInput("model loading task panicked"))?
         };
-        let result = server.run(loading, shutdown).await;
-        if let Err(error) = result {
-            // Retain the same owner and make one explicit cleanup retry. Neither
-            // a failure nor dropping the owner authorizes early device reuse.
-            if let Err(cleanup) = server.shutdown_async().await {
-                return Err(format!("{error}; shutdown retry also failed: {cleanup}"));
+        match server.run(loading, shutdown).await {
+            Ok(()) => Ok(()),
+            Err(error @ ServerError::Shutdown(_)) => {
+                // Only failed cleanup retains an owner to retry.
+                match server.shutdown_async().await {
+                    Ok(()) => Err(error.to_string()),
+                    Err(retry) => Err(format!("{error}; retry failed: {retry}")),
+                }
             }
-            return Err(error.to_string());
+            Err(error) => Err(error.to_string()),
         }
-        Ok(())
     })
 }
 

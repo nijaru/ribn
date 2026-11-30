@@ -3,7 +3,8 @@
 #![cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 
 use std::net::TcpListener;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const PACKAGE: &str = env!("CARGO_MANIFEST_DIR");
 const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
@@ -13,10 +14,35 @@ fn rejected(args: &[&str], diagnostic: &str) {
         .args(args)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains(diagnostic), "{stderr}");
     assert!(!stderr.contains("listening on"), "{stderr}");
+}
+
+#[test]
+fn serve_exits_on_invalid_package_with_one_load_error() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ribn"))
+        .args(["serve", PACKAGE, "--bind=127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            // Shut down the disposable process even when testing a regression.
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("serve did not exit on startup failure");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.matches("config.json").count(), 1, "{stderr}");
+    assert!(stderr.contains("could not load model"), "{stderr}");
+    assert!(!stderr.contains("retry"), "{stderr}");
 }
 
 #[test]

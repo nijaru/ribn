@@ -6,9 +6,13 @@ These are specific model paths, not a general GGUF or SafeTensors loader.
 
 ## Try it
 
-Use the Rust toolchain pinned in `rust-toolchain.toml`. If you already have a
-GGUF file, inspect its metadata without a GPU. This does not check whether
-Ribn can run the model.
+Use the Rust toolchain pinned in `rust-toolchain.toml`. Ribn takes a local model
+path: `inspect MODEL` examines it, `run MODEL` streams one reply, and
+`serve MODEL` starts a loopback HTTP server. Add `--help` to any command for
+its options.
+
+If you already have a GGUF file, inspect its metadata without a GPU. This does
+not check whether Ribn can run the model.
 
 ```sh
 cargo run --locked -p ribn-cli -- inspect /path/model.gguf

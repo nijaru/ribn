@@ -1,211 +1,150 @@
-use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
-use ribn_text::{LocalModelOptions, WeightPrecision};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
-#[derive(Debug)]
-pub(crate) struct RunOptions {
+#[derive(Parser)]
+#[command(
+    about = "Run and serve local language models",
+    arg_required_else_help = true
+)]
+pub(crate) struct Cli {
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Read GGUF metadata or estimate Gemma Metal memory without using a GPU.
+    Inspect(InspectArgs),
+    /// Run one prompt and stream the generated text.
+    Run(RunArgs),
+    /// Serve a model over local HTTP (loopback only).
+    Serve(ServeArgs),
+}
+
+#[derive(Args)]
+#[command(after_help = "Gemma package inspection requires a macOS build with --features metal.")]
+pub(crate) struct InspectArgs {
+    /// GGUF file or Gemma 4 package directory.
+    #[arg(value_name = "MODEL")]
     pub(crate) model: PathBuf,
+    #[command(flatten)]
+    pub(crate) layout: GemmaArgs,
+}
+
+#[derive(Args)]
+#[command(after_help = "If neither --prompt nor --file is set, read the prompt from piped stdin.")]
+pub(crate) struct RunArgs {
+    /// Qwen GGUF file or Gemma 4 package directory.
+    #[arg(value_name = "MODEL")]
+    pub(crate) model: PathBuf,
+    /// Prompt text.
+    #[arg(long, value_name = "TEXT", conflicts_with = "file")]
     pub(crate) prompt: Option<String>,
+    /// Read the prompt from a UTF-8 file.
+    #[arg(long, value_name = "PATH")]
     pub(crate) file: Option<PathBuf>,
+    /// Use plain completion instead of the model's chat template.
+    #[arg(long)]
     pub(crate) raw: bool,
-    pub(crate) max_tokens: u32,
-    pub(crate) load: LocalModelOptions,
+    /// Maximum number of tokens to generate.
+    #[arg(long, value_name = "N", default_value = "32")]
+    pub(crate) max_tokens: NonZeroU32,
+    #[command(flatten)]
+    pub(crate) load: LoadArgs,
 }
 
-pub(crate) fn parse(arguments: &[String], usage: &str) -> Result<RunOptions, String> {
-    let mut model = None;
-    let mut prompt = None;
-    let mut file = None;
-    let mut raw = false;
-    let mut max_tokens = 32;
-    let mut load = LocalModelOptions::default();
-    let mut seen = HashSet::new();
-    let mut args = arguments.iter();
-    while let Some(name) = args.next() {
-        if !name.starts_with('-') {
-            if model.replace(PathBuf::from(name)).is_some() {
-                return Err("model may be specified only once".to_owned());
-            }
-            continue;
-        }
-        if !seen.insert(name) {
-            return Err(format!("duplicate option {name}"));
-        }
-        if name == "--raw" {
-            raw = true;
-            continue;
-        }
-        let value = args
-            .next()
-            .ok_or_else(|| format!("missing value for {name}; usage: {usage}"))?;
-        match name.as_str() {
-            "--model" => {
-                if model.replace(PathBuf::from(value)).is_some() {
-                    return Err("model may be specified only once".to_owned());
-                }
-            }
-            "--prompt" => prompt = Some(value.clone()),
-            "--file" => file = Some(PathBuf::from(value)),
-            "--max-tokens" => max_tokens = positive_u32(value, name)?,
-            other => {
-                if !parse_load(&mut load, name, value)? {
-                    return Err(format!("unknown run option {other:?}; usage: {usage}"));
-                }
-            }
-        }
-    }
-    if prompt.is_some() && file.is_some() {
-        return Err("--prompt and --file are mutually exclusive".to_owned());
-    }
-    Ok(RunOptions {
-        model: model.ok_or_else(|| format!("model is required; usage: {usage}"))?,
-        prompt,
-        file,
-        raw,
-        max_tokens,
-        load,
-    })
+#[derive(Args)]
+pub(crate) struct ServeArgs {
+    /// Qwen GGUF file or Gemma 4 package directory.
+    #[arg(value_name = "MODEL")]
+    pub(crate) model: PathBuf,
+    /// Loopback address and port (default: 127.0.0.1:8000).
+    #[arg(long, value_name = "IP:PORT")]
+    pub(crate) bind: Option<SocketAddr>,
+    /// Model name accepted in HTTP requests (default: ribn).
+    #[arg(long, value_name = "NAME")]
+    pub(crate) model_name: Option<String>,
+    #[command(flatten)]
+    pub(crate) load: LoadArgs,
+    /// Maximum concurrent HTTP connections.
+    #[arg(long, value_name = "N", help_heading = "HTTP limits")]
+    pub(crate) max_connections: Option<NonZeroUsize>,
+    /// Maximum concurrent generation requests, including body reads and response writes.
+    #[arg(long, value_name = "N", help_heading = "HTTP limits")]
+    pub(crate) max_requests: Option<NonZeroUsize>,
+    /// Maximum bytes in a request body.
+    #[arg(long, value_name = "BYTES", help_heading = "HTTP limits")]
+    pub(crate) max_body_bytes: Option<NonZeroUsize>,
+    /// Maximum bytes in a non-streaming response (at least 1024).
+    #[arg(long, value_name = "BYTES", help_heading = "HTTP limits")]
+    pub(crate) max_response_bytes: Option<NonZeroUsize>,
+    /// Maximum output tokens per request.
+    #[arg(long, value_name = "N", help_heading = "HTTP limits")]
+    pub(crate) max_output_tokens: Option<NonZeroU32>,
+    /// Total time allowed for each connection, including generation.
+    #[arg(long, value_name = "SECONDS", help_heading = "HTTP limits")]
+    pub(crate) connection_deadline_secs: Option<NonZeroU32>,
 }
 
-/// Shared option syntax; the artifact loader decides which knobs apply.
-pub(crate) fn parse_load(
-    load: &mut LocalModelOptions,
-    name: &str,
-    value: &str,
-) -> Result<bool, String> {
-    match name {
-        "--context-length" => load.context_tokens = Some(positive_u32(value, name)?),
-        "--max-sequences" => load.max_sequences = Some(positive_u32(value, name)? as usize),
-        "--device" => {
-            load.device = Some(
-                value
-                    .parse::<u16>()
-                    .map_err(|_| "--device expects a non-negative device ordinal".to_owned())?,
-            );
-        }
-        "--kv-blocks" => {
-            load.metal_kv_blocks = Some(
-                value
-                    .parse()
-                    .map_err(|_| format!("{name} expects a positive block count fitting u32"))?,
-            );
-        }
-        "--max-resident-bytes" => {
-            load.max_resident_bytes = Some(
-                value
-                    .parse()
-                    .map_err(|_| format!("{name} expects a positive byte count fitting u64"))?,
-            );
-        }
-        "--quantize" => {
-            load.quantize = Some(match value {
-                "bf16" => WeightPrecision::Bf16,
-                "q8" => WeightPrecision::Q8,
-                "q4" => WeightPrecision::Q4,
-                other => {
-                    return Err(format!(
-                        "--quantize expects bf16, q8, or q4 (got {other:?})"
-                    ));
-                }
-            });
-        }
-        _ => return Ok(false),
-    }
-    Ok(true)
+#[derive(Args)]
+pub(crate) struct LoadArgs {
+    /// CUDA device ordinal.
+    #[arg(long, value_name = "N", help_heading = "Qwen GGUF options")]
+    device: Option<u16>,
+    /// Context capacity in tokens.
+    #[arg(long, value_name = "TOKENS", help_heading = "Qwen GGUF options")]
+    context_length: Option<NonZeroU32>,
+    /// Maximum active sequences.
+    #[arg(long, value_name = "N", help_heading = "Qwen GGUF options")]
+    max_sequences: Option<NonZeroUsize>,
+    #[command(flatten)]
+    gemma: GemmaArgs,
 }
 
-pub(crate) fn positive_u32(value: &str, option: &str) -> Result<u32, String> {
-    let value = value
-        .parse::<u32>()
-        .map_err(|_| format!("{option} expects a positive integer"))?;
-    if value == 0 {
-        return Err(format!("{option} must be greater than zero"));
-    }
-    Ok(value)
+#[derive(Args)]
+pub(crate) struct GemmaArgs {
+    /// Override package precision (q8/q4: Metal only).
+    #[arg(long, value_name = "PRECISION", help_heading = "Gemma package options")]
+    pub(crate) quantize: Option<Precision>,
+    /// Size of the shared KV cache in 16-token blocks (Metal only).
+    #[arg(long, value_name = "N", help_heading = "Gemma package options")]
+    pub(crate) kv_blocks: Option<NonZeroU32>,
+    /// Cap on requested GPU buffers, not peak memory (Metal only).
+    #[arg(long, value_name = "BYTES", help_heading = "Gemma package options")]
+    pub(crate) max_resident_bytes: Option<NonZeroU64>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum Precision {
+    Bf16,
+    Q8,
+    Q4,
+}
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| (*value).to_owned()).collect()
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+impl From<Precision> for ribn_text::WeightPrecision {
+    fn from(precision: Precision) -> Self {
+        match precision {
+            Precision::Bf16 => Self::Bf16,
+            Precision::Q8 => Self::Q8,
+            Precision::Q4 => Self::Q4,
+        }
     }
+}
 
-    #[test]
-    fn parses_positional_model_and_explicit_raw_prompt() {
-        let options = parse(
-            &args(&["test.gguf", "--prompt", "--help", "--raw", "--device", "2"]),
-            "usage",
-        )
-        .unwrap();
-        assert_eq!(options.prompt.as_deref(), Some("--help"));
-        assert_eq!(options.model, PathBuf::from("test.gguf"));
-        assert!(options.raw);
-        assert_eq!(options.max_tokens, 32);
-        assert_eq!(options.load.context_tokens, None);
-        assert_eq!(options.load.device, Some(2));
-    }
-
-    #[test]
-    fn accepts_model_flag_and_leaves_artifact_options_explicit() {
-        let options = parse(
-            &args(&[
-                "--model",
-                "package",
-                "--file",
-                "prompt.txt",
-                "--quantize",
-                "q4",
-                "--context-length",
-                "8192",
-                "--max-resident-bytes",
-                "21474836480",
-                "--kv-blocks",
-                "128",
-            ]),
-            "usage",
-        )
-        .unwrap();
-        assert_eq!(options.file, Some(PathBuf::from("prompt.txt")));
-        // Compatibility is validated by the selected loader, not the parser.
-        assert_eq!(options.load.context_tokens, Some(8192));
-        assert_eq!(options.load.quantize, Some(WeightPrecision::Q4));
-        assert_eq!(
-            options.load.metal_kv_blocks.map(std::num::NonZeroU32::get),
-            Some(128)
-        );
-        assert_eq!(
-            options
-                .load
-                .max_resident_bytes
-                .map(std::num::NonZeroU64::get),
-            Some(20 << 30)
-        );
-    }
-
-    #[test]
-    fn rejects_conflicts_and_invalid_values() {
-        for items in [
-            vec![],
-            vec!["--model"],
-            vec!["a", "b"],
-            vec!["a", "--model", "b"],
-            vec!["m", "--prompt", "hi", "--file", "prompt.txt"],
-            vec!["m", "--context-length", "8", "--context-length", "9"],
-            vec!["m", "--max-tokens", "0"],
-            vec!["m", "--context-length", "0"],
-            vec!["m", "--device", "-1"],
-            vec!["m", "--quantize", "q3"],
-            vec!["m", "--max-resident-bytes"],
-            vec!["m", "--max-resident-bytes", "0"],
-            vec!["m", "--max-resident-bytes", "18446744073709551616"],
-            vec!["m", "--kv-blocks", "0"],
-            vec!["m", "--kv-blocks", "4294967296"],
-            vec!["m", "--unknown", "1"],
-        ] {
-            assert!(parse(&args(&items), "usage").is_err(), "{items:?}");
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+impl From<LoadArgs> for ribn_text::LocalModelOptions {
+    fn from(args: LoadArgs) -> Self {
+        Self {
+            device: args.device,
+            context_tokens: args.context_length.map(NonZeroU32::get),
+            max_sequences: args.max_sequences.map(NonZeroUsize::get),
+            quantize: args.gemma.quantize.map(Into::into),
+            metal_kv_blocks: args.gemma.kv_blocks,
+            max_resident_bytes: args.gemma.max_resident_bytes,
         }
     }
 }

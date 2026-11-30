@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use ribn_server::{Readiness, Server, ServerConfig};
+use ribn_server::{Readiness, Server, ServerConfig, ServerError};
 use ribn_text::TextError;
 use serde_json::{Value, json};
 use support::{Plan, Running, exchange, first_delta, owner, wait_until};
@@ -403,7 +403,7 @@ async fn owner_fault_emits_error_not_success_and_shutdown_keeps_retry_owner() {
     );
     plan.fail_sync.store(true, Ordering::SeqCst);
     let (mut server, result) = running.stop().await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(ServerError::Shutdown(_))));
     assert_eq!(server.readiness(), Readiness::Faulted);
     plan.fail_sync.store(false, Ordering::SeqCst);
     server.shutdown_async().await.unwrap();
@@ -613,15 +613,19 @@ async fn loading_failed_load_and_shutdown_during_load_are_observable() {
                 .send(Err(TextError::InvalidInput("fixture load failure")))
                 .ok()
                 .unwrap();
-            wait_until(|| async {
-                exchange(address, "GET /ready HTTP/1.1\r\nHost: local\r\n\r\n")
-                    .await
-                    .body
-                    .contains("faulted")
-            })
-            .await;
-            stop.send(()).unwrap();
-            assert!(task.await.unwrap().1.is_err());
+            let (mut server, result) = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("startup failure must exit without a shutdown signal")
+                .unwrap();
+            assert!(matches!(
+                result,
+                Err(ServerError::Load(TextError::InvalidInput(
+                    "fixture load failure"
+                )))
+            ));
+            assert_eq!(server.readiness(), Readiness::Closing);
+            assert!(tokio::net::TcpStream::connect(address).await.is_err());
+            server.shutdown_async().await.unwrap();
         } else {
             stop.send(()).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;

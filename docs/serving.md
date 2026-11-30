@@ -26,10 +26,9 @@ on non-Metal builds are rejected explicitly.
 For native model-wide Gemma Metal, `run` and `serve` accept
 `--max-resident-bytes <n>`. It caps requested lengths for weights, constants,
 KV and batch scratch, not host staging, driver memory or peak RSS. If the
-layout does not fit, loading fails before device preparation. `serve` reports
-the error to stderr and stays faulted for health checks until shutdown; it
-never becomes ready. Use `--kv-blocks <n>` to change the fixed KV pool size
-(default 2,048 blocks of 16 tokens each). Fewer blocks reduce resident bytes
+layout does not fit, loading fails before device preparation. `serve` closes the
+listener and exits nonzero on a startup error. Use `--kv-blocks <n>` to change
+the fixed KV pool size (default 2,048 blocks of 16 tokens each). Fewer blocks reduce resident bytes
 but also reduce shared cache capacity and the maximum reachable span for
 an individual request. Requests that cannot fit even in an empty pool are
 rejected; temporary pressure still uses deferral and preemption. Nothing
@@ -38,8 +37,9 @@ total resident bytes, KV blocks, and KV bytes to stderr. Other loaders reject
 both controls rather than falling back. To calculate the same layout on the
 host before loading, run `ribn inspect /path/to/gemma-package` with the same
 `--quantize` and `--kv-blocks` options. Pass `--max-resident-bytes` to check
-a cap without reserving it. Inspection does not read weights or establish
-device availability, free memory, or allocation success.
+a cap without reserving it; `inspect` prints the layout and exits nonzero if
+it exceeds the cap. Inspection does not read weight data or tell you whether
+the device is available, how much memory is free, or whether allocation will succeed.
 
 The adapter binds only to loopback. It has no authentication, TLS or authorization
 boundary; do not expose it through a proxy. This is an experimental OpenAI-style

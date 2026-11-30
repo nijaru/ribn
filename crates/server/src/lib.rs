@@ -30,7 +30,8 @@ use state::{ConnectionGuard, State};
 pub enum ServerError {
     Config(&'static str),
     Io(io::Error),
-    Model(TextError),
+    Load(TextError),
+    Shutdown(TextError),
     Task(tokio::task::JoinError),
 }
 
@@ -39,7 +40,8 @@ impl fmt::Display for ServerError {
         match self {
             Self::Config(e) => f.write_str(e),
             Self::Io(e) => e.fmt(f),
-            Self::Model(e) => e.fmt(f),
+            Self::Load(e) => write!(f, "could not load model: {e}"),
+            Self::Shutdown(e) => write!(f, "could not shut down model: {e}"),
             Self::Task(e) => e.fmt(f),
         }
     }
@@ -49,7 +51,7 @@ impl std::error::Error for ServerError {
         match self {
             Self::Config(_) => None,
             Self::Io(e) => Some(e),
-            Self::Model(e) => Some(e),
+            Self::Load(e) | Self::Shutdown(e) => Some(e),
             Self::Task(e) => Some(e),
         }
     }
@@ -65,7 +67,6 @@ pub struct Server {
     state: Arc<State>,
     connections: JoinSet<()>,
     owner: Option<TextOwner>,
-    load_error: Option<TextError>,
     loading: Option<LoadFuture>,
     started: bool,
 }
@@ -89,7 +90,6 @@ impl Server {
             state,
             connections: JoinSet::new(),
             owner: None,
-            load_error: None,
             loading: None,
             started: false,
         })
@@ -105,9 +105,9 @@ impl Server {
         self.state.readiness()
     }
 
-    /// Serve through one load attempt until shutdown. A failed load stays faulted
-    /// with health/metrics available until shutdown. Cancelling this future stops
-    /// its caller, not device cleanup: call `shutdown_async` on the retained server.
+    /// Serve health/metrics while loading, then serve the model until shutdown.
+    /// A failed load closes transport and returns the error. Cancelling this future
+    /// stops its caller, not device cleanup: call `shutdown_async` on the retained server.
     ///
     /// # Errors
     /// Socket/task failure, loading failure, or retryable model cleanup failure.
@@ -122,10 +122,9 @@ impl Server {
         self.started = true;
         self.loading = Some(Box::pin(load));
         tokio::pin!(shutdown);
-        let mut failure = None;
-        loop {
+        let failure = loop {
             tokio::select! {
-                () = &mut shutdown => break,
+                () = &mut shutdown => break None,
                 result = async {
                     match &mut self.loading {
                         Some(load) => load.await,
@@ -133,12 +132,14 @@ impl Server {
                     }
                 }, if self.loading.is_some() => {
                     self.loading = None;
-                    self.loaded(result);
+                    match result {
+                        Ok(owner) => self.loaded(owner),
+                        Err(error) => break Some(ServerError::Load(error)),
+                    }
                 }
                 joined = self.connections.join_next(), if !self.connections.is_empty() => {
                     if let Some(Err(e)) = joined {
-                        failure = Some(ServerError::Task(e));
-                        break;
+                        break Some(ServerError::Task(e));
                     }
                 }
                 accepted = async {
@@ -148,34 +149,20 @@ impl Server {
                     }
                 } => {
                     if let Err(error) = self.handle_accepted(accepted, |socket| socket.set_nodelay(true)) {
-                        failure = Some(ServerError::Io(error));
-                        break;
+                        break Some(ServerError::Io(error));
                     }
                 }
             }
-        }
-        self.close_transport().await;
-        let cleanup = self.shutdown_async().await;
-        if let Some(failure) = failure {
-            cleanup?;
-            return Err(failure);
-        }
-        cleanup
+        };
+        self.shutdown_async().await?;
+        failure.map_or(Ok(()), Err)
     }
 
-    fn loaded(&mut self, result: Result<TextOwner, TextError>) {
-        match result {
-            Ok(owner) => {
-                if self.state.readiness() == Readiness::Loading {
-                    self.state.install(owner.model().clone());
-                }
-                self.owner = Some(owner);
-            }
-            Err(error) => {
-                self.load_error = Some(error);
-                self.state.set_phase(Readiness::Faulted);
-            }
+    fn loaded(&mut self, owner: TextOwner) {
+        if self.state.readiness() == Readiness::Loading {
+            self.state.install(owner.model().clone());
         }
+        self.owner = Some(owner);
     }
 
     fn handle_accepted(
@@ -270,18 +257,15 @@ impl Server {
         if let Some(load) = &mut self.loading {
             let result = load.await;
             self.loading = None;
-            self.loaded(result);
+            self.loaded(result.map_err(ServerError::Load)?);
         }
         if let Some(owner) = &mut self.owner {
             if let Err(error) = owner.shutdown_async().await {
                 self.state.set_phase(Readiness::Faulted);
-                return Err(ServerError::Model(error));
+                return Err(ServerError::Shutdown(error));
             }
             self.state.clear_model();
             self.owner = None;
-        }
-        if let Some(error) = &self.load_error {
-            return Err(ServerError::Model(error.clone()));
         }
         Ok(())
     }
