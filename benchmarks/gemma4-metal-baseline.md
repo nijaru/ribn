@@ -3509,10 +3509,39 @@ and 77.942765%. The only mixed-schedule answer difference is `journalism`
 against `the profession of journalism` (Ribn first), using the same whole-answer
 scorer. Both runs report 26,421 prompt tokens; Ribn and MLX-LM report 1,224
 and 1,226 completion tokens respectively. The two server groups retired
-cleanly. This single pair does not qualify repeatability, overload admission,
-pressure, or recovery. Repeat in counterbalanced order before making a
-comparative serving claim; keep burst TTFT and dispatch deferral distinct.
+cleanly. This first pair alone does not establish repeatability, overload
+admission, pressure or recovery. The reverse-order repeat follows.
 
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T034836Z/`
 contains the predeclared plan, exact schedule, native exports, offer check,
 SLO partition and frozen scores.
+
+### Reverse-order BF16 c4 mixed-arrival repeat (2026-11-30)
+
+The same schedule, server settings, executable bytes and client dependencies
+were retained. This time MLX-LM ran first. All four runs across the two
+pairs verify 128 terminals each, peak at four overlapping client request
+lifetimes, and have no observed rejection or cancellation. Each engine
+returns exactly the same text, finish and usage per question in both runs;
+Ribn has one per-question gain and no loss to MLX-LM in each pair.
+
+| Model process order | Ribn burst / spaced passes | MLX-LM burst / spaced passes | Ribn joint / 128 | MLX-LM joint / 128 | Audited goodput (req/s), Ribn / MLX-LM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ribn, then MLX-LM | 59 / 64 | 27 / 46 | 123 | 73 | 1.950 / 1.152 |
+| MLX-LM, then Ribn | 36 / 64 | 29 / 43 | 100 | 72 | 1.580 / 1.135 |
+
+Ribn's dispatch attainment is higher in both observed pairs, but its burst
+result drops from 59/64 to 36/64. All 28 Ribn misses in the repeat are burst
+requests, and 26 miss TTFT. Spaced attainment stays 64/64. The benchmark
+does not isolate process order as the cause. The epoch send-offset upper
+extrema in the repeat are 44 ms for Ribn and 1,112 ms for MLX-LM; they remain
+diagnostic, not aligned planned-arrival latency.
+
+Use both pairs as the dispatch baseline for this exact schedule. Investigate
+burst TTFT variation before setting a target or changing execution policy.
+The measurements do not rank other workloads or qualify intended-arrival SLOs,
+overload, pressure or recovery.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T035725Z/`
+includes the native exports, clean retirement, and `repeats.json` with the
+verified same-engine comparisons.
