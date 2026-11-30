@@ -34,9 +34,17 @@ Restoring it removes those seven losses. A
 [held-out Qwen screen](../benchmarks/runtime-contract.md#qwen-held-out-answer-quality-at-c1-and-c4-2026-11-30)
 then matches all 32 answers, finishes, and core token counts at c1 and c4.
 With that work held constant, two opposite-order c4 pairs drain in about
-59 s for Ribn versus 5.1–5.3 s for llama.cpp. The large c1 first-content gap
-makes measured prefill cost the next comparison, before changing queue
-policy. This is one finite backlog, not competitive acceptance.
+59 s for Ribn versus 5.1–5.3 s for llama.cpp. The
+[serial CUDA trace](../benchmarks/runtime-contract.md#qwen-serial-first-content-attribution-2026-11-30)
+finds CUDA activity across 96–97% of Ribn's first-content window, led by
+quantized projections, with recurrent updates and long-prompt attention
+also material. A [width-16 IQ4_XS screen](../benchmarks/runtime-contract.md#width-16-projection-component-screen)
+reduces time on captured FFN down-projection operands by about 25% without
+changing output bits. Advance the independently bounded prefill lane only
+after screening the remaining dominant formats and common histories. The
+driver now offers already-committed events before its next submit; that host
+fix does not address the device gap. Recurrent/attention work and c4 physical
+packing and peer waits have separate gates. No competitive acceptance yet.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
