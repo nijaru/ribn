@@ -35,6 +35,8 @@ mod encoder_ops;
 #[cfg(feature = "cuda")]
 mod model_ops;
 #[cfg(feature = "cuda")]
+mod ordered_gdn;
+#[cfg(feature = "cuda")]
 mod quantized;
 #[cfg(feature = "cuda")]
 mod serving;
