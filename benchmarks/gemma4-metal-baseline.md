@@ -3611,12 +3611,45 @@ client timestamps.
 The large historical miss count did not recur: the capture has two burst
 TTFT misses, versus four and 26 in the uninstrumented pairs. The receipt
 localizes the largest interval in this run, not the cause of the historical
-variation or the effect of enabling instrumentation. The next attribution
-boundary is first actual prefill submission after admission, then completion
-through first token commit. The current receipt does not separate scheduling
-wait from submitted work, measure kernel time, or attest physical batch width.
+variation or the effect of enabling instrumentation. This five-mark receipt
+does not split the interval at first prefill submit, measure kernel time, or
+attest physical batch width.
 
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T043608Z-server-timing/`
 contains the frozen input hash, native exports, revalidation, stage analysis
 and clean server retirement. This run used the five-mark receipt; revalidate
 it with `3b8273e` rather than inferring a submit mark.
+
+#### First prefill submit in the mixed-c4 tail (2026-11-30)
+
+One fresh Ribn server at `b0aa635` replayed the same frozen E4B BF16 trace
+with the six-mark receipt. All 128 terminals and receipts revalidate, and
+text, usage and finish match both uninstrumented Ribn runs. Client lifetimes
+peak at four; burst launches span at most 7.75 ms, with no other group's
+request still live at burst start. The frozen runs were not rerun or changed.
+
+| Cohort | Admission to first submit (ms) | First submit to first token (ms) |
+| --- | ---: | ---: |
+| All burst requests (64) | 0.004 / 0.011 / 236.90 | 209.32 / 335.78 / 455.48 |
+| Longest admission-to-token quarter of bursts (16) | 0.007 / 236.90 / 236.90 | 265.15 / 455.48 / 455.48 |
+| All spaced requests (64) | 0.003 / 0.007 / 0.039 | 104.96 / 273.59 / 295.04 |
+
+Each cell is median / nearest-rank p95 / max. The 16 long bursts took
+239–455 ms from admission to first token. In 14, first submit followed
+admission by no more than 15 µs; the other two waited 230 and 237 ms before
+submit, longer than their respective 113 and 159 ms after it. These were
+the only pre-submit waits above 1 ms in the 64 burst requests. The long
+interval usually lies after the first submit, but the pre-submit tail is
+real and the median alone hides it.
+
+The executor submit mark is a runtime boundary, not a device launch. The
+later interval includes executor polling, work on shared batches, gaps
+between prefill chunks, and token commit. This diagnostic does not assign
+the delay to a kernel, explain the historical miss count, or change the
+ranking evidence. To narrow the later interval, distinguish time with the
+request in a submitted batch from time between its batches before choosing
+a tuning target.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T051517Z-prefill-submit/`
+contains the pinned client dependencies, source and artifact digests,
+raw export, exact revalidation, per-request split and clean server retirement.
