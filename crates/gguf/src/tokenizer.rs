@@ -80,7 +80,7 @@ pub struct GgufTokenizer {
     special_markers: Vec<(String, u32)>,
     bos_token_id: Option<u32>,
     eos_token_id: u32,
-    /// Additional declared EOS IDs from `tokenizer.ggml.eos_token_ids`.
+    /// Additional ends of generation normalized from tokenizer metadata.
     additional_eos_token_ids: Vec<u32>,
     padding_token_id: Option<u32>,
     token_ids: BTreeMap<String, u32>,
@@ -374,8 +374,8 @@ impl GgufTokenizer {
         self.eos_token_id
     }
 
-    /// Stop IDs the artifact declares for every request: its primary EOS plus
-    /// any additional distinct IDs from `tokenizer.ggml.eos_token_ids`.
+    /// End-of-generation IDs for every request, with the primary EOS first.
+    /// Includes declared alternatives and the Qwen split document/turn convention.
     #[must_use]
     pub fn stop_token_ids(&self) -> Vec<u32> {
         let mut stops = Vec::with_capacity(1 + self.additional_eos_token_ids.len());
@@ -386,7 +386,7 @@ impl GgufTokenizer {
 
     /// Stop IDs for a chat request whose prompt is `prompt_tokens`.
     ///
-    /// The declared EOS IDs always stop. So does every control token the prompt
+    /// The base stop IDs always stop. So does every control token the prompt
     /// itself contains: those are the delimiters the chat template rendered for
     /// this conversation, so a model that emits one is ending or restarting a
     /// turn rather than writing text. Grounding and vision markers are control
@@ -728,7 +728,8 @@ impl GgufTokenizer {
             ));
         }
         let eos_token_id = required_u32(metadata, "tokenizer.ggml.eos_token_id")?;
-        let declared_eos = optional_u32_array(metadata, "tokenizer.ggml.eos_token_ids")?;
+        let eos_ids_key = "tokenizer.ggml.eos_token_ids";
+        let declared_eos = optional_u32_array(metadata, eos_ids_key)?;
         let bos_token_id = optional_u32(metadata, "tokenizer.ggml.bos_token_id")?;
         let padding_token_id = optional_u32(metadata, "tokenizer.ggml.padding_token_id")?;
         if std::iter::once(eos_token_id)
@@ -741,7 +742,27 @@ impl GgufTokenizer {
                 "special token ID outside vocabulary",
             ));
         }
-        let additional_eos_token_ids = additional_eos_token_ids(eos_token_id, declared_eos);
+        let model = required_string(metadata, "tokenizer.ggml.model")?;
+        let pretokenizer = required_string(metadata, "tokenizer.ggml.pre")?;
+        let mut additional_eos_token_ids = additional_eos_token_ids(eos_token_id, declared_eos);
+        let is_control = |id, spelling: &str| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|index| tokens.get(index).zip(token_types.get(index)))
+                .is_some_and(|(text, kind)| text == spelling && *kind == TOKEN_TYPE_CONTROL)
+        };
+        // Qwen chat exports can declare im_end as the single EOS and
+        // endoftext as BOS, although endoftext still terminates the document.
+        // Do not infer that role from BOS alone or override an explicit list.
+        if !metadata.contains_key(eos_ids_key)
+            && model == "gpt2"
+            && pretokenizer == "qwen35"
+            && is_control(eos_token_id, "<|im_end|>")
+            && let Some(bos) = bos_token_id
+            && is_control(bos, "<|endoftext|>")
+        {
+            additional_eos_token_ids.push(bos);
+        }
         let token_ids = build_token_ids(&tokens)?;
         let merge_ranks = build_merge_ranks(&merges)?;
         let special_markers = build_special_markers(&tokens, &token_types)?;
@@ -756,8 +777,8 @@ impl GgufTokenizer {
             })
             .transpose()?;
         Ok(Self {
-            model: required_string(metadata, "tokenizer.ggml.model")?,
-            pretokenizer: required_string(metadata, "tokenizer.ggml.pre")?,
+            model,
+            pretokenizer,
             chat_template: chat_template.map(|source| Arc::new(PreparedChatTemplate::new(source))),
             tokens,
             merges,
@@ -1039,6 +1060,80 @@ mod tests {
             tokenizer.stop_token_ids(),
             vec![1, 2],
             "the artifact's declared IDs come first, without duplicates"
+        );
+    }
+
+    #[test]
+    fn qwen_split_bos_and_chat_eos_preserve_the_document_stop() {
+        let mut metadata = BTreeMap::from([
+            (
+                "tokenizer.ggml.model".to_owned(),
+                MetadataValue::String("gpt2".into()),
+            ),
+            (
+                "tokenizer.ggml.pre".to_owned(),
+                MetadataValue::String("qwen35".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".to_owned(),
+                MetadataValue::Array(
+                    ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "x"]
+                        .map(|text| MetadataValue::String(text.into()))
+                        .into(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges".to_owned(),
+                MetadataValue::Array(vec![]),
+            ),
+            (
+                "tokenizer.ggml.token_type".to_owned(),
+                MetadataValue::Array([3, 3, 3, 1].map(MetadataValue::I32).into()),
+            ),
+            (
+                "tokenizer.ggml.bos_token_id".to_owned(),
+                MetadataValue::U32(0),
+            ),
+            (
+                "tokenizer.ggml.eos_token_id".to_owned(),
+                MetadataValue::U32(2),
+            ),
+        ]);
+        let tokenizer = GgufTokenizer::from_metadata(&metadata).unwrap();
+        assert_eq!(tokenizer.stop_token_ids(), [2, 0]);
+        assert_eq!(tokenizer.chat_stop_token_ids(&[1, 3]), [2, 0, 1]);
+
+        let mut other = metadata.clone();
+        other.insert(
+            "tokenizer.ggml.pre".into(),
+            MetadataValue::String("gpt-4o".into()),
+        );
+        assert_eq!(
+            GgufTokenizer::from_metadata(&other)
+                .unwrap()
+                .stop_token_ids(),
+            [2]
+        );
+
+        let mut other = metadata.clone();
+        other.insert("tokenizer.ggml.bos_token_id".into(), MetadataValue::U32(1));
+        assert_eq!(
+            GgufTokenizer::from_metadata(&other)
+                .unwrap()
+                .stop_token_ids(),
+            [2]
+        );
+
+        // Explicit metadata takes precedence over the format convention.
+        metadata.insert(
+            "tokenizer.ggml.eos_token_ids".into(),
+            MetadataValue::Array(vec![]),
+        );
+        assert_eq!(
+            GgufTokenizer::from_metadata(&metadata)
+                .unwrap()
+                .stop_token_ids(),
+            [2]
         );
     }
 

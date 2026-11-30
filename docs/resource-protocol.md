@@ -861,9 +861,13 @@ proves requests feasible within a continuation-memory grant.
 
 Stop IDs and control-token visibility are model-owned, never a model-name list in
 routing or scheduling. Gemma 4 uses its generation metadata's stop IDs and otherwise
-preserves special markers. The GGUF processor uses the following policy: every request carries
-the artifact's declared EOS IDs, and a chat request also carries each control token its
-**own** rendered prompt used: those are the delimiters that conversation's template
+preserves special markers. Each GGUF request carries the base end-of-generation IDs
+from the tokenizer. For Qwen GPT-2 BPE without an explicit EOS list, when the primary
+EOS is the control token `<|im_end|>` and BOS is the control token `<|endoftext|>`,
+both end generation. This preserves the document stop in exports with a single EOS
+field without turning arbitrary BOS or control tokens into stops.
+A chat request also carries each control token its **own** rendered prompt used:
+those are the delimiters that conversation's template
 rendered, so a model emitting one is ending or restarting a turn rather than writing
 text. Grounding and vision markers are control tokens too, which is why they stop
 exactly when a conversation used them and a raw prompt adds nothing. Control tokens

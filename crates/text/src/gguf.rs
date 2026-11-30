@@ -69,9 +69,8 @@ impl TextProcessor for GgufProcessor {
                 tokens.len(),
             ));
         }
-        // A chat turn ends at the artifact's declared EOS IDs and at the
-        // delimiters its own prompt used; raw prompts and token inputs carry no
-        // template structure to delimit.
+        // Use the tokenizer's base stop set for every input. Chat also stops
+        // at the delimiters its own rendered prompt used.
         let stop_tokens = if chat {
             self.tokenizer.chat_stop_token_ids(&tokens)
         } else {
