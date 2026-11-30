@@ -18,6 +18,12 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"ribn","messages":[{"role":"user","content":"Explain a mutex."}],"max_tokens":64,"stream":true}'
 ```
 
+For Qwen GGUF on CUDA, `run` and `serve` accept
+`--experimental-wide-prefill` to use the separately prepared 16-token prompt
+lane. It requires extra GPU scratch, does not change decode batch sizes, and
+is off by default. See the [pinned Qwen device checks](../benchmarks/runtime-contract.md#ordered-recurrence-in-the-width-16-lane)
+for the tested scope.
+
 For Gemma 4, pass the local package directory to the same command:
 `serve /path/to/gemma-package`, built with `--features metal` on macOS or
 `--features cuda` on NVIDIA. Gemma uses its prepared context (16K paged KV

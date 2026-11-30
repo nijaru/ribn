@@ -100,6 +100,9 @@ pub(crate) struct LoadArgs {
     /// Maximum active sequences.
     #[arg(long, value_name = "N", help_heading = "Qwen GGUF options")]
     max_sequences: Option<NonZeroUsize>,
+    /// Opt into experimental 16-token CUDA prefill for Qwen GGUF.
+    #[arg(long, help_heading = "Qwen GGUF options")]
+    experimental_wide_prefill: bool,
     #[command(flatten)]
     gemma: GemmaArgs,
 }
@@ -142,6 +145,7 @@ impl From<LoadArgs> for ribn_text::LocalModelOptions {
             device: args.device,
             context_tokens: args.context_length.map(NonZeroU32::get),
             max_sequences: args.max_sequences.map(NonZeroUsize::get),
+            experimental_wide_prefill: args.experimental_wide_prefill,
             quantize: args.gemma.quantize.map(Into::into),
             metal_kv_blocks: args.gemma.kv_blocks,
             max_resident_bytes: args.gemma.max_resident_bytes,
