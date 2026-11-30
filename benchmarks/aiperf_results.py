@@ -6,6 +6,7 @@ from collections import Counter
 from fractions import Fraction
 from itertools import pairwise
 from statistics import median
+from urllib.parse import urlsplit
 
 from aiperf_clock import TIMESTAMP_UNCERTAINTY_NS, exported_epoch_ns
 from aiperf_stream import (
@@ -254,6 +255,11 @@ def client_empty_stop_usage(record, raw, manifest):
 
 
 def validate(directory):
+    _, _, report = _audit(directory)
+    return report
+
+
+def _audit(directory):
     snapshot = (directory / "manifest.toml").read_bytes()
     manifest = parse_manifest(snapshot)
     require(
@@ -426,7 +432,7 @@ def validate(directory):
                 provenance.get("client_timezone"),
             )
     verified_terminals = successful + len(empty_stop_usage)
-    return {
+    report = {
         "protocol_valid": not invalid and not warmup_errors and successful > 0,
         "quality_scope": manifest["run"]["quality_scope"],
         "attempted_requests": expected,
@@ -463,4 +469,90 @@ def validate(directory):
         "performance_metrics_audited": False,
         "readiness": "Automatic probes disabled; endpoint must already be ready. Zero warmup does not prove cold state.",
         "limitations": "Protocol/usage, prompt multiset, specified raw-clock/usage-ratio, UTC single-phase aggregate request/output-token/goodput rates and configured joint SLO count/fraction audit only; not observed token intervals, aggregate percentiles, planned arrivals, HTTP EOF, numerical, GPU or physical-memory qualification.",
+    }
+    return manifest, provenance, report
+
+
+def _fixed_offer(directory, side):
+    try:
+        manifest, invocation, report = _audit(directory)
+        # For a fixed schedule, _audit binds every profiling attempt (including
+        # failures) to one trace row and verifies the hash of that same snapshot.
+        require(report["trace_cohort"] is not None, "requires fixed_schedule")
+        if not report["protocol_valid"]:
+            invalid = report["invalid_requests"]
+            detail = (
+                f"request {invalid[0]['request_id']}: {invalid[0]['error']}"
+                if invalid
+                else "no audited successful requests"
+            )
+            raise ValueError(f"native exports did not pass validation: {detail}")
+        for field in ("python", "platform", "client_timezone"):
+            value = invocation.get(field)
+            require(isinstance(value, str) and value.strip(), f"missing client {field}")
+    except (ValueError, OSError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"{side} run {directory}: {error}") from error
+    return manifest, invocation, report
+
+
+def compare(left, right):
+    """Check declared fixed-schedule offers; keep the observed outcomes separate."""
+    left_manifest, left_invocation, left_report = _fixed_offer(left, "left")
+    right_manifest, right_invocation, right_report = _fixed_offer(right, "right")
+    for section, ignored in {
+        "run": {"name", "engine", "engine_version", "engine_commit"},
+        "model": {"id"},
+        "hardware": set(),
+        "server": {"base_url", "command"},
+        "workload": {"trace_file"},
+        "sampling": set(),
+        "slo": set(),
+    }.items():
+        a = left_manifest.get(section, {})
+        b = right_manifest.get(section, {})
+        for field in sorted((a.keys() | b.keys()) - ignored):
+            require(
+                field in a and field in b and a[field] == b[field],
+                f"{section}.{field} differs",
+            )
+    require(
+        urlsplit(left_manifest["server"]["base_url"]).scheme
+        == urlsplit(right_manifest["server"]["base_url"]).scheme,
+        "server URL scheme differs",
+    )
+    for field in ("python", "platform", "client_timezone"):
+        require(
+            left_invocation[field] == right_invocation[field], f"client {field} differs"
+        )
+    trace_sha256 = left_invocation["trace_sha256"]
+    require(trace_sha256 == right_invocation["trace_sha256"], "trace bytes differ")
+
+    def outcomes(directory, report):
+        return {
+            "directory": str(directory),
+            **{
+                key: report[key]
+                for key in (
+                    "attempted_requests",
+                    "successful_requests",
+                    "failed_requests",
+                    "issued_load",
+                    "terminal_usage",
+                    "slo_attainment",
+                    "aggregate_rate_audit",
+                )
+            },
+        }
+
+    return {
+        "matched_offered_workload": True,
+        "trace_sha256": trace_sha256,
+        "matched_attempts_per_run": left_report["trace_cohort"]["matched_attempts"],
+        "slo": left_report["slo"],
+        "left": outcomes(left, left_report),
+        "right": outcomes(right, right_report),
+        "limitations": (
+            "Matched declared inputs and client settings, not equal dispatch timing, "
+            "server admission, model quality, hardware attestation or a performance ranking."
+        ),
     }

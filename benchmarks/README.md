@@ -711,6 +711,29 @@ reports the checked input offsets and attempt coverage; `issued_load` still repo
 actual starts, with no configured request rate. Keep the snapshot and exports at
 their recorded location when revalidating.
 
+Before treating two fixed-schedule runs as the same offered workload, check the
+pair:
+
+```sh
+python3 benchmarks/endpoint.py compare /path/to/left-run /path/to/right-run
+```
+
+This read-only check re-audits both runs from native exports, not from cached
+`validation.json` reports. Both must pass individually, cover every trace row
+exactly once (including failed attempts), and have the same verified trace hash.
+The check requires matching declared model artifact, revision, precision,
+tokenizer and revision, hardware, client environment (recorded Python,
+platform and timezone), telemetry, quality scope, seed, generation policy,
+concurrency cap, timeout and SLOs. Engine identity, server command, base URL
+(within the same HTTP scheme), API model ID and sidecar filename may differ.
+A mismatch exits nonzero.
+
+On success the JSON shows each run's attempted, successful and failed counts,
+issued-load summary, verified terminal usage and any audited SLOs and rates.
+Matching the offer does not imply equal dispatch timing, equal server admission
+or numerical quality. Check server-side limits, logs and model quality
+independently before comparing performance.
+
 The CPU replay gate exercises the actual runner at concurrency four and one, proves
 that the single-slot streams do not overlap, and retains a partial-overload cohort.
 It reconciles native relative send-lag scalars using the client's float64 epoch-offset

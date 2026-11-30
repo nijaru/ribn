@@ -11,7 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from aiperf_results import validate
+from aiperf_results import compare, validate
 from endpoint_config import AIPERF_VERSION, command, parse_manifest, require
 from endpoint_trace import parse_trace
 
@@ -81,7 +81,20 @@ def main():
         "validate", help="audit the copied manifest and native exports"
     )
     audit.add_argument("directory", type=Path)
+    pair = commands.add_parser(
+        "compare", help="re-audit two fixed-schedule runs for equal offered workloads"
+    )
+    pair.add_argument("left", type=Path)
+    pair.add_argument("right", type=Path)
     args = parser.parse_args()
+    if args.action == "compare":
+        try:
+            report = compare(args.left, args.right)
+        except ValueError as error:
+            print(f"benchmark comparison failed: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0
     directory = args.output if args.action == "run" else args.directory
     try:
         report = (
