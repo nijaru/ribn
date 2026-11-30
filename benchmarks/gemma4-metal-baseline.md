@@ -3419,3 +3419,36 @@ SLO, performance ranking or broader quality claims from this single pair.
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T033059Z/`.
 The first preparation selected a different archived corpus and was rejected before
 server startup. The completed pair uses the sealed corpus with no replaced runs.
+
+### Frozen endpoint QA at concurrency four (2026-11-30)
+
+The same BF16 executable and incumbent server source, with the same package
+and Python dependencies, complete all 128 frozen requests per engine at c4.
+Set `max_concurrency = 4` in both manifests and `--max-requests 4` for Ribn;
+leave the other settings above unchanged. The engines ran serially in the
+reverse order of c1, MLX-LM first. Both exited zero and their groups retired
+cleanly. The offer check passed on the c4 pair. The client clocks show four
+overlapping request lifetimes at 108 starts for Ribn and 117 for MLX-LM;
+this does not establish concurrent GPU work or physical batch width.
+
+| Engine | Verified terminals | Stop / length | Completion tokens | Exact matches | Mean token F1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MLX-LM | 128/128 | 127 / 1 | 1,244 | 69/128 | 78.035771% |
+| Ribn | 128/128 | 127 / 1 | 1,224 | 69/128 | 78.333390% |
+
+Ribn's text, usage and finish reason match its c1 control on all 128
+questions. MLX-LM changes two answers at c4: it now returns `journalism`
+on `5730005db2c2fd1400568704`, but adds an explanation to
+`56f8575aaef2371900625ffe`. On the latter, the two full answers both
+miss exact match; Ribn's F1 is 2/3 and MLX-LM's is 2/7. The c4 comparison
+therefore passes with one gain and no losses. This is observed concurrency
+sensitivity, not an isolated diagnosis of the incumbent's batching path.
+
+Use BF16 c4 for the next matched mixed-arrival SLO comparison. Keep the same
+quality policy, qualify server admission under offered load, and distinguish
+client dispatch latency from planned-arrival latency. This finite quality
+screen does not qualify c8, lower precision, pressure, or a speed ranking.
+
+Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T034056Z/`
+retains the raw runs, scoring receipt, asset and executable identities, and
+the c1/c4 control in `decision.json`.

@@ -44,11 +44,13 @@ Neither workload establishes a clean competitive ranking.
    orchestrator or a new prerequisite for the first comparison. The
    [2026-11-11 frozen HTTP QA](../benchmarks/gemma4-cuda-baseline.md#frozen-corpus-http-qa-2026-11-11)
    completes 128/128 at c1/c4 for both engines, but retains two native lexical
-   losses against SGLang. The [model-wide Metal BF16 c1 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-one-2026-11-30)
-   matches the pinned MLX-LM offer and shows no per-question loss. That single
-   pair does not qualify packed execution, pressure, or competitive serving;
-   extend the frozen screen to higher concurrency before pairing it with
-   mixed-arrival SLO runs.
+   losses against SGLang. The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
+   shows no per-question loss to pinned MLX-LM at c1 or c4. Ribn's 128 c4
+   terminal results match its c1 control; MLX-LM changes two answers. Use
+   BF16 c4 for the first matched mixed-arrival SLO comparison, with a
+   checked admission envelope and dispatch-based timing kept distinct from
+   planned-arrival timing. The quality screen does not qualify physical
+   packing, pressure, or competitive serving.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host
