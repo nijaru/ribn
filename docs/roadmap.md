@@ -30,9 +30,13 @@ short-prompt prefill on the current device path and resolve output
 quality differences before choosing a kernel or scheduler change. A
 [16-question Qwen pilot](../benchmarks/runtime-contract.md#qwen-equal-artifact-answer-quality-pilot-2026-11-30)
 found that the exported tokenizer's single EOS lost the document stop.
-Restoring it removes the seven observed per-question losses on the same
-pilot. Validate held-out quality at c1/c4 before using it in a serving
-comparison. Neither workload establishes a competitive ranking.
+Restoring it removes those seven losses. A
+[held-out Qwen screen](../benchmarks/runtime-contract.md#qwen-held-out-answer-quality-at-c1-and-c4-2026-11-30)
+then matches all 32 answers, finishes, and core token counts at c1 and c4.
+With that work held constant, two opposite-order c4 pairs drain in about
+59 s for Ribn versus 5.1–5.3 s for llama.cpp. The large c1 first-content gap
+makes measured prefill cost the next comparison, before changing queue
+policy. This is one finite backlog, not competitive acceptance.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
