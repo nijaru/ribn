@@ -1924,12 +1924,68 @@ usage is not a same-work latency comparison against the original build.
 The pinned CUDA HTTP parity/disconnect/peer-progress gate also passes
 (1/1, 20.44 s); the device retires to its 39 MiB baseline.
 
-This is a targeted stop-policy repair, not independent validation on unseen
-questions. Pin a held-out quality cohort and check c1/c4 before using Qwen
-timings for a replacement decision. Logs, scripts and raw exports are in
+This is a targeted stop-policy repair. The [held-out check below](#qwen-held-out-answer-quality-at-c1-and-c4-2026-11-30)
+uses new questions. Pilot logs, scripts and raw exports are in
 `benchmarks/results/qualification/qwen-squad-pilot/20261130T074757Z/`
 and `benchmarks/results/qualification/qwen-squad-pilot/20261130T075634Z-document-stop/`
 in the desktop checkout.
+
+### Qwen held-out answer quality at c1 and c4 (2026-11-30)
+
+Take the first 32 questions after the original pilot in the frozen SQuAD v1.1
+selection, accepting only distinct passages not used by the pilot. Freeze the
+same raw completion format and greedy/EOS policy before launching either
+server. The trace hash is
+`0f6f7be5a34f7750cfbc4999025b6b2c2bd28e4eb7a1925884f46cb5cf37d55f`.
+Ribn (`d2fe2b2`) and llama.cpp (`6050b467c`) use the same hash-verified
+GGUF and 1,536 positions per active slot. AIPerf 0.13.0 issues zero-offset
+backlogs at c1 and c4, with a 64-token cap and no warmup. Run order was
+Ribn c1, llama.cpp c1, llama.cpp c4, Ribn c4, on Fedora 44/RTX 4090.
+
+All four runs complete 32/32. The 32 visible texts, finish reasons and core
+terminal usage counts match per question both across engines and across caps.
+Each run reports 6,648 prompt and 374 completion tokens, two length finishes,
+21/32 exact matches and 85.25% mean F1. The archived SQuAD evaluator independently
+reproduces all 128 scores. AIPerf's recorded start-to-DONE intervals overlap at
+one and four streams as configured; that is not a physical batch-width check.
+Ribn's final counters show 32 completions, no failures, rejections, abandonments
+or active requests at either cap. The GPU returns to its 241 MiB starting
+reading with no compute apps. Core usage equality does not attest input or
+output token IDs; llama.cpp additionally reports a zero cached-token count.
+
+#### Same-work c4 serving diagnostic
+
+A second fresh c4 pair reverses the engine order and repeats the same trace.
+All four c4 runs match text, finish reason and core usage on every question.
+Ribn again retires with 32 completions and no rejections, failures or active
+requests. No profiling or new instrumentation ran during the comparisons.
+
+| Cap and order | Engine | Active drain | Output tok/s | First content median / p95 | Last content median / p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| c1, Ribn first | Ribn | 60.37 s | 6.19 | 1,330 / 2,765 ms | 1,542 / 4,509 ms |
+| c1, Ribn first | llama.cpp | 9.89 s | 37.80 | 75 / 133 ms | 206 / 1,379 ms |
+| c4, llama.cpp first | Ribn | 59.37 s | 6.30 | 4,355 / 7,068 ms | 5,840 / 19,131 ms |
+| c4, llama.cpp first | llama.cpp | 5.33 s | 70.15 | 190 / 292 ms | 426 / 2,911 ms |
+| c4, Ribn first | Ribn | 59.34 s | 6.30 | 4,369 / 7,098 ms | 5,753 / 19,414 ms |
+| c4, Ribn first | llama.cpp | 5.07 s | 73.74 | 190 / 289 ms | 419 / 2,661 ms |
+
+Active drain spans the first recorded client start to last received `[DONE]`.
+Throughput counts all 374 reported output tokens over that interval. Content
+latency starts at each request's actual client start; p95 is nearest rank in
+each finite run. This credit-limited backlog is not a matched planned-arrival
+trace, a saturated load sweep or a product SLO. It has no measured physical
+memory peak or native-client cross-check. The c4 gap persists in both orders
+with the same answers and reported work, rather than being an artifact of
+Ribn continuing past EOS. Ribn's c4 drain barely changes from the single c1
+check, and a large first-content gap already exists at c1.
+
+Next, separate actual Qwen prefill cost from scheduling and decode interference
+on this cohort. Start with the serial first-content gap; use measured device
+work to select a projection or layout change, then repeat at c4. Do not infer
+a cause from the timing table or revive the failed MMVQ candidate without a
+new numerical gate. Scripts, raw exports and manifests are on desktop under
+`benchmarks/results/qualification/qwen-squad-heldout/20261130T181935Z/`
+and `benchmarks/results/qualification/qwen-squad-heldout/20261130T183156Z-reverse-c4/`.
 
 ### Current-source equal-artifact endpoint diagnostic (2026-11-04)
 
