@@ -27,29 +27,29 @@ both engines complete 32/32 after the HTTP slot cap increases. Ribn still
 misses the joint latency objective for eleven burst requests versus none
 for llama.cpp, and first content is slower even outside the burst. Trace
 short-prompt prefill on the current device path and resolve output
-quality differences before choosing a kernel or scheduler change.
-Neither workload establishes a clean competitive ranking.
+quality differences before choosing a kernel or scheduler change. A
+[16-question Qwen pilot](../benchmarks/runtime-contract.md#qwen-equal-artifact-answer-quality-pilot-2026-11-30)
+found that the exported tokenizer's single EOS lost the document stop.
+Restoring it removes the seven observed per-question losses on the same
+pilot. Validate held-out quality at c1/c4 before using it in a serving
+comparison. Neither workload establishes a competitive ranking.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
-### Local daily-use gate
+### Pinned loopback correctness
 
-Qualify the documented loopback workflow on the pinned Qwen CUDA and Gemma 4
-E4B BF16 Metal/CUDA paths before calling them ready for routine use. Require
-the ordinary CLI to start, report its backend and API model ID, serve
-discovery and real streamed usage, refuse invalid or overloaded requests
-without poisoning peers, recover after disconnect, and shut down cleanly.
-Use the independent model references for the supported continuation
-shapes. Device KV pressure, transport admission and numerical quality are
-separate checks.
-
-**Passed 2026-11-30 for the documented loopback workflow** on the pinned Qwen
-and Gemma BF16 artifacts with RTX 4090 CUDA, and Gemma BF16 with M3 Max Metal.
-See the [CUDA recheck](../benchmarks/runtime-contract.md#pinned-cuda-cli-and-correctness-recheck-2026-11-30),
+The 2026-11-30 checks exercised CLI startup, model discovery, streamed usage,
+refusals, peer progress, disconnect recovery, and shutdown. The device runs
+used the pinned Qwen and Gemma E4B BF16 artifacts on RTX 4090 CUDA, and Gemma
+E4B BF16 on M3 Max Metal. See the
+[CUDA recheck](../benchmarks/runtime-contract.md#pinned-cuda-cli-and-correctness-recheck-2026-11-30),
 [Metal pressure and oracle checks](../benchmarks/gemma4-metal-baseline.md#public-cli-bf16-pressure-recheck-2026-11-30),
 and [host overload check](../benchmarks/README.md#host-verification).
-The device checks cover the exercised histories and failure modes, not every
-long context or quantized variant. This gate does not qualify production
-exposure, general model support, or competitive serving.
+
+These are correctness checks for the tested histories and failure modes.
+Device KV pressure, transport admission and numerical quality are separate
+checks. They do not establish that Ribn can replace another engine for a
+workload. That requires comparable answer quality and serving results on the
+same workload, as well as the models, hardware, and API features it needs.
 
 ### Active deliveries
 
