@@ -457,8 +457,10 @@ establish identical inputs. Compare non-null fingerprints to check prompt identi
 request IDs and record order do not affect the digest, but repeated prompts retain
 their multiplicity. A missing, non-string or non-UTF-8-encodable prompt makes `sha256`
 null and lists its request ID in `unavailable_request_ids`, never silently dropping it.
-An otherwise properly recorded failure can still pass protocol accounting with an
-unavailable cohort; `protocol_valid` is not a matched-workload certificate.
+Failed attempts with a recorded payload must pass the same generation-policy
+checks as successful ones. A missing or empty payload can still pass protocol
+accounting as a failure, but makes the cohort unavailable. A matching prompt
+digest alone says nothing about the generation policy or admission envelope.
 
 The versioned `sha256-utf8-prompt-multiset-v1` algorithm hashes each decoded prompt's
 UTF-8 bytes without Unicode normalization, counts the resulting lowercase hex

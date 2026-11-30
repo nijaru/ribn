@@ -8,7 +8,12 @@ from itertools import pairwise
 from statistics import median
 
 from aiperf_clock import TIMESTAMP_UNCERTAINTY_NS, exported_epoch_ns
-from aiperf_stream import completion_stream, timestamp, validate_clocks
+from aiperf_stream import (
+    completion_stream,
+    timestamp,
+    validate_clocks,
+    validate_payload,
+)
 from endpoint_config import (
     AIPERF_VERSION,
     SLOS,
@@ -329,6 +334,11 @@ def validate(directory):
                 warmup_errors.append(failure)
             try:
                 validate_clocks(request)
+                # An absent payload leaves the prompt cohort unattested. When
+                # recorded, its policy must match even if the attempt failed.
+                payload = request.get("payload")
+                if payload is not None and payload != {}:
+                    validate_payload(request, manifest)
                 if slos:
                     require(
                         "good_request_count" not in record.get("metrics", {}),
