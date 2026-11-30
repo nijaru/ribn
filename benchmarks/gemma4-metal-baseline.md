@@ -3313,3 +3313,16 @@ The real text-facade archive also passed with a caller-supplied authority:
 its grant matched the native report while the model served and returned to
 zero after shutdown. The Graph control passed without a resident byte report.
 CPU-only CLI tests rejected this option for GGUF and non-Metal packages.
+
+### Packed batch preflight (2026-11-30)
+
+A direct two-slot offer of 33 tokens against 32 prepared rows now rejects
+without growing host staging or reserving pages. A separate two-slot offer
+needing two new pages with only one available leaves the pool's residency,
+cache statistics, and committed positions unchanged. Single-slot growth also
+checks feasibility before evicting. This does not change eviction policy for
+fitting offers or roll back cache evictions after an unrelated staging error.
+
+The Metal synthetic pressure, preemption/replay and prefix parity tests passed.
+Pinned E4B matched the text archive and passed the four-token CLI/SSE smoke
+at the same resident cap. No new throughput measurement ran.
