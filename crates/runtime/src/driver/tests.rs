@@ -63,6 +63,7 @@ struct Control {
     synced: AtomicUsize,
     dropped: AtomicBool,
     poll_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    second_submit_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 impl Default for Control {
     fn default() -> Self {
@@ -85,6 +86,7 @@ impl Default for Control {
             synced: AtomicUsize::new(0),
             dropped: AtomicBool::new(false),
             poll_gate: Mutex::new(None),
+            second_submit_gate: Mutex::new(None),
         }
     }
 }
@@ -146,6 +148,12 @@ impl GenerationExecutor for Model {
     }
     fn submit(&mut self, batch: &[BatchItem]) -> Result<SubmissionId, ExecutionError> {
         self.control.first_submit_entered.get_or_init(Instant::now);
+        if self.next == 1
+            && let Some((entered, resume)) = self.control.second_submit_gate.lock().unwrap().take()
+        {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         assert!(self.pending.is_none());
         self.pending = Some(batch.to_vec());
         self.next += 1;
@@ -204,6 +212,10 @@ impl Drop for Model {
 }
 
 fn test_engine(control: &Arc<Control>) -> Engine {
+    engine_with_output_window(control, 2)
+}
+
+fn engine_with_output_window(control: &Arc<Control>, mailbox: usize) -> Engine {
     let model = Model {
         info: ExecutorInfo {
             name: "driver fixture".into(),
@@ -225,8 +237,8 @@ fn test_engine(control: &Arc<Control>) -> Engine {
             max_active_requests: 2,
             max_queued_requests: 2,
             max_queued_input_tokens: 256,
-            max_buffered_events: 4,
-            max_events_per_request: 2,
+            max_buffered_events: mailbox * 2,
+            max_events_per_request: mailbox,
         },
         SchedulePolicy {
             max_batch_tokens: 8,
@@ -237,8 +249,12 @@ fn test_engine(control: &Arc<Control>) -> Engine {
 }
 
 fn setup(control: &Arc<Control>, poll_interval: Duration) -> (DriverOwner, GenerationHandle) {
+    setup_engine(test_engine(control), poll_interval)
+}
+
+fn setup_engine(engine: Engine, poll_interval: Duration) -> (DriverOwner, GenerationHandle) {
     Driver::spawn(
-        test_engine(control),
+        engine,
         DriverConfig {
             max_requests: 2,
             max_input_bytes: 1024,
@@ -310,6 +326,30 @@ fn two_callers_get_owned_ordered_streams_and_stalled_peers_do_not_block() {
             .count(),
         8
     );
+    owner.shutdown().unwrap();
+}
+
+#[test]
+fn committed_token_is_sent_before_the_next_submit_returns() {
+    let control = Arc::new(Control::default());
+    // The previous token and the next submit's token+terminal credit all fit.
+    let (mut owner, handle) = setup_engine(
+        engine_with_output_window(&control, 3),
+        Duration::from_millis(1),
+    );
+    let (entered, second_submit) = flume::bounded(1);
+    let (resume, unblock) = flume::bounded(1);
+    *control.second_submit_gate.lock().unwrap() = Some((entered, unblock));
+    let mut stream = run(handle.stream(input(7, 2))).unwrap();
+    second_submit.recv_timeout(Duration::from_secs(3)).unwrap();
+    let committed = stream.events.try_recv();
+    // Release the worker before asserting, including on the failing old path.
+    resume.send(()).unwrap();
+    assert!(matches!(committed, Ok(Event::Token { token: 7, .. })));
+    assert!(matches!(
+        collect(&mut stream).as_slice(),
+        [Event::Token { token: 7, .. }, Event::Finished { .. }]
+    ));
     owner.shutdown().unwrap();
 }
 

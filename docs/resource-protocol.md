@@ -788,7 +788,10 @@ explicit cancel and output-credit return without a second cancellation queue.
   Explicit cancel preserves already-buffered output and requests a `Cancelled` terminal;
   it can race with an already-settled terminal. Dropping the stream suppresses delivery.
 - The worker never blocks sending output. Only it sends to each stream; it checks channel
-  space before draining that runtime mailbox. Consumption wakes the execution owner.
+  space before draining that runtime mailbox. After a batch completes and its terminal
+  work settles, the worker offers committed events to the stream channels before
+  preparing or submitting another batch. Full channels still impose backpressure.
+  Consumption wakes the execution owner.
 - An idle/output-blocked owner sleeps on the wake channel. Registered admission/preparation waits
   arm one-shot notifications before parking and recheck the source epoch; unchanged
   registrations do not rerun model admission. Only pending device completion uses the
