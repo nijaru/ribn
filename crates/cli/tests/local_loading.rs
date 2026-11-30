@@ -87,6 +87,22 @@ fn both_commands_reject_qwen_controls_for_packages() {
 }
 
 #[test]
+fn both_commands_reject_wide_prefill_for_gemma() {
+    let message = "--experimental-wide-prefill is not supported for Gemma packages";
+    rejected(&["serve", PACKAGE, "--experimental-wide-prefill"], message);
+    rejected(
+        &[
+            "run",
+            PACKAGE,
+            "--prompt",
+            "hi",
+            "--experimental-wide-prefill",
+        ],
+        message,
+    );
+}
+
+#[test]
 fn a_regular_file_is_dispatched_without_requiring_a_gguf_suffix() {
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = occupied.local_addr().unwrap().to_string();

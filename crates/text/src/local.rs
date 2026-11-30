@@ -22,6 +22,8 @@ pub struct LocalModelOptions {
     pub context_tokens: Option<u32>,
     /// Qwen prepared and active sequence capacity.
     pub max_sequences: Option<usize>,
+    /// Opt into experimental 16-token prefill on Qwen CUDA.
+    pub experimental_wide_prefill: bool,
     /// Gemma weight precision override.
     pub quantize: Option<WeightPrecision>,
     /// Upper limit on native Gemma Metal's requested resident buffer lengths.
@@ -238,6 +240,11 @@ mod dispatch {
                 device: options.device.unwrap_or(defaults.device),
                 context_tokens: options.context_tokens.unwrap_or(defaults.context_tokens),
                 max_sequences: options.max_sequences.unwrap_or(defaults.max_sequences),
+                prefill_chunk_members: if options.experimental_wide_prefill {
+                    Some(16)
+                } else {
+                    defaults.prefill_chunk_members
+                },
                 ..defaults
             }))
         }
@@ -248,6 +255,11 @@ mod dispatch {
     }
 
     fn gemma(options: LocalModelOptions) -> Result<Backend, TextError> {
+        if options.experimental_wide_prefill {
+            return Err(TextError::InvalidInput(
+                "--experimental-wide-prefill is not supported for Gemma packages",
+            ));
+        }
         if options.device.is_some() {
             return Err(TextError::InvalidInput(
                 "--device is not supported for Gemma packages",
