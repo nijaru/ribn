@@ -695,6 +695,68 @@ async fn token_id_prompts_match_text_and_invalid_ids_do_not_reach_admission() {
 }
 
 #[tokio::test]
+async fn tokenize_returns_exact_prompt_ids_without_execution() {
+    let plan = Arc::new(Plan::default());
+    let running = Running::start(ServerConfig::default(), Arc::clone(&plan), 1).await;
+    let reply = running
+        .post("/tokenize", r#"{"content":"ba", "model":"ribn"}"#)
+        .await;
+    assert_eq!(reply.status, 200);
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value, json!({"tokens":[98,97]}));
+    for body in [
+        r#"{"content":"ba","model":"other"}"#,
+        r#"{"content":[1]}"#,
+        r#"{"content":"ba","add_special":true}"#,
+    ] {
+        assert_eq!(running.post("/tokenize", body).await.status, 400, "{body}");
+    }
+    assert_eq!(plan.admitted.load(Ordering::SeqCst), 0);
+    assert_eq!(plan.submitted.load(Ordering::SeqCst), 0);
+    let metrics = running.get("/metrics").await.body;
+    assert_eq!(counter(&metrics, "ribn_requests_total"), 0);
+    let body = json!({"model":"ribn", "prompt":value["tokens"], "max_tokens":1}).to_string();
+    let reply = running.post("/v1/completions", &body).await;
+    assert_eq!(reply.status, 200);
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value["usage"]["prompt_tokens"], 2);
+    assert_eq!(plan.admitted.load(Ordering::SeqCst), 1);
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn tokenize_response_cap_and_generation_slot_are_shared() {
+    let plan = Arc::new(Plan::default());
+    let running = Running::start(
+        ServerConfig {
+            max_response_bytes: 1024,
+            max_requests: 1,
+            ..ServerConfig::default()
+        },
+        Arc::clone(&plan),
+        2,
+    )
+    .await;
+    let body = json!({"content":"a".repeat(1024)}).to_string();
+    assert_eq!(running.post("/tokenize", &body).await.status, 413);
+    plan.hold.store(true, Ordering::SeqCst);
+    let mut active = running.stream("/v1/completions", &prompt(true, 50)).await;
+    first_delta(&mut active).await;
+    assert_eq!(
+        running.post("/tokenize", r#"{"content":"a"}"#).await.status,
+        503
+    );
+    drop(active);
+    plan.hold.store(false, Ordering::SeqCst);
+    wait_until(|| async { plan.live.load(Ordering::SeqCst) == 0 }).await;
+    assert_eq!(
+        running.post("/tokenize", r#"{"content":"a"}"#).await.status,
+        200
+    );
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
 async fn overlong_token_array_rejects_before_admission() {
     let plan = Arc::new(Plan::default());
     let running = Running::start(

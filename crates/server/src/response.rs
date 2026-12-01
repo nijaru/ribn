@@ -5,7 +5,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::{Response, StatusCode, body::Frame};
-use ribn_text::{FinishReason, RequestTiming, TextError, TextEvent, TextStream};
+use ribn_text::{FinishReason, RequestTiming, TextError, TextEvent, TextStream, TokenizedPrompt};
 use serde_json::{Value, json};
 
 use crate::protocol::{Operation, Output};
@@ -121,7 +121,7 @@ impl Write for LimitedWriter {
     }
 }
 
-fn serialize(value: &Value, limit: usize, sse: bool) -> Result<Bytes, ApiError> {
+fn serialize(value: &impl serde::Serialize, limit: usize, sse: bool) -> Result<Bytes, ApiError> {
     let mut writer = LimitedWriter {
         bytes: Vec::with_capacity(limit.min(1024)),
         limit,
@@ -134,6 +134,35 @@ fn serialize(value: &Value, limit: usize, sse: bool) -> Result<Bytes, ApiError> 
         writer.write_all(b"\n\n").map_err(|_| ApiError::large())?;
     }
     Ok(Bytes::from(writer.bytes))
+}
+
+pub(crate) fn tokenized(
+    prompt: TokenizedPrompt,
+    slot: tokio::sync::OwnedSemaphorePermit,
+    limit: usize,
+) -> Result<Response<Body>, ApiError> {
+    #[derive(serde::Serialize)]
+    struct TokenIds<'a> {
+        tokens: &'a [u32],
+    }
+    let bytes = serialize(
+        &TokenIds {
+            tokens: prompt.tokens(),
+        },
+        limit,
+        false,
+    )?;
+    // Once IDs have been serialized, the HTTP slot alone accounts for the reply.
+    drop(prompt);
+    let frames = async_stream::stream! {
+        yield Ok(Frame::data(bytes));
+        drop(slot);
+    };
+    Ok(response(
+        StatusCode::OK,
+        "application/json",
+        StreamBody::new(frames).boxed_unsync(),
+    ))
 }
 
 fn finish_reason(

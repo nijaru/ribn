@@ -8,7 +8,7 @@ use ribn::{FinishReason, GenerationOptions, RequestTiming, Usage};
 
 use crate::error::TextError;
 use crate::input::TextInput;
-use crate::process::{Pool, PoolClient, Prepared, ProcessorLimits, TextProcessor};
+use crate::process::{Pool, PoolClient, Prepared, ProcessorLimits, TextProcessor, TokenizedPrompt};
 use crate::stream::{TextEvent, TextStream};
 
 /// One text-generation request: input, execution options and frontend stop text.
@@ -135,6 +135,17 @@ impl TextModel {
     #[must_use]
     pub const fn batch_window(&self) -> usize {
         self.window
+    }
+
+    /// Format and tokenize an input through the generation preprocessing pool.
+    /// No runtime submission, continuation state or decoder is created.
+    ///
+    /// # Errors
+    /// Returns a request-local input error, overload, or closed/faulted-owner error.
+    pub async fn tokenize(&self, input: TextInput) -> Result<TokenizedPrompt, TextError> {
+        let permit = self.handle.try_reserve().map_err(TextError::Admission)?;
+        let reply = self.pool.tokenize(input, permit)?;
+        reply.recv_async().await.map_err(|_| TextError::Closed)?
     }
 
     /// Reserve, preprocess on the bounded pool, then enqueue.
