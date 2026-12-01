@@ -114,7 +114,14 @@ same workload, as well as the models, hardware, and API features it needs.
    The [host fixed-schedule overload gate](../benchmarks/README.md#host-verification)
    reconciles three adapter 503s and one completed stream with server counters.
    It observes model admission separately and verifies recovery on the same
-   server. Matched device overload, pressure and recovery remain open.
+   server. The [Gemma Metal server-side overload check](../benchmarks/gemma4-metal-baseline.md#server-side-gemma-metal-overload-and-recovery-2026-12-01)
+   separates four active sequences from the HTTP cap. With 12 offers and a
+   12-slot HTTP cap, Ribn queues and drains four matched bursts in 2.07–2.15 s
+   versus llama.cpp's 2.85–3.29 s. Most offers still miss the joint objective,
+   and one extra llama.cpp run changes a response. At four HTTP slots, Ribn
+   sheds eight offers per burst without transport failure. Both servers recover
+   after a separate peer-disconnect wave. Sustained overload, queued/stalled
+   consumers, matched physical scarcity and peak-memory qualification remain open.
 2. **Competitive packed device execution.** Qualify multi-request
    decode/prefill and compatible attention/state lanes. Measure
    physical rows/tokens, fallback rates, GPU work, transfers, host
