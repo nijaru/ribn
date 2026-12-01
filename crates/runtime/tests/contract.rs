@@ -712,6 +712,103 @@ fn separate_prefill_uses_idle_width_and_ages_without_mixing() {
 }
 
 #[test]
+fn wide_mixed_offers_clip_the_second_prefill_but_separate_ages_it_at_the_small_cap() {
+    for scheduling in [
+        PrefillScheduling::Mixed,
+        PrefillScheduling::Separate {
+            idle_chunk_tokens: 64,
+        },
+    ] {
+        let control = Arc::new(Mutex::new(Control::default()));
+        let mut runtime = Engine::new(
+            Model::<DenseState>::new(control.clone()),
+            EngineConfig {
+                max_active_requests: 3,
+                ..config()
+            },
+            SchedulePolicy {
+                prefill_scheduling: scheduling,
+                prefill_chunk_tokens: if scheduling == PrefillScheduling::Mixed {
+                    64
+                } else {
+                    16
+                },
+                ..SchedulePolicy::default()
+            },
+        )
+        .unwrap();
+        runtime.enqueue(request(1, 12)).unwrap();
+        // Prefill the peer, but do not submit its next decode before admitting
+        // the two long prompts. Their first turn sees a real decode-ready peer.
+        let mut peer_ready = false;
+        for _ in 0..16 {
+            runtime.step().unwrap();
+            while let Some(event) = runtime.pop_event() {
+                peer_ready |= matches!(event, Event::Token { .. });
+            }
+            if peer_ready {
+                break;
+            }
+        }
+        assert!(peer_ready);
+        let before_prompts = control.lock().unwrap().batches.len();
+        runtime.enqueue(request(129, 1)).unwrap();
+        runtime.enqueue(request(129, 1)).unwrap();
+        for _ in 0..128 {
+            runtime.step().unwrap();
+            while runtime.pop_event().is_some() {}
+        }
+        runtime.shutdown().unwrap();
+        let control = control.lock().unwrap();
+        assert_eq!(control.released.len(), 3);
+        let first_long = control.admitted[1];
+        let batches = &control.batches;
+        let at = batches
+            .iter()
+            .position(|batch| batch.iter().any(|row| row.sequence == first_long))
+            .unwrap();
+        if scheduling == PrefillScheduling::Mixed {
+            let first = &batches[at];
+            assert_eq!(
+                first
+                    .iter()
+                    .map(|r| (r.kind, r.token_budget))
+                    .collect::<Vec<_>>(),
+                [
+                    (StepKind::Decode, 1),
+                    (StepKind::Prefill, 64),
+                    (StepKind::Prefill, 63),
+                ]
+            );
+            assert_eq!(first[2].prefix, 0);
+            assert!(
+                batches[at + 1..]
+                    .iter()
+                    .flatten()
+                    .any(|row| row.sequence == first[2].sequence && row.prefix == 63)
+            );
+        } else {
+            assert_eq!(at, before_prompts + 8);
+            assert!(batches[before_prompts..at].iter().all(|batch| {
+                batch.len() == 1
+                    && batch[0].sequence == control.admitted[0]
+                    && batch[0].kind == StepKind::Decode
+            }));
+            assert_eq!(batches[at].len(), 1);
+            assert_eq!(batches[at][0].token_budget, 16);
+            assert!(batches[at + 1..].iter().any(|batch| batch.len() == 1
+                && batch[0].kind == StepKind::Prefill
+                && batch[0].token_budget == 64));
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.iter().all(|row| row.kind == batch[0].kind))
+            );
+        }
+    }
+}
+
+#[test]
 fn stop_and_output_budgets_remain_exact_with_multi_token_completion() {
     let control = Arc::new(Mutex::new(Control::default()));
     let mut runtime = engine::<HybridState>(&control);
