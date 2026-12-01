@@ -241,6 +241,17 @@ This fixed-arrival sweep is not representative online serving evidence. Only the
 separately documented [device cases](runtime-contract.md#mixed-arrival-native-qwen-gate)
 are qualified; neither old timings nor a smoke trace qualify the complete sweep matrix.
 
+### Planned-arrival endpoint diagnostic
+
+The [Gemma/llama.cpp Metal replay](gemma4-metal-baseline.md#planned-arrival-gemma-e4b-bf16-versus-llamacpp-2026-12-01)
+uses [`endpoint_arrivals.py`](endpoint_arrivals.py) to schedule offers and
+record request clocks in one process. Each offer runs once, waits in the
+bounded client queue, or is counted as a client refusal. Neither client
+waiting nor failed attempts disappear from the declared-arrival denominator.
+Planned latency includes time spent waiting before HTTP dispatch. This
+loopback diagnostic is separate from the AIPerf export audit and does not
+change the scope of AIPerf's clock claims.
+
 ### Mixed-arrival native traces
 
 Replay a finite open-loop workload through the same AR engine:

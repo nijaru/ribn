@@ -3551,6 +3551,51 @@ vLLM/SGLang comparison. Commands, conversion and build pins, raw SSE and
 re-audited comparisons are retained under
 `benchmarks/results/qualification/gemma4-llama-metal/20261201T005555Z/`.
 
+### Planned-arrival Gemma E4B BF16 versus llama.cpp (2026-12-01)
+
+The same M3 Max, model pair, executable revisions and frozen 128 requests
+as above were tested with timed offers instead of waiting for client credit.
+The converted GGUF reproduced the previous SHA-256. A loopback client offered
+from a monotonic clock independent of the four HTTP workers. Up to eight more
+arrivals could wait in the client queue. First- and last-content clocks start
+at the **planned** offer, including client delay. A pass requires first content
+within 500 ms, last content within 2 s, and a complete stream. These are
+benchmark thresholds, not product SLOs. Unlike the earlier MLX-LM diagnostic,
+this one does not classify inter-token latency.
+
+With a group of four offers every 2 s, even groups burst together and odd
+groups are spaced at 0/200/400/700 ms. Every server completed all 128 requests
+in both process orders. All outputs, finish reasons and token counts matched
+the earlier c1 control. No arrival was refused and no HTTP attempt failed.
+Early collection overlapped host checks. The third pair ran without other
+Ribn checks, and the spread persisted; this does not isolate its cause.
+
+| Process order | Passes, Ribn / llama.cpp | Goodput, Ribn / llama.cpp | Planned first-content p95, Ribn / llama.cpp |
+| --- | ---: | ---: | ---: |
+| Ribn then llama.cpp | 125 / 56 | 1.98 / 0.89 req/s | 455 / 854 ms |
+| llama.cpp then Ribn | 92 / 51 | 1.45 / 0.80 req/s | 807 / 972 ms |
+| llama.cpp then Ribn, no parallel Ribn checks | 82 / 21 | 1.29 / 0.33 req/s | 809 / 1,511 ms |
+
+The largest controller offer lag was 31 ms. In the third pair llama.cpp's
+p95 delay between planned arrival and HTTP attempt start was 869 ms, versus
+36 ms for Ribn. That includes time waiting on the client workers; it is not
+an isolated server queue measurement.
+
+At the faster schedule (groups every 750 ms and odd offsets 0/60/120/200 ms),
+the client queue fills and refuses new offers; those are **not server
+rejections**. The engines do not complete the same set of requests in this
+arm. Ribn completes 85–86 offers and llama.cpp 61–67; their client queues
+refuse the rest. All completed rows match the c1 reference signatures, and
+all issued HTTP requests complete. **Neither server meets the joint latency
+limits on any offer in either fast run.** On all but four to five completions
+per run, the 500 ms first-content budget had already expired at HTTP start.
+This exposes backlog under the chosen client envelope, not an independent
+serving capacity bound.
+
+Run and replay scripts, raw clocks and SSE, schedule hashes, and independent
+checks are retained under
+`benchmarks/results/qualification/gemma4-llama-metal/20261201T025319Z-arrivals/`.
+
 ### BF16 c4 mixed-arrival dispatch SLO diagnostic (2026-11-30)
 
 Ribn meets the joint dispatch objective on **123/128** attempts and stock
