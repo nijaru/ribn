@@ -28,7 +28,7 @@ For Gemma 4, pass the local package directory to the same command:
 `serve /path/to/gemma-package`, built with `--features metal` on macOS or
 `--features cuda` on NVIDIA. Gemma uses its prepared context (16K paged KV
 with automatic exact prefix caching on Metal; 4K on CUDA) and default device.
-`--device`, `--context-length` and `--max-sequences` apply only to Qwen GGUF. On Metal, pre-quantized MLX affine
+`--device` and `--context-length` apply only to Qwen GGUF. On Metal, pre-quantized MLX affine
 group-64 4-bit/8-bit packages (`mlx_lm convert -q --q-bits 4|8 --q-group-size 64`)
 load directly at their native precision without `--quantize` (`~0.60 s` / `~0.90 s`
 weight load on Gemma 4 E4B). For BF16 packages on Metal, optional
@@ -49,9 +49,16 @@ an individual request. Requests that cannot fit even in an empty pool are
 rejected; temporary pressure still uses deferral and preemption. Nothing
 resizes the pool automatically to fit the byte cap. Successful loads report
 total resident bytes, KV blocks, and KV bytes to stderr. Other loaders reject
-both controls rather than falling back. To calculate the same layout on the
-host before loading, run `ribn inspect /path/to/gemma-package` with the same
-`--quantize` and `--kv-blocks` options. Pass `--max-resident-bytes` to check
+both controls rather than falling back. `--max-sequences <n>` prepares and
+limits active sequences on Qwen CUDA and native model-wide Gemma Metal
+(1–16 on Metal, default 16). On Metal it does not resize the fixed KV pool.
+`serve --max-requests` independently bounds outstanding HTTP generation
+requests. If higher than the sequence limit, accepted requests can wait in the
+bounded runtime queue instead of competing for another active sequence.
+
+To calculate the same layout on the host before loading, run
+`ribn inspect /path/to/gemma-package` with the same `--quantize`, `--max-sequences`
+and `--kv-blocks` options. Pass `--max-resident-bytes` to check
 a cap without reserving it; `inspect` prints the layout and exits nonzero if
 it exceeds the cap. Inspection does not read weight data or tell you whether
 the device is available, how much memory is free, or whether allocation will succeed.

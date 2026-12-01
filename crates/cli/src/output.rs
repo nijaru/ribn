@@ -19,11 +19,12 @@ pub(crate) fn loaded(model: &TextModel, report: LocalModelReport) {
         LocalModelReport::Gemma(report) => {
             if let Some(resident) = report.metal_residency {
                 eprintln!(
-                    "loaded: weights {}; requested GPU buffers {}; KV cache {} across {} blocks; request capacity {capacity}",
+                    "loaded: weights {}; requested GPU buffers {}; KV cache {} across {} blocks; {} active sequences max; request capacity {capacity}",
                     byte_size(report.model_bytes),
                     byte_size(resident.buffer_bytes),
                     byte_size(resident.kv_bytes),
                     resident.kv_blocks,
+                    resident.max_sequences,
                 );
             } else {
                 eprintln!(

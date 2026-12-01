@@ -72,11 +72,7 @@ fn both_commands_reject_qwen_controls_for_packages() {
     // diagnostic must instead identify the incompatible setting.
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = occupied.local_addr().unwrap().to_string();
-    for (name, value) in [
-        ("--device", "0"),
-        ("--context-length", "4096"),
-        ("--max-sequences", "4"),
-    ] {
+    for (name, value) in [("--device", "0"), ("--context-length", "4096")] {
         let message = format!("{name} is not supported for Gemma packages");
         rejected(
             &["serve", PACKAGE, "--bind", &address, name, value],
@@ -84,6 +80,24 @@ fn both_commands_reject_qwen_controls_for_packages() {
         );
         rejected(&["run", PACKAGE, "--prompt", "hi", name, value], &message);
     }
+}
+
+#[test]
+fn gemma_sequence_limits_are_validated_before_loading() {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let (value, reason) = ("17", "--max-sequences must be in 1..=16 for Gemma Metal");
+    #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
+    let (value, reason) = (
+        "4",
+        "--max-sequences is not supported for Gemma CUDA packages",
+    );
+    rejected(&["serve", PACKAGE, "--max-sequences", value], reason);
+    rejected(
+        &["run", PACKAGE, "--prompt", "hi", "--max-sequences", value],
+        reason,
+    );
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    rejected(&["inspect", PACKAGE, "--max-sequences", value], reason);
 }
 
 #[test]
