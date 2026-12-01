@@ -1280,3 +1280,57 @@ also does not guarantee fixed compact placement: a 16-token aged offer can
 still shift the next 64-token chunk. The diagnostic patch, runners and raw
 receipts are retained at
 `benchmarks/results/qualification/qwen-w64-replay/20261201T075109Z/`.
+
+### Fixed W64 mixed offers
+
+The detached build at `cfe5016` keeps the 128-token aggregate budget, decode
+priority and existing prefill ageing. It defers a prefill row if the remaining
+budget cannot fit its full 64-token range or its shorter final offer. It does
+not extend a submission, change the decode lane, or let a peer split the next
+prefill range. In the host contract, one decode plus two 129-token prefills
+previously triggered a 63-token offer. Now both prefills consume 64, 64 and 1
+tokens at the same absolute positions. The full host runtime suite passes.
+
+On the pinned RTX 4090, three more traced near-4K disconnect probes use all
+61 compact chunks at starts 0, 64, …, 3840. Every recorded prefill row starts
+on a 64-token boundary; every nonfinal row has 64 tokens. The kept prompt
+matches the eight-token W8 signature in all three trials. The live decode peer
+and retry also match. The servers each drain four completions and one
+abandonment, with zero active requests, failures or rejections. The trace and
+final enqueue receipt account for 64, 128 and 64 cancelled prompt tokens,
+respectively. These runs validate placement and retirement, not latency.
+
+An untraced c4 comparison changes only whether mixed offers can clip. Two
+fresh-process arm orders match all 128 short-cohort signatures (6,648 input
+and 374 output tokens per run). The fixed policy executes all 88 compact
+chunks available after reserving each prompt's serial sampling token.
+
+| Compact W64 policy | Drain | p95 first content | p95 inter-content gap | Max inter-content gap | W64 prompt tokens | Joint passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Clipped mixed | 32.44–34.63 s | 2,919–4,832 ms | 683–686 ms | 721–735 ms | 4,544–4,864/6,648 | 2/32, 3/32 |
+| Fixed mixed | 26.71–26.79 s | 2,193–2,215 ms | 425–487 ms | 874–957 ms | 5,632/6,648 | 5/32, 3/32 |
+
+Fixed mixed drains the same work 17–23% sooner and lowers the p95 visible
+inter-content gap, but increases the worst gap. Joint passes remain low
+under the same 1 s first-content / 3 s last-content limits. The earlier
+llama.cpp baseline drained this same backlog about 4.9–5.2× as fast as
+fixed W64; llama.cpp was not rerun in this window.
+
+A separate c4 screen uses six newly frozen SQuAD target questions, not used in
+the short cohort. Each prompt names the target passage among distinct
+distractor passages, with the target first or near the middle. The tokenized
+lengths are 1,061, 1,149, 1,855, 1,782, 2,880 and 2,761. Stock W8 and fixed
+W64 match all six visible signatures, including 11,488 input tokens, 40
+output tokens and six stop finishes. Both score 5/6 exact match and 96.67%
+mean token F1 against the answer aliases. Fixed W64 processes 11,200 prompt
+tokens in 175 compact chunks. Each arm drains with no failed, rejected or
+active requests.
+
+In this single matched pair, drain falls from 119.63 s to 26.43 s and median
+first content from 63.45 s to 14.03 s. The maximum visible inter-content gap
+increases from 743 ms to 1,382 ms; neither arm meets the joint limits on any
+request. This is a small, assembled span-retrieval screen with one arm order.
+It does not qualify general long-context quality, mixed-traffic deadlines, or
+automatic selection. W8 remains the default. Inputs, detached patch, command
+lines, raw ledgers and audits are retained under
+`benchmarks/results/qualification/qwen-w64-fixed/20261201T083000Z/`.

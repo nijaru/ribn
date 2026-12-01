@@ -66,12 +66,18 @@ reproduces the near-4K early stop in isolation when 61 compact chunks begin
 at position 63 instead of 0. Warp matches across both plans. The separate
 prefill policy cuts c4 p95 inter-content gaps from 682–684 to 141 ms at
 similar drain but worsens first-content p95 from 2.9 to 7.0 s and lowers
-joint goodput. Neither result qualifies a default change. Test a numerical
-plan that does not change with unrelated ready peers; aligning starts alone
-is not sufficient if scheduler clipping can skip full compact tiles. Qualify
-long-context quality, progress and matched deadline goodput before deciding
-on arithmetic or launch policy. Separately reduce measured projection and
-Q/K staging costs without depending on a wider-offer policy.
+joint goodput. The [fixed-offer gate](../benchmarks/qwen-prefill-qualification.md#fixed-w64-mixed-offers)
+defers a row rather than clipping it. All three traced near-4K probes keep
+the 61 aligned compact chunks and match W8, with the live peer and retry
+intact. On the matched short c4 backlog it executes all 88 eligible chunks
+and drains in 26.71–26.79 s versus 32.44–34.63 s clipped. The p95 visible
+gap improves, but the worst gap increases and only 3–5 of 32 requests meet
+both limits. Six longer assembled QA cases match W8 signatures and scores;
+this is not broad quality or latency qualification. Keep W8 as the default.
+Next reduce the measured projection and Q/K staging costs while preserving
+absolute tile placement. Test wider long-context quality and bound peer
+gaps on matched deadline workloads before considering selection. The earlier
+llama.cpp result is still about 5× faster on the same short c4 backlog.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
