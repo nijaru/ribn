@@ -56,14 +56,20 @@ Both IQ4_XS-only and all-four-encoding W64 replays match all 32 frozen answers,
 finish reasons and token counts. The [on-stream follow-up](../benchmarks/qwen-prefill-qualification.md#on-stream-w64-full-model-timing-2026-12-01)
 reduces direct median prompt-to-first-token time from 1.43 s to 0.51 s on the
 same 32 prompts in two arm orders, with exact signatures. W64 Warp takes 1.09 s;
-the chunk size alone does not explain the gain. Next, qualify the W64 lane
-through the existing serving owner. The default scheduler offers at most 16
-prefill tokens per segment and cannot exercise it. Prepare W64 scratch up front,
-keep cross-request decode width unchanged, and test whether a wider prefill
-offer hurts decode peers. Measure actual W64 coverage, longer-context memory,
-cancellation/retirement, and matched c1/c4 HTTP tails and goodput before changing
-defaults or ranking against llama.cpp. No production dependency or competitive
-acceptance change.
+the chunk size alone does not explain the gain. The [HTTP follow-up](../benchmarks/qwen-prefill-qualification.md#compact-w64-through-the-http-owner-2026-12-01)
+uses the existing serving owner and allows 64-token prefill offers. It matches
+all held-out responses and cuts c4 drain from 59.37 to 34.43–34.63 s. Only
+4,544 of 6,648 prompt tokens use W64 under the mixed budget; p95 inter-content
+gaps grow from 372 to 685–686 ms. llama.cpp still drains in 5.19–5.47 s on the
+same work. Keep W64 experimental. Compare decode-protecting prefill policies
+on the same mixed workload, recording actual W64 coverage and tail latency.
+A synthetic near-4K prompt changes output in one mixed run but matches in
+solo and later mixed runs. The mixed repeats visit different amounts of
+compact work. Capture/replay exact per-sequence chunk ranges and add
+independent long-context quality gates before considering promotion.
+Separately reduce the measured remaining projection and Q/K staging work.
+Do not trade peer latency for an internal throughput win or change production
+dependencies before the new path passes matched lifecycle and pressure gates.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
