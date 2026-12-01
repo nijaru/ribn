@@ -4,6 +4,10 @@
 #include <ggml.h>
 #include <gguf.h>
 
+#ifdef RIBN_PREFILL_NVTX
+#include <nvtx3/nvToolsExt.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -240,9 +244,17 @@ void run(ggml_backend_t backend, const Fixture & fixture, int m, int samples, co
     ggml_backend_tensor_set(w_dense, dense.data(), 0, dense.size() * sizeof(dense[0]));
     ggml_backend_tensor_set(x, fixture.input.data(), 0, fixture.input.size() * sizeof(float));
     const auto execute = [&](Arm & arm) {
+#ifdef RIBN_PREFILL_NVTX
+        nvtxRangePushA(arm.name);
+#endif
         const auto start = std::chrono::steady_clock::now();
-        require(ggml_backend_graph_compute(backend, arm.graph) == GGML_STATUS_SUCCESS, "projection failed");
-        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        const auto status = ggml_backend_graph_compute(backend, arm.graph);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+#ifdef RIBN_PREFILL_NVTX
+        nvtxRangePop();
+#endif
+        require(status == GGML_STATUS_SUCCESS, "projection failed");
+        return std::chrono::duration<double, std::micro>(elapsed).count();
     };
     for (int i = 0; i < 3; ++i) for (auto & arm : arms) (void) execute(arm);
     for (int i = 0; i < samples; ++i) {

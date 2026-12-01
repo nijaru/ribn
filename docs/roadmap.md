@@ -44,13 +44,17 @@ changing output bits. The [full W16 lane with ordered recurrence](../benchmarks/
 matches the serial state and continuation on the pinned artifact and cuts
 the equal-work c1/c4 request window by about 16%. It is opt-in; W8 remains
 the default. The driver now offers already-committed events before its next
-submit. Neither gain closes the external gap. Test
-[compact matrix–matrix projection on much larger prompt segments](../benchmarks/qwen-prefill-matmul/README.md)
-against repeated Warp before choosing the next Qwen execution path. The
-screen and real-input capture are ready for CUDA qualification; no CUDA
-result yet. Advance a larger prefill executor only with corresponding
-attention, recurrence, continuation and peer decode gates. No competitive
-acceptance yet.
+submit. Neither gain closes the external gap. The
+[RTX 4090 component screen](../benchmarks/qwen-prefill-matmul/README.md#real-operand-rtx-4090-screen-2026-12-01)
+shows stock GGML compact MMQ at W64–128 beating repeated W8 Warp by
+7.6–17.9× on four real projections. It preserves encoded
+weights, not the W8 numeric result: sampled relative L2 reaches 2.94%.
+Prototype a separate bounded 64/128-row prompt lane, starting with an
+encoding-isolated pilot on the existing stream. Compare common-history
+residuals/logits and persistent KV/recurrent/convolution state before
+adding attention and recurrence changes or widening the numerical scope.
+Then qualify continuation and matched endpoint goodput with peer decode and
+cancellation. No default, dependency, or competitive acceptance change.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
