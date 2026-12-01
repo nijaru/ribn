@@ -150,6 +150,15 @@ submission, sequence owner and physical charge and faults the execution
 owner. Measure offered, accepted, physically batched, fallback, enqueued
 and completed work separately.
 
+The opt-in Qwen packed-prefill lane consumes a complete fixed-width set of
+prefill segments from one offer, without splitting or padding any segment.
+Each segment owns one consecutive span of packed token rows and its own KV,
+convolution and recurrent state. Projection work is shared across spans;
+causal operations stay within each span and sampling uses that span's final
+row. Pinned output leases and state keys remain associated with the original
+offer slots even if intervening rows use another lane. Partial enqueue uses
+the same submission fault and retirement path as the ordinary Qwen lanes.
+
 For the depth-one Gemma candidate, submission retains the prepared offer without
 advancing physical work; polling starts and advances its lanes. This keeps the next
 offer's blocking fallback out of the delivery path for already settled output.

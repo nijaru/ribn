@@ -121,6 +121,13 @@ The eight-token same-sequence prefill lane samples its final chunk row by defaul
 prompt that is an exact whole number of chunks never re-runs its last token; partial
 prompts, the scalar projection mode and the chunk scan keep the serial final step. See the
 [sampled-final measurement](../benchmarks/runtime-contract.md#sampled-final-prefill-chunk-2026-10-17-promoted).
+`QwenLoadOptions::packed_prefill` opts into a separate prepared 16-token Warp
+lane. It accepts complete prefill rows that exactly fill the tile together;
+otherwise existing lanes run the rows. Embedding, projections and FFNs share
+one model-layer loop, while each sequence has its own ordered recurrence,
+causal attention extent and final sampling row. It does not change ordinary
+text/CLI loading or the scheduler's token budget. The native AR benchmark
+exposes it as `--packed-prefill` and reports actual packed rows and tokens.
 The Qwen-owned serving benchmark exercises the real AR engine and preserves explicit
 GEMV variants; its timings are not the legacy baseline's qualification. Compatible decode
 subgroups within mixed offers are an experimental, default-off backend option. They

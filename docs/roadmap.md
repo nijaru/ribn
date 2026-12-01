@@ -78,12 +78,18 @@ removes 6,144 copies per traced W64 slice, preserves the tested state bits
 and signatures, and trims matched short c4 drain by 2.9–4.0%. It does not
 consistently improve peer gap tails. W8 stays the default; the earlier
 llama.cpp result is still about 5× faster on the same short c4 backlog.
-Next compare the four-encoding compact baseline against compact projections
-for the remaining IQ4_NL, Q3_K, Q6_K and IQ3_S weights, which still take
-about 22.9 ms of summed Warp activity per traced slice. The pinned GGML
-kernels fit the existing lane workspace on paper; verify device layout,
-numerics and timing without changing fixed offers or Q/K staging. Qualify
-broader long-context quality and deadline goodput before selection.
+The default-off [packed W16 lane](../benchmarks/qwen-prefill-qualification.md#cross-request-packed-w16-prefill)
+shares one forward across complete spans from different requests. The native
+c4 trace packs 63% of prompt tokens and drains about 8% sooner with identical
+emissions, but neither arm meets the joint latency targets. Ordinary HTTP
+coverage is unmeasured. Next combine larger packed tiles with compact
+projections: preserve each request's numerical plan as peers come and go,
+and keep decode work bounded. Separately screen IQ4_NL, Q3_K, Q6_K and IQ3_S,
+which still account for about 22.9 ms of summed Warp activity per traced W64
+slice, against the pinned kernels on the same fixed geometry. Before any
+selection change, require long-context quality and matched HTTP arrival-rate
+sweeps against llama.cpp for GGUF and against vLLM/SGLang on shared model and
+precision configurations. Compare deadline goodput, not just drain time.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness

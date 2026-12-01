@@ -26,6 +26,8 @@ use ribn_foundation::{ScalarType, WeightTensorSpec};
 
 #[path = "cuda_reference/heterogeneous_decode.rs"]
 mod heterogeneous_decode;
+#[path = "cuda_reference/packed_prefill.rs"]
+mod packed_prefill;
 
 fn push_u32(bytes: &mut Vec<u8>, value: u32) {
     bytes.extend(value.to_le_bytes());

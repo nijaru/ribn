@@ -1783,6 +1783,18 @@ pub struct CudaQwen35BatchDecode {
     int_dot: Option<CudaIntDotProjector>,
 }
 
+/// Input to the physical prompt lane. Each state owns exactly one causal span.
+pub(crate) struct PrefillInput<'a> {
+    pub state: &'a mut CudaHybridState,
+    pub tokens: &'a [u32],
+    pub position: u32,
+}
+
+struct PrefillSpan<'a> {
+    state: &'a mut CudaHybridState,
+    rows: Range<usize>,
+}
+
 impl CudaQwen35BatchDecode {
     /// Build the batched executor over staged weights for `members` rows.
     ///
@@ -2214,17 +2226,30 @@ impl CudaQwen35BatchDecode {
                 tokens.len()
             )));
         }
-        let positions = (0..self.members)
-            .map(|offset| {
-                let offset = u32::try_from(offset).map_err(|_| {
-                    CudaDecodeError::InvalidPlan("prefill chunk offset overflowed u32".to_owned())
-                })?;
-                start_position.checked_add(offset).ok_or_else(|| {
-                    CudaDecodeError::InvalidPlan("prefill chunk position overflowed u32".to_owned())
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.run_prefill_chunk(state, tokens, &positions)
+        self.run_prefill(&mut [PrefillInput {
+            state,
+            tokens,
+            position: start_position,
+        }])
+    }
+
+    pub(crate) fn prefill_packed(
+        &mut self,
+        inputs: &mut [PrefillInput<'_>],
+    ) -> Result<(), CudaDecodeError> {
+        if self.wide_prefill.is_none()
+            || inputs.len() < 2
+            || inputs
+                .iter()
+                .any(|row| row.state.token_position() != row.position)
+        {
+            return Err(CudaDecodeError::InvalidPlan("packed prefill requires a wide lane and independent states at their offered prefixes".to_owned()));
+        }
+        self.run_prefill(inputs)
+    }
+
+    pub(crate) fn prepare_prefill_scores(&mut self, capacity: u32) -> Result<(), CudaDecodeError> {
+        self.ensure_attention_scores(self.members, capacity as usize)
     }
 
     /// Validation plus all batched launches for one step, shared by the
@@ -2435,49 +2460,71 @@ impl CudaQwen35BatchDecode {
         Ok(())
     }
 
-    /// Run one same-sequence prompt chunk. This deliberately keeps stateful
-    /// operations serial within each layer while amortizing the surrounding
-    /// weight-heavy operations across prompt-token rows.
+    /// Share the weight-heavy work across the tile, while causal operations
+    /// use the disjoint sequence spans and their own continuation state.
     #[allow(
         clippy::too_many_lines,
         reason = "the serving prefill path mirrors the layer sequence while keeping causal state updates explicit"
     )]
-    fn run_prefill_chunk(
-        &mut self,
-        state: &mut CudaHybridState,
-        tokens: &[u32],
-        positions: &[u32],
-    ) -> Result<(), CudaDecodeError> {
+    fn run_prefill(&mut self, inputs: &mut [PrefillInput<'_>]) -> Result<(), CudaDecodeError> {
         if self.wide_prefill.is_some() {
             validate_wide_prefill_mode(self.gemv_mode, self.gdn_chunk_scan)?;
         }
-        if tokens.len() != self.members || positions.len() != self.members {
-            return Err(CudaDecodeError::InvalidPlan(format!(
-                "prefill chunk requires {} tokens and positions, got {} and {}",
-                self.members,
-                tokens.len(),
-                positions.len()
-            )));
+        let mut spans = Vec::with_capacity(inputs.len());
+        let mut tokens = Vec::with_capacity(self.members);
+        let mut positions = Vec::with_capacity(self.members);
+        let mut max_capacity = 0;
+        let vocab = self.scratch.logits.len() / self.members;
+        for input in inputs {
+            let start = tokens.len();
+            let count = input.tokens.len();
+            if count == 0 || count > self.members - start {
+                return Err(CudaDecodeError::InvalidPlan(
+                    "prefill span is empty or exceeds the tile".to_owned(),
+                ));
+            }
+            validate_state(self.stream.context(), &self.layer_kinds, input.state)?;
+            let end = input
+                .position
+                .checked_add(u32::try_from(count).map_err(|_| {
+                    CudaDecodeError::InvalidPlan("prefill count overflowed u32".to_owned())
+                })?)
+                .ok_or_else(|| {
+                    CudaDecodeError::InvalidPlan("prefill end overflowed u32".to_owned())
+                })?;
+            if let Some(kv) = input.state.kv() {
+                let capacity = kv.spec().capacity_tokens();
+                if end > capacity {
+                    return Err(CudaDecodeError::PositionOverflow {
+                        position: end - 1,
+                        capacity,
+                    });
+                }
+                max_capacity = max_capacity.max(capacity);
+            }
+            for &token in input.tokens {
+                validate_token(token, vocab)?;
+            }
+            tokens.extend_from_slice(input.tokens);
+            positions.extend(input.position..end);
+            spans.push(PrefillSpan {
+                state: &mut *input.state,
+                rows: start..tokens.len(),
+            });
+        }
+        if tokens.len() != self.members {
+            return Err(CudaDecodeError::InvalidPlan(
+                "prefill spans do not exactly fill the tile".to_owned(),
+            ));
         }
         if self.gemv_mode == GemvMode::IntegerDot && self.int_dot.is_none() {
             self.int_dot = Some(CudaIntDotProjector::new(self.stream.clone())?);
         }
-        validate_state(self.stream.context(), &self.layer_kinds, state)?;
-        for &token in tokens {
-            validate_token(token, self.scratch.logits.len() / self.members)?;
+        if max_capacity != 0 {
+            self.prepare_prefill_scores(max_capacity)?;
         }
 
-        if let Some(kv) = state.kv() {
-            let capacity = kv.spec().capacity_tokens();
-            if let Some(&position) = positions.last()
-                && position >= capacity
-            {
-                return Err(CudaDecodeError::PositionOverflow { position, capacity });
-            }
-            self.ensure_attention_scores(self.members, capacity as usize)?;
-        }
-
-        self.upload_tokens(tokens, positions)?;
+        self.upload_tokens(&tokens, &positions)?;
         let embedding_weight = self
             .weights
             .quantized_tensor("token_embd.weight")
@@ -2499,10 +2546,10 @@ impl CudaQwen35BatchDecode {
             )?;
             match &names.attention {
                 AttentionLayerTensorNames::Recurrent(attention) => {
-                    self.recurrent_layer_prefill_chunk(state, layer, attention)?;
+                    self.recurrent_layer_prefill(&mut spans, layer, attention)?;
                 }
                 AttentionLayerTensorNames::FullAttention(attention) => {
-                    self.full_attention_layer_prefill_chunk(state, layer, attention, positions)?;
+                    self.full_attention_layer_prefill(&mut spans, layer, attention, &positions)?;
                 }
             }
             self.ops.rms_norm_batch(
@@ -2564,9 +2611,9 @@ impl CudaQwen35BatchDecode {
         clippy::too_many_lines,
         reason = "one causal GDN chunk sequence over batched projection scratch"
     )]
-    fn recurrent_layer_prefill_chunk(
+    fn recurrent_layer_prefill(
         &mut self,
-        state: &mut CudaHybridState,
+        spans: &mut [PrefillSpan<'_>],
         layer: usize,
         names: &RecurrentLayerTensorNames,
     ) -> Result<(), CudaDecodeError> {
@@ -2631,16 +2678,16 @@ impl CudaQwen35BatchDecode {
 
         // Convolution history is one sequence-local recurrence. Produce each
         // token row in order before normalizing q/k in a single batch launch.
-        {
+        for span in &mut *spans {
             let slot = self.recurrent_slot[layer];
-            let recurrent = state.recurrent_mut().ok_or(missing_recurrent())?;
+            let recurrent = span.state.recurrent_mut().ok_or(missing_recurrent())?;
             let (_matrix_buffer, conv_buffer) = recurrent.layer_mut(slot).ok_or_else(|| {
                 CudaDecodeError::InvalidPlan(format!("recurrent state lacks slot {slot}"))
             })?;
             let history = conv_buffer.as_f32_mut().ok_or_else(|| {
                 CudaDecodeError::InvalidPlan("recurrent convolution history must be F32".to_owned())
             })?;
-            for member in 0..m {
+            for member in span.rows.clone() {
                 let qkv = member_row(&self.scratch.qkv_mixed, member, GDN_QKV_DIM)
                     .ok_or_else(|| CudaDecodeError::Driver("qkv row out of range".to_owned()))?;
                 let mut conv_out = member_row_mut(&mut self.scratch.conv_out, member, GDN_QKV_DIM)
@@ -2697,9 +2744,9 @@ impl CudaQwen35BatchDecode {
 
         // The recurrent matrix is also one sequence-local recurrence. Each
         // state update consumes the matrix produced by the previous prompt row.
-        {
+        for span in spans {
             let slot = self.recurrent_slot[layer];
-            let recurrent = state.recurrent_mut().ok_or(missing_recurrent())?;
+            let recurrent = span.state.recurrent_mut().ok_or(missing_recurrent())?;
             let (matrix_buffer, _conv_buffer) = recurrent.layer_mut(slot).ok_or_else(|| {
                 CudaDecodeError::InvalidPlan(format!("recurrent state lacks slot {slot}"))
             })?;
@@ -2707,14 +2754,15 @@ impl CudaQwen35BatchDecode {
                 CudaDecodeError::InvalidPlan("recurrent matrix must be F32".to_owned())
             })?;
             if let Some(wide) = &self.wide_prefill {
+                let range = |width| span.rows.start * width..span.rows.end * width;
                 wide.recurrence.execute(
                     matrix,
-                    &self.scratch.gdn_q,
-                    &self.scratch.gdn_k,
-                    &self.scratch.conv_out,
-                    &self.scratch.decay,
-                    &self.scratch.beta,
-                    &mut self.scratch.state_out,
+                    &self.scratch.gdn_q.slice(range(GDN_K_OFFSET)),
+                    &self.scratch.gdn_k.slice(range(GDN_K_OFFSET)),
+                    &self.scratch.conv_out.slice(range(GDN_QKV_DIM)),
+                    &self.scratch.decay.slice(range(GDN_V_HEADS)),
+                    &self.scratch.beta.slice(range(GDN_V_HEADS)),
+                    &mut self.scratch.state_out.slice_mut(range(GDN_INNER)),
                 )?;
             } else if self.gdn_chunk_scan {
                 // One launch for the whole chunk. Its rows share this
@@ -2737,7 +2785,7 @@ impl CudaQwen35BatchDecode {
                     GDN_V_OFFSET,
                 )?;
             } else {
-                for member in 0..m {
+                for member in span.rows.clone() {
                     let q =
                         member_row(&self.scratch.gdn_q, member, GDN_K_OFFSET).ok_or_else(|| {
                             CudaDecodeError::Driver("gdn_q row out of range".to_owned())
@@ -2810,9 +2858,9 @@ impl CudaQwen35BatchDecode {
         clippy::too_many_lines,
         reason = "one causal attention chunk sequence over batched projection scratch"
     )]
-    fn full_attention_layer_prefill_chunk(
+    fn full_attention_layer_prefill(
         &mut self,
-        state: &mut CudaHybridState,
+        spans: &mut [PrefillSpan<'_>],
         layer: usize,
         names: &FullAttentionLayerTensorNames,
         positions: &[u32],
@@ -2886,9 +2934,40 @@ impl CudaQwen35BatchDecode {
             ATTN_ROPE_BASE,
         )?;
 
+        for span in spans {
+            self.attend_prefill_span(
+                span.state,
+                self.kv_slot[layer],
+                span.rows.clone(),
+                &positions[span.rows.clone()],
+            )?;
+        }
+
+        prefill_gemv_batch(
+            self.wide_prefill.as_ref(),
+            &self.weights,
+            &names.output,
+            &self.scratch.attn_out,
+            &mut self.scratch.attn_incr,
+            m,
+            ATTN_Q_HEADS * ATTN_HEAD_DIM,
+            self.gemv_mode,
+            self.int_dot.as_mut(),
+        )?;
+        self.ops
+            .residual_add(&mut self.scratch.hidden, &self.scratch.attn_incr)?;
+        Ok(())
+    }
+
+    fn attend_prefill_span(
+        &mut self,
+        state: &mut CudaHybridState,
+        slot: u32,
+        rows: Range<usize>,
+        positions: &[u32],
+    ) -> Result<(), CudaDecodeError> {
         let capacity = state.kv().ok_or(missing_kv())?.spec().capacity_tokens() as usize;
         let stride = capacity;
-        let slot = self.kv_slot[layer];
         // Resolve every row's page first: the page table is read-only here and
         // the erase below needs the buffers mutably.
         let (page_tokens, physical) = {
@@ -2915,7 +2994,7 @@ impl CudaQwen35BatchDecode {
         // multi-row attention launch below reads it once instead of once per
         // row; causality is unaffected because row `r` only reads keys at or
         // before its own position.
-        for (member, &physical) in physical.iter().enumerate() {
+        for (member, physical) in rows.clone().zip(physical) {
             let cache_keys = keys_buffer
                 .as_f16_mut()
                 .ok_or_else(|| CudaDecodeError::InvalidPlan("KV cache must be F16".to_owned()))?;
@@ -2961,36 +3040,24 @@ impl CudaQwen35BatchDecode {
             .scores
             .as_mut()
             .ok_or_else(|| CudaDecodeError::InvalidPlan("score scratch is unset".to_owned()))?;
-        self.ops.attn_score_gqa_paged(
-            &self.scratch.q_packed,
+        let q_width = ATTN_Q_HEADS * ATTN_HEAD_DIM;
+        let elements = |width| rows.start * width..rows.end * width;
+        self.ops.attn_score_gqa_paged_views(
+            &self.scratch.q_packed.slice(elements(q_width)),
             cache_keys,
             cache_values,
             table,
             page_tokens,
-            &self.scratch.q_raw,
-            scores,
-            &mut self.scratch.attn_out,
+            &self.scratch.q_raw.slice(elements(2 * q_width)),
+            &mut scores.as_view_mut(),
+            &mut self.scratch.attn_out.slice_mut(elements(q_width)),
             tokens,
-            m,
+            rows.len(),
             stride,
             ATTN_Q_HEADS,
             ATTN_KV_HEADS,
             ATTN_HEAD_DIM,
         )?;
-
-        prefill_gemv_batch(
-            self.wide_prefill.as_ref(),
-            &self.weights,
-            &names.output,
-            &self.scratch.attn_out,
-            &mut self.scratch.attn_incr,
-            m,
-            ATTN_Q_HEADS * ATTN_HEAD_DIM,
-            self.gemv_mode,
-            self.int_dot.as_mut(),
-        )?;
-        self.ops
-            .residual_add(&mut self.scratch.hidden, &self.scratch.attn_incr)?;
         Ok(())
     }
 
