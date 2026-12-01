@@ -3480,6 +3480,77 @@ Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-q
 retains the raw runs, scoring receipt, asset and executable identities, and
 the c1/c4 control in `decision.json`.
 
+### Matched Gemma E4B BF16 versus llama.cpp on Metal (2026-12-01)
+
+Ribn `0321de6` and llama.cpp `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`
+completed the same frozen 128-question SQuAD workload on one Apple M3 Max.
+Across c1 and both c4 orders, every visible answer, finish reason and core
+token count matched. Each run used 26,421 input and 1,224 output tokens,
+with 69/128 exact matches, 78.33% token F1, and one length finish. No request
+was rejected, timed out or dropped.
+
+| Client cap and process order | First-content median, Ribn / llama.cpp | First-content p95, Ribn / llama.cpp | Time to finish all 128, Ribn / llama.cpp |
+| --- | ---: | ---: | ---: |
+| c1, Ribn first | 162 / 321 ms | 284 / 532 ms | 61.01 / 91.77 s |
+| c4, llama.cpp first | 389 / 578 ms | 714 / 1,171 ms | 35.78 / 55.67 s |
+| c4, Ribn first | 342 / 611 ms | 580 / 1,138 ms | 31.79 / 53.94 s |
+
+A separate c4 llama.cpp run left KV precision and flash selection at their
+CLI defaults (F16 and automatic). It matched all 128 response signatures
+again, with 552 ms median to first content and a 49.79 s drain. This is one
+sensitivity check, not another opposite-order pair.
+
+Both loaded the pinned [Gemma E4B BF16 checkpoint](gemma4-reference/model.toml).
+Ribn used the SafeTensors package. llama.cpp used a separate GGUF produced by
+its pinned `convert_hf_to_gguf.py --outtype bf16` with Transformers 5.20.0 and
+tokenizers 0.23.3. The converted GGUF SHA-256 is
+`cbca1d0d6d9bcc44e4f8109673d2fa7a961fb803819955e2e9d53aa817053490`.
+These are the same source checkpoint, not identical files or identical
+internal precision. Build `llama-server` with `GGML_METAL=ON` and
+`LLAMA_USE_PREBUILT_UI=OFF` in a fresh build directory; build Ribn with
+`cargo build --release --locked -p ribn-cli --features metal`.
+
+Run one server at a time, with `parallel` equal to the client cap:
+
+```sh
+ribn serve "$package" --bind 127.0.0.1:8000 --model-name matched-gemma \
+  --max-requests "$((2 * parallel))" --max-connections 16 \
+  --max-output-tokens 64 --connection-deadline-secs 120
+# After the first server exits:
+llama-server -m "$gguf" --host 127.0.0.1 --port 8000 --alias matched-gemma \
+  --parallel "$parallel" -ngl all --no-ui --ctx-size 32768 \
+  --kv-unified --kv-unified-per-slot 16384 --cache-type-k bf16 \
+  --cache-type-v bf16 -fa on
+```
+
+Replay the [frozen rendered prompts](README.md#frozen-gemma-endpoint-qa) with
+streamed `/v1/completions`, greedy sampling, EOS enabled and a 64-token cap.
+Ribn takes the rendered string as is. For llama.cpp, remove only the
+leading `<bos>` from the string: its Gemma loader forces automatic BOS
+and otherwise adds a second one. The actual Ribn processor and llama.cpp's
+`/tokenize` each matched every frozen input token ID after that adjustment.
+Both kept prompt caching enabled. This compares user-visible work, not the
+number of physically recomputed prefix tokens. The untimed verbose check
+confirmed llama.cpp offloaded all 43 layers to Metal.
+
+An untimed OpenAI Python SDK 2.37.0 check sent the same eight chat messages
+to both servers, changing only the client's base URL. With default thinking
+on, llama.cpp hit the 64-token cap on the first case and failed the terminal
+chat check. With llama.cpp `--reasoning off` to match
+Ribn's non-thinking mode, all eight text, finish and usage signatures matched
+each other and their raw controls. The SDK found the same model alias in
+both `/v1/models` responses. This covers streamed single-turn text chat, not
+tools, reasoning, or all OpenAI API features.
+
+One disjoint warmup per process was excluded. Timed requests used fresh
+loopback connections and were issued as client credit returned. This is a
+finite drain, not a planned-arrival or saturation benchmark. The result is
+limited to this artifact, hardware, and text workload; it does not measure
+memory peaks, overload, public deployment, other models, or any CUDA or
+vLLM/SGLang comparison. Commands, conversion and build pins, raw SSE and
+re-audited comparisons are retained under
+`benchmarks/results/qualification/gemma4-llama-metal/20261201T005555Z/`.
+
 ### BF16 c4 mixed-arrival dispatch SLO diagnostic (2026-11-30)
 
 Ribn meets the joint dispatch objective on **123/128** attempts and stock
