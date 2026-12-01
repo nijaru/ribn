@@ -1562,3 +1562,45 @@ then measure prompt-to-first-token and peer latency. No HTTP or Gemma
 performance result follows from this test. Raw runs, the bridge and the
 detached patch are retained under
 `benchmarks/results/qualification/qwen-active-mmq/20261201T223142Z/`.
+
+### Exact-fit rows through the full Qwen forward
+
+The detached lane prepares exact 8-, 16- and 32-row workspaces at load.
+It uses them only when the existing span selection fills that width.
+Token staging, projections, norms, recurrence and attention then all
+use the active width; other shapes keep the 64-row path. The padded control
+uses the same compact projection widths at exact fits, so this comparison
+isolates the rest of the layer stack rather than repeating the MMQ-only
+change. Both variants have the same offer grouping, state owners and
+completion mapping. The three extra prepared lanes are an experimental
+memory trade-off, not a plan to allocate one workspace per width.
+
+The RTX 4090 test compares an 8/16/32/8 continuation with the padded
+control. All tested active residuals, final logits, greedy winners, KV,
+convolution and recurrent state match bitwise. All eight native arms
+complete identical 1,578 input and 160 output tokens. At one active slot
+there are two opposite-order triples. The wider-offer arm changes the
+prefill cap from 16 to 64 only in the one-slot benchmark. At four slots
+there is one same-offer pair; it keeps 1,352 shared prefill tokens in both
+arms and does not widen offers.
+
+| Native arm | Prefill forwards | Padded model rows | Drain | Joint passes |
+| --- | ---: | ---: | ---: | ---: |
+| 1 slot, padded stack, 16-token offers | 103 | 5,014 | 11.41–11.53 s | 0/8 |
+| 1 slot, exact-fit stack, 16-token offers | 103 | 406 | 9.30–9.44 s | 1/8, 0/8 |
+| 1 slot, exact-fit stack, 64-token offers | 28 | 214 | 7.09 s | 1/8 in both |
+| 4 slots, padded stack, 16-token offers | 47 | 1,430 | 7.37 s | 0/8 |
+| 4 slots, exact-fit stack, 16-token offers | 47 | 278 | 6.83 s | 0/8 |
+
+At the original offer size, drain improves 18% at one slot and 7.3% in
+the single four-slot pair. The one-slot runs report 64 MiB less free
+memory after preparation for exact-fit, not a peak-memory measurement.
+Widening offers after changing the physical path saves another 24–25%
+at one slot, but its worst token gap grows from 59 to 91 ms versus
+exact-fit at 16 tokens. This does not qualify late-peer service. Measure
+isolated HTTP first content and the late-peer case before choosing an
+offer cap, followed by matched arrival goodput against the fixed compact
+control and llama.cpp. Keep the candidate detached until those gates and
+longer-context quality and retirement pass. Raw data and executable
+patch are retained under
+`benchmarks/results/qualification/qwen-exact-stack/20261201T231027Z/`.

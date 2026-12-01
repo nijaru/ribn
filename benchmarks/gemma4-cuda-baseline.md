@@ -3504,3 +3504,51 @@ The complete source/ELF/controller/raw-stage archive is retained as SHA-256
 This qualifies scoped ordinary Rust `TextOwner` selection, not HTTP timing,
 arbitrary weights, batch-invariant outputs, broad hardware support or competitive
 parity with vLLM/SGLang. It does not overturn either earlier negative population.
+
+## Exact 32-row CUDA prefill
+
+The detached candidate adds one 32-row working set to the existing exact
+1–16-row lanes. It does not allocate every intermediate width and never
+pads a request to 32. The prepared 4K owner charges 14,119,552 additional
+bytes for the lane, score extent and rotary positions. Decode and mixed
+prefill retain their original policy. A 32-token offer is allowed only when
+one prefill is ready and no earlier work has been selected.
+
+The common-history device test compares W32 after a 48-token prefix with
+two W16 forwards consuming the same range. **It fails bitwise parity:**
+191,017 of 262,144 logits differ. The scratch charge assertion passed;
+the failure stops the direct test before checking its following steps or
+retirement. No numerical tolerance was fitted to this result.
+
+Two opposite-order HTTP triples on the RTX 4090 use the pinned E4B BF16
+package and ordinary CLI. Each warms once, then repeats a 141-token prompt
+six times. The isolated, mixed peer and late-peer probes match text, finish
+and usage in all six processes.
+
+| Path | Isolated prompt submissions / physical forwards | Isolated median first content | Late peer first content |
+| --- | ---: | ---: | ---: |
+| Default W16 | 9 / 9 | 175–177 ms | 381–386 ms |
+| 32-token offers, W16 physical | 5 / 9 | 176–177 ms | 402–406 ms |
+| 32-token offers, W32 physical | 5 / 5 | 105 ms | 390–394 ms |
+
+The physical lane lowers isolated first-content latency by about 40%,
+while the offer-only arm leaves the physical work and latency unchanged.
+Existing decode peers' worst visible gaps remain around 69–70 ms. The
+late peer starts 25 ms after the long request's headers, before its first
+output; its latency rises slightly against the default. That is not a
+universal scheduling or fairness result.
+
+A separate 2.5-offer/s phase uses 32 frozen raw QA prompts. All arms return
+one or two 503s. Both W32 runs and the forward default run complete the
+same 31 requests with exact text, finish and usage; with 1 s first and
+3 s last-content limits the offered-work goodputs are 0.80/s on W32 versus
+0.74/s on that default run (14 vs 13 requests). The reverse default and
+both offer-only runs complete 30 and change one common signature. Do not
+rank these as equal-work speed pairs or call the 31-request pair a repeated
+serving win. This run does not compare against an incumbent.
+
+Keep the default. Investigate the W32 numerical change against the
+independent reference and repeat with matched completed requests and
+explicit overload before considering selection. Raw runs, model hashes,
+patch and audits are retained under
+`benchmarks/results/qualification/gemma-cuda-w32/20261201T225900Z/`.
