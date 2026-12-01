@@ -7,6 +7,28 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
+**Top priority: competitive serving goodput.** Keep one Rust serving owner;
+make the device execute less work for the same accepted requests. Use Qwen
+and Gemma as qualification workloads, not engine boundaries. Defer unrelated model expansion and new
+scheduler machinery. Do not promote a kernel on a component result alone.
+
+1. **Keep a current incumbent baseline.** On CUDA, use Qwen GGUF against
+   llama.cpp and Gemma E4B BF16 against vLLM and SGLang. On Metal, keep the
+   matched Gemma comparison against llama.cpp and MLX-LM. Refresh endpoints,
+   quality and load together. The older Gemma CUDA/SGLang lexical losses
+   remain open; there is no current three-engine quality-equivalent rank.
+2. **Remove work before adding policy.** Separate offer width from physical
+   forward width, then measure exact useful rows, shared decode, and where
+   first-token and inter-token time go. Fix device work or launch/transfer
+   gaps where they dominate. If native lowering still cannot close the gap,
+   compare a vendor or externally prepared forward under the same Rust
+   owner; do not build a general compiler to run that test.
+3. **Select on the endpoint.** Require matched quality and repeated higher
+   deadline goodput without worse peer latency or unsafe pressure recovery.
+   Preserve losses, startup failures and untested workloads. The
+   [competitive matrix](#first-competitive-acceptance-matrix) owns the
+   acceptance scope; a win on one model or device is not an engine-wide claim.
+
 **2026-11-05 decision: redesign the optimized GPU backend as model-wide
 physical execution while retaining the Rust AR serving authority.**
 The [model-wide design](inference-engine-design.md#model-wide-physical-execution-selected-2026-11-05)
@@ -530,15 +552,21 @@ recovery in the comparison. Pair counters with device traces when
 measuring padding, failed work, transfer or enqueue delays; a settled
 receipt deliberately excludes them.
 
-The next change should let a lone prefill use wider work while protecting
-runnable decode peers with a bounded mixed budget. Qualify actual exact-row
-prefill and cross-sequence decode sharing in those mixed offers, not a new
-planner API. Hold numerical policy fixed and measure isolated first content,
-peer gaps and deadline goodput against both the old path and matched
-incumbents. If fragmentation and padding are removed but the cost gap
-persists, compare vendor kernels or an externally prepared forward under the
-same Rust owner before investing in more bespoke kernels. Keep the backend
-choice local; the engine owns request progress and retirement.
+Do not widen logical offers on the current CUDA lanes. The [two-model
+width-isolation gate](../benchmarks/runtime-contract.md#wider-offers-without-wider-cuda-forwards)
+reduces isolated prefill submissions from nine to two, but physical
+forwards do not change, first content barely moves, and a late peer waits
+roughly 0.81 s longer on Qwen and 0.30 s longer on Gemma.
+
+First qualify exact-row physical prefill: useful projection rows must
+increase without adding padding or changing a request's numerical plan.
+Compare the full prompt-to-first-token path, not just the projection kernel.
+Test same-offer decode grouping separately, using receipts to verify that
+peers share projections and checking peer gaps and retirement. Only
+then compare wider offers with a bounded mixed budget. If physical work
+falls but endpoint cost does not, compare a vendor or externally prepared
+forward under the same Rust owner before investing in more bespoke kernels.
+Keep backend choice local; the engine owns progress and retirement.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
