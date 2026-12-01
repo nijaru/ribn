@@ -558,9 +558,17 @@ reduces isolated prefill submissions from nine to two, but physical
 forwards do not change, first content barely moves, and a late peer waits
 roughly 0.81 s longer on Qwen and 0.30 s longer on Gemma.
 
-First qualify exact-row physical prefill: useful projection rows must
-increase without adding padding or changing a request's numerical plan.
-Compare the full prompt-to-first-token path, not just the projection kernel.
+The [exact-fit compact projection gate](../benchmarks/qwen-prefill-qualification.md#exact-fit-compact-projection-widths)
+removes 38–70% of Qwen's compact projection columns without changing the
+checked bits, but cuts native drain by less than 0.5%. The rest of the
+stack remains padded; this does not measure the cost of all padding.
+
+Next lower the number of full model forwards, not just the width of one
+projection. On Gemma CUDA, prepare a small set of exact wider lanes under
+an explicit scratch budget, rather than retaining a separate workspace for
+every new width. On Qwen, use active rows across the forward and compare
+qualified vendor kernels under the same state owner. Gate both on complete
+prompt-to-first-token time, matched outputs and the late-peer check.
 Test same-offer decode grouping separately, using receipts to verify that
 peers share projections and checking peer gaps and retirement. Only
 then compare wider offers with a bounded mixed budget. If physical work
