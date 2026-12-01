@@ -28,6 +28,10 @@ required-features = ["cuda"]
 name = "qwen_decode_bench"
 required-features = ["cuda"]
 
+[[example]]
+name = "prefill_warp_control"
+required-features = ["cuda"]
+
 [lints.rust]
 unsafe_code = "allow"
 

@@ -44,9 +44,13 @@ changing output bits. The [full W16 lane with ordered recurrence](../benchmarks/
 matches the serial state and continuation on the pinned artifact and cuts
 the equal-work c1/c4 request window by about 16%. It is opt-in; W8 remains
 the default. The driver now offers already-committed events before its next
-submit. Neither gain closes the external gap. Further quantized projection
-work remains the first target; long-prompt attention, c4 physical packing
-and peer waits have separate gates. No competitive acceptance yet.
+submit. Neither gain closes the external gap. Test
+[compact matrix–matrix projection on much larger prompt segments](../benchmarks/qwen-prefill-matmul/README.md)
+against repeated Warp before choosing the next Qwen execution path. The
+screen and real-input capture are ready for CUDA qualification; no CUDA
+result yet. Advance a larger prefill executor only with corresponding
+attention, recurrence, continuation and peer decode gates. No competitive
+acceptance yet.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness

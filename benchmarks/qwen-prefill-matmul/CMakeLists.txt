@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.20)
+project(qwen_prefill_matmul LANGUAGES C CXX)
+
+set(GGML_SOURCE_DIR "" CACHE PATH "ggml directory in the pinned llama.cpp checkout")
+if(NOT EXISTS "${GGML_SOURCE_DIR}/include/gguf.h")
+    message(FATAL_ERROR "Pass -DGGML_SOURCE_DIR=/path/to/llama.cpp/ggml")
+endif()
+set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory("${GGML_SOURCE_DIR}" ggml)
+
+add_executable(prefill-matmul prefill-matmul.cpp)
+target_compile_features(prefill-matmul PRIVATE cxx_std_17)
+target_compile_options(prefill-matmul PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(prefill-matmul PRIVATE ggml)

@@ -1,0 +1,33 @@
+diff --git i/crates/nvidia/src/decode.rs w/crates/nvidia/src/decode.rs
+index fa5ec2f..3eeb15b 100644
+--- i/crates/nvidia/src/decode.rs
++++ w/crates/nvidia/src/decode.rs
+@@ -1655,6 +1655,28 @@ fn prefill_gemv_batch(
+     mode: GemvMode,
+     int_dot: Option<&mut CudaIntDotProjector>,
+ ) -> Result<(), CudaDecodeError> {
++    // Diagnostic only: collect exactly one named projection along a W8 prompt.
++    if members == 8 && std::env::var("RIBN_CAPTURE_TENSOR").is_ok_and(|target| target == name) {
++        use std::io::Write;
++        let path = std::env::var_os("RIBN_CAPTURE_OUTPUT").expect("capture output path");
++        let row_view = input.slice(..members * per_row_input);
++        let activations = input
++            .stream()
++            .clone_dtoh(&row_view)
++            .expect("read projection input");
++        let mut capture = std::io::BufWriter::new(
++            std::fs::OpenOptions::new()
++                .append(true)
++                .open(path)
++                .expect("open capture output"),
++        );
++        for value in activations {
++            capture
++                .write_all(&value.to_le_bytes())
++                .expect("write capture output");
++        }
++        capture.flush().expect("flush capture output");
++    }
+     if let Some(wide) = wide {
+         let weight = weights
+             .quantized_tensor(name)
