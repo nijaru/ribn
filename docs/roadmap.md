@@ -61,15 +61,17 @@ uses the existing serving owner and allows 64-token prefill offers. It matches
 all held-out responses and cuts c4 drain from 59.37 to 34.43–34.63 s. Only
 4,544 of 6,648 prompt tokens use W64 under the mixed budget; p95 inter-content
 gaps grow from 372 to 685–686 ms. llama.cpp still drains in 5.19–5.47 s on the
-same work. Keep W64 experimental. Compare decode-protecting prefill policies
-on the same mixed workload, recording actual W64 coverage and tail latency.
-A synthetic near-4K prompt changes output in one mixed run but matches in
-solo and later mixed runs. The mixed repeats visit different amounts of
-compact work. Capture/replay exact per-sequence chunk ranges and add
-independent long-context quality gates before considering promotion.
-Separately reduce the measured remaining projection and Q/K staging work.
-Do not trade peer latency for an internal throughput win or change production
-dependencies before the new path passes matched lifecycle and pressure gates.
+same work. The [exact-range replay](../benchmarks/qwen-prefill-qualification.md#exact-range-replay-and-decode-protection)
+reproduces the near-4K early stop in isolation when 61 compact chunks begin
+at position 63 instead of 0. Warp matches across both plans. The separate
+prefill policy cuts c4 p95 inter-content gaps from 682–684 to 141 ms at
+similar drain but worsens first-content p95 from 2.9 to 7.0 s and lowers
+joint goodput. Neither result qualifies a default change. Test a numerical
+plan that does not change with unrelated ready peers; aligning starts alone
+is not sufficient if scheduler clipping can skip full compact tiles. Qualify
+long-context quality, progress and matched deadline goodput before deciding
+on arithmetic or launch policy. Separately reduce measured projection and
+Q/K staging costs without depending on a wider-offer policy.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
