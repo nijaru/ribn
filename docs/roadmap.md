@@ -82,7 +82,12 @@ same workload, as well as the models, hardware, and API features it needs.
    orchestrator or a new prerequisite for the first comparison. The
    [2026-11-11 frozen HTTP QA](../benchmarks/gemma4-cuda-baseline.md#frozen-corpus-http-qa-2026-11-11)
    completes 128/128 at c1/c4 for both engines, but retains two native lexical
-   losses against SGLang. The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
+   losses against SGLang. The [matched Metal comparison with llama.cpp](../benchmarks/gemma4-metal-baseline.md#matched-gemma-e4b-bf16-versus-llamacpp-on-metal-2026-12-01)
+   verifies identical answers, finish reasons and token counts for 128 Gemma
+   E4B requests at c1 and in both c4 orders. Ribn drains these runs about
+   1.5–1.7× as fast on the M3 Max. This is a finite BF16 text workload, not
+   general replacement acceptance or evidence for the CUDA gap.
+   The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
    shows no per-question loss to pinned MLX-LM at c1 or c4. Ribn's 128 c4
    terminal results match its c1 control; MLX-LM changes two answers.
    The [two BF16 c4 mixed-arrival pairs](../benchmarks/gemma4-metal-baseline.md#reverse-order-bf16-c4-mixed-arrival-repeat-2026-11-30)
