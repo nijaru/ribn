@@ -10,7 +10,9 @@ chunk scan; every other shape or mode keeps the serial final step. On the 2026-1
 endpoint cohort that halved short-prompt TTFT p95 and left the mixed cohorts within noise;
 see the
 [sampled-final measurement](runtime-contract.md#sampled-final-prefill-chunk-2026-10-17-promoted).
-GDN scan remains opt-in while its full-model numerical gate fails.
+GDN scan remains opt-in while its full-model numerical gate fails. The
+[64/128-row compact MMQ pilot](#compact-mmq-full-model-pilot-2026-12-01)
+uses a disposable build and does not change these paths.
 See [current source and limits](../docs/architecture.md) and
 [recent device re-execution](runtime-contract.md#device-re-execution-2026-10-16-dc4aed0).
 
@@ -989,3 +991,82 @@ lane remains a prefill-only change.
 Serial and chunked prefill also print identical token streams at both 128 and 257 prompt
 tokens, which is the same parity check the 257-token run has carried since the
 integration result.
+
+## Compact MMQ full-model pilot, 2026-12-01
+
+The [real-operand RTX 4090 screen](qwen-prefill-matmul/README.md#real-operand-rtx-4090-screen-2026-12-01)
+found a 7.6–17.9× component gain at W64/W128, with measurable output drift.
+This pilot tests what the substitution changes after a full Qwen forward pass.
+It uses an RTX 4090 (driver `620.70.10`, CUDA `13.3.73`), the pinned Qwen
+3.8 27B GGUF (`322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`),
+Ribn `847a40b`, and stock GGML `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`.
+A disposable release build sends selected projection operands through host
+memory to GGML CUDA and returns their outputs to the Ribn stream. The bridge
+isolates numerical changes; its elapsed time does **not** measure a native
+prefill lane. Convolution, ordered recurrence, attention and decode are not
+replaced.
+
+### Common-history fixture
+
+Both sides start with the same 64 W8 prompt tokens. The next 128 tokens run as
+sixteen W8 chunks on the reference and as two W64 chunks or one W128 chunk
+on the candidate. The remaining 65 prompt tokens use the reference path on
+both sides. After the 257-token prompt, the test compares 18 complete output
+logit rows while feeding known tokens from the independently agreed code-fill
+continuation. This is teacher-forced, not a 4K or free-running gate.
+
+The wide Warp controls are bit-exact at both widths across 655,360 residual
+values, four full-vocabulary window rows, 37,748,736 recurrent values,
+1,474,560 convolution-history values, 10,485,760 KV values including the
+untouched tail, and 4,469,760 continuation logits. Replacing projections
+changes every checked state family, but every arm still picks the reference
+winner at the four sampled window rows and all 18 continuation rows. The
+relative errors below agree at W64 and W128 for this one fixture.
+
+| Projection substitution | Calls per wide chunk | Residual rel. L2 | Window logits rel. L2 | Continuation logits rel. L2 |
+| --- | ---: | ---: | ---: | ---: |
+| IQ4_XS | 117 | 4.764% | 0.378% | 0.548% |
+| Q4_K | 103 | 7.848% | 0.913% | 1.068% |
+| Q5_K | 131 | 13.163% | 1.353% | 1.139% |
+| Q8_0 | 104 | 1.158% | 0.139% | 0.172% |
+| All four | 455 | 8.577% | 2.220% | 1.346% |
+
+The first run of the diagnostic bridge printed a passing Rust test but
+aborted during C++ static teardown after the CUDA runtime had shut down.
+It does not count as a passing process. Explicitly freeing the GGML backend
+before destroying the owning CUDA context fixed teardown; both controls and
+all ten substitution processes exited successfully on the rerun.
+
+### Free-running held-out answers
+
+A separate direct-CUDA replay uses the frozen 32-question [held-out endpoint
+trace](runtime-contract.md#qwen-held-out-answer-quality-at-c1-and-c4-2026-11-30)
+(`0f6f7be5a34f7750cfbc4999025b6b2c2bd28e4eb7a1925884f46cb5cf37d55f`).
+Prompts span 121–569 tokens, with fresh state per question and greedy decode
+up to 64 tokens. The control uses W8; substitution arms use W64 where a
+complete chunk fits, W8/serial for the remainder, and the same serial final
+prompt step and decode. The replay checks every case's text, finish reason
+and input/output counts against both previously matched HTTP engines. It
+never feeds the reference answer into decode.
+
+| Replay | Compact projection calls | Exact signatures | SQuAD EM | Mean token F1 |
+| --- | ---: | ---: | ---: | ---: |
+| W8 control | 0 | 32/32 | 21/32 | 85.25% |
+| W64, IQ4_XS only | 10,296 | 32/32 | 21/32 | 85.25% |
+| W64, all four encodings | 40,040 | 32/32 | 21/32 | 85.25% |
+
+Each run used 6,648 prompt and 374 completion tokens, with the same two
+length finishes. Both substitution arms exercised 88 wide chunks across
+all 32 requests; no unexpected variant fell back. This shows answer parity
+on this trace, not bitwise state parity, W128 QA parity, or a serving gain.
+
+Next, test the four-encoding W64 arm in a bounded, on-stream prototype
+with no host copies at the projection boundary. Keep IQ4_XS-only as an
+isolation arm. Charge workspace up front, keep decode and recurrence fixed,
+and measure native prefill before changing attention. Retest longer prompts
+and compare matched endpoint goodput, peer decode, cancellation, and
+retirement before considering promotion. W8 remains default, W16 stays
+opt-in, and the experimental bridge is not a production dependency.
+
+Raw logs, analyses, bridge source and patches are retained in
+`benchmarks/results/qualification/qwen-prefill-pilot/20261201T050649Z/`.

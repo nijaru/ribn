@@ -49,12 +49,16 @@ submit. Neither gain closes the external gap. The
 shows stock GGML compact MMQ at W64–128 beating repeated W8 Warp by
 7.6–17.9× on four real projections. It preserves encoded
 weights, not the W8 numeric result: sampled relative L2 reaches 2.94%.
-Prototype a separate bounded 64/128-row prompt lane, starting with an
-encoding-isolated pilot on the existing stream. Compare common-history
-residuals/logits and persistent KV/recurrent/convolution state before
-adding attention and recurrence changes or widening the numerical scope.
-Then qualify continuation and matched endpoint goodput with peer decode and
-cancellation. No default, dependency, or competitive acceptance change.
+The [full-model pilot](../benchmarks/qwen-prefill-qualification.md#compact-mmq-full-model-pilot-2026-12-01)
+separates width from arithmetic: wide Warp is bit-exact on the common-history
+fixture, while compact MMQ changes logits and every checked state family.
+Both IQ4_XS-only and all-four-encoding W64 replays match all 32 frozen answers,
+finish reasons and token counts. The pilot uses host copies, so it does not
+measure native performance. Next, compare a bounded on-stream W64 prototype
+with precharged scratch and no projection round trips through the host. Keep
+attention, recurrence and decode fixed, then qualify longer contexts and
+matched endpoint goodput under peer decode, cancellation and retirement.
+No default, dependency, or competitive acceptance change.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
