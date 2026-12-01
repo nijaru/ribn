@@ -1597,10 +1597,75 @@ the single four-slot pair. The one-slot runs report 64 MiB less free
 memory after preparation for exact-fit, not a peak-memory measurement.
 Widening offers after changing the physical path saves another 24–25%
 at one slot, but its worst token gap grows from 59 to 91 ms versus
-exact-fit at 16 tokens. This does not qualify late-peer service. Measure
-isolated HTTP first content and the late-peer case before choosing an
-offer cap, followed by matched arrival goodput against the fixed compact
-control and llama.cpp. Keep the candidate detached until those gates and
-longer-context quality and retirement pass. Raw data and executable
-patch are retained under
+exact-fit at 16 tokens. This does not qualify late-peer service. See the
+[HTTP follow-up](#full-stack-exact-fit-over-http) for the endpoint gate.
+Raw data and executable patch are retained under
 `benchmarks/results/qualification/qwen-exact-stack/20261201T231027Z/`.
+
+### Full-stack exact fit over HTTP
+
+On the same RTX 4090 and pinned Qwen3.8-27B GGUF, serve the frozen 32-question
+schedule at 2.5 offers/s, with four active slots, a 4,096-token context per slot
+and up to 64 output tokens. Padded and exact use the same 16-token offer cap,
+fixed compact packing policy and MMQ width selector. Faster execution can
+change which requests are ready together, so the two arms need not dispatch
+identical tiles. Wide changes only the offer policy on exact: up to 64 prompt
+tokens when only one prefill row is queued and the offer is otherwise empty. The
+aggregate cap stays 128. Each Ribn arm starts fresh in each of two opposite
+orders. The pinned llama.cpp `6050b467c` reference runs once with prompt caching
+and context shift disabled.
+
+All seven runs match the frozen text, finish reason and usage for all 32
+requests (6,648 input and 374 output tokens per run, 21/32 exact match and
+85.25% F1). These are narrow held-out scores, not broad quality equivalence.
+Latency starts at the scheduled arrival. A pass meets both 1 s to first
+content and 3 s to last content; goodput is passes divided by time from
+schedule start to final client retirement.
+
+| HTTP arm | Joint passes | Goodput (req/s) | Drain (s) | p95 first content (s) | p95 content gap (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Padded | 3/32 | 0.117 | 25.57–25.71 | 10.79–10.93 | 163–164 |
+| Exact | 3/32 | 0.131 | 22.96–22.97 | 9.01 | 142 |
+| Exact + wide offers | 4/32 | 0.178 | 22.50–22.52 | 9.20–9.22 | 142 |
+| llama.cpp | 31/32 | 2.442 | 12.69 | 0.161 | 81 |
+
+Exact cuts drain 10–11% under the same offer policy, but no extra request
+meets both deadlines. The dispatch counters show 7,112–7,176 → 1,352 dummy
+model rows, with 215–216 → 217 prefill tiles and 5,385–5,449 → 5,369 shared
+prompt tokens. Wide reduces tiles to 199 and shared prompt tokens to 5,215.
+It saves another 2% drain and one joint pass, but its p95 first content is
+slower than exact alone. All Ribn arms issue 455 compact MMQ projections per
+tile, with no enqueue failures. These counters describe work, not a timing
+breakdown.
+
+The separate peer window warms each arm and repeats the isolated 138-token
+prompt three times. In two trials per arm, the peer arrives about 25 ms after
+the 640-token request's SSE headers and before its first content. All isolated
+and late-pair signatures match across the three arms.
+
+| HTTP arm | Isolated median first content | Late peer first content (two trials) |
+| --- | ---: | ---: |
+| Padded | 545 ms | 618, 618 ms |
+| Exact | 371 ms | 475, 474 ms |
+| Exact + wide offers | 206 ms | 517, 517 ms |
+
+Wide trades about 42 ms of late-peer latency for 165 ms less isolated latency
+versus exact at the original cap. It is still faster than padded in this peer
+fixture. There was no llama.cpp arm in the separate peer window.
+
+All three arms preserve the 3,968-token prompt's known eight-token `length`
+finish and exact text (leading newline followed by `# --- module: pipeline_stage_`).
+The live peer and the short retry match their frozen signatures. After the
+peer-alone setup, the server accounts for four additional attempts, three
+completions and one abandonment, then reports zero active requests. In each
+arm, compact prefill enqueue counters exceed terminal prompt usage by 48
+positions, evidence of partial device enqueue for the disconnected request.
+This tests HTTP retirement and retry, not a device fault or broad long-context
+quality.
+
+Keep both variants detached. Exact-fit shortens the queue but meets no extra
+deadlines at this load, and wide trades away some peer responsiveness for one
+more pass. Neither approaches llama.cpp's matched goodput. The W8 default and
+W16 opt-in are unchanged. Raw ledgers, launch commands, candidate patch and
+artifact pins are retained under
+`benchmarks/results/qualification/qwen-exact-http/20261201T233549Z/`.
