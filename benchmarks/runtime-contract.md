@@ -3523,3 +3523,47 @@ backend, not quality parity across models, a throughput ranking or an
 incumbent comparison. Defaults and kernel selection are unchanged.
 Raw ledgers, commands, artifact pins and audits are retained under
 `benchmarks/results/qualification/mixed-model-work/20261201T212249Z/`.
+
+## Wider offers without wider CUDA forwards
+
+**Do not promote the offer-only change.** The detached probe at `cf8e0a3`
+changes the 16-token prefill offer to at most 128 tokens only when one
+prefill is queued and no earlier row, including decode, was offered in that
+step. Decode-first order, the mixed cap and the 128-token aggregate budget
+stay unchanged. So do the loaded kernels, weights and continuations. The
+host contract checks a 138-token prompt splits as 128+10 while a runnable
+decode peer still shares a 16-token prefill offer.
+
+On the RTX 4090, two fresh-process pairs per model run in opposite arm
+orders through the ordinary CUDA CLI and HTTP owner. Each arm warms once,
+then runs six isolated repetitions of the same frozen QA prompt at a
+four-output-token cap, a two-decode/two-prefill overlap probe, and two
+long-prompt/late-peer pairs. The late peer starts 25 ms after the long
+request's headers and before its first visible output. All 112 measured
+requests complete and match within each model on text, usage, and finish
+reason. This is a width-isolation test, not a serving load sweep.
+
+| CUDA backend | Prefill submissions per isolated request, 16 → 128 cap | Isolated prefill forwards (unchanged) | Isolated median first content, 16 → 128 cap | Late peer first content, 16 → 128 cap |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen 27B GGUF, 138 input | 9 → 2 | 19 | 993–997 → 990–991 ms | 2,057–2,065 → 2,869–2,876 ms |
+| Gemma E4B BF16, 141 input | 9 → 2 | 9 | 175–176 → 175–176 ms | 381–382 → 676–679 ms |
+
+The receipt counts include three decode forwards per isolated request;
+those are excluded from the prefill column. The two warmed isolated Qwen
+pairs improve first content by less than 1%, and the Gemma pairs show no
+consistent gain. The late peer's first content worsens by about 0.81 s
+and 0.30 s respectively. The HTTP timing receipt places most of that
+increment before peer admission; it does not time individual device
+kernels or locate the exact stall within the submit path. On the overlap
+probe, the two existing decode peers' worst visible gap is unchanged at
+roughly 284 ms (Qwen) and 69–70 ms (Gemma). That probe does not qualify
+fairness under sustained load.
+
+This separates scheduler offers from physical work: bigger offers only
+commit the same small forwards in a larger non-preemptible unit. Keep the
+16-token default. First prove useful wider forwards on the same prompt and
+measure their elapsed time; only then couple offer width to them. Evaluate
+mixed decode grouping separately under identical offers. Preserve the
+late-peer gate for any candidate. The patch, raw SSE, counter snapshots,
+pins and audits are retained under
+`benchmarks/results/qualification/shared-lone-prefill/20261201T220321Z/`.
