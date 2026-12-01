@@ -25,6 +25,8 @@ pub struct GemmaMetalResidency {
     pub kv_bytes: u64,
     /// Maximum number of shared 16-token KV pages.
     pub kv_blocks: usize,
+    /// Prepared and active sequence limit, independent of HTTP permits.
+    pub max_sequences: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -36,16 +38,26 @@ const CUDA_MAX_POSITIONS: usize = 4096;
 const CUDA_SCRATCH_ENTRIES: usize = 1 << 20;
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct NativeMetalLimits {
+    pub max_sequences: Option<std::num::NonZeroUsize>,
+    pub kv_blocks: Option<std::num::NonZeroU32>,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
 pub(crate) fn native_metal_config(
     quant: engine_gemma4::Gemma4MetalQuant,
-    kv_blocks: Option<std::num::NonZeroU32>,
+    limits: NativeMetalLimits,
 ) -> engine_gemma4::Gemma4MetalModelWideConfig {
     let mut config = engine_gemma4::Gemma4MetalModelWideConfig {
         quant,
         ..engine_gemma4::Gemma4MetalModelWideConfig::default()
     };
-    if let Some(blocks) = kv_blocks {
+    if let Some(blocks) = limits.kv_blocks {
         config.num_kv_blocks = blocks.get() as usize;
+    }
+    if let Some(sequences) = limits.max_sequences {
+        config.max_sequences = sequences.get();
     }
     config
 }
@@ -67,7 +79,7 @@ impl TextOwner {
         path: impl Into<std::path::PathBuf>,
         ffn: engine_gemma4::Gemma4MetalFfn,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, None, None, None)
+        Self::load_gemma_metal(path, ffn, None, None, NativeMetalLimits::default())
     }
 
     /// Load one unchanged Gemma 4 package on Metal with an explicit FFN policy and
@@ -88,7 +100,7 @@ impl TextOwner {
         ffn: engine_gemma4::Gemma4MetalFfn,
         quant: engine_gemma4::Gemma4MetalQuant,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
-        Self::load_gemma_metal(path, ffn, Some(quant), None, None)
+        Self::load_gemma_metal(path, ffn, Some(quant), None, NativeMetalLimits::default())
     }
 
     /// Load Gemma 4 on native model-wide Metal under a caller-supplied
@@ -108,7 +120,7 @@ impl TextOwner {
             engine_gemma4::Gemma4MetalFfn::Native,
             quant,
             Some(authority),
-            None,
+            NativeMetalLimits::default(),
         )
     }
 
@@ -118,7 +130,7 @@ impl TextOwner {
         ffn: engine_gemma4::Gemma4MetalFfn,
         requested_quant: Option<engine_gemma4::Gemma4MetalQuant>,
         authority: Option<&Arc<ribn_foundation::BytePool>>,
-        kv_blocks: Option<std::num::NonZeroU32>,
+        limits: NativeMetalLimits,
     ) -> Result<(Self, GemmaLoadReport), TextError> {
         let package = LocalModelPackage::open(path).map_err(TextError::processor)?;
         let source = Gemma4Source::open(&package).map_err(TextError::processor)?;
@@ -130,7 +142,7 @@ impl TextOwner {
             && source.config().layers().iter().all(|l| l.head_dim <= 512);
         if modelwide_eligible {
             use engine_gemma4::Gemma4MetalModelWide;
-            let config = native_metal_config(quant, kv_blocks);
+            let config = native_metal_config(quant, limits);
             let model = match authority {
                 Some(pool) => {
                     Gemma4MetalModelWide::load_with_resident_authority(&source, config, pool)
@@ -144,15 +156,16 @@ impl TextOwner {
                     buffer_bytes: model.resident_bytes(),
                     kv_bytes: model.kv_resident_bytes(),
                     kv_blocks: model.kv_pool_total_blocks(),
+                    max_sequences: config.max_sequences,
                 }),
             };
             let executor = engine_gemma4::Gemma4MetalModelWideExecutor::new(model)
                 .map_err(TextError::processor)?;
             return assemble_batched(&package, executor, report);
         }
-        if authority.is_some() || kv_blocks.is_some() {
+        if authority.is_some() || limits.kv_blocks.is_some() || limits.max_sequences.is_some() {
             return Err(TextError::InvalidInput(
-                "resident buffer and KV block controls require native model-wide Gemma Metal (head_dim <= 512)",
+                "sequence, resident buffer and KV block controls require native model-wide Gemma Metal (head_dim <= 512)",
             ));
         }
         if quant != engine_gemma4::Gemma4MetalQuant::Bf16 {
@@ -232,7 +245,7 @@ where
 {
     let limits = executor.info().limits;
     let config = ribn::EngineConfig {
-        max_active_requests: limits.max_sequences.min(16),
+        max_active_requests: limits.max_sequences,
         max_queued_requests: 64,
         max_buffered_events: 2048,
         max_events_per_request: 64,

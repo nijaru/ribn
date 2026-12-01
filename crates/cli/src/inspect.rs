@@ -15,10 +15,13 @@ pub(crate) fn run(args: InspectArgs) -> Result<(), String> {
         .metadata()
         .map_err(|error| format!("could not open model {path:?}: {error}"))?;
     if kind.is_dir() {
-        return describe_package(&path, &args.layout);
+        return describe_package(&path, &args.layout, args.sequences.max_sequences);
     }
     if !kind.is_file() {
         return Err("model must be a GGUF file or a Gemma package directory".into());
+    }
+    if args.sequences.max_sequences.is_some() {
+        return Err("GGUF inspection does not plan sequence capacity".into());
     }
     if args.layout.quantize.is_some()
         || args.layout.kv_blocks.is_some()
@@ -35,11 +38,16 @@ pub(crate) fn run(args: InspectArgs) -> Result<(), String> {
     clippy::unnecessary_debug_formatting,
     reason = "escape untrusted path characters in terminal output"
 )]
-fn describe_package(path: &Path, args: &GemmaArgs) -> Result<(), String> {
+fn describe_package(
+    path: &Path,
+    args: &GemmaArgs,
+    max_sequences: Option<std::num::NonZeroUsize>,
+) -> Result<(), String> {
     use crate::output::byte_size;
 
     // Plan without a cap so we can show the same layout even when it doesn't fit.
     let options = ribn_text::LocalModelOptions {
+        max_sequences: max_sequences.map(std::num::NonZeroUsize::get),
         quantize: args.quantize.map(Into::into),
         metal_kv_blocks: args.kv_blocks,
         ..Default::default()
@@ -49,10 +57,11 @@ fn describe_package(path: &Path, args: &GemmaArgs) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let precision = format!("{:?}", plan.limits.quant).to_ascii_lowercase();
     println!(
-        "artifact: {path:?}\nmodel: Gemma 4 (Metal, {precision})\nweights: {}\nKV cache: {} across {} blocks of 16 tokens\nrequested GPU buffers: {}\nDoes not check free memory, peak usage, or whether the model runs.",
+        "artifact: {path:?}\nmodel: Gemma 4 (Metal, {precision})\nweights: {}\nKV cache: {} across {} blocks of 16 tokens\nactive sequences max: {}\nrequested GPU buffers: {}\nDoes not check free memory, peak usage, or whether the model runs.",
         byte_size(plan.weights_bytes),
         byte_size(plan.kv_bytes),
         plan.limits.num_kv_blocks,
+        plan.limits.max_sequences,
         byte_size(plan.resident_bytes),
     );
     if let Some(cap) = args.max_resident_bytes {
@@ -74,7 +83,11 @@ fn describe_package(path: &Path, args: &GemmaArgs) -> Result<(), String> {
 }
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]
-fn describe_package(_path: &Path, _args: &GemmaArgs) -> Result<(), String> {
+fn describe_package(
+    _path: &Path,
+    _args: &GemmaArgs,
+    _max_sequences: Option<std::num::NonZeroUsize>,
+) -> Result<(), String> {
     Err("Gemma package inspection requires a macOS build with --features metal".into())
 }
 

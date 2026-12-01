@@ -20,7 +20,7 @@ pub struct LocalModelOptions {
     pub device: Option<u16>,
     /// Qwen prepared context capacity (tokens).
     pub context_tokens: Option<u32>,
-    /// Qwen prepared and active sequence capacity.
+    /// Prepared and active sequence capacity for Qwen CUDA or native Gemma Metal.
     pub max_sequences: Option<usize>,
     /// Opt into experimental 16-token prefill on Qwen CUDA.
     pub experimental_wide_prefill: bool,
@@ -36,9 +36,11 @@ pub struct LocalModelOptions {
 mod dispatch {
     use std::{fs, path::PathBuf, sync::Arc};
 
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    use super::NonZeroU64;
     use super::{LocalModelOptions, WeightPrecision};
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    use super::{NonZeroU32, NonZeroU64};
+    use crate::gemma_load::NativeMetalLimits;
     use crate::{GemmaLoadReport, TextError, TextOwner};
 
     /// What the selected loader measured during preparation. These values are
@@ -67,7 +69,7 @@ mod dispatch {
         GemmaMetal {
             quant: Option<engine_gemma4::Gemma4MetalQuant>,
             max_resident_bytes: Option<NonZeroU64>,
-            kv_blocks: Option<NonZeroU32>,
+            limits: NativeMetalLimits,
         },
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         GemmaCuda,
@@ -125,12 +127,12 @@ mod dispatch {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         pub fn plan_metal(&self) -> Result<engine_gemma4::Gemma4MetalLayoutReport, TextError> {
             use engine_gemma4::{Gemma4MetalModelWide, Gemma4MetalQuant, Gemma4Source};
-            let (quant, max_resident_bytes, kv_blocks) = match self.backend {
+            let (quant, max_resident_bytes, limits) = match self.backend {
                 Backend::GemmaMetal {
                     quant,
                     max_resident_bytes,
-                    kv_blocks,
-                } => (quant, max_resident_bytes, kv_blocks),
+                    limits,
+                } => (quant, max_resident_bytes, limits),
                 #[cfg(feature = "cuda")]
                 Backend::Qwen(_) => {
                     return Err(TextError::InvalidInput(
@@ -145,7 +147,7 @@ mod dispatch {
                 .map_err(TextError::processor)?;
             let report = Gemma4MetalModelWide::plan_layout(
                 &source,
-                crate::gemma_load::native_metal_config(quant, kv_blocks),
+                crate::gemma_load::native_metal_config(quant, limits),
             )
             .map_err(TextError::processor)?;
             if let Some(cap) = max_resident_bytes
@@ -185,7 +187,7 @@ mod dispatch {
                 Backend::GemmaMetal {
                     quant,
                     max_resident_bytes,
-                    kv_blocks,
+                    limits,
                 } => {
                     let authority = max_resident_bytes
                         .map(|limit| ribn_foundation::BytePool::new(limit.get()).shared());
@@ -194,7 +196,7 @@ mod dispatch {
                         engine_gemma4::Gemma4MetalFfn::Native,
                         quant,
                         authority.as_ref(),
-                        kv_blocks,
+                        limits,
                     )?;
                     Ok((owner, LocalModelReport::Gemma(report)))
                 }
@@ -270,14 +272,19 @@ mod dispatch {
                 "--context-length is not supported for Gemma packages",
             ));
         }
-        if options.max_sequences.is_some() {
-            return Err(TextError::InvalidInput(
-                "--max-sequences is not supported for Gemma packages",
-            ));
-        }
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
-            use engine_gemma4::Gemma4MetalQuant as Quant;
+            use engine_gemma4::{DEFAULT_METAL_MAX_SEQUENCES, Gemma4MetalQuant as Quant};
+            let max_sequences = options
+                .max_sequences
+                .map(|value| {
+                    std::num::NonZeroUsize::new(value)
+                        .filter(|count| count.get() <= DEFAULT_METAL_MAX_SEQUENCES)
+                        .ok_or(TextError::InvalidInput(
+                            "--max-sequences must be in 1..=16 for Gemma Metal",
+                        ))
+                })
+                .transpose()?;
             Ok(Backend::GemmaMetal {
                 quant: options.quantize.map(|q| match q {
                     WeightPrecision::Bf16 => Quant::Bf16,
@@ -285,12 +292,20 @@ mod dispatch {
                     WeightPrecision::Q4 => Quant::Q4,
                 }),
                 max_resident_bytes: options.max_resident_bytes,
-                kv_blocks: options.metal_kv_blocks,
+                limits: NativeMetalLimits {
+                    max_sequences,
+                    kv_blocks: options.metal_kv_blocks,
+                },
             })
         }
         #[cfg(all(feature = "cuda", not(all(feature = "metal", target_os = "macos"))))]
         {
             reject_metal_controls(options)?;
+            if options.max_sequences.is_some() {
+                return Err(TextError::InvalidInput(
+                    "--max-sequences is not supported for Gemma CUDA packages",
+                ));
+            }
             if matches!(
                 options.quantize,
                 Some(WeightPrecision::Q4 | WeightPrecision::Q8)

@@ -1033,8 +1033,12 @@ Streaming pulls one bounded SSE frame at a time directly from the owned text str
 there is no producer task or unbounded response channel. Disconnect, deadline and server
 closure drop request interest, leaving retirement with the execution owner. Non-streaming
 collection has a separate byte limit. HTTP request metrics count each outcome once.
-The active count tracks requests awaiting an outcome, while the HTTP permit stays
-charged through response consumption.
+The active HTTP count tracks requests awaiting an outcome, while the HTTP permit
+stays charged through response consumption. It does not count model-resident
+sequences: the prepared Metal sequence limit bounds runtime admission and
+sequence scratch independently. Extra accepted requests wait in existing bounded
+runtime storage under their text/HTTP permits; lowering the sequence limit does
+not create a new queue or change the fixed KV arena capacity.
 
 Normal streaming delivers ordered deltas, one finish chunk and `[DONE]`. A failure after
 headers yields one error frame then `[DONE]`, never fabricated successful usage. Before

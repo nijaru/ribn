@@ -31,6 +31,8 @@ pub(crate) struct InspectArgs {
     #[arg(value_name = "MODEL")]
     pub(crate) model: PathBuf,
     #[command(flatten)]
+    pub(crate) sequences: SequenceArgs,
+    #[command(flatten)]
     pub(crate) layout: GemmaArgs,
 }
 
@@ -97,14 +99,20 @@ pub(crate) struct LoadArgs {
     /// Context capacity in tokens.
     #[arg(long, value_name = "TOKENS", help_heading = "Qwen GGUF options")]
     context_length: Option<NonZeroU32>,
-    /// Maximum active sequences.
-    #[arg(long, value_name = "N", help_heading = "Qwen GGUF options")]
-    max_sequences: Option<NonZeroUsize>,
     /// Opt into experimental 16-token CUDA prefill for Qwen GGUF.
     #[arg(long, help_heading = "Qwen GGUF options")]
     experimental_wide_prefill: bool,
     #[command(flatten)]
+    sequences: SequenceArgs,
+    #[command(flatten)]
     gemma: GemmaArgs,
+}
+
+#[derive(Args)]
+pub(crate) struct SequenceArgs {
+    /// Maximum active sequences (Qwen CUDA or native Gemma Metal; Metal: 1–16).
+    #[arg(long, value_name = "N", help_heading = "Model limits")]
+    pub(crate) max_sequences: Option<NonZeroUsize>,
 }
 
 #[derive(Args)]
@@ -144,7 +152,7 @@ impl From<LoadArgs> for ribn_text::LocalModelOptions {
         Self {
             device: args.device,
             context_tokens: args.context_length.map(NonZeroU32::get),
-            max_sequences: args.max_sequences.map(NonZeroUsize::get),
+            max_sequences: args.sequences.max_sequences.map(NonZeroUsize::get),
             experimental_wide_prefill: args.experimental_wide_prefill,
             quantize: args.gemma.quantize.map(Into::into),
             metal_kv_blocks: args.gemma.kv_blocks,
