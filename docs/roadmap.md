@@ -85,8 +85,12 @@ same workload, as well as the models, hardware, and API features it needs.
    losses against SGLang. The [matched Metal comparison with llama.cpp](../benchmarks/gemma4-metal-baseline.md#matched-gemma-e4b-bf16-versus-llamacpp-on-metal-2026-12-01)
    verifies identical answers, finish reasons and token counts for 128 Gemma
    E4B requests at c1 and in both c4 orders. Ribn drains these runs about
-   1.5–1.7× as fast on the M3 Max. This is a finite BF16 text workload, not
-   general replacement acceptance or evidence for the CUDA gap.
+   1.5–1.7× as fast on the M3 Max. The [planned-arrival replay](../benchmarks/gemma4-metal-baseline.md#planned-arrival-gemma-e4b-bf16-versus-llamacpp-2026-12-01)
+   also observes higher goodput at the slower schedule, with substantial
+   run-to-run Ribn variation. At the faster schedule neither engine meets
+   the latency limits under the bounded client queue. Vary the load and
+   separately qualify server admission, physical pressure and recovery;
+   this is not general replacement acceptance or CUDA evidence.
    The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
    shows no per-question loss to pinned MLX-LM at c1 or c4. Ribn's 128 c4
    terminal results match its c1 control; MLX-LM changes two answers.
