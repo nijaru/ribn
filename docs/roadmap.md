@@ -73,11 +73,17 @@ intact. On the matched short c4 backlog it executes all 88 eligible chunks
 and drains in 26.71–26.79 s versus 32.44–34.63 s clipped. The p95 visible
 gap improves, but the worst gap increases and only 3–5 of 32 requests meet
 both limits. Six longer assembled QA cases match W8 signatures and scores;
-this is not broad quality or latency qualification. Keep W8 as the default.
-Next reduce the measured projection and Q/K staging costs while preserving
-absolute tile placement. Test wider long-context quality and bound peer
-gaps on matched deadline workloads before considering selection. The earlier
+this is not broad quality or latency qualification. The [Q/K fusion gate](../benchmarks/qwen-prefill-qualification.md#fused-qk-normalization-in-fixed-w64)
+removes 6,144 copies per traced W64 slice, preserves the tested state bits
+and signatures, and trims matched short c4 drain by 2.9–4.0%. It does not
+consistently improve peer gap tails. W8 stays the default; the earlier
 llama.cpp result is still about 5× faster on the same short c4 backlog.
+Next compare the four-encoding compact baseline against compact projections
+for the remaining IQ4_NL, Q3_K, Q6_K and IQ3_S weights, which still take
+about 22.9 ms of summed Warp activity per traced slice. The pinned GGML
+kernels fit the existing lane workspace on paper; verify device layout,
+numerics and timing without changing fixed offers or Q/K staging. Qualify
+broader long-context quality and deadline goodput before selection.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness

@@ -1334,3 +1334,59 @@ It does not qualify general long-context quality, mixed-traffic deadlines, or
 automatic selection. W8 remains the default. Inputs, detached patch, command
 lines, raw ledgers and audits are retained under
 `benchmarks/results/qualification/qwen-w64-fixed/20261201T083000Z/`.
+
+### Fused Q/K normalization in fixed W64
+
+The detached build at `56ee225` keeps fixed W64 offers, the same four compact
+projection encodings, and ordered convolution and recurrence. Instead of
+copying each Q and K row from convolution scratch and normalizing the two
+buffers in separate launches, one kernel reads strided Q/K heads and writes
+the normalized buffers. It keeps the same per-head accumulation and epsilon
+clamp; V, request state, and scratch allocations are unchanged. Only the W64
+lane uses the candidate. W8 tails and decode keep their original paths.
+
+The RTX 4090 kernel differential is bit-exact at widths 1, 8 and 64,
+including signed zero and inputs below the epsilon clamp. In the 257-token
+full-model fixture, two compact chunks on the same history give bit-exact
+residuals, logits, KV, recurrent matrix and convolution state against W64
+with copies. All four sampled window winners and 18 teacher-forced winners
+match. In one traced near-4K disconnect run, all 61 kept chunks are aligned
+and the long completion, live peer and retry match. The server accounts for
+64 enqueued cancelled prompt tokens and drains cleanly. The traced run is
+not a latency measurement.
+
+A separate Nsight Systems capture of the two compact chunks measures from
+the first compact pack to the last fixup on the caller's stream. The fused
+path removes all 6,144 device-to-device copies (48 MiB) in each slice and
+replaces 96 normalization launches with 48. Copy activity had taken
+5.63 ms per slice; summed normalization drops from 1.33 ms to 0.63–0.64 ms.
+Elapsed slice time falls from 79.59–81.34 ms to 68.34–69.94 ms. These are
+profiled slices, not full-model or HTTP latencies. The remaining four Warp
+encodings still take about 22.9 ms of summed activity per slice.
+
+Untraced fixed W64 serving changes only Q/K normalization. Both fresh-process
+arm orders match all 128 short signatures and use the same 88 compact chunks
+per run (5,632 of 6,648 prompt tokens).
+
+| Fixed W64 Q/K path | Drain | p95 first content | p95 inter-content gap | Max inter-content gap | Joint passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Per-row copies | 26.86–26.91 s | 2,242–2,479 ms | 426–450 ms | 957–959 ms | 4/32, 5/32 |
+| Fused normalization | 25.83–26.09 s | 2,327–2,397 ms | 426–430 ms | 717–959 ms | 7/32, 8/32 |
+
+Fusion shortens drain by 2.9–4.0% in the paired runs. More requests meet the
+joint limits, but neither first-content p95 nor peer gap tails consistently
+improve. The incumbent gap remains large.
+
+The same six long cases match every frozen signature in both arms (5/6
+exact match, 96.67% F1, and 175 compact chunks). In one arm order, drain
+falls from 26.40 s to 25.10 s. The largest gap is similar (1,379 vs 1,364 ms),
+but p95 rises from 325 to 998 ms on this small sample. Neither arm meets the
+joint limits. Treat this as a numerical check and a single matched timing
+pair, not reliable long-context tail qualification.
+
+The copy removal is useful in the compact experiment, but does not justify
+a production selection change. Keep W8 as the default. Screen the remaining
+four Warp encodings with the pinned MMQ kernels, holding Q/K staging and tile
+placement fixed so the arithmetic change can be evaluated separately. The
+detached patches, raw ledgers, profile reports and audits are retained under
+`benchmarks/results/qualification/qwen-w64-cost/20261201T180433Z/`.
