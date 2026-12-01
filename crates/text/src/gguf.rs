@@ -42,7 +42,13 @@ impl TextProcessor for GgufProcessor {
         self.limits.check_input(&input)?;
         let chat = matches!(&input, TextInput::Chat(_));
         let tokens = match input {
-            TextInput::Tokens(tokens) => tokens,
+            TextInput::Tokens(tokens) => {
+                let vocab = self.tokenizer.tokens().len();
+                if tokens.is_empty() || tokens.iter().any(|&token| token as usize >= vocab) {
+                    return Err(TextError::InvalidInput("invalid GGUF prompt token IDs"));
+                }
+                tokens
+            }
             TextInput::Prompt(text) => {
                 self.tokenizer.encode(&text).map_err(TextError::processor)?
             }

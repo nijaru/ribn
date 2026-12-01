@@ -170,7 +170,11 @@ async fn generation(
         Ok(pair) => pair,
         Err(error) => {
             guard.observe_owner();
-            guard.fail();
+            if error.is_request_local() {
+                guard.reject();
+            } else {
+                guard.fail();
+            }
             return Ok(ApiError::text(&error).response());
         }
     };

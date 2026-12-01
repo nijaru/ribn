@@ -69,7 +69,7 @@ model via `GET /v1/models` and `GET /v1/models/{model}` (`503` while loading;
 | Field | Accepted input |
 | --- | --- |
 | `model` | Exact `--model-name` value (default `ribn`) |
-| `prompt` | One string, completions only; no template |
+| `prompt` | One string or one nonempty, flat array of unsigned 32-bit token IDs (up to 65,536); completions only, no template |
 | `messages` | 1–128 text messages; roles `system`, `user`, `assistant`; `content` accepts a string or up to 64 `{"type":"text","text":"..."}` parts; artifact template applies |
 | `max_tokens` / `max_completion_tokens` | Positive integer, default 32; limited by server cap and remaining context. `max_completion_tokens` is accepted on `/v1/chat/completions` (specify one, not both) |
 | `stream`, `stream_options` | Default false; streaming optionally accepts `{"include_usage":true/false}` |
@@ -80,7 +80,10 @@ model via `GET /v1/models` and `GET /v1/models/{model}` (`503` while loading;
 | `ignore_eos` | Boolean; disables artifact/chat token stops, not explicit strings |
 
 Unknown fields, query parameters, content encodings and request trailers reject.
-Multimodal input, tools, token-ID prompts and structured output are unsupported.
+Multimodal input, tools, batches of prompts and structured output are unsupported.
+Token IDs must come from the loaded model's tokenizer. Ribn uses them as
+supplied: it does not insert BOS or EOS, tokenize them again, or apply a chat
+template. The model's prompt, context and output limits still apply.
 
 ## Responses and limits
 
