@@ -569,17 +569,18 @@ cuts isolated first content from 175–177 ms to 105 ms by reducing nine
 forwards to five; the offer-only control stays at nine. The late peer is
 slower than default, and common-history logits change. Qualify that numerical
 change against the independent reference and rerun matched load before any
-selection change. The [Qwen full-stack exact-fit gate](../benchmarks/qwen-prefill-qualification.md#exact-fit-rows-through-the-full-qwen-forward)
-keeps compact projection geometry fixed and removes dummy rows from the
-rest of the stack at exact fits. It cuts matched native drain 18% at one
-slot and 7.3% in one four-slot pair. Wider offers on that physical path
-reduce one-slot drain another 24–25%, but increase the worst token gap.
-Qwen now needs a matched HTTP comparison with isolated and late-peer
-cases before any width selection. Neither candidate is the default.
-Test same-offer decode grouping separately, using receipts to verify sharing
-and checking peer gaps and retirement. Compare a vendor or externally
-prepared forward under the same Rust owner if the qualified physical gains
-do not translate to endpoint goodput. Keep the choice local to the backend.
+selection change. In the [Qwen full-stack HTTP gate](../benchmarks/qwen-prefill-qualification.md#full-stack-exact-fit-over-http),
+exact fit cuts drain 10–11% under the same offer policy at 2.5 offers/s,
+but still meets both deadlines on only 3/32 matched requests. Wider lone
+prefill offers reach 4/32 and add about 42 ms to the late peer versus exact
+at the original cap. Both preserve the tested responses and disconnect
+recovery; llama.cpp meets 31/32 deadlines. Keep both variants detached.
+
+Before expanding Qwen's width buckets, measure where the remaining endpoint
+time goes and compare a vendor or externally prepared forward under the
+same Rust owner. Test same-offer decode grouping separately: verify that
+peers share physical projections and check deadlines, gaps and retirement.
+Keep executor selection local to the backend.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
