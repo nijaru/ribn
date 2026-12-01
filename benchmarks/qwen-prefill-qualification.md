@@ -1120,3 +1120,105 @@ shows them on the critical path.
 Raw logs, analyses, adapter, and patch are retained in
 `benchmarks/results/qualification/qwen-stream-mmq/20261201T053822Z/`.
 The Nsight report is retained on the device host; its SQL export is regenerable.
+
+## Compact W64 through the HTTP owner, 2026-12-01
+
+The on-stream adapter now runs through `ribn serve` in a detached build at
+`410497c`. It uses the existing state, preparation, submission and retirement
+owners. The W64 lane and its W8 remainder prepare attention scratch through
+4096 positions before readiness, in addition to the fixed MMQ scratch. W64
+keeps serial sampling of the last prompt position and leaves the decode width
+cap and 128-token aggregate offer cap unchanged. Nothing here changes the
+shipping binary or the meaning of its W16 flag.
+
+Compare stock W8 (16-token scheduler offers, sampled-final enabled), W8 with
+64-token offers and serial final sampling, and compact W64 with that same
+64-token/serial-final policy. The second arm holds scheduler and final-row
+policy fixed against W64. Pinned llama.cpp `6050b467c` is the external baseline.
+All arms use the same RTX 4090, GGUF, 4096 positions per active slot, 32 frozen
+prompts, greedy completions, 64 output-token cap, and one loopback client.
+Both arm orders use fresh servers. c1 and c4 are bounded, zero-offset client
+backlogs, not open-loop planned arrivals or a sustained overload test.
+
+The audit reconstructs text, finish and usage from timestamped raw SSE.
+Drain spans the first dispatch through the last `[DONE]`; first/last content
+and inter-content gaps use nonempty text frames. Joint diagnostic goodput
+counts responses within 1 s to first content and 3 s to last content from their
+own client start. These are comparison limits, not a product SLO.
+
+| c1 arm | Drain (two orders) | Median first content | p95 inter-content gap | Joint passes |
+| --- | ---: | ---: | ---: | ---: |
+| Stock W8 | 60.37–60.38 s | 1,324–1,326 ms | 36.5–36.6 ms | 3/32 in both runs |
+| W8, same offer policy as W64 | 61.19–61.21 s | 1,425 ms | 36.5–36.7 ms | 1/32 in both runs |
+| Compact W64 | 29.22–29.42 s | 509–510 ms | 36.6 ms | 30/32 in both runs |
+| llama.cpp | 9.40–9.43 s | 68 ms | 22.5–23.0 ms | 32/32 in both runs |
+
+All eight c1 runs match all 32 frozen signatures. Both W64 runs execute
+88 compact chunks (5,632 of 6,648 prompt tokens). The longer scheduler offer
+alone does not account for the speedup. W64 cuts W8 drain by about half,
+but the incumbent still drains the same c1 work about 3.1× as fast.
+
+| c4 arm | Drain (two orders) | Median first content | p95 inter-content gap | Joint passes |
+| --- | ---: | ---: | ---: | ---: |
+| Stock W8 | 59.37 s | 4,284–4,299 ms | 372 ms | 0/32 in both runs |
+| W8, same offer policy as W64 | 60.07–60.49 s | 3,563–3,634 ms | 1,046–1,048 ms | 0/32 in both runs |
+| Compact W64 | 34.43–34.63 s | 2,058–2,074 ms | 685–686 ms | 2/32 in both runs |
+| llama.cpp | 5.19–5.47 s | 182–184 ms | 123–124 ms | 32/32, 30/32 |
+
+All eight c4 runs also match every frozen signature. Under the 128-token
+batch budget, 4,544 of 6,648 prompt tokens use W64 in both runs (71 chunks).
+The rest use W8 or scalar; a 64-token policy cap does not guarantee that the
+executor receives a full W64 chunk. W64 improves c4 drain about 1.7× and
+roughly halves median first content, but increases p95 inter-content time
+by 84% over stock W8. W8 with longer offers has worse tails still. W64 joint
+goodput is about 0.058 requests/s versus 5.48–6.16 for llama.cpp. The incumbent
+still drains 6.3–6.7× as fast at c4.
+
+### Near-4K peer progress and disconnect
+
+Start a verified 64-token decode stream, then offer two 3,968-token ID
+prompts at a c4 server. One prompt repeats the pinned code fixture and the
+other reverses that ID list. Close the reversed-prompt socket after three
+HTTP bodies are active; finish the kept prompt and retry a known QA prompt.
+This is a structural reach and lifecycle probe, not a quality corpus.
+
+| Arm | Live peer gap p95 / max | Cancelled prompt tokens enqueued | Sampled process memory, ready / max |
+| --- | ---: | ---: | ---: |
+| Stock W8 | 191 / 248 ms | 16 | 15,782 / 16,774 MiB |
+| W8, same offer policy as W64 | 1,229 / 2,147 ms | 63 | 15,782 / 16,774 MiB |
+| Compact W64 | 214 / 680 ms | 64 | 15,846 / 16,992 MiB |
+
+The peer and recovery signatures match exactly in every arm. Each server
+accounts for four completions and one abandonment, with zero active requests,
+failures or rejections after drain and a clean process exit. Extra enqueued
+prefill tokens beyond completed usage independently confirm that the cancelled
+request reached device submission. They do not establish free timing at the
+socket close. GPU memory is sampled every 100 ms, not an allocator peak; the
+last in-process reading still includes reserved GPU memory.
+
+The kept long prompt is **not equal work for timing**: both W8 arms emit
+eight tokens and finish by length; compact W64 changes the text and stops
+after two tokens. This blocks a long-context quality claim even though the
+short HTTP trace matched and the cancellation probe passed.
+
+A separate c1 replay holds the W64 lane, chunk policy, prepared reach and
+serial final step fixed and disables just compact projections for a Warp
+control. **Both** arithmetic modes match the eight-token W8 signature in
+both arm orders. Each runs 61 full W64 chunks before the final W8/scalar
+tail. The long-prompt difference does not reproduce on length alone.
+
+A second mixed probe also matches the W8 signature in both W64 arms. It does
+not reproduce the first probe's offered work exactly: compact W64 now enqueues
+63 instead of 64 cancelled prompt tokens and takes 71 instead of 72 compact
+chunks across the requests. Its live peer still makes progress, but the largest
+inter-content gap grows to 2.15 s. The initial signature difference remains a
+failed parity observation. The current evidence does not distinguish changes
+in which prompt positions use compact math from other effects of mixed
+execution. Capture and replay the per-sequence physical chunk ranges before
+assigning a cause. A configured reach of 4097 is refused before device use.
+
+Keep compact W64 out of the default path. Compare a decode-protecting offer
+policy on the same matched c4 workload, and qualify compact arithmetic on
+fixed long histories and independent long-context tasks. Raw SSE, dispatch
+counts, device samples, scripts and detached patches are retained under
+`benchmarks/results/qualification/qwen-w64-http/20261201T061417Z/`.
