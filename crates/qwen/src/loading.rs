@@ -155,7 +155,7 @@ pub(crate) fn load(
             .with_grouped_decode(options.grouped_decode);
     // The chunk lane is part of preparation, so its scratch is allocated
     // before the post-preparation memory check below accounts for it.
-    let dispatcher = prepare_dispatcher(dispatcher, &options)?;
+    let dispatcher = prepare_dispatcher(dispatcher, &options, provider.state_requirements())?;
     // Preparation is outside the scheduler. Publish no ready owner until all
     // uploads and preparation work have completed.
     stream.synchronize().map_err(model_error)?;
@@ -203,6 +203,7 @@ pub(crate) fn load(
 fn prepare_dispatcher(
     dispatcher: CudaQwen35ServingDispatcher,
     options: &QwenLoadOptions,
+    requirements: &[StateRequirement],
 ) -> Result<CudaQwen35ServingDispatcher, ExecutionError> {
     let dispatcher = dispatcher
         .with_member_descriptors(options.member_descriptors)
@@ -220,8 +221,16 @@ fn prepare_dispatcher(
         dispatcher
     };
     if options.packed_prefill {
+        // Attention scores use the physical KV stride, rounded up to a page.
+        let capacity = requirements
+            .iter()
+            .find_map(|req| match req {
+                StateRequirement::FullAttentionKv(spec) => Some(spec.capacity_tokens()),
+                StateRequirement::Recurrent(_) => None,
+            })
+            .ok_or_else(|| ExecutionError::new("packed Qwen prefill requires KV state"))?;
         dispatcher
-            .with_packed_prefill(options.context_tokens)
+            .with_packed_prefill(capacity)
             .map_err(model_error)
     } else {
         Ok(dispatcher)
