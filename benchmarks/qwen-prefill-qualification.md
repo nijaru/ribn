@@ -1526,3 +1526,39 @@ gates before selecting the lane. Neither vLLM nor SGLang was tested on a
 matched artifact and precision in this pass. The detached patch, adapter,
 commands, raw ledgers and audits are retained under
 `benchmarks/results/qualification/qwen-packed-w64/20261201T195831Z/`.
+
+### Exact-fit compact projection widths
+
+A detached comparison substitutes stock GGML `6050b467c` J=8, J=16 or
+J=32 compact kernels for J=64 when the active rows fill that width exactly.
+It keeps the same four compact encodings, stream-K partition, accepted
+spans, scheduler offers, and output head. Other active counts keep J=64.
+The four Warp encodings and the rest of the layer stack still use the
+64-row view; the experiment clears the unused compact output suffix used
+by that padded path. It does **not** remove all padding from the forward.
+
+An RTX 4090 full-model differential runs successive 8/16/32/8 spans from
+the same prompt on both variants. Every tested active residual, sampled
+logit, greedy winner, KV entry, convolution history and recurrent matrix
+matches bitwise. The previous same-arithmetic split and offset check also
+passes. The pinned native eight-request trace then completes identical
+1,578 prompt and 160 generated tokens in every arm, with two opposite arm
+orders per concurrency. Forward counts and packed token counts match.
+
+| Active slots | Compact projection columns, padded → exact-fit | Native drain, padded → exact-fit | Joint passes |
+| --- | ---: | ---: | ---: |
+| 1 | 2,999,360 → 902,720 (−70%) | 11.44–11.46 → 11.39–11.40 s | 0/8 in both arms |
+| 4 | 1,368,640 → 844,480 (−38%) | 7.38–7.39 → 7.37 s | 0/8 in both arms |
+
+A projection column is one activation column in one compact operation,
+not a token or an elapsed-time unit. Reducing that count changes drain by
+less than 0.5% in these pairs; the worst inter-token gap is slightly larger
+in each exact-fit arm. Do not promote or claim that total padding is free:
+the other half of this experiment is deliberately the old padded stack,
+and no per-kernel timing isolates the benefit from the suffix clears. Do
+not tune smaller MMQ widths in isolation again. The next comparison must
+reduce full-model forwards or carry active rows through the full stack,
+then measure prompt-to-first-token and peer latency. No HTTP or Gemma
+performance result follows from this test. Raw runs, the bridge and the
+detached patch are retained under
+`benchmarks/results/qualification/qwen-active-mmq/20261201T223142Z/`.
