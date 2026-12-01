@@ -85,6 +85,22 @@ Token IDs must come from the loaded model's tokenizer. Ribn uses them as
 supplied: it does not insert BOS or EOS, tokenize them again, or apply a chat
 template. The model's prompt, context and output limits still apply.
 
+To get the IDs that Ribn would use for a raw string completion, send:
+
+```sh
+curl -fsS http://127.0.0.1:8000/tokenize \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"ribn","content":"Explain a mutex."}'
+```
+
+The response is `{"tokens":[...]}`. The request is not a chat template call;
+it uses the loaded model's ordinary string-completion policy, including any
+special tokens that policy adds. The model field is optional for this route.
+This is a local compatibility subset, not an OpenAI endpoint; tokenizer
+overrides such as `add_special`, `parse_special` and `with_pieces` are
+unsupported. The request shares HTTP and preprocessing capacity with
+generation, but does not reserve KV pages or change generation metrics.
+
 ## Responses and limits
 
 JSON responses contain one choice, finish reason and usage. Streams are SSE:

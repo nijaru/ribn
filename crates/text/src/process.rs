@@ -197,7 +197,7 @@ pub trait TextProcessor: Send + Sync + 'static {
     fn limits(&self) -> ProcessorLimits;
 
     /// Format and tokenize one input, reporting the stop IDs the request must
-    /// honor. Called only after admission.
+    /// honor. Called only after reserving a frontend request permit.
     ///
     /// # Errors
     /// Returns a request-local error for an invalid, oversized, unrenderable or
@@ -230,10 +230,30 @@ pub(crate) struct Prepared {
     pub(crate) decoder: RequestDecoder,
 }
 
-struct Job {
-    request: TextRequest,
-    permit: RequestPermit,
-    reply: Sender<Result<Prepared, TextError>>,
+enum Job {
+    Generate {
+        request: TextRequest,
+        permit: RequestPermit,
+        reply: Sender<Result<Prepared, TextError>>,
+    },
+    Tokenize {
+        input: TextInput,
+        permit: RequestPermit,
+        reply: Sender<Result<TokenizedPrompt, TextError>>,
+    },
+}
+
+/// Prepared prompt IDs. The result retains its preprocessing permit until dropped.
+pub struct TokenizedPrompt {
+    tokens: Vec<u32>,
+    _permit: RequestPermit,
+}
+
+impl TokenizedPrompt {
+    #[must_use]
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
 }
 
 /// Serializes queue insertion with closure and the final worker's drain.
@@ -430,6 +450,31 @@ impl PoolClient {
         permit
             .check_input(0, &request.options)
             .map_err(TextError::Admission)?;
+        let (reply, receiver) = flume::bounded(1);
+        self.enqueue(Job::Generate {
+            request,
+            permit,
+            reply,
+        })?;
+        Ok(receiver)
+    }
+
+    pub(crate) fn tokenize(
+        &self,
+        input: TextInput,
+        permit: RequestPermit,
+    ) -> Result<Receiver<Result<TokenizedPrompt, TextError>>, TextError> {
+        self.state.limits.check_input(&input)?;
+        let (reply, receiver) = flume::bounded(1);
+        self.enqueue(Job::Tokenize {
+            input,
+            permit,
+            reply,
+        })?;
+        Ok(receiver)
+    }
+
+    fn enqueue(&self, job: Job) -> Result<(), TextError> {
         #[cfg(test)]
         tests::pause(&self.state.hooks.before_submit);
         let serviceability = self
@@ -440,20 +485,14 @@ impl PoolClient {
         if serviceability.closed {
             return Err(TextError::Closed);
         }
-        let (reply, receiver) = flume::bounded(1);
         self.state
             .jobs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .expect("an open pool owns its sender")
-            .try_send(Job {
-                request,
-                permit,
-                reply,
-            })
-            .map_err(|_| TextError::Closed)?;
-        Ok(receiver)
+            .try_send(job)
+            .map_err(|_| TextError::Closed)
     }
 }
 
@@ -472,9 +511,41 @@ fn run_worker(
             // dropping the job reports a closed pool and returns its permit.
             continue;
         }
-        let result = prepare(processor, job.request, job.permit);
-        // A dropped caller means the result, and its permit, are released here.
-        let _ = job.reply.try_send(result);
+        // A dropped caller means the result and its permit are released here.
+        match job {
+            Job::Generate {
+                request,
+                permit,
+                reply,
+            } => {
+                let _ = reply.try_send(prepare(processor, request, permit));
+            }
+            Job::Tokenize {
+                input,
+                permit,
+                reply,
+            } => {
+                if reply.is_disconnected() {
+                    continue;
+                }
+                let result = processor.encode(input).and_then(|encoded| {
+                    let (tokens, _) = encoded.into_parts();
+                    if tokens.is_empty() {
+                        return Err(TextError::InvalidInput(
+                            "tokenization produced no prompt IDs",
+                        ));
+                    }
+                    permit
+                        .check_input(tokens.capacity(), &ribn::GenerationOptions::default())
+                        .map_err(TextError::Admission)?;
+                    Ok(TokenizedPrompt {
+                        tokens,
+                        _permit: permit,
+                    })
+                });
+                let _ = reply.try_send(result);
+            }
+        }
     }
 }
 
@@ -617,6 +688,66 @@ mod tests {
         fn synchronize(&mut self) -> Result<(), ExecutionError> {
             Ok(())
         }
+    }
+
+    struct ExactIds;
+
+    impl TextProcessor for ExactIds {
+        fn limits(&self) -> ProcessorLimits {
+            ProcessorLimits::default()
+        }
+
+        fn encode(&self, _: TextInput) -> Result<EncodedInput, TextError> {
+            Ok(EncodedInput::new(vec![17, 23], Vec::new()))
+        }
+
+        fn decoder(self: Arc<Self>, _: usize) -> Result<Box<dyn TextDecoder>, TextError> {
+            unreachable!("tokenization does not construct an output decoder")
+        }
+    }
+
+    #[test]
+    fn tokenization_result_keeps_its_permit_without_starting_generation() {
+        let engine = Engine::new(
+            IdleExecutor(ExecutorInfo {
+                name: "tokenization fixture".into(),
+                limits: GenerationLimits {
+                    context_tokens: 4096,
+                    max_sequences: 8,
+                    max_batch_tokens: 128,
+                    max_decode_tokens: 1,
+                },
+            }),
+            EngineConfig::default(),
+            SchedulePolicy::default(),
+        )
+        .unwrap();
+        let (mut owner, handle) = Driver::spawn(
+            engine,
+            DriverConfig {
+                max_requests: 1,
+                ..DriverConfig::default()
+            },
+        )
+        .unwrap();
+        let processor: Arc<dyn TextProcessor> = Arc::new(ExactIds);
+        let pool = Pool::start(&processor, 1, 1);
+        let result = pool
+            .client()
+            .tokenize(TextInput::prompt("fixture"), handle.try_reserve().unwrap())
+            .unwrap()
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.tokens(), [17, 23]);
+        assert!(
+            handle.try_reserve().is_err(),
+            "result retains the single permit"
+        );
+        drop(result);
+        assert!(handle.try_reserve().is_ok());
+        pool.close();
+        owner.shutdown().unwrap();
     }
 
     #[test]

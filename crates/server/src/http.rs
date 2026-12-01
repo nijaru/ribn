@@ -6,6 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming};
+use ribn_text::TextInput;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::ServerConfig;
@@ -42,6 +44,9 @@ pub(crate) async fn route(
             Full::new(Bytes::from(state.metrics_text())).boxed_unsync(),
         ),
         (&Method::GET, "/v1/models") => models_list(&request, &state, &config),
+        (&Method::POST, "/tokenize") => tokenize(request, &state, &config, &body_done)
+            .await
+            .unwrap_or_else(|error| error.response()),
         (&Method::POST, "/v1/completions" | "/v1/chat/completions") => {
             let operation = if request.uri().path() == "/v1/completions" {
                 Operation::Completion
@@ -139,7 +144,7 @@ async fn generation(
         .get("x-ribn-timing")
         .is_some_and(|value| value == "capture");
     let prepared = async {
-        let request = read_generation(request, config, body_done).await?;
+        let request: GenerationRequest = read_json(request, config, body_done).await?;
         let model = state.model().ok_or_else(ApiError::unavailable)?;
         let stream = request.stream;
         let (text_request, include_usage) =
@@ -212,11 +217,44 @@ async fn generation(
     }
 }
 
-async fn read_generation(
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenizeRequest {
+    model: Option<String>,
+    content: String,
+}
+
+async fn tokenize(
+    request: Request<Incoming>,
+    state: &State,
+    config: &ServerConfig,
+    body_done: &tokio::sync::Notify,
+) -> Result<Response<Body>, ApiError> {
+    if state.readiness() != Readiness::Serving {
+        return Err(ApiError::unavailable());
+    }
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::unavailable())?;
+    let request: TokenizeRequest = read_json(request, config, body_done).await?;
+    if request.model.is_some_and(|name| name != config.model_name) {
+        return Err(ApiError::bad("unknown model"));
+    }
+    let model = state.model().ok_or_else(ApiError::unavailable)?;
+    let prompt = model
+        .tokenize(TextInput::Prompt(request.content))
+        .await
+        .map_err(|error| ApiError::text(&error))?;
+    response::tokenized(prompt, slot, config.max_response_bytes)
+}
+
+async fn read_json<T: serde::de::DeserializeOwned>(
     request: Request<Incoming>,
     config: &ServerConfig,
     body_done: &tokio::sync::Notify,
-) -> Result<GenerationRequest, ApiError> {
+) -> Result<T, ApiError> {
     if request.uri().query().is_some() {
         return Err(ApiError::bad("query parameters are unsupported"));
     }

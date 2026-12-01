@@ -1019,6 +1019,13 @@ there is no string round trip, implicit BOS, or template for pretokenized prompt
 These envelopes exclude allocator overhead, kernel socket buffers, immutable weights
 and processor workspace; they are not process-RSS bounds.
 
+`POST /tokenize` shares the same HTTP request slots and bounded text
+preprocessing pool as generation. The existing text permit covers the queued
+input, encoding and returned token buffer; after serialization only the HTTP
+slot remains until body consumption or drop. The response uses the existing
+bounded JSON writer. No decoder, runtime submission or continuation state is
+created, and generation counters are not used for this route.
+
 Use one HTTP/1 request per connection initially. A finite absolute connection deadline
 covers slow headers/bodies, preparation, generation and stalled writes. This deliberately
 limits long generations too; it is not an idle timeout or proof of device completion.
