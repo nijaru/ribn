@@ -1,8 +1,11 @@
-//! Experimental ordered Qwen GDN prefill for complete 16-token tiles.
+//! Ordered Qwen GDN recurrence over one sequence span of a prefill tile.
 
 use std::sync::{Arc, OnceLock};
 
-use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DeviceSlice, LaunchConfig,
+    PushKernelArg,
+};
 use cudarc::nvrtc::{Ptx, compile_ptx};
 
 use crate::model_ops::CudaModelKernelError;
@@ -49,7 +52,7 @@ impl OrderedGdnPrefill {
         Ok(Self { stream, kernel })
     }
 
-    /// Enqueue an ordered recurrence for one full tile on the owning stream.
+    /// Enqueue an ordered recurrence for one sequence on the owning stream.
     /// Inputs and output are token-major. The persistent matrix is laid out
     /// as `[value head][key row][value column]` and updated in place.
     #[allow(
@@ -59,35 +62,43 @@ impl OrderedGdnPrefill {
     pub(crate) fn execute(
         &self,
         matrix: &mut CudaSlice<f32>,
-        q: &CudaSlice<f32>,
-        k: &CudaSlice<f32>,
-        conv: &CudaSlice<f32>,
-        decay: &CudaSlice<f32>,
-        beta: &CudaSlice<f32>,
-        output: &mut CudaSlice<f32>,
+        q: &CudaView<'_, f32>,
+        k: &CudaView<'_, f32>,
+        conv: &CudaView<'_, f32>,
+        decay: &CudaView<'_, f32>,
+        beta: &CudaView<'_, f32>,
+        output: &mut CudaViewMut<'_, f32>,
     ) -> Result<(), CudaModelKernelError> {
-        let context = self.stream.context().as_ref();
-        for buffer in [&*matrix, q, k, conv, decay, beta, &*output] {
-            if buffer.context().as_ref() != context || !Arc::ptr_eq(buffer.stream(), &self.stream) {
+        for stream in [
+            matrix.stream(),
+            q.stream(),
+            k.stream(),
+            conv.stream(),
+            decay.stream(),
+            beta.stream(),
+            output.stream(),
+        ] {
+            if !Arc::ptr_eq(stream, &self.stream) {
                 return Err(CudaModelKernelError::ContextMismatch);
             }
         }
-        for (buffer, expected) in [
-            (&*matrix, MATRIX_LEN),
-            (q, TILE_TOKENS * QK_STRIDE),
-            (k, TILE_TOKENS * QK_STRIDE),
-            (conv, TILE_TOKENS * CONV_STRIDE),
-            (decay, TILE_TOKENS * GDN_V_HEADS),
-            (beta, TILE_TOKENS * GDN_V_HEADS),
+        let span = q.len() / QK_STRIDE;
+        if !(1..=TILE_TOKENS).contains(&span) {
+            return Err(CudaModelKernelError::ShapeOverflow);
+        }
+        for (actual, expected) in [
+            (matrix.len(), MATRIX_LEN),
+            (q.len(), span * QK_STRIDE),
+            (k.len(), span * QK_STRIDE),
+            (conv.len(), span * CONV_STRIDE),
+            (decay.len(), span * GDN_V_HEADS),
+            (beta.len(), span * GDN_V_HEADS),
         ] {
-            if buffer.len() != expected {
-                return Err(CudaModelKernelError::InputLength {
-                    expected,
-                    actual: buffer.len(),
-                });
+            if actual != expected {
+                return Err(CudaModelKernelError::InputLength { expected, actual });
             }
         }
-        let expected = TILE_TOKENS * V_STRIDE;
+        let expected = span * V_STRIDE;
         if output.len() != expected {
             return Err(CudaModelKernelError::OutputLength {
                 expected,
@@ -96,7 +107,7 @@ impl OrderedGdnPrefill {
         }
 
         // Match the prototype's signed CUDA arguments and one warp per block.
-        let tokens = i32::try_from(TILE_TOKENS).map_err(|_| CudaModelKernelError::ShapeOverflow)?;
+        let tokens = i32::try_from(span).map_err(|_| CudaModelKernelError::ShapeOverflow)?;
         let head_dim =
             i32::try_from(GDN_HEAD_DIM).map_err(|_| CudaModelKernelError::ShapeOverflow)?;
         let columns = u32::try_from(V_STRIDE).map_err(|_| CudaModelKernelError::ShapeOverflow)?;

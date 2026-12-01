@@ -15,6 +15,7 @@ pub(super) struct Options {
     pub fixture_prompt: bool,
     pub gemv_mode: GemvMode,
     pub grouped_decode: bool,
+    pub packed_prefill: bool,
     pub member_descriptors: bool,
     pub dispatch_diagnostics: bool,
     pub prefill_chunk: Option<usize>,
@@ -98,9 +99,7 @@ impl Options {
         if prefill_chunk == Some(0) {
             return Err("--prefill-chunk must be greater than zero".to_owned());
         }
-        let print_tokens = arguments
-            .iter()
-            .any(|argument| argument == "--print-tokens");
+        let print_tokens = arguments.iter().any(|arg| arg == "--print-tokens");
         let input = prompt_input(arguments, print_tokens, output_tokens)?;
         let context_tokens = workload
             .as_ref()
@@ -114,6 +113,7 @@ impl Options {
             grouped_decode: arguments
                 .iter()
                 .any(|argument| argument == "--grouped-decode"),
+            packed_prefill: arguments.iter().any(|arg| arg == "--packed-prefill"),
             member_descriptors: arguments
                 .iter()
                 .any(|argument| argument == "--member-descriptors"),
@@ -172,6 +172,7 @@ fn validate_arguments(arguments: &[String]) -> Result<(), String> {
                     "--print-tokens",
                     "--divergence-probe",
                     "--grouped-decode",
+                    "--packed-prefill",
                     "--member-descriptors",
                     "--dispatch-diagnostics",
                     "--exact-prefill-tail",

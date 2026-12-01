@@ -56,6 +56,10 @@ pub struct DispatchWork {
     pub prefill_tokens: u64,
     pub prefill_chunk_calls: u64,
     pub prefill_chunk_tokens: u64,
+    /// Subset of prefill chunks that share projections across multiple requests.
+    pub packed_prefill_tiles: u64,
+    pub packed_prefill_rows: u64,
+    pub packed_prefill_tokens: u64,
     /// Index is decode lane width; index 1 is scalar decode, index 0 is unused.
     pub decode_lane_calls: [u64; MAX_BATCH_MEMBERS + 1],
 }
@@ -67,6 +71,19 @@ impl DispatchWork {
             prefill_tokens: count(tokens),
             prefill_chunk_calls: count(chunks),
             prefill_chunk_tokens: count(chunked),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn packed_prefill(rows: usize, tokens: usize) -> Self {
+        Self {
+            prefill_rows: count(rows),
+            prefill_tokens: count(tokens),
+            prefill_chunk_calls: 1,
+            prefill_chunk_tokens: count(tokens),
+            packed_prefill_tiles: 1,
+            packed_prefill_rows: count(rows),
+            packed_prefill_tokens: count(tokens),
             ..Self::default()
         }
     }
@@ -86,6 +103,15 @@ impl DispatchWork {
         self.prefill_chunk_tokens = self
             .prefill_chunk_tokens
             .saturating_add(other.prefill_chunk_tokens);
+        self.packed_prefill_tiles = self
+            .packed_prefill_tiles
+            .saturating_add(other.packed_prefill_tiles);
+        self.packed_prefill_rows = self
+            .packed_prefill_rows
+            .saturating_add(other.packed_prefill_rows);
+        self.packed_prefill_tokens = self
+            .packed_prefill_tokens
+            .saturating_add(other.packed_prefill_tokens);
         for (total, added) in self
             .decode_lane_calls
             .iter_mut()

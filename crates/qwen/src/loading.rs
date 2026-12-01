@@ -45,6 +45,8 @@ pub struct QwenLoadOptions {
     /// Experimental compatible decode subgroups. Disabled until device and
     /// mixed-workload performance gates pass; does not change continuation policy.
     pub grouped_decode: bool,
+    /// Experimental 16-token physical prefill tiles across scheduler rows.
+    pub packed_prefill: bool,
     /// Unqualified member-dimension continuation kernels. Explicitly opt-in;
     /// preserves serial/same-sequence prefill and the ordinary single-row path.
     pub member_descriptors: bool,
@@ -74,6 +76,7 @@ impl Default for QwenLoadOptions {
             max_sequences: 1,
             gemv_mode: GemvMode::default(),
             grouped_decode: false,
+            packed_prefill: false,
             member_descriptors: false,
             prefill_chunk_members: Some(DEFAULT_PREFILL_CHUNK_MEMBERS),
             prefill_tail: PrefillTail::SampleFullChunk,
@@ -211,8 +214,15 @@ fn prepare_dispatcher(
             .with_sampled_prefill_final(options.prefill_tail != PrefillTail::Serial),
         None => dispatcher,
     };
-    if options.prefill_tail == PrefillTail::Exact {
-        dispatcher.with_exact_prefill_tail().map_err(model_error)
+    let dispatcher = if options.prefill_tail == PrefillTail::Exact {
+        dispatcher.with_exact_prefill_tail().map_err(model_error)?
+    } else {
+        dispatcher
+    };
+    if options.packed_prefill {
+        dispatcher
+            .with_packed_prefill(options.context_tokens)
+            .map_err(model_error)
     } else {
         Ok(dispatcher)
     }

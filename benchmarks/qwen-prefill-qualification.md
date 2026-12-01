@@ -1390,3 +1390,48 @@ four Warp encodings with the pinned MMQ kernels, holding Q/K staging and tile
 placement fixed so the arithmetic change can be evaluated separately. The
 detached patches, raw ledgers, profile reports and audits are retained under
 `benchmarks/results/qualification/qwen-w64-cost/20261201T180433Z/`.
+
+## Cross-request packed W16 prefill
+
+The default-off Warp lane shares a model forward across complete prefill
+spans from the same execution offer. A tile must contain exactly 16 tokens
+from at least two requests. It does not split or pad spans, wait for another
+offer, or change the scheduler's budget. Each span keeps its own recurrence,
+causal attention and sampled result row. An offer without a fit uses the
+existing paths. This is separate from the detached W64 compact MMQ work.
+
+On the RTX 4090 (driver 620.70.10, CUDA 13.3.73) with the pinned
+Qwen3.8-27B-UD-Q4_K_M artifact, an async dispatcher test packs 5 and 11
+rows from sequences with distinct prefixes and KV capacities around an
+intervening decode row. Greedy outputs, original result slots and subsequent
+peer decode match the unpacked control. An in-flight member stays leased
+through retirement; a deliberately failed offer after the packed enqueue
+leaves no pending work or leaked state after release. Existing full-model
+multi-chunk, sampled-final hidden-bit and serving regression gates pass.
+
+The native AR benchmark runs the same eight-request trace in opposite arm
+orders: four active slots, four queued, two arrival bursts at 0 and 750 ms,
+and distinct rotations and truncations of the pinned 257-token structural
+fixture. Both arms keep the eight-token prefill offer and same-sequence
+chunk width. Each run completes all eight requests with the same 1,578
+prompt tokens and exactly the same 160 generated token IDs. This tests
+routing and timing, not broader answer quality.
+
+| Native AR path | Drain | p95 first token | p95 inter-token gap | Max inter-token gap | Joint passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Row-at-a-time dispatch | 15.81–15.83 s | 13.74–13.75 s | 292–293 ms | 458 ms | 0/8 |
+| Packed W16 | 14.54 s | 12.47 s | 251 ms | 458 ms | 0/8 |
+
+The candidate packs 992 of the 1,578 prompt tokens in 62 tiles per run
+and reduces physical chunk calls from 194 to 132. Drain improves by about
+8%, but the worst gap is unchanged and no request in either arm meets the
+joint limits (1 s first token, 250 ms maximum inter-token gap, 3 s end to
+end). The comparison includes the ordered W16 recurrence path and does not
+isolate projection reuse as the sole cause of the gain. These are not HTTP
+or incumbent comparisons. Coverage in ordinary serving is unmeasured.
+
+Keep the lane opt-in. Try larger tiles that share compact projections across
+compatible spans without letting peer offers change a request's numerical
+plan. Measure coverage, quality and deadline goodput before considering a
+selection change. Commands, pins, raw logs and the audit are retained under
+`benchmarks/results/qualification/qwen-packed-prefill/20261201T194215Z/`.

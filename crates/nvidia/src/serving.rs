@@ -14,6 +14,9 @@ use crate::decode::{CudaQwen35BatchDecode, CudaQwen35Decode};
 use crate::quantized::{MAX_BATCH_MEMBERS, WIDE_PREFILL_MEMBERS};
 use crate::state::{CudaHybridState, CudaStateKey, CudaStateRegistry};
 
+mod packed_prefill;
+use packed_prefill::PackedPrefill;
+
 /// Which dispatcher-owned pinned output slot backs one scheduler row.
 struct PinnedSlotLease {
     index: usize,
@@ -120,6 +123,7 @@ struct ServingResources {
     prefill_lane: Option<CudaQwen35BatchDecode>,
     /// Dedicated width-8 remainder of the experimental width-16 lane.
     prefill_remainder: Option<CudaQwen35BatchDecode>,
+    packed_prefill: Option<PackedPrefill>,
 }
 
 /// How many leading tokens of one prefill segment can run through a
@@ -470,6 +474,7 @@ impl CudaQwen35ServingDispatcher {
                 batched,
                 prefill_lane: None,
                 prefill_remainder: None,
+                packed_prefill: None,
             }),
             stream,
             free_outputs: (0..max_pending_rows).rev().collect(),
@@ -999,6 +1004,24 @@ impl CudaQwen35ServingDispatcher {
             if scheduled[first] {
                 continue;
             }
+            if let Some(indices) = self
+                .resources()
+                .packed_prefill
+                .as_ref()
+                .and_then(|lane| lane.group(segments, states, &scheduled, first))
+            {
+                self.enqueue_packed_prefill(
+                    &indices,
+                    segments,
+                    states,
+                    queued_rows,
+                    work.as_deref_mut(),
+                )?;
+                for index in indices {
+                    scheduled[index] = true;
+                }
+                continue;
+            }
             let group = self
                 .grouped_decode
                 .then(|| Self::decode_group(segments, states, &scheduled, first));
@@ -1044,6 +1067,7 @@ impl CudaQwen35ServingDispatcher {
                 batched,
                 states: registry,
                 pinned_outputs,
+                ..
             } = self.resources_mut();
             let mut pinned = queued_rows.outputs[first]
                 .as_ref()

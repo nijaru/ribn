@@ -119,6 +119,7 @@ fn run() -> Result<(), String> {
             max_sequences: options.concurrency,
             gemv_mode: options.gemv_mode,
             grouped_decode: options.grouped_decode,
+            packed_prefill: options.packed_prefill,
             member_descriptors: options.member_descriptors,
             // Burst probes preserve their serial baseline; trace traffic uses
             // the production prefill default unless explicitly set to off.
@@ -236,7 +237,7 @@ fn report_trace(
             "model": model_path, "artifact": artifact, "load_seconds": load_elapsed.as_secs_f64(),
             "max_active_requests": options.concurrency, "max_queued_requests": options.queue_capacity,
             "batch_token_budget": policy.max_batch_tokens, "prefill_token_budget": policy.prefill_chunk_tokens,
-            "prefill_chunk_members": options.prefill_chunk, "exact_prefill_tail": options.exact_prefill_tail, "gemv_mode": format!("{:?}", options.gemv_mode),
+            "prefill_chunk_members": options.prefill_chunk, "packed_prefill": options.packed_prefill, "exact_prefill_tail": options.exact_prefill_tail, "gemv_mode": format!("{:?}", options.gemv_mode),
             "grouped_decode": options.grouped_decode,
             "member_descriptors": options.member_descriptors,
             "continuation_capacity_bytes": memory.reserved_sequence_bytes,
@@ -276,6 +277,9 @@ fn dispatch_report(snapshot: engine_nvidia::DispatchSnapshot) -> serde_json::Val
         "prefill_tokens": snapshot.work.prefill_tokens,
         "prefill_chunk_calls": snapshot.work.prefill_chunk_calls,
         "prefill_chunk_tokens": snapshot.work.prefill_chunk_tokens,
+        "packed_prefill_tiles": snapshot.work.packed_prefill_tiles,
+        "packed_prefill_rows": snapshot.work.packed_prefill_rows,
+        "packed_prefill_tokens": snapshot.work.packed_prefill_tokens,
         "decode_lane_calls_by_width": snapshot.work.decode_lane_calls,
         "host_submit_nanos": snapshot.host_submit_nanos,
     })
