@@ -932,7 +932,7 @@ fn diagnostic_payload_is_bounded_at_utf8_boundary() {
 
 #[test]
 fn prefix_cache_telemetry_publishes_whole_snapshots() {
-    let telemetry = PrefixCacheTelemetry::default();
+    let telemetry = Telemetry::default();
     let a = PrefixCacheStats {
         num_blocks: 128,
         free_blocks: 116,

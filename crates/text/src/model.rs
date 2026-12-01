@@ -123,6 +123,12 @@ impl TextModel {
         self.handle.prefix_cache_stats()
     }
 
+    /// Successful whole-offer work, if reported by the loaded backend.
+    #[must_use]
+    pub fn settled_model_work(&self) -> Option<ribn::SettledModelWork> {
+        self.handle.settled_model_work()
+    }
+
     /// Total application request permits, including preprocessing, queued work and
     /// retained delivery/retirement. Not the active sequence or physical batch count,
     /// and not a snapshot of currently available permits.

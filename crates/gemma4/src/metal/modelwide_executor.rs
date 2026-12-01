@@ -135,6 +135,10 @@ impl GenerationExecutor for Gemma4MetalModelWideExecutor {
         self.0.prefix_cache_stats()
     }
 
+    fn settled_model_work(&self) -> Option<ribn::SettledModelWork> {
+        self.0.settled_model_work()
+    }
+
     fn admitted_prefix(&self, sequence: SequenceId) -> u32 {
         self.0.admitted_prefix(sequence)
     }

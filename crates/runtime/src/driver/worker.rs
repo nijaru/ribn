@@ -117,6 +117,9 @@ fn drive(
             continue;
         }
         let step = match engine.step_with_delivery(|engine| {
+            if let Some(telemetry) = &shared.settled_model_work {
+                telemetry.publish(engine.settled_model_work());
+            }
             progress |= deliver(engine, &mut routes);
         }) {
             Ok(step) => step,

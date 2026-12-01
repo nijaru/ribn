@@ -38,6 +38,7 @@ pub struct Plan {
     pub submitted: AtomicUsize,
     pub supports_sampling: bool,
     pub prefix_cache_stats: Option<PrefixCacheStats>,
+    pub track_model_work: bool,
 }
 
 struct Fixture {
@@ -46,6 +47,7 @@ struct Fixture {
     rows: HashMap<SequenceId, (u32, u32)>,
     batch: Vec<BatchItem>,
     next: u64,
+    settled_work: ribn::SettledModelWork,
 }
 
 impl GenerationExecutor for Fixture {
@@ -57,6 +59,9 @@ impl GenerationExecutor for Fixture {
     }
     fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
         self.plan.prefix_cache_stats
+    }
+    fn settled_model_work(&self) -> Option<ribn::SettledModelWork> {
+        self.plan.track_model_work.then_some(self.settled_work)
     }
     fn admit(
         &mut self,
@@ -116,6 +121,20 @@ impl GenerationExecutor for Fixture {
                 && self.batch.iter().any(|b| b.kind == StepKind::Decode))
         {
             return Ok(None);
+        }
+        if self.plan.track_model_work {
+            let mut work = ribn::SettledModelWork {
+                submissions: 1,
+                ..ribn::SettledModelWork::default()
+            };
+            for row in &self.batch {
+                work.forwards += 1;
+                match row.kind {
+                    StepKind::Prefill => work.prefill_tokens += u64::from(row.token_budget),
+                    StepKind::Decode => work.decode_tokens += u64::from(row.token_budget),
+                }
+            }
+            self.settled_work.accumulate(work);
         }
         let rows = std::mem::take(&mut self.batch)
             .into_iter()
@@ -201,6 +220,7 @@ fn tracked_owner(plan: Arc<Plan>, requests: usize) -> (TextOwner, std::sync::Wea
         rows: HashMap::new(),
         batch: Vec::new(),
         next: 0,
+        settled_work: ribn::SettledModelWork::default(),
     };
     let engine = Engine::new(
         fixture,

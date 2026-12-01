@@ -521,12 +521,30 @@ Use the [numerical contract](inference-engine-design.md#qualification-and-curren
 to distinguish arithmetic-preserving changes from reordered execution.
 Do not pad to maximum context merely to batch.
 
-Only once physical costs stabilize compare chunked prefill, decode
-protection, replay aging and measured-time versus token budgets
-on identical lanes. Depth-two initially overlaps independent
-sequences with separate immutable staging, metadata, workspace,
-outputs and completion owners. Same-sequence work-ahead, graphs
-and speculation need their own qualified state dependencies.
+Use [settled model-work counters](../benchmarks/runtime-contract.md#settled-model-work-across-qwen-and-gemma)
+and request timing on Qwen and Gemma to distinguish physical sharing from
+logical batching. On the initial mixed probe CUDA shares no prefill tokens
+on either default path, while Gemma Metal shares both phases. Keep
+an isolated prompt, mixed traffic with live decode peers, and overload
+recovery in the comparison. Pair counters with device traces when
+measuring padding, failed work, transfer or enqueue delays; a settled
+receipt deliberately excludes them.
+
+The next change should let a lone prefill use wider work while protecting
+runnable decode peers with a bounded mixed budget. Qualify actual exact-row
+prefill and cross-sequence decode sharing in those mixed offers, not a new
+planner API. Hold numerical policy fixed and measure isolated first content,
+peer gaps and deadline goodput against both the old path and matched
+incumbents. If fragmentation and padding are removed but the cost gap
+persists, compare vendor kernels or an externally prepared forward under the
+same Rust owner before investing in more bespoke kernels. Keep the backend
+choice local; the engine owns request progress and retirement.
+
+Compare replay aging and measured-time versus token budgets once the
+physical costs are understood. Depth-two initially overlaps independent
+sequences with separate immutable staging, metadata, workspace, outputs
+and completion owners. Same-sequence work-ahead, graphs and speculation
+need their own qualified state dependencies.
 
 ### 4e. Model-local integration and composition
 

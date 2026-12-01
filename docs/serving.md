@@ -156,6 +156,14 @@ saturation returns 503 without reading the body.
 - `GET /metrics`: Prometheus counters, gauges, latency sums/counts (`ribn_ttft_seconds_*`, `ribn_request_duration_seconds_*`), and—on paged-KV executors—live KV-pool and prefix-cache telemetry (`ribn_kv_blocks_{total,free,cached,pinned}`, `ribn_prefix_cache_{hit_tokens,miss_tokens,evictions}_total`); successful terminal counts do
   not imply that the client received the response. A model refusal at initial
   admission counts as rejected even if the SSE headers already said HTTP 200.
+- On Qwen CUDA and model-wide Gemma CUDA/Metal, `/metrics` also reports
+  `ribn_model_work_{submissions,forwards,prefill_tokens,decode_tokens,shared_prefill_tokens,shared_decode_tokens}_total`.
+  These are cumulative counters for successful whole offers. A forward is a
+  full model-layer pass, not a kernel or an output-head call. Shared tokens
+  reused projections with another sequence; a multi-request scheduler offer
+  can still execute serially. The counters exclude padding and pending or
+  failed offers, and can include completed work whose client disconnected.
+  They are not request usage or device time. Unsupported executors omit them.
 
 SIGINT/SIGTERM stop admission and abandon connections before model cleanup.
 Disconnect or timeout cancels client interest, not pending device work.

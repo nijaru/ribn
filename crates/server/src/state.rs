@@ -95,6 +95,8 @@ impl State {
         phase
     }
     pub fn metrics_text(&self) -> String {
+        use std::fmt::Write as _;
+
         let m = &self.metrics;
         #[expect(
             clippy::cast_precision_loss,
@@ -124,7 +126,6 @@ impl State {
             m.request_duration_count.load(Ordering::Relaxed),
         );
         if let Some(stats) = self.model().and_then(|model| model.prefix_cache_stats()) {
-            use std::fmt::Write as _;
             let _ = write!(
                 text,
                 "ribn_kv_blocks_total {}\nribn_kv_blocks_free {}\nribn_kv_blocks_cached {}\nribn_kv_blocks_pinned {}\nribn_prefix_cache_hit_tokens_total {}\nribn_prefix_cache_miss_tokens_total {}\nribn_prefix_cache_evictions_total {}\n",
@@ -135,6 +136,18 @@ impl State {
                 stats.prefix_hit_tokens,
                 stats.prefix_miss_tokens,
                 stats.evictions,
+            );
+        }
+        if let Some(work) = self.model().and_then(|model| model.settled_model_work()) {
+            let _ = write!(
+                text,
+                "ribn_model_work_submissions_total {}\nribn_model_work_forwards_total {}\nribn_model_work_prefill_tokens_total {}\nribn_model_work_decode_tokens_total {}\nribn_model_work_shared_prefill_tokens_total {}\nribn_model_work_shared_decode_tokens_total {}\n",
+                work.submissions,
+                work.forwards,
+                work.prefill_tokens,
+                work.decode_tokens,
+                work.shared_prefill_tokens,
+                work.shared_decode_tokens,
             );
         }
         text

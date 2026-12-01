@@ -231,6 +231,14 @@ impl Engine {
             .and_then(GenerationExecutor::prefix_cache_stats)
     }
 
+    /// Successful whole-offer work, if the loaded backend reports it.
+    #[must_use]
+    pub fn settled_model_work(&self) -> Option<crate::SettledModelWork> {
+        self.model
+            .as_deref()
+            .and_then(GenerationExecutor::settled_model_work)
+    }
+
     #[must_use]
     pub fn status(&self) -> EngineStatus {
         EngineStatus {

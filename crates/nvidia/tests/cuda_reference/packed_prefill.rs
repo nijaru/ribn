@@ -185,6 +185,13 @@ fn packed_prefill_preserves_ragged_results_peers_and_retirement() {
             row(&states[2], 3, prefill, prompt(&C), greedy),
         ];
         let picks = submit(&mut backend, &mut manager, &mut states, mixed, Some(2));
+        let mixed_work = backend.dispatcher().last_settled_work();
+        assert_eq!(mixed_work.prefill_tokens, 16);
+        assert_eq!(
+            mixed_work.packed_prefill_tokens,
+            if packed { 16 } else { 0 }
+        );
+        assert_eq!(mixed_work.decode_lane_calls[1], 1);
         let peer = (0..2)
             .map(|i| {
                 row(
@@ -197,6 +204,9 @@ fn packed_prefill_preserves_ragged_results_peers_and_retirement() {
             })
             .collect();
         let follow = submit(&mut backend, &mut manager, &mut states[..2], peer, None);
+        let settled = backend.dispatcher().last_settled_work();
+        assert_eq!(settled.prefill_tokens, 0);
+        assert_eq!(settled.decode_lane_calls[2], 1);
         outputs.push((earlier, picks, follow));
         let work = diagnostics.snapshot().work;
         assert_eq!(
@@ -239,6 +249,7 @@ fn packed_prefill_preserves_ragged_results_peers_and_retirement() {
             assert_eq!(backend.dispatcher().pending_submissions(), 0);
             assert_eq!(backend.dispatcher().state_registry().len(), 2);
             assert_eq!(diagnostics.snapshot().enqueue_failures, 1);
+            assert_eq!(backend.dispatcher().last_settled_work(), settled);
         }
         for state in &states[..if packed { 3 } else { 2 }] {
             assert_eq!(
