@@ -1244,9 +1244,39 @@ replay changes only the W64 projection arithmetic and compares generated
 IDs, text and finish policy. It does not replay other sequences' interleaving
 or recover ranges that the original failing process never logged.
 
-The next device gates are a traced repeat of the near-4K probe and untraced
-mixed-versus-separate c4 runs. The detached CLI and replay test link on
-Fedora, but neither device gate has run because the GPU was occupied. Keep
-tracing and timing separate: trace logging can change client/server
-interleaving. The diagnostic patch and runners are retained at
+Three traced near-4K probes produce two distinct long-prompt plans. In the
+first two, all 61 compact chunks start at multiples of 64 and the prompt
+returns the eight-token W8 signature. In the third, an initial 63-token
+offer uses W8/scalar before the same 61 compact chunks start at positions
+63, 127, …, 3903. That process reproduces the two-token early stop. The
+completed decode peer and post-cancel retry still match. Trace logging can
+change interleaving, so these runs are not used for timing.
+
+Replay each distinct plan in a fresh process with Warp and compact arithmetic
+at the exact captured W64 positions. The first two plans have identical hashes
+and share one replay pair. On the aligned plan, both arms produce the same
+eight IDs and length finish. On the shifted plan, Warp still produces those
+eight IDs, while compact produces the visible token `12669` and then stops,
+matching the two-token HTTP usage and text. Mixed traffic is not needed to
+reproduce the change once its physical plan is fixed. On this fixture the
+failure depends on which prompt positions receive compact arithmetic, not
+chunk count, and the Warp control shows that wider chunks alone do not cause
+it. This is not evidence that alignment makes other prompts safe.
+
+A separate untraced c4 comparison uses the same binary, frozen 32-request
+backlog, and two fresh-process arm orders. Changing only the offer policy
+matches all signatures (128/128 across the four runs):
+
+| Compact W64 policy | Drain | p95 first content | p95 inter-content gap | W64 prompt tokens | Joint passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed, 64-token cap | 32.21–32.30 s | 2,913–2,921 ms | 682–684 ms | 4,864/6,648 | 3/32 in both runs |
+| Separate, 16 aged / 64 idle | 31.95–32.16 s | 6,991–7,038 ms | 141 ms | 5,120/6,648 | 1/32 in both runs |
+
+Separate prefill cuts p95 inter-content gaps by about 79% at similar drain,
+but more than doubles first-content p95 and reduces joint goodput from about
+0.093 to 0.031 requests/s. It protects decode at the expense of waiting
+prompts; it is not a general win or an automatic-selection candidate. It
+also does not guarantee fixed compact placement: a 16-token aged offer can
+still shift the next 64-token chunk. The diagnostic patch, runners and raw
+receipts are retained at
 `benchmarks/results/qualification/qwen-w64-replay/20261201T075109Z/`.
