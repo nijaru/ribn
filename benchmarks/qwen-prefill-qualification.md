@@ -1222,3 +1222,31 @@ policy on the same matched c4 workload, and qualify compact arithmetic on
 fixed long histories and independent long-context tasks. Raw SSE, dispatch
 counts, device samples, scripts and detached patches are retained under
 `benchmarks/results/qualification/qwen-w64-http/20261201T061417Z/`.
+
+### Exact-range replay and decode protection
+
+The host scheduler contract test reproduces one source of range drift: under
+128 aggregate tokens, one decode plus two long prefills receives offers of
+1, 64 and 63 tokens. The clipped sequence's next offer starts at position
+63 rather than 64; if it gets a full W64 chunk, the compact positions shift.
+With the existing separate-prefill policy, decode-only offers
+run first; once aged, the prefill gets a separate 16-token offer, and without
+ready decode it can use 64. This tests offer selection, not CUDA time, a
+wall-clock bound, or the cause of the earlier output difference.
+
+The detached range diagnostic records each sequence's absolute position,
+offered span, actual W64/W8 chunk counts and final-row marker. The
+[extractor](qwen_prefill_replay.py) reconciles the records against the final
+enqueue counters and refuses truncation, gaps, an ambiguous completed
+sequence, or a failed enqueue. Given the independently pinned input IDs it
+writes the exact W64, W8 and scalar operations for an isolated replay. The
+replay changes only the W64 projection arithmetic and compares generated
+IDs, text and finish policy. It does not replay other sequences' interleaving
+or recover ranges that the original failing process never logged.
+
+The next device gates are a traced repeat of the near-4K probe and untraced
+mixed-versus-separate c4 runs. The detached CLI and replay test link on
+Fedora, but neither device gate has run because the GPU was occupied. Keep
+tracing and timing separate: trace logging can change client/server
+interleaving. The diagnostic patch and runners are retained at
+`benchmarks/results/qualification/qwen-w64-replay/20261201T075109Z/`.
