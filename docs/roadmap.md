@@ -53,12 +53,17 @@ The [full-model pilot](../benchmarks/qwen-prefill-qualification.md#compact-mmq-f
 separates width from arithmetic: wide Warp is bit-exact on the common-history
 fixture, while compact MMQ changes logits and every checked state family.
 Both IQ4_XS-only and all-four-encoding W64 replays match all 32 frozen answers,
-finish reasons and token counts. The pilot uses host copies, so it does not
-measure native performance. Next, compare a bounded on-stream W64 prototype
-with precharged scratch and no projection round trips through the host. Keep
-attention, recurrence and decode fixed, then qualify longer contexts and
-matched endpoint goodput under peer decode, cancellation and retirement.
-No default, dependency, or competitive acceptance change.
+finish reasons and token counts. The [on-stream follow-up](../benchmarks/qwen-prefill-qualification.md#on-stream-w64-full-model-timing-2026-12-01)
+reduces direct median prompt-to-first-token time from 1.43 s to 0.51 s on the
+same 32 prompts in two arm orders, with exact signatures. W64 Warp takes 1.09 s;
+the chunk size alone does not explain the gain. Next, qualify the W64 lane
+through the existing serving owner. The default scheduler offers at most 16
+prefill tokens per segment and cannot exercise it. Prepare W64 scratch up front,
+keep cross-request decode width unchanged, and test whether a wider prefill
+offer hurts decode peers. Measure actual W64 coverage, longer-context memory,
+cancellation/retirement, and matched c1/c4 HTTP tails and goodput before changing
+defaults or ranking against llama.cpp. No production dependency or competitive
+acceptance change.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness

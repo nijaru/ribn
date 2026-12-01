@@ -1060,13 +1060,63 @@ length finishes. Both substitution arms exercised 88 wide chunks across
 all 32 requests; no unexpected variant fell back. This shows answer parity
 on this trace, not bitwise state parity, W128 QA parity, or a serving gain.
 
-Next, test the four-encoding W64 arm in a bounded, on-stream prototype
-with no host copies at the projection boundary. Keep IQ4_XS-only as an
-isolation arm. Charge workspace up front, keep decode and recurrence fixed,
-and measure native prefill before changing attention. Retest longer prompts
-and compare matched endpoint goodput, peer decode, cancellation, and
-retirement before considering promotion. W8 remains default, W16 stays
-opt-in, and the experimental bridge is not a production dependency.
-
-Raw logs, analyses, bridge source and patches are retained in
+The [on-stream follow-up](#on-stream-w64-full-model-timing-2026-12-01)
+measures the four-encoding arm without host copies at the projection
+boundary. Raw logs, analyses, bridge source and patches for this numerical
+pilot are retained in
 `benchmarks/results/qualification/qwen-prefill-pilot/20261201T050649Z/`.
+
+## On-stream W64 full-model timing, 2026-12-01
+
+A disposable release build at `b6cfebf` passes the resident encoded weights,
+activations, output and scratch to the compact kernels on the caller's CUDA
+stream. It uses pinned GGML `6050b467c` activation packing and four CUDA MMQ
+specializations, not a GGML executor, allocator, or second stream. The scratch
+bound is 5,456,896 bytes per W64 lane for quantized activations and stream-K
+fixup, in addition to that lane's normal model scratch. It is not a physical
+memory peak. The adapter admits only the tested Ada/128-SM shape envelope;
+production build, GPU selection and defaults are unchanged.
+
+On the 257-token fixture, W64 Warp again matches W8 bitwise. The on-stream
+W64 compact arm reproduces the archived host-copy bridge's changed-element
+counts, relative errors, winners and margins, including persistent state and
+18 teacher-forced output rows. The comparison checks these reported statistics,
+not full bitwise equality between compact implementations.
+
+For timing, the same release binary replays the 32 frozen QA prompts on the RTX
+4090 in six fresh processes, with the arm order reversed for the second set.
+The interval starts after tokenization and state initialization and ends at
+the completed first sampled token. The final prompt token and all ongoing
+free-running decode use the same serial path. W64 arms use identical chunk
+and W8-tail policies, attention and ordered recurrence. This is direct CUDA
+execution, not an HTTP TTFT or serving drain result.
+
+| Arm | First-token median, forward / reverse | First-token p95, forward / reverse | Sum of first-token intervals | Exact signatures |
+| --- | ---: | ---: | ---: | ---: |
+| W8 Warp | 1,430 / 1,437 ms | 2,764 / 2,779 ms | 49.98 / 50.20 s | 32/32 in each run |
+| W64 Warp | 1,093 / 1,092 ms | 2,079 / 2,079 ms | 38.75 / 38.70 s | 32/32 in each run |
+| W64 compact | 512 / 512 ms | 884 / 885 ms | 17.93 / 17.96 s | 32/32 in each run |
+
+The compact arm reaches the first token in **36% of W8's median time**
+(2.80× speedup) and **47% of W64 Warp's** (2.13×). It is faster than W8 on
+all 32 prompts in both orders (paired ratios 1.50–4.06×). All six runs match
+text, finish reasons and token counts against the frozen HTTP signatures:
+6,648 input and 374 output tokens per run, including the same two length
+finishes. Neither the component ratios nor these direct timings measure how
+much of the original roughly 10× c4 serving gap is closed.
+
+A separate Nsight Systems run traces 455 compact quantize, matmul and fixup
+launches each per W64 chunk, all on the caller's stream. Between the first
+compact quantization and last fixup of each chunk, it sees no host/device
+copies. The trace does see 6,144 device-to-device copies (48 MiB) per chunk:
+two Q/K slice copies per row in each of 48 recurrent layers. In these
+79–81 ms slices, the compact kernels total about 24.2 ms and the four
+remaining Warp encodings (`IQ4_NL`, `Q3_K`, `Q6_K`, `IQ3_S`) total 22.9 ms.
+Those are summed activity times, not profiler counters or a predicted
+end-to-end gain. Measure serving first; the fallback projections and
+row-at-a-time Q/K staging are concrete targets if the next trace still
+shows them on the critical path.
+
+Raw logs, analyses, adapter, and patch are retained in
+`benchmarks/results/qualification/qwen-stream-mmq/20261201T053822Z/`.
+The Nsight report is retained on the device host; its SQL export is regenerable.
