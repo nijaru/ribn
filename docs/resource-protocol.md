@@ -1010,10 +1010,14 @@ non-local exposure remain unsupported rather than silently insecure defaults.
 Bound accepted connections before spawning tasks, and reserve a separate fail-fast
 HTTP request slot before reading generation bodies. Health/readiness and metrics do
 not consume generation slots. Bound header bytes/count, body bytes, message count,
-output tokens and response bytes. Parsing allocations are bounded by the body and
-message limits; accepted text allocations also pass the facade's retained-capacity
-checks before preprocessing. These envelopes exclude allocator overhead, kernel socket
-buffers, immutable weights and processor workspace; they are not process-RSS bounds.
+output tokens and response bytes. Accept at most one flat sequence of 65,536
+`u32` prompt IDs on `/v1/completions`; reject empty or oversized token arrays
+while parsing. Body, message and token count bound parsing allocations. Accepted
+input allocations also pass the facade's retained-capacity checks before
+preprocessing. The model processor validates token IDs before runtime admission;
+there is no string round trip, implicit BOS, or template for pretokenized prompts.
+These envelopes exclude allocator overhead, kernel socket buffers, immutable weights
+and processor workspace; they are not process-RSS bounds.
 
 Use one HTTP/1 request per connection initially. A finite absolute connection deadline
 covers slow headers/bodies, preparation, generation and stalled writes. This deliberately
@@ -1031,7 +1035,8 @@ headers, malformed/unsupported input and initial admission reported as `InvalidR
 are 400, oversize is 413 and temporary overload is 503. After SSE headers, the same
 invalid request uses the `invalid_request` code in the error frame. Both forms count
 a typed initial admission refusal as rejected, even after SSE headers have committed
-HTTP 200. Neither exposes backend diagnostics on the wire. A failure during execution
+HTTP 200. Before headers, request-local text-preparation errors also count as
+rejected, not generation failures. Neither path exposes backend diagnostics on the wire. A failure during execution
 or readmission is not an initial refusal. Owner failure makes readiness faulted;
 request-local rejection leaves peers serving. Readiness distinguishes loading,
 serving, closing and faulted.

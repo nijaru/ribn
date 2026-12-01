@@ -26,7 +26,7 @@ async fn openai_sdk_protocol_and_usage() {
     let (_, stopped) = running.stop().await;
     assert!(stopped.is_ok(), "{stopped:?}");
     let report = result.expect("official SDK protocol gate");
-    assert_eq!(report["requests"], 6);
+    assert_eq!(report["requests"], 8);
     assert_eq!(report["hidden_eos_usage"]["completion_tokens"], 1);
 }
 
@@ -610,6 +610,113 @@ async fn malformed_unsupported_and_oversized_bodies_do_not_poison_peers() {
             "{body}"
         );
     }
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn token_id_prompts_match_text_and_invalid_ids_do_not_reach_admission() {
+    let plan = Arc::new(Plan::default());
+    let running = Running::start(ServerConfig::default(), Arc::clone(&plan), 2).await;
+    for stream in [false, true] {
+        for prompt in [
+            json!([]),
+            json!([257]),
+            json!([u32::MAX]),
+            json!([-1]),
+            json!([97.0]),
+            json!(["a"]),
+            json!([[97]]),
+        ] {
+            let body = json!({"model":"ribn", "prompt":prompt, "stream":stream, "max_tokens":2});
+            let reply = running.post("/v1/completions", &body.to_string()).await;
+            assert_eq!(reply.status, 400, "{body}: {}", reply.body);
+            let value: Value = serde_json::from_str(&reply.body).unwrap();
+            assert_eq!(value["error"]["code"], "invalid_request");
+        }
+    }
+    let chat =
+        json!({"model":"ribn", "prompt":[98,97], "messages":[{"role":"user","content":"ba"}]});
+    assert_eq!(
+        running
+            .post("/v1/chat/completions", &chat.to_string())
+            .await
+            .status,
+        400
+    );
+    assert_eq!(plan.admitted.load(Ordering::SeqCst), 0);
+
+    let body = json!({"model":"ribn", "prompt":"ba", "max_tokens":2});
+    let control = running.post("/v1/completions", &body.to_string()).await;
+    assert_eq!(control.status, 200);
+    let control: Value = serde_json::from_str(&control.body).unwrap();
+    assert_eq!(control["usage"]["prompt_tokens"], 2);
+    let body = json!({"model":"ribn", "prompt":[98,97], "max_tokens":2});
+    let reply = running.post("/v1/completions", &body.to_string()).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let value: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(value["choices"], control["choices"]);
+    assert_eq!(value["usage"], control["usage"]);
+
+    let body = json!({"model":"ribn", "prompt":[98,97], "max_tokens":2, "stream":true,
+        "stream_options":{"include_usage":true}});
+    let reply = running.post("/v1/completions", &body.to_string()).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert!(reply.body.contains("data: [DONE]"));
+    let events: Vec<Value> = reply
+        .body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter(|line| *line != "[DONE]")
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["usage"], control["usage"]);
+    let text: String = events
+        .iter()
+        .filter_map(|event| event["choices"][0]["text"].as_str())
+        .collect();
+    assert_eq!(Some(text.as_str()), control["choices"][0]["text"].as_str());
+    assert!(
+        events
+            .iter()
+            .any(|event| event["choices"][0]["finish_reason"] == "length")
+    );
+    assert_eq!(plan.admitted.load(Ordering::SeqCst), 3);
+    let metrics = running.get("/metrics").await.body;
+    for (name, expected) in [
+        ("ribn_requests_total", 18),
+        ("ribn_requests_rejected_total", 15),
+        ("ribn_requests_completed_total", 3),
+        ("ribn_requests_failed_total", 0),
+        ("ribn_requests_active", 0),
+    ] {
+        assert_eq!(counter(&metrics, name), expected, "{metrics}");
+    }
+    assert!(running.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn overlong_token_array_rejects_before_admission() {
+    let plan = Arc::new(Plan::default());
+    let running = Running::start(
+        ServerConfig {
+            max_body_bytes: 512 * 1024,
+            ..ServerConfig::default()
+        },
+        Arc::clone(&plan),
+        1,
+    )
+    .await;
+    let body = json!({"model":"ribn", "prompt": vec![0;65_537], "max_tokens":1}).to_string();
+    let reply = running.post("/v1/completions", &body).await;
+    assert_eq!(reply.status, 400, "{}", reply.body);
+    assert_eq!(plan.admitted.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        running
+            .post("/v1/completions", &prompt(false, 1))
+            .await
+            .status,
+        200
+    );
     assert!(running.stop().await.1.is_ok());
 }
 
@@ -1328,7 +1435,7 @@ async fn failed_generations_and_pre_start_rejections_each_settle_once() {
             .status,
         200
     );
-    // Valid HTTP input can fail during text preparation before a stream exists.
+    // Valid JSON can exceed a text-preparation limit before a stream exists.
     let long_prompt = json!({"model":"ribn", "prompt":"a".repeat(90_000), "max_tokens":1});
     assert_eq!(
         running
@@ -1350,9 +1457,9 @@ async fn failed_generations_and_pre_start_rejections_each_settle_once() {
     let metrics = running.get("/metrics").await.body;
     for expected in [
         "ribn_requests_total 4\n",
-        "ribn_requests_rejected_total 1\n",
+        "ribn_requests_rejected_total 2\n",
         "ribn_requests_completed_total 1\n",
-        "ribn_requests_failed_total 2\n",
+        "ribn_requests_failed_total 1\n",
         "ribn_requests_abandoned_total 0\n",
         "ribn_requests_active 0\n",
     ] {

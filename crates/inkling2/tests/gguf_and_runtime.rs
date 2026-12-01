@@ -614,12 +614,12 @@ fn executor_concurrent_continuation_cancellation_and_chat_preserve_isolation() {
             .generate_blocking(TextInput::Prompt("Hi".into()), bad_opts)
             .is_err()
     );
-    // Out-of-vocab token ID rejects at executor admission without faulting the owner!
+    // The text processor rejects out-of-vocabulary IDs before runtime admission.
     let bad_tok = text_model
         .generate_blocking(TextInput::Tokens(vec![999_999]), opts(2))
-        .expect("request-local admission rejection returns a terminal response");
-    assert!(matches!(bad_tok.reason, FinishReason::InvalidRequest(_)));
-    assert_eq!(bad_tok.usage.completion_tokens, 0);
+        .expect_err("out-of-vocabulary prompt token");
+    assert!(bad_tok.is_request_local());
+    assert!(!bad_tok.is_size_limit());
 
     // Chat path through real GgufProcessor using Inkling 2's {%- generation -%} chat template!
     let chat_resp = text_model

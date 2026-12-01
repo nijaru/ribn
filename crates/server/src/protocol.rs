@@ -8,6 +8,7 @@ use crate::response::ApiError;
 
 pub(crate) const MAX_MESSAGES: usize = 128;
 const MAX_CONTENT_PARTS: usize = 64;
+const MAX_TOKEN_PROMPT: usize = 65_536;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Operation {
@@ -19,7 +20,7 @@ pub(crate) enum Operation {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     model: String,
-    prompt: Option<String>,
+    prompt: Option<Prompt>,
     #[serde(default, deserialize_with = "messages")]
     messages: Option<Vec<ChatMessage>>,
     #[serde(default)]
@@ -38,6 +39,50 @@ pub(crate) struct Request {
     ignore_eos: Option<bool>,
     seed: Option<u64>,
     stream_options: Option<StreamOptions>,
+}
+
+enum Prompt {
+    Text(String),
+    Tokens(Vec<u32>),
+}
+
+impl<'de> Deserialize<'de> for Prompt {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SinglePrompt;
+        impl<'de> Visitor<'de> for SinglePrompt {
+            type Value = Prompt;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(
+                    formatter,
+                    "a string or 1..={MAX_TOKEN_PROMPT} unsigned token IDs"
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Prompt, E> {
+                Ok(Prompt::Text(text.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, text: String) -> Result<Prompt, E> {
+                Ok(Prompt::Text(text))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Prompt, A::Error> {
+                let mut tokens = Vec::new();
+                while let Some(token) = seq.next_element::<u32>()? {
+                    if tokens.len() == MAX_TOKEN_PROMPT {
+                        return Err(de::Error::custom("too many prompt token IDs"));
+                    }
+                    tokens.push(token);
+                }
+                if tokens.is_empty() {
+                    return Err(de::Error::custom("token prompt is empty"));
+                }
+                Ok(Prompt::Tokens(tokens))
+            }
+        }
+        deserializer.deserialize_any(SinglePrompt)
+    }
 }
 
 /// `OpenAI` accepts one stop string or a bounded array of them.
@@ -207,7 +252,10 @@ impl Request {
             return Err(ApiError::bad("max_tokens exceeds the supported range"));
         }
         let input = match (operation, self.prompt, self.messages) {
-            (Operation::Completion, Some(prompt), None) => TextInput::Prompt(prompt),
+            (Operation::Completion, Some(Prompt::Text(text)), None) => TextInput::Prompt(text),
+            (Operation::Completion, Some(Prompt::Tokens(tokens)), None) => {
+                TextInput::Tokens(tokens)
+            }
             (Operation::Chat, None, Some(messages)) if !messages.is_empty() => {
                 if messages
                     .iter()

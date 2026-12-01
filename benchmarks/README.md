@@ -707,8 +707,8 @@ RIBN_OPENAI_SDK=/absolute/path/to/openai/index.mjs \
 
 Both paths must refer to an existing local installation; the gate installs nothing
 and contacts only its owned loopback server. It checks completion/chat streams,
-usage-only empty choices, a hidden EOS token with below-cap usage, typed request
-rejection and healthy reuse. Early stream iteration exit must produce observable
+usage-only empty choices, a hidden EOS token with below-cap usage, flat token-ID
+prompts, typed request rejection and healthy reuse. Early stream iteration exit must produce observable
 server abandonment **before the SDK process exits**, followed by runtime retirement
 and a healthy request. Child output and execution time are bounded; failure kills
 and reaps the owned child before model cleanup. SDK and Node versions are printed

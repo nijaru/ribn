@@ -78,7 +78,12 @@ try {
     const healthy = await client.completions.create({ ...common, prompt: 'a', max_tokens: 1 });
     assert.equal(healthy.choices[0].text, 'x');
     assert.equal(healthy.usage.completion_tokens, 1);
-    report.requests = 6;
+    const ids = await drain(await client.completions.create({ ...common, prompt: [98, 97], max_tokens: 2, stream: true, stream_options: { include_usage: true } }));
+    assert.equal(ids.text, 'x'.repeat(8192));
+    assert.deepEqual(ids.finishes, ['length']);
+    assert.deepEqual(ids.usage, { prompt_tokens: 2, completion_tokens: 2, total_tokens: 4 });
+    await assert.rejects(client.completions.create({ ...common, prompt: [257], max_tokens: 1 }), (error) => error instanceof BadRequestError && error.status === 400);
+    report.requests = 8;
     report.hidden_eos_usage = eos.usage;
   } else if (mode === 'abort') {
     const stream = await client.completions.create({ ...common, prompt: 'a', max_tokens: 50, stream: true });
