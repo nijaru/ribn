@@ -563,18 +563,23 @@ removes 38–70% of Qwen's compact projection columns without changing the
 checked bits, but cuts native drain by less than 0.5%. The rest of the
 stack remains padded; this does not measure the cost of all padding.
 
-Next lower the number of full model forwards, not just the width of one
-projection. On Gemma CUDA, prepare a small set of exact wider lanes under
-an explicit scratch budget, rather than retaining a separate workspace for
-every new width. On Qwen, use active rows across the forward and compare
-qualified vendor kernels under the same state owner. Gate both on complete
-prompt-to-first-token time, matched outputs and the late-peer check.
-Test same-offer decode grouping separately, using receipts to verify that
-peers share projections and checking peer gaps and retirement. Only
-then compare wider offers with a bounded mixed budget. If physical work
-falls but endpoint cost does not, compare a vendor or externally prepared
-forward under the same Rust owner before investing in more bespoke kernels.
-Keep backend choice local; the engine owns progress and retirement.
+Lower the number of full model forwards, not just the width of one
+projection. [Gemma CUDA W32](../benchmarks/gemma4-cuda-baseline.md#exact-32-row-cuda-prefill)
+cuts isolated first content from 175–177 ms to 105 ms by reducing nine
+forwards to five; the offer-only control stays at nine. The late peer is
+slower than default, and common-history logits change. Qualify that numerical
+change against the independent reference and rerun matched load before any
+selection change. The [Qwen full-stack exact-fit gate](../benchmarks/qwen-prefill-qualification.md#exact-fit-rows-through-the-full-qwen-forward)
+keeps compact projection geometry fixed and removes dummy rows from the
+rest of the stack at exact fits. It cuts matched native drain 18% at one
+slot and 7.3% in one four-slot pair. Wider offers on that physical path
+reduce one-slot drain another 24–25%, but increase the worst token gap.
+Qwen now needs a matched HTTP comparison with isolated and late-peer
+cases before any width selection. Neither candidate is the default.
+Test same-offer decode grouping separately, using receipts to verify sharing
+and checking peer gaps and retirement. Compare a vendor or externally
+prepared forward under the same Rust owner if the qualified physical gains
+do not translate to endpoint goodput. Keep the choice local to the backend.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
