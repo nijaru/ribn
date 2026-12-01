@@ -1435,3 +1435,94 @@ compatible spans without letting peer offers change a request's numerical
 plan. Measure coverage, quality and deadline goodput before considering a
 selection change. Commands, pins, raw logs and the audit are retained under
 `benchmarks/results/qualification/qwen-packed-prefill/20261201T194215Z/`.
+
+## Fixed compact W64 across requests
+
+This detached candidate combines four compact projection encodings with the
+span-based Qwen forward. Every prompt span, including singletons and tails,
+uses the same 64-row projection shape; the remaining encodings use four
+W16 Warp panels. Unused rows pad the projections but have no request state
+or output slot. Packed and solo modes differ only in whether spans from the
+same offer share a tile. There is no fill wait or fallback to a different
+prompt arithmetic plan. Decode and the execution owner are unchanged.
+
+On the same pinned artifact and RTX 4090, the device parity test runs 33
+prompt tokens after a common 19-token prefix. It compares an underfilled
+solo tile with a full tile carrying 17 target tokens at row 7, followed by
+an underfilled tile carrying the remaining 16 at row 43. All 33 residuals,
+final logits, KV, recurrent matrices and convolution state match bitwise on
+the target sequence. The existing async W16 retirement and failed-enqueue
+regression also passes. This covers the tested placements and boundaries,
+not bitwise parity for arbitrary architectures or against Warp arithmetic.
+
+The native four-slot trace reuses the eight requests from the W16 screen,
+with matched 16-token prefill offers and opposite arm orders. Both compact
+arms complete all requests and emit identical 160 generated token IDs for
+1,578 input tokens. The Warp arm completes the same counts but changes one
+request's output, so it is not ranked here.
+
+| Native compact W64 path | Drain | p95 first token | p95 inter-token gap | Max inter-token gap | Joint passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Solo padded tiles | 10.49 s | 8.35 s | 305–306 ms | 317–318 ms | 0/8 |
+| Packed padded tiles | 7.39–7.40 s | 5.25–5.26 s | 225 ms | 231 ms | 0/8 |
+
+Sharing projections cuts drain by about 29% against the same compact
+arithmetic. It shares 1,352 prompt tokens in 31 multi-request tiles. Total
+physical tiles fall from 103 to 47; padding drops from 5,014 to 1,430 rows
+but still fills nearly half of the packed projection slots. Neither arm
+meets the joint limits (1 s first token, 250 ms maximum gap, 3 s end to end).
+The one-slot compact run matches the four-slot signatures without packing.
+A separate structural trace with a 3,968-token target and three short peers
+matches all 56 emitted IDs between solo and packed, including the target's
+eight length-limited tokens. Only 766 of 4,494 input tokens share a tile in
+that trace. It is not a long-context answer-quality screen or a disconnect
+test.
+
+The unaligned-context failure also exposed a bug in the opt-in W16 loader:
+attention scratch was prepared to the logical context limit, while sequence
+KV capacity rounds up to a multiple of the 16-token page size. That could
+silently suppress packing for a request at the configured limit. The loader
+now uses the physical capacity from the declared KV requirement; token
+admission still uses the logical limit. A two-request regression with a
+41-token logical reach and 48-token KV capacity packs 64 of 66 prompt tokens.
+
+### Planned HTTP arrivals against llama.cpp
+
+The detached CLI runs through the real text and HTTP owners. It uses the
+same pinned Qwen GGUF and four active slots as llama.cpp at `6050b467c`,
+with prompt caching disabled for llama.cpp. The client offers the 32 frozen
+SQuAD questions at 400 ms or 1 s intervals without waiting for a completion.
+First and last content are measured from planned arrival, so time in a
+queue counts. There is one run per engine and rate, not a capacity estimate
+or a statistical tail comparison.
+
+Both engines complete all 32 offers at each rate with identical text,
+finish reasons and usage (6,648 input and 374 output tokens per run).
+They match all frozen signatures, score 21/32 exact match and 85.25% F1,
+and have no per-answer score losses. The solo compact control at 2.5/s
+returns 5 HTTP 503s; only its 27 completed responses match. Retain that
+arm as a load failure, not a matched timing pair.
+
+| Offers/s | HTTP path | Drain | p95 first content | p95 visible gap | Joint passes | Deadline goodput |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1.0 | llama.cpp | 31.30 s | 122 ms | 43 ms | 32/32 | 1.02/s |
+| 1.0 | Packed compact W64 | 34.02 s | 4,041 ms | 165 ms | 15/32 | 0.44/s |
+| 2.5 | llama.cpp | 12.69 s | 165 ms | 81 ms | 31/32 | 2.44/s |
+| 2.5 | Packed compact W64 | 25.82 s | 11,016 ms | 164 ms | 3/32 | 0.12/s |
+
+Goodput counts completions within 1 s to first and 3 s to last visible
+content, divided by the window through retirement. At 2.5/s, Ribn shares
+5,385 prompt tokens but spends 7,176 of 13,824 projection slots on padding.
+At 1.0/s, it shares only 2,132 prompt tokens and pads 15,624 of 22,272 slots.
+At both rates more than 88% of decode tokens still run as single-row calls.
+These counts show where work remains; they do not attribute the latency
+by themselves.
+
+Keep W8 as the default. Test a compact projection shape that accepts fewer
+active columns without changing the reduction order, and account for
+separate prefill and decode costs on the same mixed timeline before changing
+the scheduler. Repeat the arrival tests and broader long-context quality
+gates before selecting the lane. Neither vLLM nor SGLang was tested on a
+matched artifact and precision in this pass. The detached patch, adapter,
+commands, raw ledgers and audits are retained under
+`benchmarks/results/qualification/qwen-packed-w64/20261201T195831Z/`.
