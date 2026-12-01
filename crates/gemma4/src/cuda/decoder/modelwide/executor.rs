@@ -6,7 +6,8 @@ use crate::{
 };
 use ribn::{
     Admission, BatchItem, BatchPreparation, ExecutionError, ExecutorInfo, GenerationExecutor,
-    GenerationLimits, RequestId, SequenceId, StepCompletion, SubmissionId, TokenRequest,
+    GenerationLimits, RequestId, SequenceId, SettledModelWork, StepCompletion, SubmissionId,
+    TokenRequest,
 };
 use std::{collections::HashMap, mem::ManuallyDrop};
 
@@ -28,6 +29,8 @@ struct Execution {
     results: Vec<Option<StepCompletion>>,
     ready: Vec<StepCompletion>,
     active: Option<[usize; 2]>,
+    pending_work: SettledModelWork,
+    settled_work: SettledModelWork,
     phase: Phase,
     next: u64,
 }
@@ -82,6 +85,8 @@ impl Gemma4CudaExecutor {
                 results,
                 ready,
                 active: None,
+                pending_work: SettledModelWork::default(),
+                settled_work: SettledModelWork::default(),
                 phase: Phase::Idle,
                 next: 0,
             }))),
@@ -159,11 +164,18 @@ impl Execution {
                 }
                 RowInput::Decode(token) => std::slice::from_ref(token),
             };
-            let logits = self
+            let (logits, forwards) = self
                 .model
-                .prefill(work.sequence, input, work.output_budget != 0)
+                .prefill_counted(work.sequence, input, work.output_budget != 0)
                 .map_err(|error| execution(&error))?;
             self.results[first] = Some(self.completion(first, logits)?);
+            self.pending_work.forwards += forwards;
+            match row.input() {
+                RowInput::Prefill(_) => {
+                    self.pending_work.prefill_tokens += u64::from(work.token_budget);
+                }
+                RowInput::Decode(_) => self.pending_work.decode_tokens += 1,
+            }
         }
         Ok(())
     }
@@ -190,6 +202,11 @@ fn execution(error: &Gemma4Error) -> ExecutionError {
 impl GenerationExecutor for Gemma4CudaExecutor {
     fn info(&self) -> &ExecutorInfo {
         &self.info
+    }
+    fn settled_model_work(&self) -> Option<SettledModelWork> {
+        self.execution
+            .as_ref()
+            .map(|execution| execution.settled_work)
     }
     fn admit(
         &mut self,
@@ -294,6 +311,10 @@ impl GenerationExecutor for Gemma4CudaExecutor {
         let id = SubmissionId::new(owner.next);
         // Engine may submit the next offer before Driver delivers settled output.
         // Keep blocking fallback work in poll, not in that publication path.
+        owner.pending_work = SettledModelWork {
+            submissions: 1,
+            ..SettledModelWork::default()
+        };
         owner.phase = Phase::Submitted(id);
         Ok(id)
     }
@@ -314,6 +335,9 @@ impl GenerationExecutor for Gemma4CudaExecutor {
             for (index, logits) in indices.into_iter().zip(logits) {
                 owner.results[index] = Some(owner.completion(index, Some(logits))?);
             }
+            owner.pending_work.forwards += 1;
+            owner.pending_work.decode_tokens += 2;
+            owner.pending_work.shared_decode_tokens += 2;
             owner.active = None;
         }
         owner.advance()?;
@@ -335,6 +359,7 @@ impl GenerationExecutor for Gemma4CudaExecutor {
                 .expect("bound sequence")
                 .commit(row.prefix, row.tokens.first().copied());
         }
+        owner.settled_work.accumulate(owner.pending_work);
         owner.rows.clear();
         owner.results.clear();
         owner.phase = Phase::Idle;

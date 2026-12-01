@@ -3483,3 +3483,43 @@ tests run in the ordinary host suite.
 [Host comparison](runtime-alignment/README.md) records the additional synthetic
 CPU cost relative to the original global-queue runtime. Stable internal mailbox
 slots avoid repeated hashing, but the result is not an inference speedup claim.
+
+## Settled model work across Qwen and Gemma
+
+`GET /metrics` counts physical forwards and useful tokens on successful
+whole offers. It distinguishes tokens that shared projections across
+sequences from tokens that merely arrived in the same scheduler offer.
+The [receipt contract](../docs/resource-protocol.md#model-wide-physical-preparation-and-result-mapping)
+excludes failed and pending work. It neither counts kernel launches nor
+attributes latency. The transport test holds the second submission in
+flight, faults it, and verifies that the last successful snapshot persists.
+
+The pinned Qwen GGUF and Gemma E4B BF16 CUDA device gates verify that a
+mixed offer records the actual packed prefill tile or decode pair. Neither
+an enqueued pending offer nor a later failed offer advances the settled
+receipt. These use the existing cancellation and failed-retirement gates
+with real independent sequence state, not a model stub.
+
+A loopback probe then uses each ordinary CLI loader. It submits one short
+prompt with a one-token output, then starts two generation streams and
+sends two longer prompts after both peers emit their first text. Every
+request completes, with zero failed, rejected or abandoned requests.
+The settled prefill and decode totals reconcile with terminal usage in
+each run. In this probe all three tokenizers happened to produce six input
+tokens for the short prompt and 543 input plus 86 decode tokens for the
+mixed phase. The table compares dispatch behavior, not model cost or speed.
+
+| Backend | Isolated forwards | Mixed offers | Mixed forwards | Shared prefill tokens | Shared decode tokens |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen GGUF, RTX 4090 CUDA | 6 | 37 | 146 | 0/543 | 35/86 |
+| Gemma E4B BF16, RTX 4090 CUDA | 1 | 38 | 88 | 0/543 | 68/86 |
+| Gemma E4B BF16, M3 Max Metal | 1 | 36 | 36 | 543/543 | 86/86 |
+
+The ordinary Qwen W8 path takes six scalar forwards for a prompt that
+fits in one logical offer. Gemma CUDA pairs decode within mixed offers
+but still handles prefill separately by request. Gemma Metal shares the
+layer stack across both phases in this probe. This is one small probe per
+backend, not quality parity across models, a throughput ranking or an
+incumbent comparison. Defaults and kernel selection are unchanged.
+Raw ledgers, commands, artifact pins and audits are retained under
+`benchmarks/results/qualification/mixed-model-work/20261201T212249Z/`.

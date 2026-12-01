@@ -150,6 +150,15 @@ submission, sequence owner and physical charge and faults the execution
 owner. Measure offered, accepted, physically batched, fallback, enqueued
 and completed work separately.
 
+The optional settled model-work receipt counts successful whole-offer
+completions, actual model-stack forwards, and consumed prefill/decode tokens.
+A token counts as shared only if its forward shares projections with another
+sequence, not if its request merely shares a logical offer. Exclude padded
+rows, logits-only projections and failed or still-pending offers. This is a
+work count, not a kernel timer or a bill for delivered output. A completed
+cancelled row can count even when no bytes are delivered. A backend without
+an implementation reports no receipt.
+
 The opt-in Qwen packed-prefill lane consumes a complete fixed-width set of
 prefill segments from one offer, without splitting or padding any segment.
 Each segment owns one consecutive span of packed token rows and its own KV,

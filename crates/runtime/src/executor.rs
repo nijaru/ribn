@@ -163,6 +163,36 @@ impl fmt::Display for ExecutionError {
 
 impl std::error::Error for ExecutionError {}
 
+/// Lifetime counts for physically executed, successfully completed whole offers.
+/// This is not request usage, kernel launches or timing. A shared token ran in
+/// a forward that reused projection work across more than one sequence.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SettledModelWork {
+    pub submissions: u64,
+    /// Full layer-stack calls, excluding logits-only launches.
+    pub forwards: u64,
+    pub prefill_tokens: u64,
+    pub decode_tokens: u64,
+    pub shared_prefill_tokens: u64,
+    pub shared_decode_tokens: u64,
+}
+
+impl SettledModelWork {
+    /// Add counts without wrapping a long-running server's totals.
+    pub fn accumulate(&mut self, other: Self) {
+        self.submissions = self.submissions.saturating_add(other.submissions);
+        self.forwards = self.forwards.saturating_add(other.forwards);
+        self.prefill_tokens = self.prefill_tokens.saturating_add(other.prefill_tokens);
+        self.decode_tokens = self.decode_tokens.saturating_add(other.decode_tokens);
+        self.shared_prefill_tokens = self
+            .shared_prefill_tokens
+            .saturating_add(other.shared_prefill_tokens);
+        self.shared_decode_tokens = self
+            .shared_decode_tokens
+            .saturating_add(other.shared_decode_tokens);
+    }
+}
+
 /// A loaded and prepared model/backend combination. Concrete implementations
 /// retain strongly typed model state; the common runtime sees only sequences.
 /// Registration is ordinary Rust composition, not a dynamic-library ABI.
@@ -200,6 +230,13 @@ pub trait GenerationExecutor: Send {
     /// Optional snapshot of paged KV-pool and prefix-cache telemetry for observability.
     /// Defaults to `None`.
     fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
+        None
+    }
+
+    /// Optional backend-owned counts. Return `Some` before admitting any work
+    /// if supported. Publish a whole offer only after successful completion;
+    /// never infer physical sharing from the logical offer shape.
+    fn settled_model_work(&self) -> Option<SettledModelWork> {
         None
     }
 

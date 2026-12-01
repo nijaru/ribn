@@ -1462,7 +1462,54 @@ async fn metrics_exports_live_prefix_cache_and_kv_pool_stats_when_supported() {
     let unpaged = Running::start(ServerConfig::default(), Arc::new(Plan::default()), 2).await;
     let unpaged_body = unpaged.get("/metrics").await.body;
     assert!(!unpaged_body.contains("ribn_kv_blocks_total"));
+    assert!(!unpaged_body.contains("ribn_model_work_"));
     assert!(unpaged.stop().await.1.is_ok());
+}
+
+#[tokio::test]
+async fn metrics_export_settled_work_before_delivery_and_not_for_a_failed_offer() {
+    let plan = Arc::new(Plan {
+        hold: std::sync::atomic::AtomicBool::new(true),
+        track_model_work: true,
+        ..Plan::default()
+    });
+    let running = Running::start(ServerConfig::default(), plan.clone(), 1).await;
+    let mut client = tokio::net::TcpStream::connect(running.address)
+        .await
+        .unwrap();
+    client
+        .write_all(post("/v1/completions", &prompt(true, 3)).as_bytes())
+        .await
+        .unwrap();
+    // First-token prefill settles and the next decode is now in flight.
+    wait_until(|| async { plan.submitted.load(Ordering::SeqCst) == 2 }).await;
+    let before = running.get("/metrics").await.body;
+    for (name, value) in [
+        ("submissions", 1),
+        ("forwards", 1),
+        ("prefill_tokens", 1),
+        ("decode_tokens", 0),
+        ("shared_prefill_tokens", 0),
+        ("shared_decode_tokens", 0),
+    ] {
+        assert_eq!(
+            counter(&before, &format!("ribn_model_work_{name}_total")),
+            value
+        );
+    }
+    plan.fail.store(true, Ordering::SeqCst);
+    wait_until(|| async { running.get("/ready").await.status == 503 }).await;
+    let after = running.get("/metrics").await.body;
+    for line in before
+        .lines()
+        .filter(|line| line.starts_with("ribn_model_work_"))
+    {
+        assert!(
+            after.lines().any(|actual| actual == line),
+            "changed receipt: {line}"
+        );
+    }
+    assert!(running.stop().await.1.is_ok());
 }
 
 #[tokio::test]

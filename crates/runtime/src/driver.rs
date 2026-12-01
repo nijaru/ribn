@@ -127,17 +127,17 @@ impl std::error::Error for DriverError {
 }
 
 #[derive(Default)]
-struct PrefixCacheTelemetry(Mutex<Option<PrefixCacheStats>>);
+struct Telemetry<T>(Mutex<Option<T>>);
 
-impl PrefixCacheTelemetry {
-    fn publish(&self, stats: Option<PrefixCacheStats>) {
+impl<T: Copy> Telemetry<T> {
+    fn publish(&self, stats: Option<T>) {
         *self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = stats;
     }
 
-    fn snapshot(&self) -> Option<PrefixCacheStats> {
+    fn snapshot(&self) -> Option<T> {
         *self
             .0
             .lock()
@@ -150,7 +150,8 @@ struct Shared {
     exit: Mutex<Option<Result<(), DriverError>>>,
     final_stop: AtomicBool,
     wake: Sender<()>,
-    prefix_cache: PrefixCacheTelemetry,
+    prefix_cache: Telemetry<PrefixCacheStats>,
+    settled_model_work: Option<Telemetry<crate::SettledModelWork>>,
     #[cfg(test)]
     before_wait: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
@@ -303,14 +304,18 @@ impl Driver {
         }
         let initial_prefix_cache = engine.prefix_cache_stats();
         let (wake, wake_rx) = flume::bounded(1);
-        let prefix_cache = PrefixCacheTelemetry::default();
+        let prefix_cache = Telemetry::default();
         prefix_cache.publish(initial_prefix_cache);
+        let settled_model_work = engine
+            .settled_model_work()
+            .map(|work| Telemetry(Mutex::new(Some(work))));
         let shared = Arc::new(Shared {
             failure: Mutex::new(None),
             exit: Mutex::new(None),
             final_stop: AtomicBool::new(false),
             wake,
             prefix_cache,
+            settled_model_work,
             #[cfg(test)]
             before_wait: Mutex::new(None),
         });
@@ -480,6 +485,12 @@ impl GenerationHandle {
     #[must_use]
     pub fn prefix_cache_stats(&self) -> Option<PrefixCacheStats> {
         self.shared.prefix_cache.snapshot()
+    }
+
+    /// Snapshot after the latest successful engine completion.
+    #[must_use]
+    pub fn settled_model_work(&self) -> Option<crate::SettledModelWork> {
+        self.shared.settled_model_work.as_ref()?.snapshot()
     }
     /// Observe owner availability without reserving request capacity.
     ///

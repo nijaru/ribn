@@ -6,8 +6,8 @@ use crate::{Gemma4Config, Gemma4Error};
 use ribn::{
     Admission, BatchItem, BatchPreparation, ExecutionError, ExecutorInfo, GenerationExecutor,
     GenerationLimits, PrefixCacheStats, PreparedRow, Readiness, RequestId, Sampling, SequenceId,
-    StepCompletion, StepKind, SubmissionId, TokenRequest, advance_rng_state, init_rng_state,
-    sample_bf16_logits,
+    SettledModelWork, StepCompletion, StepKind, SubmissionId, TokenRequest, advance_rng_state,
+    init_rng_state, sample_bf16_logits,
 };
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
@@ -81,6 +81,7 @@ pub(crate) trait PagedModelWideBackend: Send {
         end_pos: usize,
     ) -> Result<Option<usize>, Gemma4Error>;
     fn rollback_slot_blocks(&mut self, slot: usize, prev_len: usize) -> Result<(), Gemma4Error>;
+    /// Execute one full layer-stack forward sharing projections across all items.
     fn step_packed(
         &mut self,
         items: &[PackedStepItem<'_>],
@@ -113,6 +114,7 @@ struct Execution<B: PagedModelWideBackend> {
     rows: Vec<BoundRow>,
     prepared_growth: Vec<(usize, usize)>,
     readiness: Readiness,
+    settled_work: SettledModelWork,
     phase: Phase,
     next: u64,
 }
@@ -203,6 +205,7 @@ impl<B: PagedModelWideBackend> PagedModelWideExecutor<B> {
                 rows: Vec::with_capacity(max_sequences),
                 prepared_growth: Vec::with_capacity(max_sequences),
                 readiness: Readiness::default(),
+                settled_work: SettledModelWork::default(),
                 phase: Phase::Idle,
                 next: 0,
             }))),
@@ -218,6 +221,26 @@ impl<B: PagedModelWideBackend> Drop for PagedModelWideExecutor<B> {
             drop(ManuallyDrop::into_inner(owner));
         }
     }
+}
+
+/// Work of one successful `step_packed`, not a count of logical offers.
+fn packed_work(rows: &[BoundRow]) -> SettledModelWork {
+    let mut work = SettledModelWork {
+        submissions: 1,
+        forwards: 1,
+        ..SettledModelWork::default()
+    };
+    for row in rows {
+        match row.work().kind {
+            StepKind::Prefill => work.prefill_tokens += u64::from(row.work().token_budget),
+            StepKind::Decode => work.decode_tokens += 1,
+        }
+    }
+    if rows.len() > 1 {
+        work.shared_prefill_tokens = work.prefill_tokens;
+        work.shared_decode_tokens = work.decode_tokens;
+    }
+    work
 }
 
 fn execution_error(error: &Gemma4Error) -> ExecutionError {
@@ -236,6 +259,12 @@ fn rollback_growth<B: PagedModelWideBackend>(
 impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> {
     fn info(&self) -> &ExecutorInfo {
         &self.info
+    }
+
+    fn settled_model_work(&self) -> Option<SettledModelWork> {
+        self.execution
+            .as_ref()
+            .map(|execution| execution.settled_work)
     }
 
     fn supports_sampling(&self) -> bool {
@@ -555,6 +584,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
             rows,
             prepared_growth,
             phase,
+            settled_work,
             ..
         } = owner;
 
@@ -627,6 +657,7 @@ impl<B: PagedModelWideBackend> GenerationExecutor for PagedModelWideExecutor<B> 
                 .logical
                 .commit(completion.prefix, completion.tokens.first().copied());
         }
+        settled_work.accumulate(packed_work(rows));
         rows.clear();
         prepared_growth.clear();
         *phase = Phase::Idle;

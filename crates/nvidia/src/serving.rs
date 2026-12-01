@@ -27,6 +27,7 @@ struct PendingSubmission {
     /// Accepted submissions record this after their kernels and pinned copies.
     /// A partial enqueue is quarantined without an event.
     completion: Option<CudaEvent>,
+    work: DispatchWork,
     /// One leased output slot per row, in scheduler order. Rows that did not
     /// request sampling hold `None`, keeping row order aligned with batch
     /// order.
@@ -101,6 +102,7 @@ pub struct CudaQwen35ServingDispatcher {
     /// Unqualified subgroup selection is opt-in; defaults retain whole-batch selection.
     grouped_decode: bool,
     diagnostics: Option<DispatchObserver>,
+    last_settled_work: DispatchWork,
 }
 
 /// Allocations the stream can still access after an unproven shutdown drain.
@@ -483,6 +485,7 @@ impl CudaQwen35ServingDispatcher {
             exact_prefill_tail: false,
             grouped_decode: false,
             diagnostics: None,
+            last_settled_work: DispatchWork::default(),
         })
     }
 
@@ -688,6 +691,7 @@ impl CudaQwen35ServingDispatcher {
         if outputs.iter().any(Option::is_some) || !state_keys.is_empty() {
             self.submissions.quarantine(PendingSubmission {
                 completion: None,
+                work: DispatchWork::default(),
                 outputs,
                 state_keys,
             });
@@ -1104,21 +1108,28 @@ impl CudaQwen35ServingDispatcher {
         Ok(())
     }
 
+    /// Work from the last successfully polled asynchronous submission, or
+    /// zeros before one settles. Read before polling a different submission.
+    #[must_use]
+    pub const fn last_settled_work(&self) -> DispatchWork {
+        self.last_settled_work
+    }
+
     fn enqueue_submission(
         &mut self,
         submission: BackendSubmissionId,
         batch: &ExecutionBatch,
         states: &[InferenceStateSet],
         route: DispatchRoute,
-        work: Option<&mut DispatchWork>,
-    ) -> Result<(), BackendError> {
+    ) -> Result<DispatchWork, BackendError> {
+        let mut work = DispatchWork::default();
         let mut rows = QueuedRows::new(batch.len());
         let result = if matches!(route, DispatchRoute::WholeDecode) {
             let segments = batch.segments().iter().collect::<Vec<_>>();
             let states = states.iter().collect::<Vec<_>>();
-            self.enqueue_batched_decode(&segments, &states, &mut rows, work)
+            self.enqueue_batched_decode(&segments, &states, &mut rows, Some(&mut work))
         } else {
-            self.enqueue_batch(batch, states, &mut rows, work)
+            self.enqueue_batch(batch, states, &mut rows, Some(&mut work))
         };
         if let Err(error) = result {
             if rows.state_keys.is_empty() {
@@ -1145,11 +1156,12 @@ impl CudaQwen35ServingDispatcher {
             submission,
             PendingSubmission {
                 completion: Some(completion),
+                work,
                 outputs: rows.outputs,
                 state_keys: rows.state_keys,
             },
         );
-        Ok(())
+        Ok(work)
     }
 
     /// Read one leased pinned output slot. Safe only after the owning
@@ -1267,17 +1279,16 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
             Self::whole_decode_ineligibility(batch, states)
                 .map_or(DispatchRoute::WholeDecode, DispatchRoute::RowWise)
         };
-        let mut work = self.diagnostics.as_ref().map(|_| DispatchWork::default());
-        let result = self.enqueue_submission(submission, batch, states, route, work.as_mut());
+        let result = self.enqueue_submission(submission, batch, states, route);
         if let (Some(observer), Some(started)) = (&self.diagnostics, started) {
             observer.record(
                 batch,
                 route,
-                result.as_ref().ok().and(work),
+                result.as_ref().ok().copied(),
                 u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
         }
-        result.map(|()| None)
+        result.map(|_| None)
     }
 
     fn poll_batch(
@@ -1327,6 +1338,7 @@ impl NvidiaDispatcher for CudaQwen35ServingDispatcher {
                 return Err(self.fail_device(error));
             }
         };
+        self.last_settled_work = pending.work;
         pending.recycle_outputs(&mut self.free_outputs);
         self.drain_deferred_releases();
 
@@ -1397,6 +1409,7 @@ mod tests {
             let mut submissions = Submissions::default();
             submissions.quarantine(PendingSubmission {
                 completion: None,
+                work: super::DispatchWork::default(),
                 outputs: vec![
                     Some(PinnedSlotLease { index: 1 }),
                     None,

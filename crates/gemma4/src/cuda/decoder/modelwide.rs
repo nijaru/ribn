@@ -230,6 +230,16 @@ impl Gemma4CudaModelWide {
         tokens: &[u32],
         readout: bool,
     ) -> Result<Option<Vec<u16>>, Gemma4Error> {
+        self.prefill_counted(sequence, tokens, readout)
+            .map(|(logits, _)| logits)
+    }
+
+    fn prefill_counted(
+        &mut self,
+        sequence: SequenceId,
+        tokens: &[u32],
+        readout: bool,
+    ) -> Result<(Option<Vec<u16>>, u64), Gemma4Error> {
         let owner = self.owner_mut();
         owner.idle()?;
         owner.model.host.config.validate_text_tokens(tokens)?;
@@ -244,6 +254,7 @@ impl Gemma4CudaModelWide {
             .filter(|&n| !tokens.is_empty() && n <= state.capacity)
             .ok_or_else(|| Gemma4Error::new("CUDA physical prefill", "invalid accepted range"))?;
         owner.phase = Phase::Failed;
+        let mut forwards = 0;
         let result = (|| {
             let Prepared {
                 host,
@@ -269,6 +280,7 @@ impl Gemma4CudaModelWide {
                         state.position + offset,
                         &tokens[offset..offset + rows],
                     )?;
+                    forwards += 1;
                     offset += rows;
                 }
                 if offset == tokens.len() {
@@ -291,6 +303,7 @@ impl Gemma4CudaModelWide {
                     state.position + offset,
                     std::slice::from_ref(token),
                 )?;
+                forwards += 1;
                 offset += 1;
             }
             if readout {
@@ -303,7 +316,7 @@ impl Gemma4CudaModelWide {
             Ok(logits) => {
                 state.position = end;
                 owner.phase = Phase::Idle;
-                Ok(logits)
+                Ok((logits, forwards))
             }
             Err(error) => Err(owner.fault(error)),
         }

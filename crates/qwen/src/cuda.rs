@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use ribn::{
     Admission, BatchItem, ExecutionError, ExecutorInfo, GenerationExecutor, RequestId, SequenceId,
-    StepCompletion, SubmissionId, TokenRequest,
+    SettledModelWork, StepCompletion, SubmissionId, TokenRequest,
 };
 
 use crate::execution::{QwenExecution, model_error};
@@ -17,6 +17,7 @@ pub struct QwenCuda {
     info: ExecutorInfo,
     memory: MemoryReport,
     execution: Option<QwenExecution<Backend>>,
+    settled_work: SettledModelWork,
 }
 
 impl QwenCuda {
@@ -36,6 +37,7 @@ impl QwenCuda {
             Self {
                 info: execution.info().clone(),
                 execution: Some(execution),
+                settled_work: SettledModelWork::default(),
                 memory,
             },
             tokenizer,
@@ -71,6 +73,9 @@ impl GenerationExecutor for QwenCuda {
     fn info(&self) -> &ExecutorInfo {
         &self.info
     }
+    fn settled_model_work(&self) -> Option<SettledModelWork> {
+        Some(self.settled_work)
+    }
     fn admit(
         &mut self,
         _request_id: RequestId,
@@ -90,7 +95,13 @@ impl GenerationExecutor for QwenCuda {
         self.execution()?.submit(batch)
     }
     fn poll(&mut self, id: SubmissionId) -> Result<Option<Vec<StepCompletion>>, ExecutionError> {
-        self.execution()?.poll(id)
+        let execution = self.execution()?;
+        let result = execution.poll(id)?;
+        if result.is_some() {
+            let work = execution.backend.dispatcher().last_settled_work();
+            self.settled_work.accumulate(summarize(work));
+        }
+        Ok(result)
     }
     fn release(&mut self, id: SequenceId) -> Result<(), ExecutionError> {
         self.execution()?.release(id)
@@ -106,6 +117,54 @@ impl GenerationExecutor for QwenCuda {
             .map_err(model_error)?;
         execution.drain_after_barrier()
     }
+}
+
+/// The dispatcher records full same-sequence chunks and packed tiles
+/// separately; each prompt token outside a chunk ran a one-row forward.
+fn summarize(work: engine_nvidia::DispatchWork) -> SettledModelWork {
+    let mut result = SettledModelWork {
+        submissions: 1,
+        forwards: work.prefill_chunk_calls + work.prefill_tokens - work.prefill_chunk_tokens,
+        prefill_tokens: work.prefill_tokens,
+        shared_prefill_tokens: work.packed_prefill_tokens,
+        ..SettledModelWork::default()
+    };
+    for (width, calls) in (1..).zip(work.decode_lane_calls.into_iter().skip(1)) {
+        let tokens = width * calls;
+        result.forwards += calls;
+        result.decode_tokens += tokens;
+        if width > 1 {
+            result.shared_decode_tokens += tokens;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn work_receipt_counts_forwards_not_logical_rows() {
+    let mut work = engine_nvidia::DispatchWork {
+        prefill_rows: 3,
+        prefill_tokens: 19,
+        prefill_chunk_calls: 1,
+        prefill_chunk_tokens: 16,
+        packed_prefill_tokens: 16,
+        ..engine_nvidia::DispatchWork::default()
+    };
+    work.decode_lane_calls[1] = 2;
+    work.decode_lane_calls[3] = 1;
+    let settled = summarize(work);
+    assert_eq!(
+        settled,
+        SettledModelWork {
+            submissions: 1,
+            forwards: 7,
+            prefill_tokens: 19,
+            decode_tokens: 5,
+            shared_prefill_tokens: 16,
+            shared_decode_tokens: 3,
+        }
+    );
 }
 
 impl Drop for QwenCuda {

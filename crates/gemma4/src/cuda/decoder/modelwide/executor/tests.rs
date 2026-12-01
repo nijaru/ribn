@@ -153,10 +153,14 @@ fn mixed_offers_defer_cancelled_cache_refunds_and_never_commit_a_later_failed_of
         row(ids[3], StepKind::Prefill, 0, 16, 0),
         row(ids[2], StepKind::Decode, 18, 1, 1),
     ];
+    let before = executor.settled_model_work().unwrap();
+    assert_eq!(before.prefill_tokens, 53);
+    assert_eq!(before.shared_prefill_tokens, 0);
     executor.prepare(&mixed).unwrap();
     let submission = executor.submit(&mixed).unwrap();
     assert!(owner(&executor).active.is_none());
     assert!(executor.poll(submission).unwrap().is_none());
+    assert_eq!(executor.settled_model_work(), Some(before));
     assert_eq!(
         owner(&executor).active,
         Some([0, 2]),
@@ -195,6 +199,12 @@ fn mixed_offers_defer_cancelled_cache_refunds_and_never_commit_a_later_failed_of
         "acknowledgement reclaims exactly the retired cache"
     );
     assert_eq!(owner(&executor).states[&ids[3]].cursor, 16);
+    let settled = executor.settled_model_work().unwrap();
+    assert_eq!(settled.submissions, before.submissions + 1);
+    assert_eq!(settled.forwards, before.forwards + 2);
+    assert_eq!(settled.prefill_tokens, before.prefill_tokens + 16);
+    assert_eq!(settled.decode_tokens, 2);
+    assert_eq!(settled.shared_decode_tokens, 2);
 
     let failing = [
         row(ids[3], StepKind::Prefill, 16, 16, 0),
@@ -220,6 +230,7 @@ fn mixed_offers_defer_cancelled_cache_refunds_and_never_commit_a_later_failed_of
     let charged = pool.granted();
     let failing_submission = executor.submit(&failing).unwrap();
     assert!(executor.poll(failing_submission).is_err());
+    assert_eq!(executor.settled_model_work(), Some(settled));
     let execution = owner(&executor);
     assert!(execution.phase == Phase::Failed);
     assert_eq!(

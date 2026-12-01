@@ -24,7 +24,8 @@ pub use engine::{Engine, EngineStatus, StepStatus};
 pub use error::EngineError;
 pub use executor::{
     Admission, BatchItem, BatchPreparation, ExecutionError, ExecutorInfo, GenerationExecutor,
-    GenerationLimits, PreparedRow, SequenceId, StepCompletion, StepKind, SubmissionId,
+    GenerationLimits, PreparedRow, SequenceId, SettledModelWork, StepCompletion, StepKind,
+    SubmissionId,
 };
 pub use request::{
     Event, FinishReason, GenerationOptions, RequestId, Sampling, TokenRequest, Usage,
