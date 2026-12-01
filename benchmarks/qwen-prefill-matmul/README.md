@@ -174,10 +174,9 @@ sampled columns, relative L2 against FP64 is 0.64–2.94% over the tested
 windows, with a worst sampled row at 6.43% on Q8_0. The same reference gives
 W8 Warp relative L2 of 5.4e-8–1.5e-7. Resident FP16 changes arithmetic too
 (0.011–0.756% over the tested windows). None of these metrics predicts token
-or answer equivalence. The measured gain justifies a bounded 64/128-row
-compact pilot with per-encoding isolation and its own numerical gates, not
-promoting MMQ, expanding all weights, or changing decode. Keep the existing
-opt-in W16 lane and W8 baseline separate. The timings exclude layer handoff,
+or answer equivalence. The [full-model pilot](../qwen-prefill-qualification.md#compact-mmq-full-model-pilot-2026-12-01)
+checks the substitution at W64/W128 without promoting MMQ, expanding all
+weights, or changing decode. The timings here exclude layer handoff,
 KV/GDN/attention, scheduler work and HTTP; **no model or endpoint speedup
 was measured by this screen**.
 
