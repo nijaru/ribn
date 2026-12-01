@@ -252,6 +252,18 @@ Planned latency includes time spent waiting before HTTP dispatch. This
 loopback diagnostic is separate from the AIPerf export audit and does not
 change the scope of AIPerf's clock claims.
 
+For a finite server-side overload wave, set the client worker count to the
+number of offers and the client queue to zero. Use
+[`endpoint_overload.py`](endpoint_overload.py) to record HTTP send, headers,
+SSE frames and retirement; verify that every offer actually sent its request
+before interpreting server behavior. The audit separates structured HTTP 503s,
+verified completions, deliberate disconnects on first content, and failures.
+A valid completion may still differ from the frozen reference. Keep that
+quality result separate from transport success. Check server counters and
+idle gauges separately: a client disconnect is not proof of model retirement.
+Compare drain only across equal work; keep shed requests in the denominator
+for deadline goodput.
+
 ### Mixed-arrival native traces
 
 Replay a finite open-loop workload through the same AR engine:

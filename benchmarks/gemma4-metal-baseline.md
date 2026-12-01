@@ -3596,6 +3596,64 @@ Run and replay scripts, raw clocks and SSE, schedule hashes, and independent
 checks are retained under
 `benchmarks/results/qualification/gemma4-llama-metal/20261201T025319Z-arrivals/`.
 
+### Server-side Gemma Metal overload and recovery (2026-12-01)
+
+Two fresh process orders on the same M3 Max and pinned E4B BF16 artifacts
+as above, with Ribn's native Metal `--max-sequences 4` and llama.cpp's
+`--parallel 4`. Both use BF16 KV, 32,768 aggregate KV tokens, and a 16,384
+per-sequence context limit. Transport settings (24 Ribn connections and 24
+llama.cpp HTTP threads) do not bind in this test. After a disjoint warmup,
+each process receives two sets of 12 distinct frozen prompts. All 12 clients
+send within 1.9–4.4 ms of each offer epoch, before any completion content;
+there is no client waiting room or refusal. The joint diagnostic is still
+500 ms to first and 2 s to last content, from the planned offer.
+
+Ribn with 12 HTTP slots and llama.cpp with its stock deferred queue complete
+all 12 offers in each of the four full paired bursts, with exact text, finish
+and core usage per offer. Per order the two bursts use 4,980 input and 210
+output tokens per engine. llama.cpp reports four processing and eight
+waiting; Ribn observes twelve outstanding HTTP requests. Ribn's server-side
+median enqueue-to-admission time is 587–683 ms, versus 30–34 ms with four
+HTTP slots; this is neither client dispatch delay nor GPU time.
+
+| Order and burst | Queued Ribn / llama.cpp drain (s) | Planned first-content median (ms) | Joint passes / 12 |
+| --- | ---: | ---: | ---: |
+| Ribn queue after llama.cpp, 1 | 2.148 / 3.291 | 1,029 / 1,346 | 1 / 0 |
+| Ribn queue after llama.cpp, 2 | 2.069 / 3.016 | 851 / 1,271 | 4 / 0 |
+| Ribn queue before llama.cpp, 1 | 2.124 / 3.042 | 870 / 1,188 | 5 / 0 |
+| Ribn queue before llama.cpp, 2 | 2.132 / 2.852 | 864 / 1,230 | 5 / 0 |
+
+The matched bursts drain 1.34–1.53× as fast on Ribn, but most offers still
+miss the joint limits. The initial reverse attempt was not equivalent:
+llama.cpp returned `the profession of journalism` instead of `journalism`
+on one question and used five rather than three completion tokens. The
+strict equality check stopped that run after collecting the burst. The fresh
+reverse repeat captured wire success and quality separately and matched the
+reference. The initial mismatch is retained; equivalence is not guaranteed
+under arbitrary packing.
+
+With **four** HTTP slots Ribn completes four and returns eight HTTP 503s in
+each burst, with refusal-header p95 2.2–4.5 ms from planned offer. Its joint
+pass counts are 2, 4, 1 and 4 out of 12. There are no transport refusals or
+deadlines. This is load shedding, not a throughput comparison against the
+queueing runs: requests receiving 503s do no generation work.
+
+After each burst a separate four-request wave disconnects one designated
+stream on first content. In the six full processes every other peer finishes
+with its exact reference signature, and every immediate next request
+completes. Ribn's counters reconcile 96 successes, 32 refusals and eight
+abandonments across its four processes, with zero failures. Its active
+requests and pinned blocks return to zero; cached and free blocks sum to the
+original pool. llama.cpp returns to zero processing and deferred requests.
+Idle is checked after the recovery request, not inferred from TCP shutdown.
+This finite loopback result does not cover physical-memory peaks, KV
+exhaustion, queued or stalled-reader cancellation, sustained overload,
+CUDA or vLLM/SGLang.
+
+Local evidence: `benchmarks/results/qualification/gemma4-llama-metal/20261201T033449Z-server-overload/`
+retains exact commands, raw SSE and clocks, counter series, independent
+comparison, the initial non-equivalent burst and process retirement.
+
 ### BF16 c4 mixed-arrival dispatch SLO diagnostic (2026-11-30)
 
 Ribn meets the joint dispatch objective on **123/128** attempts and stock
