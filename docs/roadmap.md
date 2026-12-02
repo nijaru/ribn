@@ -645,11 +645,15 @@ stock's one miss is just 1–3 ms late. This closes the gap on the short
 trace, not a general win. The [uninstrumented 450 W peer check](../benchmarks/qwen-prefill-qualification.md#peer-latency-quality-and-pressure-at-450-w)
 preserves the tested stock stops, six QA outputs, and overload recovery,
 but max gap on the stream overlapping near-4K prefill grows 54→165 ms
-against the legacy child; during overload it grows 57→103 ms. Keep the
-pilot detached. Align the gaps with physical work and add a matched
-stock HTTP peer arm before changing lowering again. Qualify residency
-and post-submit cancellation separately. Do not change the stop policy
-to fit this prompt. Before selection,
+against the legacy child; during overload it grows 57→103 ms. A
+[separate stock HTTP peer comparison](../benchmarks/qwen-prefill-qualification.md#stock-http-peer-comparison-and-host-scopes-at-450-w)
+finds two ~570–587 ms pauses on stock vs seven ~161–166 ms pauses on the
+stock-shaped child. Stock changes the long continuation under overlap;
+the child preserves it. No output-matched rank or CUDA time attribution.
+Keep the pilot detached; preserve output and measure both gap frequency
+and maximum before revisiting lowering. Qualify residency and post-submit
+cancellation separately. Do not change the stop policy to fit this prompt.
+Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
 Test native same-offer decode grouping separately with physical sharing
