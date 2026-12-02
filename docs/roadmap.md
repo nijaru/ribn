@@ -642,9 +642,14 @@ p95 first content, with two late 64-token completions. A separate
 [both-order 450 W matrix](../benchmarks/qwen-prefill-qualification.md#matched-arrivals-at-450-w-both-orders)
 finds 32/32 vs 31/32 vs 13/32 at matched work. Drain ties stock and
 stock's one miss is just 1–3 ms late. This closes the gap on the short
-trace, not a general win. Keep the pilot detached: run uninstrumented
-peer/overload checks and qualify residency and cancellation after device
-submission. Do not change the stop policy to fit this prompt. Before selection,
+trace, not a general win. The [uninstrumented 450 W peer check](../benchmarks/qwen-prefill-qualification.md#peer-latency-quality-and-pressure-at-450-w)
+preserves the tested stock stops, six QA outputs, and overload recovery,
+but max gap on the stream overlapping near-4K prefill grows 54→165 ms
+against the legacy child; during overload it grows 57→103 ms. Keep the
+pilot detached. Align the gaps with physical work and add a matched
+stock HTTP peer arm before changing lowering again. Qualify residency
+and post-submit cancellation separately. Do not change the stop policy
+to fit this prompt. Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
 Test native same-offer decode grouping separately with physical sharing
