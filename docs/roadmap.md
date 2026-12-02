@@ -596,13 +596,19 @@ contains an injected process abort and a missing reply at the HTTP boundary,
 without changing the 13/32 matched deadline result in two normal runs. A
 child exit is not a GPU recovery guarantee. Keep it detached.
 
-Reconcile the 640-token result against the pinned incumbent and an independent
-reference before expanding the external path. Compare timing and physical
-geometry with the incumbent under matched work before choosing the next width
-or split change. Before selection, qualify idle-child death notification and
-coordinate device replacement; preserve immutable artifact, residency and
-fault-retirement guarantees. Test native same-offer decode grouping separately
-with physical sharing receipts. No new scheduling abstraction is needed.
+The [640-token numerical check](../benchmarks/qwen-prefill-qualification.md#640-token-continuation-against-stock-and-cpu-arithmetic)
+finds a third output from stock HTTP, matching the stock-shaped CUDA call
+and CPU FP32 projection reference at that partition. The fourth-token
+ranking changes with partition even in the CPU FP32 reference. Keep it as
+a shape-sensitive check, not a requirement to reproduce the exact-fit's
+backticks or a waiver of broader quality and stop parity.
+
+Compare logical offer sizes, physical sub-batches and time against the
+incumbent on matched traffic before choosing the next width or split change.
+Before selection, qualify idle-child death notification and coordinate device
+replacement; preserve immutable artifact, residency and fault-retirement
+guarantees. Test native same-offer decode grouping separately with physical
+sharing receipts. No new scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent

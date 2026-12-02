@@ -1921,3 +1921,58 @@ hardware fault. Idle-child death notification, coordinated device replacement,
 immutable artifact identity and residency accounting remain open. The child
 path stays detached. Source, ledgers and build pins are under
 `benchmarks/results/qualification/qwen-process-http/20261202T013634Z/`.
+
+### 640-token continuation against stock and CPU arithmetic
+
+Stock llama.cpp `6050b467c` returns `[str]` followed by a newline and seven
+spaces (four tokens, `length`) on the same 640 raw IDs. It does so twice
+alone and twice with a 138-token peer offered about 25.5 ms after the long
+request starts and before its first content. The short peer's signature
+matches the earlier probe. Stock HTTP therefore matches neither Ribn's
+exact-fit backticks nor the external adapter's `#` in this fixture.
+
+For the numerical comparison, keep the artifact and all 640 positions
+fixed, record all 248,320 logits, and teacher-force the three preceding
+output IDs (`16793, 60, 198`). Those are also the greedy winners at the first
+three positions in every arm. GPU native tests vary the prefill widths for
+the first 512 and last 128 positions independently. The stock-shaped native
+control submits all 640 in one call and records physical sub-batches of
+512 and 128. It agrees with stock HTTP on output, not a measured server
+sub-batch trace.
+
+| Arithmetic and prefill partition | Fourth token | Top-two logit gap |
+| --- | --- | ---: |
+| CUDA 16 throughout | `#` (2) | 0.03144 |
+| CUDA 16 then 64 | `#` (2) | 0.13794 |
+| CUDA 64 then 16 | `#` (2) | 0.09694 |
+| CUDA 64 throughout | Backticks (71093) | 0.20712 |
+| CUDA 128 throughout | `#` (2) | 0.00093 |
+| CUDA stock-shaped 512 + 128 | Seven spaces (285) | 0.13380 |
+| CPU quantized, 16 / 64 / stock-shaped | Seven spaces (285) | 0.15719 |
+| CPU FP32 projection reference, 64 throughout | `#` (2) | 0.10579 |
+| CPU FP32 projection reference, 512 + 128 | Seven spaces (285) | 0.01141 |
+
+The CPU reference independently dequantizes the encoded weight rows and
+multiplies them by FP32 activations with SGEMM instead of quantizing the
+activations for the projection. It still uses the pinned GGML model graph,
+other CPU operators and FP16 KV storage. A strided projection fixture checks
+its orientation and column partitions against scalar FP64 accumulation;
+the full-model probe records 4,995 and 1,931 reference projection calls
+for the two plans. This is an independent projection arithmetic check,
+not an independently implemented model or an unquantized checkpoint.
+
+Repeated CUDA 16 and 64 plans match all four logit vectors bitwise within
+plan; so do the three quantized CPU plans. Switching only the first 512 or
+only the last 128 positions to CUDA width 64 does not reproduce the
+all-64 winner. The FP32 reference itself flips from `#` to spaces with the
+partition, and neither CPU reference plan picks backticks. This is a
+repeatable partition-sensitive ranking, not a fixed two-token tie or a
+peer-only regression. It does not locate a single responsible operator.
+
+Keep this fixture as a numerical regression check, but do not use the
+old backticks as the sole quality oracle or force a specific token. Screen
+candidate partitions against pinned endpoint outputs, stop behavior and
+broader quality at the traffic shapes they actually execute. No throughput
+comparison, selection or default change in this probe. Sources, full logits,
+physical receipts and HTTP ledgers are under
+`benchmarks/results/qualification/qwen-640-numerics/20261202T023418Z/`.
