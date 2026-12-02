@@ -2385,10 +2385,34 @@ completion throughput. Pooled p95 inter-content gap is 47 ms on
 peer gap seen in the shape probe. Ready memory is a point sample, not
 peak residency.
 
-Reverse the run order and repeat the comparison before ranking. Then
-qualify uninstrumented long-prompt peer gaps, overload recovery,
-post-enqueue cancellation and quality. This run neither qualifies those
-behaviors nor changes a default. Do not compare against old results with
-unknown or different power limits. Raw and audited evidence for both
-phases is in
+The 225 W comparison has one arm order only. Do not combine it with
+runs at other power limits. Raw and audited evidence for the shape and
+arrival phases is in
 `benchmarks/results/qualification/qwen-stock-shape/20261202T075126Z/`.
+
+### Matched arrivals at 450 W, both orders
+
+After the device returned to its 450 W cap, rerun the same matrix in
+both orders. Compare only within this cap. Each arm in each order
+matches all 32 frozen signatures, 6,648 input and 374 output tokens. No
+refusals or failures; each child settles 342 decode inputs and retires
+all 32 requests. Ranges below span the two orders, not confidence
+intervals.
+
+| Arm | Joint passes (each order) | Goodput (req/s) | Window (s) | p95 first / last (ms) | Child sub-batches |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy mixed 16, 128/128 | 13/32 | 0.790–0.794 | 16.37–16.45 | 3,658–3,725 / 5,512–5,561 | 642–654 |
+| Mixed 16, 2048/512 | 13/32 | 0.792–0.793 | 16.39–16.42 | 3,726–3,757 / 5,606–5,636 | 652–653 |
+| Separate 16, 2048/512 | 10/32 | 0.530–0.531 | 18.82–18.86 | 6,265–6,287 / 6,399–6,442 | 769 |
+| Stock-shaped separate 512, 2048/512 | 32/32 | 2.519–2.520 | 12.70 | 290–291 / 1,872–1,876 | 312 |
+| Stock llama.cpp, 2048/512 | 31/32 | 2.438–2.443 | 12.69–12.71 | 163–164 / 2,941–2,942 | — |
+
+The stock-shaped child closes the deadline gap to stock on this short
+trace. It still has slower p95 first content but lower p95 last
+content. The one stock miss is the same 64-token request in both runs;
+it exceeds the 3 s last-content objective by 1–3 ms. Drain is effectively
+tied. Do not read the resulting 32/32 vs 31/32 as a general goodput win.
+Ready compute is 17,370 vs 16,990 MiB (child vs stock, not peak).
+The arrival trace does not exercise long-prompt peer interference or
+overload recovery. Evidence is in
+`benchmarks/results/qualification/qwen-stock-shape/20261202T164840Z-450w/`.
