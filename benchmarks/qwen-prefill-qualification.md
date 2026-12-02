@@ -1730,12 +1730,74 @@ changed or a refutation of the matched llama.cpp endpoint result. The probe
 doesn't exercise mixed offers, live peers, partial enqueue failure, or an
 external context under the Rust execution contract.
 
-The measured gap justifies testing a pinned external forward on **recorded
-mixed offers**, not replacing the serving owner or widening caps again.
-Require request-local output and stop checks across shape changes and
-sequence reuse before an executor trial. The library can split a logical
-batch for hybrid memory and retain processed sub-batches after abort or fatal
-error. The Rust owner must not publish partial progress as a whole offer or
-recycle a live slot on those paths. No default or dependency change. Raw
-ledgers, trace reports, source and executable pins are under
+The measured gap justifies a [replay of recorded mixed offers](#recorded-mixed-offers-through-libllama),
+not replacing the serving owner or widening caps again. The library can
+split a logical batch for hybrid memory and retain processed sub-batches
+on abort or fatal error. The Rust owner must not publish partial progress
+as a whole offer or recycle a live slot on those paths. No default or
+dependency change. Raw ledgers, trace reports, source and executable pins are under
 `benchmarks/results/qualification/qwen-http-attribution/20261201T235852Z/`.
+
+### Recorded mixed offers through libllama
+
+Capture successfully completed offers at the Qwen executor boundary during
+one fresh run of the same 32-request, 2.5 offers/s schedule. The HTTP run
+matches every frozen response (6,648 input and 374 output tokens; 3/32 joint
+passes). The capture keeps request incarnations, admission and retirement,
+raw IDs, consumed ranges, final-logit flags and sampled IDs. It contains
+228 offers, 168 of them mixed, with 342 one-token decode inputs in addition
+to the prompt inputs. It reconciles to the CUDA dispatch receipt.
+
+Replay that ledger through the exact-fit executor and pinned libllama
+`6050b467c` in separate fresh processes on the RTX 4090. Both replay lanes
+retain 4,096 positions per sequence and four sequence slots. The capture's
+input IDs fix the histories in libllama even if an argmax changes. An ELF
+hook on `process_ubatch` records the actual input multiset and verifies it
+against every offer, including output flags. Libllama's second replay maps
+free sequence IDs in reverse order; it is not an identical-repeat timing.
+The exact-fit control verifies every returned identity, accepted end and
+sample in both replays.
+
+| Replay | Sum of host-visible step times | Sum on mixed offers | Model-stack forwards |
+| --- | ---: | ---: | ---: |
+| Ribn exact, first order | 23.09 s | 19.39 s | 541 |
+| libllama, ascending free slots | 14.49 s | 12.12 s | 563 |
+| libllama, descending free slots | 17.35 s | 14.59 s | 706 |
+| Ribn exact, opposite order | 22.91 s | 19.39 s | 541 |
+
+Clock starts after input preparation and stops at host-visible results.
+Ribn submits and polls its settled token IDs; libllama decodes, synchronizes
+and selects argmax from host logits. These are sums over a fixed ledger,
+including first-use costs, not GPU utilization, endpoint latency or goodput.
+With these offers libllama spends 24–37% less time on the steps than the
+paired exact-fit controls. It splits **all 168 mixed offers** (475 or 599
+mixed sub-batches, depending on slot assignment). The different physical
+cuts are part of the cost, not a different logical workload. No measured
+claim about the cause of the timing difference between mappings.
+
+Both libllama mappings and a separate one-sequence-at-a-time projection of
+the same ledger match all **374 sampled token IDs**, including each last
+sample. Both mixed runs remove every sequence and reuse slots 28 times. A
+separate clean-versus-dirty comparison removes a partially prefilled sequence,
+reuses its slot and then makes a mixed offer with a live decode peer. Both
+rows' final logits match bitwise in that comparison. These checks do not
+reverse the earlier width-dependent 640-ID mismatch or establish broad
+peer invariance. No libllama HTTP run was made from this replay.
+
+For the failure probe, allow the first 20-token, two-sequence sub-batch
+through libllama and inject an abort at the next sub-batch of the same
+26-token prefill offer. The library returns `2` with both sequences ten
+positions ahead of their pre-offer ends. The probe publishes no result for
+that offer and does not recycle any sequence in the failed context; it
+synchronizes and destroys the context. This is an injected split-offer
+abort, not a failed CUDA drain or a proof that void `llama_synchronize`
+can certify device retirement after a fault.
+
+The result warrants a **detached** external executor on the existing Rust
+serving path, not selection. Before it can serve, the adapter must keep
+context and all leases together on partial failure, publish only a validated
+whole offer, and establish fallible quiescence or quarantine the entire
+context on a failed drain. Then repeat the real HTTP goodput, peer,
+long-stop and overload/recovery gates. Raw capture, parsers, device results,
+source patches and build pins are under
+`benchmarks/results/qualification/qwen-mixed-replay/20261202T003227Z/`.
