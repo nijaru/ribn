@@ -2106,3 +2106,58 @@ both partitions against the reference with the same accepted IDs and
 separate numerics from retirement. Raw SSE, observer receipts, pins and
 offline audits are under
 `benchmarks/results/qualification/qwen-external-wide/20261202T033155Z/`.
+
+### Near-4K offer and slot replay
+
+Repeat the overlapping 3,968-token request and disconnect with both child
+policies. Record every child command, sampled ID and checked slot removal,
+including the preceding short-request history. An independent observer
+reconciles the logical rows with the physical `process_ubatch` rows. This
+is a correctness probe, not another latency comparison. Also send the raw
+prompt twice in isolation to the pinned stock endpoint. The stock receipts
+confirm the exact same 3,968 input IDs, with no prefix reuse in either call.
+
+| Execution | Visible continuation (escaped) | Output tokens / finish |
+| --- | --- | --- |
+| Archived near-4K reference | `"\n# --- module: pipeline_stage_"` | 8 / `length` |
+| Observed child, cap 16 | `"_r\n# --- module: pipeline_stage"` | 8 / `length` |
+| Observed child, lone cap 64 | `"\n# --- module: pipeline_stage_"` | 8 / `length` |
+| Pinned stock HTTP, both solo trials | `" as a single JSON object.\n\nThe"` | 8 / `length` |
+
+The control reproduces its previous text change. The wide capture does
+not reproduce the earlier two-token `stop`; that unobserved run remains a
+failed gate. The archived text is not the pinned stock answer. In the
+captured probe, both child arms preserve the live peer and retry, retire
+one disconnected request, and reconcile 80 extra enqueued prompt positions
+beyond terminal usage. The target occupies slot 1 on control and slot 2 on
+wide. Both offer 62 sixteen-token spans with other rows; the wide arm then
+starts lone 64-token spans at position 992.
+
+Replay each full command stream twice through the same child over a local
+socket, with no HTTP or scheduler. All four replays preserve all 180
+sampled IDs per arm, all slot removals, and the order and exact rows of
+all physical sub-batches. This reproduces the disagreement at the first
+sample (1650 versus 198) with HTTP timing removed. It does not recreate
+the earlier two-token run, whose offers were not captured.
+
+In the pinned non-unified hybrid cache, `split_equal` groups adjacent
+slot IDs and extends each group only as far as its shortest row. The
+control's 62 mixed target spans all split into `1+15`. On wide the five
+three-sequence offers split the target the same way, but when only
+slots 0 and 2 remain the other 57 target spans stay at 16. In a clean
+child, replay only the target's prefill rows at its captured slot and
+logical widths. The 62 and five split boundaries disappear respectively,
+and both pick stock's first ID 430. This projection changes peer history
+as well as the split; it does not isolate a single kernel. With no peers,
+identical IDs in slot 0 still pick 430 at uniform width 16 and 3481 at
+uniform width 64. Mixed splitting is a concrete lever, but removing it
+cannot by itself guarantee width-invariant numerics.
+
+Keep both width options detached. Replay equal-width physical groups
+inside the same accepted mixed offer before changing admission or width
+again. Preserve original sample slots and whole-offer failure/retirement;
+measure whether the grouping prevents fragmentation and improves
+matched endpoint goodput. Use pinned stock and broader long-context
+quality for selection, not the archived synthetic text alone. Captured
+commands, row receipts, SSE and replay audits are under
+`benchmarks/results/qualification/qwen-near4k-replay/20261202T050626Z/`.
