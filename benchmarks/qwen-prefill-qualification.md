@@ -2414,5 +2414,44 @@ it exceeds the 3 s last-content objective by 1–3 ms. Drain is effectively
 tied. Do not read the resulting 32/32 vs 31/32 as a general goodput win.
 Ready compute is 17,370 vs 16,990 MiB (child vs stock, not peak).
 The arrival trace does not exercise long-prompt peer interference or
-overload recovery. Evidence is in
+overload recovery.
+
+### Peer latency, quality, and pressure at 450 W
+
+A separate uninstrumented A/B runs the legacy child then the stock-shaped
+child, not the stock HTTP server. Stock512 again matches the pinned
+near-4K response (eight tokens, `length`) with a live peer, and the
+640-token late-peer probe recovers the pinned stock text. Legacy16
+changes the text on both prompts. Both arms preserve the peer and retry
+signatures. Six labelled long-QA cases at concurrency two match their
+frozen outputs, with five exact answers and 96.67% mean F1 on each arm.
+
+| Existing or late peer | Legacy16 | Stock512 |
+| --- | ---: | ---: |
+| Solo 64-token stream, max content gap | 22 ms | 22 ms |
+| Late peer behind 640-token prompt, first content (two trials) | 283–293 ms | 288–291 ms |
+| Stream overlapping near-4K prefill, p95 / max gap | 50.5 / 53.6 ms | 163.7 / 165.4 ms |
+| Stream during 36-request overload burst, p95 / max gap | 55 / 57 ms | 102 / 103 ms |
+
+All 63 intervals in each long stream were observed. With near-4K
+prefill, `stock512` has seven gaps over 100 ms; legacy has none. The
+worst gap in both arms falls between arrival of the near-4K request and
+its first content. This confirms the earlier peer-latency warning
+without a shape observer. It does not identify what fraction is kernel
+execution or prove the spans were non-preemptible. The overload burst
+returns 21 driver-capacity 503s and completes 15 in both arms. Each live
+peer completes with the expected output, and the retry works after
+active work drains. Each child retires 36 requests with zero faults.
+Legacy executes 80 more prefill positions than finished usage; `stock512`
+executes none beyond completed usage. Its disconnect test therefore
+still does not establish retirement after prefill submission.
+
+**Do not promote stock512.** At matched outputs and acceptable overload
+outcomes, the longer existing-peer gaps fail the non-regression goal.
+Before changing width or lowering again, align peer gaps with actual
+vendor work on the long-prompt trace and collect a matched stock HTTP
+peer arm. Preserve the proven near-4K shape/stop signature; do not mask
+it with stop policy. Post-submit cancellation and device fault/recovery
+remain separate gates. Evidence for both-order arrivals and this peer
+A/B is in
 `benchmarks/results/qualification/qwen-stock-shape/20261202T164840Z-450w/`.
