@@ -612,13 +612,19 @@ keeps mixed offers capped at 16 and lifts matched passes from 13/32 to
 19/32 in both arm orders. Physical sub-batches fall from 648–652 to 475.
 It preserves the tested peer and overload recovery outputs, but changes
 the 640-token continuation and stops after two tokens on the near-4K
-probe. Control reaches eight but also misses the archived text. Keep
-wide detached. Capture the near-4K offer and slot history for replay
-before another width or splitter change. Before selection, qualify
-idle-child death notification and coordinate device replacement; preserve
-immutable artifact, residency and fault-retirement guarantees. Test
-native same-offer decode grouping separately with physical sharing
-receipts. No new scheduling abstraction is needed.
+probe. Control reaches eight but also misses the archived text. The
+[near-4K capture and replay](../benchmarks/qwen-prefill-qualification.md#near-4k-offer-and-slot-replay)
+reproduces its two first-token choices exactly without HTTP. It finds
+slot-dependent `1+15` splits in the first 62 nominally width-16 spans on
+control but only five on wide. Solo projections of both plans recover
+the stock first token; uniform solo width 64 still changes it. The earlier
+short stop did not recur and remains unqualified. Keep wide detached.
+Test equal-width physical grouping on fixed mixed offers, then qualify
+matched endpoint goodput and long-context quality if it wins. Before
+selection, qualify idle-child death notification and coordinate device
+replacement; preserve immutable artifact, residency and fault-retirement
+guarantees. Test native same-offer decode grouping separately with
+physical sharing receipts. No new scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
