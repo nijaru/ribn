@@ -2028,3 +2028,81 @@ matched responses, long stops and peer/recovery checks before selection.
 The supervised path and offer policy stay unchanged. Raw receipts, trace
 reports, and control ledgers are under
 `benchmarks/results/qualification/qwen-shape-attribution/20261202T025838Z/`.
+
+### Wider lone prefill with the supervised child
+
+Compare a 16-token per-sequence cap to 64 only when one prefill is queued
+and the offer is still empty after aging and decode selection. All other
+prefill offers, including mixed offers, keep the 16-token per-sequence cap.
+The Rust owner still admits, schedules and retires requests. The child,
+slot mapping, aggregate 128-token cap, vendor batch limits and splitter
+are unchanged. The candidate stays detached.
+
+On the frozen 32-request schedule at 2.5 offers/s, both arm orders match
+all response texts, finish reasons and usage (6,648 prompt / 374 output
+positions per run). Deadline passes require first content within 1 s and
+last content within 3 s of the planned arrival. The forward pair uses the
+same lightweight shape observer on both arms, without Nsight. The reverse
+pair runs wide first, with no observer on either arm.
+
+| Arrival metric (range over the two orders) | 16-token control | Lone 64-token cap |
+| --- | ---: | ---: |
+| Joint deadline passes | 13/32 | 19/32 |
+| Joint deadline goodput | 0.79 requests/s | 1.30 requests/s |
+| Drain | 16.44 s | 14.59 s |
+| p95 first content | 3.77 s | 2.19 s |
+| p95 last content | 5.65 s | 3.38 s |
+| Worst inter-content gap | 105.5 ms | 106.0–106.1 ms |
+| Logical calls | 286–295 | 316 |
+| Physical sub-batches | 648–652 | 475 |
+
+The observed pair matches all prompt token IDs as a multiset, including
+against the prior stock trace, and reconciles 342 decode inputs per arm.
+The wide arm uses 68 spans above 16 tokens, including 54 full-width spans.
+They cover 3,958 prompt positions (59.5%); none shares an offer with other
+prefill or decode rows. Per-sequence prefill spans fall from 427 to 241,
+and physical sub-batches with prefill fall from 469 to 290. The number of
+prompt positions in sub-batches with at most 32 prefill positions falls
+from 6,648 to 2,434. The wider arm issues more logical calls but fragments
+physical prefill less. The paired runs do not hold the later mix of ready
+work fixed.
+These receipts are work counts, not device timing or an overhead estimate.
+The prior stock endpoint passed 30/32 without tracing. It was not rerun here.
+
+The matched 138-token isolated probe improves from 246 to 99 ms median
+first content (three trials each). The short late peer matches its
+isolated output in all four probes. It starts about 25 ms after the
+640-token request's SSE headers and before that request's first content.
+Its first content is 284 ms on control and 289–290 ms on wide; its maximum
+inter-content gap is about 50 ms on both. The long request emits
+`"[str]\n#"` on control and `"[str]\n"` followed by three backticks on wide.
+Neither matches the prior stock suffix of seven spaces. Report the peer
+observations, but do not rank the unmatched pairs.
+
+The 3,968-token disconnect probe misses the archived signature on both
+arms. The reference is `"\n# --- module: pipeline_stage_"`, eight tokens
+with `length`. Control produces `"_r\n# --- module: pipeline_stage"`,
+also eight and `length`; wide produces `" configurations"`, two and
+`stop`. This one pair shows an early stop on wide, not its cause or a
+repeatable rate. The same live peer and retry match the frozen responses.
+After observing three active requests and closing one stream, each arm
+records one abandon, three completions, no failed requests and zero active
+at settle. Each child drains cleanly with 80 more enqueued prompt positions
+than the terminal usage, attributable to the disconnected request. That
+counts enqueue, not cancellation fence latency.
+
+At driver capacity 16, both arms admit 15 of the 36 burst requests beside
+one live decode peer and return 21 structured 503s. All admitted burst
+outputs, the live peer and the retry match; both arms settle to zero
+active. The six labelled long-QA cases at concurrency two match the
+archived signatures on both arms (5/6 exact answers, 96.67% mean F1).
+This small QA check does not outweigh the unmatched continuation and
+stop behavior.
+
+Keep wide detached. The arrival gain justifies investigating physical
+prefill shape, but not selection. Capture exact offers and slot history
+in the near-4K case before changing widths or the splitter again. Replay
+both partitions against the reference with the same accepted IDs and
+separate numerics from retirement. Raw SSE, observer receipts, pins and
+offline audits are under
+`benchmarks/results/qualification/qwen-external-wide/20261202T033155Z/`.

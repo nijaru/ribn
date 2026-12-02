@@ -607,13 +607,18 @@ backticks or a waiver of broader quality and stop parity.
 finds similar logical call counts (278 versus 262) but 515 prefill-bearing
 sub-batches on the child versus 38 on stock. Observed CUDA activity is 15.63
 versus 7.87 s. The child already co-locates more decode inputs across
-sequences. Test bounded wider external prefill offers against the unchanged
-child first, keeping changes to mixed-offer splitting separate. Preserve
-matched endpoint quality, peer latency and overload recovery. Before
-selection, qualify idle-child death notification and coordinate device
-replacement; preserve immutable artifact, residency and fault-retirement
-guarantees. Test native same-offer decode grouping separately with physical
-sharing receipts. No new scheduling abstraction is needed.
+sequences. [Lone-prefill width 64](../benchmarks/qwen-prefill-qualification.md#wider-lone-prefill-with-the-supervised-child)
+keeps mixed offers capped at 16 and lifts matched passes from 13/32 to
+19/32 in both arm orders. Physical sub-batches fall from 648–652 to 475.
+It preserves the tested peer and overload recovery outputs, but changes
+the 640-token continuation and stops after two tokens on the near-4K
+probe. Control reaches eight but also misses the archived text. Keep
+wide detached. Capture the near-4K offer and slot history for replay
+before another width or splitter change. Before selection, qualify
+idle-child death notification and coordinate device replacement; preserve
+immutable artifact, residency and fault-retirement guarantees. Test
+native same-offer decode grouping separately with physical sharing
+receipts. No new scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
