@@ -2523,3 +2523,25 @@ remove the completion barrier to make this measurement look faster;
 preserve settlement and the tested physical spans while evaluating any
 future work overlap. Evidence is in
 `benchmarks/results/qualification/qwen-stock-shape/settlement-receipts-450w/`.
+
+### Disconnect after prefill submission at 450 W
+
+Earlier peer runs disconnected before stock512 submitted a span. In a
+fresh isolated stock512 run, a client sends the same 3,968-ID prompt and
+waits for the complete first 512-row vendor receipt before closing its
+socket. The receipt establishes returned submission, not a context
+fence. The socket closes 1.79 ms after vendor return. No further span
+or sample is observed for that request; the public ledger records one
+abandonment and no completion or usage.
+
+The active request count reaches zero in the first observed snapshot,
+0.34 ms after close. The following request's first vendor call starts
+55.7 ms after that snapshot. The count is logical accounting, not proof
+of immediate CUDA retirement. The retry starts at position zero on the
+same physical slot and returns the pinned eight-token `length` response.
+The child accounts for 512 canceled and 3,968 completed prefill positions,
+seven decode inputs, two retirements and all 16 calls settled. It drains
+and exits cleanly. This isolated probe does not qualify saturation,
+concurrent retirement, arbitrary injected CUDA faults or device
+replacement. The peer gap still blocks promotion. Evidence is in
+`benchmarks/results/qualification/qwen-stock-shape/cancel-after-submit-450w/`.
