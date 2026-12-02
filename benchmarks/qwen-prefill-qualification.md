@@ -2351,9 +2351,44 @@ the unequal canceled work. Ready GPU memory samples are 16,974 and
 17,370 MiB respectively (not peak or charged residency). The traced
 maximum gap on the overlapping peer grows from 62 to 287 ms. Treat that
 as a reason to rerun an uninstrumented, matched peer comparison, not a
-latency claim. Before selection, compare the same-power legacy, wider
-vendor geometry, separate-width-16, stock-shape, and stock server arms
-on matched arrivals, then test uninstrumented peer and overload
-behavior. No comparison to deadline results at an unknown or different
-power limit. Raw and audited evidence is in
+latency claim.
+
+### Matched arrivals at 225 W, first order
+
+One uninstrumented run per arm, in table order, on the same four-slot
+Qwen GGUF workload at 2.5 scheduled requests/s. Prompts range from 121 to
+569 tokens; completions range from 3 to 64. Every arm matches all 32
+frozen text, usage and finish signatures (6,648 input, 374 output; 21/32
+exact answers, 85.25% mean F1). No refusals or failures. The child
+settles 342 decode input positions and retires all 32 requests per arm.
+Deadlines are first content ≤1 s and last content ≤3 s from scheduled
+arrival; goodput divides joint passes by the full trace window.
+
+| Arm | Joint passes | Goodput (req/s) | Window (s) | p95 first / last (ms) | Child sub-batches | Ready compute (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Legacy mixed 16, 128/128 | 10/32 | 0.520 | 19.22 | 6,088 / 7,856 | 687 | 16,974 |
+| Mixed 16, 2048/512 | 9/32 | 0.467 | 19.26 | 6,095 / 7,713 | 700 | 17,370 |
+| Separate 16, 2048/512 | 6/32 | 0.292 | 20.57 | 7,841 / 7,970 | 769 | 17,370 |
+| Stock-shaped separate 512, 2048/512 | 32/32 | 2.505 | 12.77 | 503 / 2,374 | 302 | 17,370 |
+| Stock llama.cpp, 2048/512 | 30/32 | 2.350 | 12.77 | 257 / 3,599 | — | 16,990 |
+
+Changing reservation geometry without changing width and separating
+prefill at width 16 do not improve joint passes. Widening separate
+prefill at the same geometry cuts physical work from 769 to 302
+sub-batches. The 15 split offers in `stock512` are decode-only; prompt
+offers cannot settle split. Stock512 and stock drain in nearly identical
+time. Stock has faster p95 first content; its two deadline misses are
+both 64-token completions with late last content (3.60 s and 3.78 s).
+Stock512's advantage here is meeting those two deadlines, not increasing
+completion throughput. Pooled p95 inter-content gap is 47 ms on
+`stock512` vs 160 ms on stock, which does not resolve the long-prompt
+peer gap seen in the shape probe. Ready memory is a point sample, not
+peak residency.
+
+Reverse the run order and repeat the comparison before ranking. Then
+qualify uninstrumented long-prompt peer gaps, overload recovery,
+post-enqueue cancellation and quality. This run neither qualifies those
+behaviors nor changes a default. Do not compare against old results with
+unknown or different power limits. Raw and audited evidence for both
+phases is in
 `benchmarks/results/qualification/qwen-stock-shape/20261202T075126Z/`.
