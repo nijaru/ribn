@@ -2319,3 +2319,41 @@ and 132.26 MiB at 128/128; neither figure is peak or total residency.
 No HTTP timing or default change in this probe. Sources, row receipts,
 logits and decoded cases are under
 `benchmarks/results/qualification/qwen-fixed-geometry/20261202T071047Z/`.
+
+### Stock-shaped prefill through the HTTP owner at 225 W
+
+The detached `stock512` child uses vendor geometry 2048/512. The Rust
+owner offers separate prefill with the same 512-token width when idle
+or aged, plus the exact final tail. Aging after eight decode-only offers
+bounds scheduling in steps, not elapsed time. The child checks its
+geometry at startup and faults rather than committing a split singleton
+prefill. The `legacy16` control retains mixed width-16 prefill and
+128/128 geometry. This two-arm trace changes both geometry and policy;
+it is not an ablation or an endpoint performance ranking.
+
+At the 225 W cap, the live near-4K probe executes all 3,968 exact prompt
+IDs in eight physical sub-batches: seven at 512 and one at 384. A live
+decode peer continues during the prompt. The eight output tokens and
+`length` finish match the pinned stock HTTP signature; the legacy arm
+also reaches eight but differs in text. The 640-ID late-peer probe also
+matches the pinned stock continuation (`[str]` then newline and seven
+spaces), whereas `legacy16` ends with `#`. The 138-token response, the
+overlapping peer, and the recovery request match across arms. Both arms
+retire 13 requests, with one abandon and zero active at final settlement.
+There are 64 prompt positions of excess traced work beyond completed
+usage on `legacy16`, and none on `stock512`; the latter does not exercise
+retirement after a canceled prefill has reached the device.
+
+The phase captures 511 logical calls and 581 physical sub-batches on
+`legacy16`, versus 189 and 189 on `stock512`, with 168 decode input
+positions on both. These counts include the other probe requests and
+the unequal canceled work. Ready GPU memory samples are 16,974 and
+17,370 MiB respectively (not peak or charged residency). The traced
+maximum gap on the overlapping peer grows from 62 to 287 ms. Treat that
+as a reason to rerun an uninstrumented, matched peer comparison, not a
+latency claim. Before selection, compare the same-power legacy, wider
+vendor geometry, separate-width-16, stock-shape, and stock server arms
+on matched arrivals, then test uninstrumented peer and overload
+behavior. No comparison to deadline results at an unknown or different
+power limit. Raw and audited evidence is in
+`benchmarks/results/qualification/qwen-stock-shape/20261202T075126Z/`.
