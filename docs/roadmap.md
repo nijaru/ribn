@@ -585,13 +585,21 @@ mixed offer; slot order changes the physical split count. Whole-slot reuse
 preserves both tested rows' logits. A split-offer abort leaves both sequences
 partially advanced.
 
-Run a detached, depth-one libllama executor through the existing Rust owner.
-Keep its bounded slots and context together through failure. Validate every
-row before publishing any result, and require a fallible drain or whole-context
-quarantine before reuse. Compare real deadlines, live-peer gaps, longer-context
-stops and overload recovery before any selection. Test native same-offer decode
-grouping separately with physical sharing receipts. No new width buckets or
-scheduling abstraction are needed for these gates.
+The [detached external executor](../benchmarks/qwen-prefill-qualification.md#detached-libllama-executor-through-ribn-http)
+runs under the same Rust owner and raises matched joint passes from 3/32 to
+13/32 at the original cap; llama.cpp still passes 31/32. The adapter preserves
+the near-4K stop, disconnect recovery and the tested overload retry. It
+reproduces the 640-token output change in the late-pair fixture. The injected
+split failure is never published as a completed offer; a denied drain leaves
+the context quarantined. Do not select it yet.
+
+Reconcile the 640-token result against the pinned incumbent and an independent
+reference before expanding the external path. Compare timing and physical
+geometry with the incumbent under matched work before choosing the next width
+or split change. An external backend still needs the same immutable artifact,
+residency and fault-retirement guarantees as a native one. Test native
+same-offer decode grouping separately with physical sharing receipts. No new
+scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent

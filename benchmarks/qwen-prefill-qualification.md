@@ -1801,3 +1801,79 @@ context on a failed drain. Then repeat the real HTTP goodput, peer,
 long-stop and overload/recovery gates. Raw capture, parsers, device results,
 source patches and build pins are under
 `benchmarks/results/qualification/qwen-mixed-replay/20261202T003227Z/`.
+
+### Detached libllama executor through Ribn HTTP
+
+Use the same Rust engine, text processor, streaming endpoint, four active
+slots and 16-token prefill offer cap as exact fit. The detached executor
+binds each request incarnation to a fixed library slot, prepares one
+immutable offer and sends it to the thread that owns the libllama context.
+That thread runs one offer at a time and has no scheduling policy. It uses
+explicit token IDs, positions and output flags, and verifies a successful
+barrier on its retained CUDA primary context before reading outputs.
+It checks all accepted ends before publishing any samples; the Rust engine
+validates the complete result again. Only whole sequence removal permits
+reuse. Startup is restricted to the pinned single-device 4×4,096 fixture;
+the library owns its preallocated KV and recurrent storage.
+
+At the actual HTTP entry point, inject an abort at the second sub-batch of
+an offer after the first 40 inputs reach the library graph. All four
+sequence ends advance by ten, but all four requests fail with no successful
+terminal usage, readiness returns 503 and the retry is refused. With the
+ordinary checked drain, shutdown exits 0. With a simulated drain-proof
+failure, repeated drain attempts leave the context allocated; the CLI
+exits nonzero rather than claiming successful retirement. This tests the
+failure path in the adapter and HTTP owner, not a physical CUDA fault.
+
+At 2.5 offers/s, run exact and external in opposite orders, with a fresh
+process for every run, and one pinned llama.cpp reference. All five runs
+match the frozen 32 text/finish/usage signatures and 6,648 input / 374 output
+tokens (21/32 exact match and 85.25% F1). Passes require both 1 s to first
+content and 3 s to last content from the scheduled arrival.
+
+| HTTP arm | Joint passes | Goodput (req/s) | Drain (s) | p95 first content | p95 content gap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ribn exact fit | 3/32 | 0.131 | 22.98–22.99 | 9.08 s | 141–142 ms |
+| Ribn + libllama | 13/32 | 0.788–0.790 | 16.46–16.50 | 3.74–3.79 s | 100 ms |
+| llama.cpp | 31/32 | 2.442 | 12.69 | 0.163 s | 81 ms |
+
+The external executor drains the matched schedule 28% sooner than exact
+fit and reaches about six times its deadline goodput, still about one
+third of the incumbent's. It settles 288–290 whole offers, splitting 211
+into multiple sub-batches and executing 655 sub-batches in each run. All
+32 sequence retirements succeed. These are closed-loop runs under the same
+Rust policy, not identical offer ledgers: the faster executor changes
+which requests are ready together. They do not isolate the remaining gap
+against llama.cpp's different offer sizes and scheduler.
+
+In a separate window, the 138-token isolated median improves from 370 to
+244 ms with matching output. The late 138-token peer starts about 25 ms
+after the 640-token request's SSE headers and before its first content.
+The peer's signature matches, with first content in 283 ms instead of
+475 ms. Do not count this as a
+matched-pair speedup: the 640-token request repeats the known token-four
+change from triple backtick to `#` in both trials. The 3,968-token case,
+by contrast, preserves the eight-token `length` result. Its live peer and
+short retry match; the live peer's worst visible gap is 98 ms on exact and
+53 ms on external in this one probe. The disconnect retires cleanly in
+each arm, with 48 exact-fit and 80 external prompt positions enqueued
+beyond terminal usage.
+
+The external-only pressure probe adds a synchronized 36-request burst
+beside an already streaming peer. The driver admits 15 of the burst
+requests and refuses 21 with HTTP 503. The admitted outputs and live peer
+match, all requests retire, and the next short request succeeds. This
+checks recovery at the existing 16-request driver capacity, not load
+parity against either control. At readiness, GPU process memory is
+16,974 MiB external versus 15,912 MiB exact fit and 16,990 MiB llama.cpp;
+these are samples, not peaks or a residency charge.
+
+Keep the adapter detached. Reconcile the 640-token arithmetic before a
+selection change, and use matched traces to separate the incumbent gap
+into offer geometry, physical splits and host costs. The pilot does not
+bind the tokenizer and library to one immutable artifact handle or
+integrate library residency with the device byte authority. Neither the
+injected abort nor the simulated barrier failure qualifies real device
+fault recovery. No dependency or default changes. Raw ledgers, build
+pins and the complete detached patch are under
+`benchmarks/results/qualification/qwen-external-http/20261202T010944Z/`.
