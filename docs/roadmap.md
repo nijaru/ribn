@@ -631,10 +631,14 @@ or HTTP. A [fixed-context width sweep](../benchmarks/qwen-prefill-qualification.
 finds only width 512 reproduces the tested stock logits and near-4K
 response. Eight direct calls and two stock-shaped calls agree with the
 same eight physical spans. Width 64 also loses F1 on one of six long-QA
-cases. Keep the other variants detached. Test stock-shaped prefill under
-the Rust owner while holding the physical spans, and measure peer latency,
-physical residency, stops and matched deadline goodput before selection.
-Do not change the stop policy to fit this prompt. Before selection,
+cases. The [225 W HTTP shape gate](../benchmarks/qwen-prefill-qualification.md#stock-shaped-prefill-through-the-http-owner-at-225-w)
+keeps all eight physical spans and matches the stock near-4K stop while
+an overlapping peer completes. The trace shows a longer maximum peer
+gap, and the canceled prompt never reaches device prefill on this arm.
+Keep the pilot detached. Run matched same-power deadline and
+uninstrumented peer/overload comparisons before selection; qualify
+residency and cancellation after device submission separately. Do not
+change the stop policy to fit this prompt. Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
 Test native same-offer decode grouping separately with physical sharing
