@@ -578,12 +578,20 @@ The [Qwen attribution trace](../benchmarks/qwen-prefill-qualification.md#http-co
 observes 22.10 s of CUDA activity on exact versus 7.87 s on llama.cpp, on
 matched endpoint work. The isolated libllama forward is faster at fixed
 offer caps where output matches, but changes one 640-token prompt's output
-at caps 16 and 128. Replay recorded mixed offers through the pinned library,
-check physical splits, peer invariance and whole-sequence reuse, and close
-the completion/fault gate before trying it under the same Rust owner.
-Test same-offer decode grouping separately, with physical sharing receipts,
-peer gaps and retirement. Do not add width buckets or select an executor
-from the isolated timings.
+at caps 16 and 128. The [mixed-offer replay](../benchmarks/qwen-prefill-qualification.md#recorded-mixed-offers-through-libllama)
+matches all 374 sampled IDs with both slot mappings and in isolation.
+Libllama takes 24–37% less host-visible step time despite splitting every
+mixed offer; slot order changes the physical split count. Whole-slot reuse
+preserves both tested rows' logits. A split-offer abort leaves both sequences
+partially advanced.
+
+Run a detached, depth-one libllama executor through the existing Rust owner.
+Keep its bounded slots and context together through failure. Validate every
+row before publishing any result, and require a fallible drain or whole-context
+quarantine before reuse. Compare real deadlines, live-peer gaps, longer-context
+stops and overload recovery before any selection. Test native same-offer decode
+grouping separately with physical sharing receipts. No new width buckets or
+scheduling abstraction are needed for these gates.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
