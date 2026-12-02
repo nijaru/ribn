@@ -2493,3 +2493,33 @@ The corrected audit verifies its exact shape and timestamp before the
 first HTTP send, retains it unmeasured, and accounts for every later
 call against the requests; no device rerun. Evidence is in
 `benchmarks/results/qualification/qwen-stock-shape/peer-attribution-450w/`.
+
+### Child settlement timing at 450 W
+
+Use the same stock512 workload and Rust parent with a detached child
+that records timestamps in a bounded buffer. Compare the same helper
+with the receipt off and on; neither arm loads the shape observer. No
+wire, submission, or fence change. Both arms preserve all eight frozen
+request signatures. Across three overlapped pairs per arm, worst peer
+gaps are 166.1–166.3 ms without the receipt and 164.7–165.8 ms with it.
+Do not infer a speedup from that small between-arm difference.
+
+| Host interval | Range over 21 full-width prompt spans |
+| --- | ---: |
+| Prefill inside `llama_decode` | 80.97–83.05 ms |
+| Prefill inside explicit `cuCtxSynchronize` | 57.44–61.41 ms |
+| Prefill fence return to child reply written | 0.003–0.007 ms |
+| Child reply written to its next peer command read | 0.046–0.318 ms |
+| Peer `llama_decode` return to visible content | 19.80–20.25 ms |
+| Peer inside explicit `cuCtxSynchronize` | 19.47–19.51 ms |
+
+The explicit completion wait explains essentially all of the previously
+unassigned interval after prefill vendor return on this fixture. The
+next peer's wait explains most of its own return-to-content interval.
+The data do not identify CUDA kernels or indicate that synchronization
+is redundant: its duration can be outstanding device work. Child
+IPC and the next offer boundary are not the main delay here. Do not
+remove the completion barrier to make this measurement look faster;
+preserve settlement and the tested physical spans while evaluating any
+future work overlap. Evidence is in
+`benchmarks/results/qualification/qwen-stock-shape/settlement-receipts-450w/`.

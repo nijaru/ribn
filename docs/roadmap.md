@@ -650,9 +650,14 @@ against the legacy child; during overload it grows 57→103 ms. A
 finds two ~570–587 ms pauses on stock vs seven ~161–166 ms pauses on the
 stock-shaped child. Stock changes the long continuation under overlap;
 the child preserves it. No output-matched rank or CUDA time attribution.
-Keep the pilot detached; preserve output and measure both gap frequency
-and maximum before revisiting lowering. Qualify residency and post-submit
-cancellation separately. Do not change the stop policy to fit this prompt.
+[Buffered child receipts](../benchmarks/qwen-prefill-qualification.md#child-settlement-timing-at-450-w)
+measure 57–61 ms in explicit completion wait after each full-width
+prefill vendor return, versus under 0.4 ms from child reply to next peer
+command. It is not IPC overhead or evidence that the fence is redundant.
+Keep the pilot detached. Preserve output and settlement if exploring
+better overlap, and measure gap frequency and maximum. Qualify residency
+and post-submit cancellation separately. Do not change the stop policy
+to fit this prompt.
 Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
