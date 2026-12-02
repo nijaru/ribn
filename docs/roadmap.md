@@ -619,12 +619,17 @@ slot-dependent `1+15` splits in the first 62 nominally width-16 spans on
 control but only five on wide. Solo projections of both plans recover
 the stock first token; uniform solo width 64 still changes it. The earlier
 short stop did not recur and remains unqualified. Keep wide detached.
-Test equal-width physical grouping on fixed mixed offers, then qualify
-matched endpoint goodput and long-context quality if it wins. Before
-selection, qualify idle-child death notification and coordinate device
-replacement; preserve immutable artifact, residency and fault-retirement
-guarantees. Test native same-offer decode grouping separately with
-physical sharing receipts. No new scheduling abstraction is needed.
+[Equal-width lowering](../benchmarks/qwen-prefill-qualification.md#equal-width-groups-inside-the-supervised-child)
+keeps the original offers and removes the `1+15` cuts. At cap 16 it
+raises matched deadline passes from 13/32 to 15/32, but the live near-4K
+request stops after two tokens even though its first visible piece matches
+stock. Keep it detached. Capture the free-running stop and compare the
+second sample on the stock first ID before changing width or splitting
+again. Before selection, qualify idle-child death notification and
+coordinate device replacement; preserve immutable artifact, residency
+and fault-retirement guarantees. Test native same-offer decode grouping
+separately with physical sharing receipts. No new scheduling abstraction
+is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent

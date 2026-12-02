@@ -2161,3 +2161,65 @@ matched endpoint goodput. Use pinned stock and broader long-context
 quality for selection, not the archived synthetic text alone. Captured
 commands, row receipts, SSE and replay audits are under
 `benchmarks/results/qualification/qwen-near4k-replay/20261202T050626Z/`.
+
+### Equal-width groups inside the supervised child
+
+Keep the Rust offer, slots and wire format unchanged. When adjacent
+occupied slots have unequal row lengths, the child emits maximal
+contiguous equal-width runs in reverse run order, with ascending slots
+within each run. The pinned sequential splitter scans forward, so it
+cannot join a run to an unequal adjacent slot already passed in the
+input. Per-sequence token order is unchanged. The child validates the
+original offer, remaps sample indices in the vendor batch, and publishes
+one result keyed by the original slots after one vendor call and checked
+drain. Equal-width offers are untouched. This is detached physical
+lowering, not a second scheduler or width increase.
+
+Four fresh child replays hold the two near-4K command streams fixed with
+grouping off and on. All 6,900 prefill and 168 decode inputs, original
+sample slots and 13 removals match. With grouping on, the target no longer
+splits into `1+15` on any mixed offer (previously 62 at cap 16 and five in
+the wide trace). Total physical sub-batches do not change in these
+captures: 581 at cap 16 and 342 in the wide trace. The first target ID
+becomes stock's 430 in both, from 1650 and 198 respectively. All 172
+non-target picks match at cap 16; two change in the wide trace. Replay
+feeds old decode IDs after divergence, so this is not free-running stop
+parity. Do not combine grouping with the wider cap in the endpoint trial.
+
+On the 2.5 offers/s HTTP schedule without row observers, both arm orders at cap 16
+match all 32 frozen response signatures (6,648 prompt / 374 output tokens).
+The grouped arm improves the first≤1 s and last≤3 s joint deadline passes
+from 13/32 to 15/32 in both orders, or 0.79 to 0.94 goodput requests/s.
+Drain moves from 16.45–16.47 s to 15.97–15.98 s, and p95 first content
+from 3.75–3.78 s to 3.26–3.28 s. The worst inter-content gap moves from
+105.6–106.0 to 104.0–104.2 ms. Physical sub-batches drop from 653 to 640,
+with more logical calls (290–295 to 304). The later mixture of ready
+work differs, so this is not a fixed-work per-kernel speedup.
+
+Three matched isolated short probes have median first content of 245 ms
+on base and 244 ms on grouped. Both 640-token late pairs match across
+arms, including the long `"[str]\n#"` text and short peer output. The
+late peer waits 282–284 ms on base and 287 ms on grouped. These two
+trials per arm do not establish peer latency neutrality.
+
+The real near-4K overlap probe fails stop parity at the same cap 16.
+This base process matches the archived eight-token `length` response.
+Grouped emits `" as"`, the first visible piece of the stock response,
+then stops after two tokens including the stop. It matches neither the
+archived response nor stock's eight-token `length` response. There is
+no wire observer on this run, so the visible prefix is not proof that
+it chose the same token ID. Both arms preserve live peer and retry
+signatures, retire one abandoned request, and reconcile 80 prompt
+positions enqueued beyond terminal usage. At driver capacity 16 both
+admit 15 of 36 alongside a live peer, return 21 structured 503s, and
+match the admitted outputs and retry. All six labelled long-QA outputs
+match the archived signatures (5/6 exact answers, 96.67% mean F1).
+
+Keep grouping detached. Replaying old decode IDs after a changed first
+pick hid the immediate next-token decision. Compare that second sample
+with the stock first ID teacher-forced in both paths, and retain a
+free-running near-4K trace before another width or grouping change.
+Qualification still requires broader content-real quality, matched
+endpoint goodput and the supervised path's outstanding lifetime gates.
+Source, raw command/shape/SSE records, pins and audits are under
+`benchmarks/results/qualification/qwen-equal-width/20261202T055534Z/`.
