@@ -1669,3 +1669,73 @@ more pass. Neither approaches llama.cpp's matched goodput. The W8 default and
 W16 opt-in are unchanged. Raw ledgers, launch commands, candidate patch and
 artifact pins are retained under
 `benchmarks/results/qualification/qwen-exact-http/20261201T233549Z/`.
+
+### HTTP cost attribution and a whole-forward control
+
+Repeat the 2.5 offers/s schedule on exact fit at the 16-token cap and pinned
+llama.cpp `6050b467c`: one trace and one untraced control per engine. All four
+runs match all 32 frozen text/finish/usage signatures, with 6,648 input and
+374 output tokens. Exact passes 3/32 with or without tracing; llama.cpp passes
+32/32 untraced and 31/32 traced. Keep the untraced runs for ranking.
+
+On exact fit, the untraced request at the p95 first-content rank spends 7.62 s
+queued for admission and 1.65 s from first submit to first token commit,
+out of 9.32 s. Admission to first submit is 4 µs for that request; commit to
+the first SSE mark is 0.13 ms. First submit to commit can include work for
+other requests. The CPU marks identify where the request waits; they do not
+make all time after submission request-local device work.
+
+| Traced engine | Schedule span | CUDA activity union | Kernel records |
+| --- | ---: | ---: | ---: |
+| Ribn exact | 23.28 s | 22.10 s | 1,275,930 |
+| llama.cpp | 12.70 s | 7.87 s | 630,340 |
+
+These are same-clock NVTX schedule bounds and the union of observed CUDA
+kernel, copy and memset intervals, not SM utilization. Exact fit is active
+in that sense for 95% of the traced schedule; 9.01 s of the traced p95
+request's 9.33 s first-content window overlaps CUDA activity across all
+requests. Its largest summed kernel
+groups are scalar Warp projections (6.69 s), compact MMQ including packed
+activation and fixup (4.86 s), `attn_score_gqa_paged` (3.41 s), and batched
+Warp projections (3.36 s). llama.cpp includes 4.98 s in `mul_mat_vec_q` and
+1.85 s in the MMQ group. Launch shapes and offered batch compositions differ
+between engines. The exact trace's 98,735 `mul_mat_q` records match its
+217 compact prefill tiles at 455 projections per tile. Neither the activity
+difference nor the sum of any kernel
+family measures recoverable latency or identifies a bandwidth limit.
+
+The detached libllama probe removes the external scheduler: one context,
+explicit input tokens, positions, sequence ID and output flags, a sync after
+each offer, and greedy selection from returned logits. Each short/long pair
+is repeated in opposite width orders, after an excluded warmup. A whole
+sequence removal and empty-position check precede each reuse. Pass the same
+raw input IDs to the Ribn HTTP owner, at its 16- and 64-token isolated caps.
+All measured arms return four tokens and `length`. The native timer stops
+at the first greedy selection; HTTP stops at the first content frame, so the
+times are not an endpoint ranking.
+
+| Input | Offer cap | Ribn HTTP first content | libllama native first selection | Text/finish/usage match? |
+| --- | ---: | ---: | ---: | --- |
+| 138 IDs | 16 | 364 ms | 241–246 ms | Matches |
+| 138 IDs | 64 | 200 ms | 96–97 ms | Matches |
+| 138 IDs | 128 | — | 79 ms | Matches Ribn at 16 and 64 |
+| 640 IDs | 16 | 1,766 ms | 1,068–1,082 ms | **Differs** |
+| 640 IDs | 64 | 747–748 ms | 328–329 ms | Matches |
+| 640 IDs | 128 | — | 244–245 ms | **Differs** |
+
+At 640 IDs, libllama emits `#` instead of the triple backtick on token four
+at caps 16 and 128. The changed arms are not comparable speedups. This is
+one isolated shape-sensitive mismatch, not an explanation of which operator
+changed or a refutation of the matched llama.cpp endpoint result. The probe
+doesn't exercise mixed offers, live peers, partial enqueue failure, or an
+external context under the Rust execution contract.
+
+The measured gap justifies testing a pinned external forward on **recorded
+mixed offers**, not replacing the serving owner or widening caps again.
+Require request-local output and stop checks across shape changes and
+sequence reuse before an executor trial. The library can split a logical
+batch for hybrid memory and retain processed sub-batches after abort or fatal
+error. The Rust owner must not publish partial progress as a whole offer or
+recycle a live slot on those paths. No default or dependency change. Raw
+ledgers, trace reports, source and executable pins are under
+`benchmarks/results/qualification/qwen-http-attribution/20261201T235852Z/`.
