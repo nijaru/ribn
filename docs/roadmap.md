@@ -627,15 +627,18 @@ stock. The [matched-history second-token probe](../benchmarks/qwen-prefill-quali
 reproduces that stop twice and bitwise in replay. Grouped and isolated
 width 16 have identical logits after token 430 and select end ID 248046;
 stock-shaped computes token 264 instead. The stop does not require peers
-or HTTP. Keep both variants detached. Hold context geometry fixed and
-use the stock shape as the numerical control for alternate physical
-prefill widths, then qualify content-real long stops and matched peer
-and goodput behavior. Do not change the stop policy to fit this prompt.
-Before selection, qualify idle-child death notification and coordinate
-device replacement; preserve immutable artifact, residency and
-fault-retirement guarantees. Test native same-offer decode grouping
-separately with physical sharing receipts. No new scheduling abstraction
-is needed.
+or HTTP. A [fixed-context width sweep](../benchmarks/qwen-prefill-qualification.md#physical-width-at-fixed-context-geometry)
+finds only width 512 reproduces the tested stock logits and near-4K
+response. Eight direct calls and two stock-shaped calls agree with the
+same eight physical spans. Width 64 also loses F1 on one of six long-QA
+cases. Keep the other variants detached. Test stock-shaped prefill under
+the Rust owner while holding the physical spans, and measure peer latency,
+physical residency, stops and matched deadline goodput before selection.
+Do not change the stop policy to fit this prompt. Before selection,
+qualify idle-child death notification and coordinate device replacement;
+preserve immutable artifact, residency and fault-retirement guarantees.
+Test native same-offer decode grouping separately with physical sharing
+receipts. No new scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent

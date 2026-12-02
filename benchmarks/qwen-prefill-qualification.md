@@ -2269,3 +2269,53 @@ content-real long-context quality before measuring the deadline benefit
 with peers. Both detached variants stay unselected. Full logits, wire and
 physical receipts, SSE ledgers and replays are under
 `benchmarks/results/qualification/qwen-second-token/20261202T063540Z/`.
+
+### Physical width at fixed context geometry
+
+Hold the artifact, slot, FP16 cache, four 4,096-token sequence capacities,
+2,048-token vendor batch limit and 512-token sub-batch limit fixed. Run
+isolated prefill at widths 16, 32, 64, 128, 256 and 512, and compare to
+stock-shaped logical calls of 2,048 and 1,920. Reconcile every physical
+row's token ID, position and sample flag. For the near-4K fixture, sample
+once at the end of the 3,968 inputs and once with first token 430 forced.
+Retire the sequence and run free generation separately (cap eight).
+
+| Physical width | First pick | Second pick after 430 | Free-running output / finish |
+| --- | ---: | ---: | --- |
+| 16 | 430 | 248046 | 2 / `stop` |
+| 32 | 1243 | 248046 | 8 / `length` |
+| 64 | 3481 | 248046 | 3 / `stop` |
+| 128 | 34356 | 248046 | 8 / `length` |
+| 256 | 1243 | 248046 | 2 / `stop` |
+| 512 | 430 | 264 | 8 / `length` |
+| Stock shape (repeat agrees) | 430 | 264 | 8 / `length` |
+
+The second-pick column holds history fixed; the free run does not. Widths
+32 and 128 reach eight on different continuations. Width 512 matches
+both complete stock logit vectors bitwise and all eight emitted IDs. It
+submits eight logical calls instead of two, but both produce the same
+ordered physical spans: seven at 512 and a 384-token tail. At widths 16
+and 128, reducing the reserved vendor batch/sub-batch limits to 128/128
+leaves both logit vectors and the free response identical to their
+same-width controls. Physical width is sufficient to change the tested
+outcome without a context-geometry change. This does not identify the
+responsible kernel or establish invariance at other widths and shapes.
+
+On six labelled prompts of 1,061–2,880 tokens, the stock-shaped rows
+match the six archived output signatures (5/6 exact answers, 96.67% mean
+F1). Widths 16, 32, 128, 256 and 512 also match all six token sequences,
+usage and finish reasons. Width 64 changes one answer from `tree growth
+stages` to `tree growth stages within different parts of the forest`,
+F1 0.8→0.4, while still stopping. The near-4K case finds substantial stop
+drift even where all six QA outputs match. Neither screen is a general
+quality guarantee.
+
+Take physical 512 forward as the stock-shape control under the Rust
+owner, not as a selected width or blanket 512-token offer cap. Preserve
+actual span boundaries and measure live-peer gaps, readiness memory,
+retirement and matched deadline goodput before selection. The measured
+vendor compute-buffer allocation is 529.02 MiB at the stock geometry
+and 132.26 MiB at 128/128; neither figure is peak or total residency.
+No HTTP timing or default change in this probe. Sources, row receipts,
+logits and decoded cases are under
+`benchmarks/results/qualification/qwen-fixed-geometry/20261202T071047Z/`.
