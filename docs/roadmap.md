@@ -591,15 +591,18 @@ runs under the same Rust owner and raises matched joint passes from 3/32 to
 the near-4K stop, disconnect recovery and the tested overload retry. It
 reproduces the 640-token output change in the late-pair fixture. The injected
 split failure is never published as a completed offer; a denied drain leaves
-the context quarantined. Do not select it yet.
+the context quarantined. The [supervised child](../benchmarks/qwen-prefill-qualification.md#supervised-libllama-child-process)
+contains an injected process abort and a missing reply at the HTTP boundary,
+without changing the 13/32 matched deadline result in two normal runs. A
+child exit is not a GPU recovery guarantee. Keep it detached.
 
 Reconcile the 640-token result against the pinned incumbent and an independent
 reference before expanding the external path. Compare timing and physical
 geometry with the incumbent under matched work before choosing the next width
-or split change. An external backend still needs the same immutable artifact,
-residency and fault-retirement guarantees as a native one. Test native
-same-offer decode grouping separately with physical sharing receipts. No new
-scheduling abstraction is needed.
+or split change. Before selection, qualify idle-child death notification and
+coordinate device replacement; preserve immutable artifact, residency and
+fault-retirement guarantees. Test native same-offer decode grouping separately
+with physical sharing receipts. No new scheduling abstraction is needed.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
