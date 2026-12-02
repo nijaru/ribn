@@ -1976,3 +1976,55 @@ broader quality at the traffic shapes they actually execute. No throughput
 comparison, selection or default change in this probe. Sources, full logits,
 physical receipts and HTTP ledgers are under
 `benchmarks/results/qualification/qwen-640-numerics/20261202T023418Z/`.
+
+### Logical offer and physical split attribution
+
+Run the supervised child at the unchanged 16-token prefill offer cap and
+stock llama.cpp `6050b467c` on the same 32-request schedule at 2.5 offers/s.
+Use fresh processes, one untraced control and one Nsight process-tree trace
+per engine. All four match text, finish reasons and usage (6,648 input /
+374 output tokens). The untraced child passes 13/32 deadline pairs and drains
+in 16.44 s; stock passes 30/32 and drains in 12.70 s. The traced results are
+14/32 and 31/32, respectively. Child trace drain is 17.54 s, 6.6% longer than
+its control, so use the trace to compare work, not to rank endpoint timing.
+
+The observer records the child's legacy flat calls, stock's extended-batch
+calls and the actual `process_ubatch` inputs. It matches each sub-batch's
+token IDs, positions, sequence slots and output flags to its logical call.
+Whole prompt ID sequences match as a multiset across engines; the receipt
+reconciles all 6,648 prefill and 342 decode inputs. A sequence's first
+output flag closes its prompt; subsequent input positions are decode.
+One stock startup probe is outside the schedule and excluded.
+
+| Work measured in the traced schedule | Stock llama.cpp | Ribn child |
+| --- | ---: | ---: |
+| Logical calls | 262 | 278 |
+| Mixed logical calls | 8 | 187 |
+| Logical calls split internally | 47 | 217 |
+| Physical sub-batches | 315 | 657 |
+| Sub-batches with prefill | 38 | 515 |
+| Prefill tokens in sub-batches with at most 32 prefill tokens | 5 | 6,282 |
+| Decode tokens in multi-sequence sub-batches | 113 | 246 |
+| Observed CUDA activity union | 7.87 s | 15.63 s |
+| Summed compact MMQ, activation packing and fixup kernels | 1.85 s | 8.21 s |
+
+Stock offers every prompt as one logical span, though the library can
+split it. The child puts most prefill in small physical groups even where
+the library combines requests. The two paths differ much more in prefill
+fragmentation than in logical call count. The child already places more
+of its decode inputs in multi-sequence sub-batches; that count is not
+proof that every kernel shares projections. The CUDA union clips kernel,
+copy and memset spans to the NVTX schedule and avoids double-counting
+overlap. Kernel sums are not recoverable latency, and these traces do not
+isolate the effect of widening offers from changes in backlog and packing.
+
+The untraced child's p95 first-content request waits 2.45 of 3.77 s for
+admission, then 1.32 s from first submit to first token commit. That second
+interval can include other requests' work. Commit to the SSE mark is
+0.10 ms. The traces point to fragmented prefill as the next experiment,
+not first-token serialization. Test a bounded wider external prefill arm
+separately from changes to how mixed offers are split. Require
+matched responses, long stops and peer/recovery checks before selection.
+The supervised path and offer policy stay unchanged. Raw receipts, trace
+reports, and control ledgers are under
+`benchmarks/results/qualification/qwen-shape-attribution/20261202T025838Z/`.

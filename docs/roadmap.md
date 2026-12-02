@@ -603,9 +603,14 @@ ranking changes with partition even in the CPU FP32 reference. Keep it as
 a shape-sensitive check, not a requirement to reproduce the exact-fit's
 backticks or a waiver of broader quality and stop parity.
 
-Compare logical offer sizes, physical sub-batches and time against the
-incumbent on matched traffic before choosing the next width or split change.
-Before selection, qualify idle-child death notification and coordinate device
+[Matched shape tracing](../benchmarks/qwen-prefill-qualification.md#logical-offer-and-physical-split-attribution)
+finds similar logical call counts (278 versus 262) but 515 prefill-bearing
+sub-batches on the child versus 38 on stock. Observed CUDA activity is 15.63
+versus 7.87 s. The child already co-locates more decode inputs across
+sequences. Test bounded wider external prefill offers against the unchanged
+child first, keeping changes to mixed-offer splitting separate. Preserve
+matched endpoint quality, peer latency and overload recovery. Before
+selection, qualify idle-child death notification and coordinate device
 replacement; preserve immutable artifact, residency and fault-retirement
 guarantees. Test native same-offer decode grouping separately with physical
 sharing receipts. No new scheduling abstraction is needed.
