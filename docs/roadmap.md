@@ -111,13 +111,11 @@ physical offset and span boundary. It cuts same-arithmetic native drain by
 and scores at 1 and 2.5 offers/s, but meets 15 and 3 deadlines out of 32
 versus llama.cpp's 32 and 31. Padding consumes 52–70% of projection slots,
 and over 88% of decode tokens still use a single-row call. Do not promote.
-Next qualify compact active-column tails with the same kernel reduction
-order, and trace mixed prefill/decode to distinguish projection waste,
-causal work and scheduling delay. Separately screen IQ4_NL, Q3_K, Q6_K and
-IQ3_S against the pinned kernels on fixed geometry. Before selection,
-require broader long-context quality and repeated matched HTTP goodput
-sweeps. The vLLM/SGLang comparisons still need shared model and precision
-configurations.
+The later [HTTP cost attribution and external forward control](../benchmarks/qwen-prefill-qualification.md#http-cost-attribution-and-a-whole-forward-control)
+puts most of the first-content tail in admission wait while the GPU is
+busy. Before selection, require broader long-context quality and repeated
+matched HTTP goodput sweeps. The vLLM/SGLang comparisons still need shared
+model and precision configurations.
 [Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
 
 ### Pinned loopback correctness
@@ -576,11 +574,16 @@ prefill offers reach 4/32 and add about 42 ms to the late peer versus exact
 at the original cap. Both preserve the tested responses and disconnect
 recovery; llama.cpp meets 31/32 deadlines. Keep both variants detached.
 
-Before expanding Qwen's width buckets, measure where the remaining endpoint
-time goes and compare a vendor or externally prepared forward under the
-same Rust owner. Test same-offer decode grouping separately: verify that
-peers share physical projections and check deadlines, gaps and retirement.
-Keep executor selection local to the backend.
+The [Qwen attribution trace](../benchmarks/qwen-prefill-qualification.md#http-cost-attribution-and-a-whole-forward-control)
+observes 22.10 s of CUDA activity on exact versus 7.87 s on llama.cpp, on
+matched endpoint work. The isolated libllama forward is faster at fixed
+offer caps where output matches, but changes one 640-token prompt's output
+at caps 16 and 128. Replay recorded mixed offers through the pinned library,
+check physical splits, peer invariance and whole-sequence reuse, and close
+the completion/fault gate before trying it under the same Rust owner.
+Test same-offer decode grouping separately, with physical sharing receipts,
+peer gaps and retirement. Do not add width buckets or select an executor
+from the isolated timings.
 
 Compare replay aging and measured-time versus token budgets once the
 physical costs are understood. Depth-two initially overlaps independent
