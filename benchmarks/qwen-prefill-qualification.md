@@ -1877,3 +1877,47 @@ injected abort nor the simulated barrier failure qualifies real device
 fault recovery. No dependency or default changes. Raw ledgers, build
 pins and the complete detached patch are under
 `benchmarks/results/qualification/qwen-external-http/20261202T010944Z/`.
+
+### Supervised libllama child process
+
+The pinned CUDA backend can abort the process on a CUDA API error. A
+fallible drain in the in-process adapter cannot contain that failure or
+return control when the library never replies. The detached child variant
+keeps the same Rust engine, request IDs, four-slot lease table, validation
+and delivery. Only the backend context moves into a child. The HTTP process
+no longer links libllama. The child takes one offer on an inherited Unix
+socket and returns a fixed-size success or error tagged with an operation
+and ticket. Messages are bounded by the existing 128-token offer cap.
+
+The supervisor applies an absolute 1.5 s deadline to each offer's write and
+complete reply. Loss faults all outstanding requests. The supervisor reaps
+the direct child, killing it if it has not exited after closing the socket.
+It never retries an offer or starts another child after the failure. A
+normal close requires both the child's checked CUDA drain reply and a clean
+process exit. An abnormal exit is not proof that an affected GPU can be
+reused.
+
+| Injected child failure | Longest request to close | Child exit | Health probes during requests |
+| --- | ---: | --- | ---: |
+| `SIGABRT` after the first sub-batch of an aborted split offer | 564 ms | `SIGABRT`, reaped | 14, max 1.84 ms |
+| No reply after a successful GPU barrier | 1.77 s | Supervisor `SIGKILL`, reaped | 42, max 2.50 ms |
+
+The crash case advances all four child sequences ten positions before
+terminating. In both cases, the same HTTP process stays responsive, sends
+four streaming errors without successful usage, and reports zero active
+requests. `/health` and `/ready` respond with `503` and `faulted`; retry is
+refused. Neither child is listed as an active GPU compute process after
+reaping. Explicit shutdown of each faulted frontend exits nonzero rather
+than reporting a checked drain. The stall is in host code; neither probe
+injects an illegal CUDA access or a hung GPU kernel.
+
+Two fresh normal child runs match all 32 frozen text, finish and usage
+signatures (6,648 input / 374 output tokens). Both meet both deadlines on
+13/32 at 2.5 offers/s and drain in 16.46–16.49 s. Both reap the child after
+its normal drain. These times lie within the earlier in-process range; there
+is no interleaved measurement of IPC overhead. This run did not repeat
+llama.cpp, resolve the 640-token mismatch, or qualify a device lost to a
+hardware fault. Idle-child death notification, coordinated device replacement,
+immutable artifact identity and residency accounting remain open. The child
+path stays detached. Source, ledgers and build pins are under
+`benchmarks/results/qualification/qwen-process-http/20261202T013634Z/`.
