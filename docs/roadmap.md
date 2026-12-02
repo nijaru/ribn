@@ -655,10 +655,13 @@ measure 57–61 ms in explicit completion wait after each full-width
 prefill vendor return, versus under 0.4 ms from child reply to next peer
 command. It is not IPC overhead or evidence that the fence is redundant.
 Keep the pilot detached. Preserve output and settlement if exploring
-better overlap, and measure gap frequency and maximum. Qualify residency
-and post-submit cancellation separately. Do not change the stop policy
-to fit this prompt.
-Before selection,
+better overlap, and measure gap frequency and maximum. The [isolated
+post-submit cancellation probe](../benchmarks/qwen-prefill-qualification.md#disconnect-after-prefill-submission-at-450-w)
+counts one submitted 512-token prefix, no canceled usage and a matching
+same-slot retry. Zero active requests precedes the retry's vendor entry
+by 56 ms; it is not device-retirement evidence. Concurrent cancellation,
+residency and device faults remain separate gates. Do not change the
+stop policy to fit this prompt. Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
 Test native same-offer decode grouping separately with physical sharing
