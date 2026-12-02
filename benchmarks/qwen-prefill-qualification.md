@@ -2448,10 +2448,48 @@ still does not establish retirement after prefill submission.
 
 **Do not promote stock512.** At matched outputs and acceptable overload
 outcomes, the longer existing-peer gaps fail the non-regression goal.
-Before changing width or lowering again, align peer gaps with actual
-vendor work on the long-prompt trace and collect a matched stock HTTP
-peer arm. Preserve the proven near-4K shape/stop signature; do not mask
-it with stop policy. Post-submit cancellation and device fault/recovery
-remain separate gates. Evidence for both-order arrivals and this peer
-A/B is in
+Preserve the proven near-4K shape/stop signature; do not mask it with
+stop policy. Post-submit cancellation and device fault/recovery remain
+separate gates. Evidence for both-order arrivals and this peer A/B is in
 `benchmarks/results/qualification/qwen-stock-shape/20261202T164840Z-450w/`.
+
+### Stock HTTP peer comparison and host scopes at 450 W
+
+Compare fresh stock llama.cpp and `stock512` without an observer, then
+reverse engine order with the physical row observer enabled. Each arm
+runs one solo 303-ID peer, one solo 3,968-ID prompt, then three pairs
+that send the same long prompt after the peer's first visible content.
+Each peer emits the same 64-token signature; each long prompt emits
+eight tokens with `length`. Both solo long outputs match the pinned
+stock text. In all six stock overlap trials, the long output instead
+starts `Config:`. All six `stock512` overlaps preserve the solo output.
+Prompt IDs, token counts and stops are matched, but text is not: do not
+rank these as equivalent endpoint performance.
+
+| Untraced overlapping pair (three trials per arm) | Stock llama.cpp | Stock512 |
+| --- | ---: | ---: |
+| Existing peer gap p95 | 22.4–22.5 ms | 163.1–163.3 ms |
+| Existing peer max gap | 586.1–586.8 ms | 165.1–166.1 ms |
+| Gaps over 100 ms, per peer | 2 | 7 |
+| Long prompt first content | 1.180 s | 2.374–2.376 s |
+
+The stock trace shows two vendor calls. Each starts with one long
+prefill position paired with one peer decode position in a two-row
+physical group. Long prompt positions across physical groups are
+`1+512+512+512+510` and `1+512+512+512+384`. Each of the two long
+peer gaps overlaps one of those calls; the larger gap contains about
+524 ms of the first host call. `stock512` keeps the solo `7×512+384`
+layout across all overlaps and separates peer decode. Each of the seven
+large peer gaps overlaps a different prompt call; the largest overlaps
+83 ms of host call time. These scopes are not CUDA kernel times or fence
+measurements. The observed scheduling trades fewer, much longer stock
+pauses for more frequent, shorter pauses; a pooled p95 alone misses
+that trade-off. The 450 W legacy-child non-regression failure still
+stands. Keep the pilot detached and preserve both gap measures and
+per-request output in any follow-up.
+
+The initial all-call audit rejected one stock two-row startup call.
+The corrected audit verifies its exact shape and timestamp before the
+first HTTP send, retains it unmeasured, and accounts for every later
+call against the requests; no device rerun. Evidence is in
+`benchmarks/results/qualification/qwen-stock-shape/peer-attribution-450w/`.
