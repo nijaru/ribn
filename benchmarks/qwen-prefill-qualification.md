@@ -2223,3 +2223,49 @@ Qualification still requires broader content-real quality, matched
 endpoint goodput and the supervised path's outstanding lifetime gates.
 Source, raw command/shape/SSE records, pins and audits are under
 `benchmarks/results/qualification/qwen-equal-width/20261202T055534Z/`.
+
+### Near-4K second-token stop with matched history
+
+Keep cap 16 and record the sampled rows and full logits at the end of
+the long prompt. Two live grouped captures emit `" as"` and finish after
+two tokens with `stop`: token 430, then the model's end-of-generation
+ID 248046. The fresh ungrouped control emits the archived eight-token
+`length` response, beginning with ID 198. Replay the first grouped
+capture's exact commands, including earlier slot use and removals,
+without HTTP. It matches all sampled IDs and both long-request logit
+vectors bitwise. The child selects an end token before serialization;
+this is not a delivery or stop-mapping error.
+
+Compare the second sample at logical position 3968 with identical prompt
+IDs and first token 430 fed to every path. In the two fixed mixed replays,
+use the same previously captured offer stream and slot history through
+the second sample and change only the target's decode input from 1650 to
+430. In the solo control retain its target slot and all width-16 prefill
+spans, but remove all peers and prior slot use. The stock-shaped direct
+control uses logical calls of 2,048 and 1,920 tokens and physical groups
+of seven 512-token spans and a 384-token tail, as seen on pinned stock
+HTTP. It chooses the first two stock IDs, without the HTTP sampler.
+
+| Common-history execution | First pick | Second pick | Logit of 248046 minus logit of 264 |
+| --- | ---: | ---: | ---: |
+| Prior mixed plan, base lowering | 1650 | 248046 | +1.8443 |
+| Same plan, equal-width lowering | 430 | 248046 | +0.5934 |
+| Isolated width 16 | 430 | 248046 | +0.5934 |
+| Isolated stock-shaped control | 430 | 264 | −0.0729 |
+
+Both grouped live runs, the exact replay, the grouped fixed plan and
+the isolated width-16 projection match both long-request logit rows
+bitwise. Neither peer state, slot reuse nor HTTP timing is necessary for
+this early stop. Grouping removes the fragmented computation that
+changed the first pick, but the intact width-16 plan itself prefers the
+end token on the shared history. This probe does not isolate a responsible
+operator or separate context reservation geometry from physical prefill
+width in the stock-shaped comparison.
+
+Do not suppress the end token or tune the splitter against this prompt.
+Use stock-shaped prefill as a numerical control when qualifying candidate
+physical widths at fixed context geometry. Require matched live stops and
+content-real long-context quality before measuring the deadline benefit
+with peers. Both detached variants stay unselected. Full logits, wire and
+physical receipts, SSE ledgers and replays are under
+`benchmarks/results/qualification/qwen-second-token/20261202T063540Z/`.

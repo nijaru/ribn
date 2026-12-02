@@ -623,11 +623,17 @@ short stop did not recur and remains unqualified. Keep wide detached.
 keeps the original offers and removes the `1+15` cuts. At cap 16 it
 raises matched deadline passes from 13/32 to 15/32, but the live near-4K
 request stops after two tokens even though its first visible piece matches
-stock. Keep it detached. Capture the free-running stop and compare the
-second sample on the stock first ID before changing width or splitting
-again. Before selection, qualify idle-child death notification and
-coordinate device replacement; preserve immutable artifact, residency
-and fault-retirement guarantees. Test native same-offer decode grouping
+stock. The [matched-history second-token probe](../benchmarks/qwen-prefill-qualification.md#near-4k-second-token-stop-with-matched-history)
+reproduces that stop twice and bitwise in replay. Grouped and isolated
+width 16 have identical logits after token 430 and select end ID 248046;
+stock-shaped computes token 264 instead. The stop does not require peers
+or HTTP. Keep both variants detached. Hold context geometry fixed and
+use the stock shape as the numerical control for alternate physical
+prefill widths, then qualify content-real long stops and matched peer
+and goodput behavior. Do not change the stop policy to fit this prompt.
+Before selection, qualify idle-child death notification and coordinate
+device replacement; preserve immutable artifact, residency and
+fault-retirement guarantees. Test native same-offer decode grouping
 separately with physical sharing receipts. No new scheduling abstraction
 is needed.
 
