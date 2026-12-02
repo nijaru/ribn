@@ -635,10 +635,13 @@ cases. The [225 W HTTP shape gate](../benchmarks/qwen-prefill-qualification.md#s
 keeps all eight physical spans and matches the stock near-4K stop while
 an overlapping peer completes. The trace shows a longer maximum peer
 gap, and the canceled prompt never reaches device prefill on this arm.
-Keep the pilot detached. Run matched same-power deadline and
-uninstrumented peer/overload comparisons before selection; qualify
-residency and cancellation after device submission separately. Do not
-change the stop policy to fit this prompt. Before selection,
+In the [first 225 W arrival order](../benchmarks/qwen-prefill-qualification.md#matched-arrivals-at-225-w-first-order),
+stock-shaped prefill meets both deadlines on 32/32 matched requests vs
+30/32 for stock llama.cpp and 10/32 for the legacy child. Stock has faster
+p95 first content, with two late 64-token completions. Keep the pilot
+detached: repeat in reverse arm order, run uninstrumented peer/overload
+checks, and qualify residency and cancellation after device submission.
+Do not change the stop policy to fit this prompt. Before selection,
 qualify idle-child death notification and coordinate device replacement;
 preserve immutable artifact, residency and fault-retirement guarantees.
 Test native same-offer decode grouping separately with physical sharing
