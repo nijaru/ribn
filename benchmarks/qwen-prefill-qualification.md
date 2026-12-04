@@ -1,5 +1,9 @@
 # Qwen multi-token prefill qualification
 
+These results cover the existing `qwen35` GGUF path, including the pinned
+Qwen3.8-27B workload. They are not Qwen4 evidence; see the separate
+[Qwen4 qualification plan](qwen4-qualification.md).
+
 Initial qualification: 2026-09-12, `0496f79`, pinned artifact. Production Qwen loading
 now selects an eight-token same-sequence prefill lane independently of request concurrency.
 It batches token-independent operations and multi-row causal attention; convolution/GDN

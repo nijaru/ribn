@@ -1,8 +1,9 @@
 # Ribn agent guidance
 
 Ribn is a Rust, server-first inference engine targeting competitive serving across
-model families and hardware. Qwen GGUF, Gemma 4 and the RTX 4090 are qualification
-workloads, not product constraints. Use qualified vendor kernels where they win.
+model families and hardware. Qwen4-35B-A3B leads current qualification; Qwen3.8,
+Gemma 4 and the RTX 4090 remain controls, not product constraints. Use qualified
+vendor kernels where they win.
 
 - Work on `main` unless asked otherwise. v0 APIs are unstable; replace flawed
   contracts rather than adding compatibility shims for obsolete paths.
@@ -19,7 +20,7 @@ workloads, not product constraints. Use qualified vendor kernels where they win.
   and resource changes; use [model-integration](.agents/skills/model-integration/SKILL.md)
   for model support or automatic variant selection.
 - Before retrying rejected kernels, read the relevant
-  [Qwen](benchmarks/qwen-prefill-qualification.md) or
+  [Qwen3.8](benchmarks/qwen-prefill-qualification.md) or
   [Gemma](docs/roadmap.md#conditional-work-and-known-non-promotions) evidence.
   Qwen GDN chunk scan stays opt-in while the full-model gate fails.
 - On `ssh desktop`, check GPU utilization before launching and serialize full-model

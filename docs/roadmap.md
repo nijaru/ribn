@@ -7,16 +7,21 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-**Top priority: competitive serving goodput.** Keep one Rust serving owner;
-make the device execute less work for the same accepted requests. Use Qwen
-and Gemma as qualification workloads, not engine boundaries. Defer unrelated model expansion and new
-scheduler machinery. Do not promote a kernel on a component result alone.
+**Top priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
+integration and serving workload. Ribn remains a general inference engine:
+keep one Rust serving owner across models and devices, and keep model-specific
+semantics and physical execution behind that boundary. Retain Qwen3.8 and
+Gemma 4 as regression and cross-model qualification workloads. Do not promote
+a kernel on a component result alone.
 
-1. **Keep a current incumbent baseline.** On CUDA, use Qwen GGUF against
-   llama.cpp and Gemma E4B BF16 against vLLM and SGLang. On Metal, keep the
-   matched Gemma comparison against llama.cpp and MLX-LM. Refresh endpoints,
-   quality and load together. The older Gemma CUDA/SGLang lexical losses
-   remain open; there is no current three-engine quality-equivalent rank.
+1. **Establish the Qwen4 baseline before choosing an implementation.** Start
+   with the [Qwen4 qualification plan](../benchmarks/qwen4-qualification.md):
+   pin a text-only artifact, a tokenizer/processor, and a feasible incumbent
+   configuration. First test llama.cpp on the same GGUF and hardware; compare
+   vLLM and SGLang where the checkpoint, precision, and hardware are comparable.
+   Keep startup failures and unsupported configurations explicit. The existing
+   Gemma CUDA and Metal results remain separate; they do not establish a
+   three-engine quality-equivalent rank.
 2. **Remove work before adding policy.** Separate offer width from physical
    forward width, then measure exact useful rows, shared decode, and where
    first-token and inter-token time go. Fix device work or launch/transfer
@@ -136,8 +141,10 @@ same workload, as well as the models, hardware, and API features it needs.
 
 ### Active deliveries
 
-1. **Matched quality/serving baseline, in parallel.** Preserve all offered,
-   admitted/rejected, cancelled and completed arrivals with actual usage
+1. **Matched quality/serving baseline.** Start with the Qwen4 reference plan
+   above; the Gemma results below are cross-model controls, not prerequisites
+   for Qwen4 bring-up. Preserve all offered, admitted/rejected, cancelled
+   and completed arrivals with actual usage
    and terminal semantics. Match the admission envelope, artifact and
    quality policy; measure TTFT, ITL, E2E, SLO goodput, fairness, pressure,
    physical memory and recovery. Repair benchmark accounting rather
@@ -251,9 +258,9 @@ same workload, as well as the models, hardware, and API features it needs.
    stalled-output recovery, then overlap independent submissions
    with immutable per-submission storage and real fences. Exact hybrid
    prefix reuse remains a separate workload-dependent experiment.
-5. **Broader architecture/hardware.** Inkling 2 Mini is the next new text
-   port, alongside continued Qwen and Gemma qualification and optimization.
-   The fixed-loop checkpoint in the pinned [reference replay](../benchmarks/inkling-reference/README.md)
+5. **Broader architecture/hardware.** Qwen4 is the next text integration.
+   Defer the Inkling 2 Mini port without dropping its evidence. The fixed-loop
+   checkpoint in the pinned [reference replay](../benchmarks/inkling-reference/README.md)
    is a starting point, not a model-support boundary. The
    [complete CPU replay](../benchmarks/inkling-reference/README.md#complete-stock-cpu-replay-2026-11-29)
    matched all ten argmaxes but missed the RMSE bound on six rows. Qualify
@@ -290,6 +297,11 @@ and failed drain with dependencies pending. A passing undelayed replay does not
 prove ordering; an early shared-read fence must not release model state.
 
 ### Decision milestones
+
+For Qwen4, first show that a pinned reference can load the intended configuration
+within a measured capacity envelope, then capture processor IDs and common-history
+outputs. Use that evidence to choose a model-local native or prepared execution
+slice. Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
 
 If multi-sequence work still launches serial model forwards, fix
 physical lanes before retuning scheduler policy. If executable
@@ -642,7 +654,8 @@ p95 first content, with two late 64-token completions. A separate
 [both-order 450 W matrix](../benchmarks/qwen-prefill-qualification.md#matched-arrivals-at-450-w-both-orders)
 finds 32/32 vs 31/32 vs 13/32 at matched work. Drain ties stock and
 stock's one miss is just 1–3 ms late. This closes the gap on the short
-trace, not a general win. The [uninstrumented 450 W peer check](../benchmarks/qwen-prefill-qualification.md#peer-latency-quality-and-pressure-at-450-w)
+Qwen3.8 trace, not a general win or a Qwen4 result. The
+[uninstrumented 450 W peer check](../benchmarks/qwen-prefill-qualification.md#peer-latency-quality-and-pressure-at-450-w)
 preserves the tested stock stops, six QA outputs, and overload recovery,
 but max gap on the stream overlapping near-4K prefill grows 54→165 ms
 against the legacy child; during overload it grows 57→103 ms. A

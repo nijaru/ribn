@@ -1,0 +1,63 @@
+# Qwen4-35B-A3B qualification
+
+Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
+This is a preflight plan, not a run report. The first target is bounded,
+text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
+regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
+owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
+owns acceptance.
+
+## Release snapshot (2026-12-04)
+
+| Reference | Revision and relevance |
+| --- | --- |
+| [Qwen weights, processor and model card](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) | `849378c8db0d4537b7c6731738147378729d8920`; BF16 SafeTensors, processor and token-ID reference. |
+| [ggml-org GGUF](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/139730111990ae9f6dee8c4660d15a3b7a127c95) | `139730111990ae9f6dee8c4660d15a3b7a127c95`; `Qwen4-35B-A3B-Q4_K_M.gguf` is 36,007,915,136 bytes. Hub LFS SHA-256: `064e8f1ca0dd253ca8e6ee0120824aec43c005163654e69f7f770bf640197dea`. Candidate for a matched llama.cpp comparison, not yet downloaded or run for this gate. |
+
+The [released config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json)
+is `qwen4_moe` (`qwen4_moe_text`), not the `qwen35` GGUF architecture
+accepted by [Ribn's current Qwen loader](../crates/qwen/src/gguf/config.rs).
+The model combines 30 Gated DeltaNet layers and 10 sparse-attention layers,
+256 routed experts (8 selected per token, plus a shared expert), four residual
+branches, and a bigram/trigram per-layer embedding (PLE) at layer 2. The
+existing recurrent and paged paths are useful references, not drop-in support.
+Map the exact continuation state and read dependencies before considering
+prefix reuse, preemption, or shared kernels.
+
+The Q4 file exceeds a 24 GiB device if kept entirely resident. The
+[GGUF card](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/blob/139730111990ae9f6dee8c4660d15a3b7a127c95/README.md)
+reports a 14.1 GB lazily read n-gram table and 21.9 GB resident **RAM** with
+lazy loading; neither figure qualifies 4090 VRAM, scratch, KV, or peak usage.
+Pin host/disk placement as well as GPU offload and measure cold and warm access
+separately. Do not infer a fit from 3B active parameters. The release recipes
+for [vLLM](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) and
+[SGLang](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B)
+are compatibility leads, not verified like-for-like 4090 configurations.
+
+## First qualification slice
+
+1. **Pin an executable reference before making a backend choice.** Check llama.cpp
+   support at a pinned revision and record the GGUF hash, lazy PLE/offload settings,
+   bounded context and slot count, and measured host/device peaks, including load.
+   Start with text-only at short context and no MTP; retain unsupported startup or
+   capacity failures. Recheck what can actually run before adding vLLM/SGLang arms.
+2. **Match IDs before timing.** Use the pinned Qwen processor to establish token
+   IDs, structural markers and literal-marker handling, reasoning settings, and
+   stop IDs. The [Jinja compatibility path](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md)
+   can render the same text with different IDs. Compare raw-ID histories and
+   teacher-forced logits before free generation; test prompt splits, continuation,
+   slot reuse, and the sparse indexer's transition beyond its selected-token budget.
+   Report precision or tokenizer mismatches rather than ranking them as equal work.
+3. **Integrate the smallest verified execution slice.** Compare a prepared vendor
+   forward and native lowering where feasible. Keep one Rust owner of admission,
+   scheduling, cancellation, delivery and retirement. Model-local code owns
+   processor semantics and the backend owns physical buffers and completion
+   evidence. A vendor return alone is not settlement. Keep vision, million-token
+   context and speculative decoding out of the first gate.
+4. **Rank only matched endpoint work.** Use the [audited runner](README.md#audited-endpoint-runner)
+   with pinned output, usage, finish semantics and admission; run repeated arrival
+   sweeps, live decode-peer gaps, memory pressure, post-submit cancellation and
+   recovery. Match the measured power conditions without changing user settings.
+   Require goodput gains without quality or peer-latency regressions before
+   selecting a path. A GGUF result and a different-precision datacenter run are
+   separate comparisons, not a head-to-head speed ratio.
