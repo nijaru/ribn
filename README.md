@@ -1,8 +1,10 @@
 # Ribn
 
-Ribn is an early Rust inference engine for serving models. The experimental text
-paths are Qwen GGUF on CUDA and Gemma 4 SafeTensors packages on Metal or CUDA.
-These are specific model paths, not a general GGUF or SafeTensors loader.
+Ribn is an early Rust inference engine for serving models across hardware.
+The experimental text paths below cover Qwen3.8 GGUF on CUDA and Gemma 4
+SafeTensors on Metal or CUDA. They are not general-purpose format loaders.
+[Qwen4-35B-A3B](benchmarks/qwen4-qualification.md) is the next integration
+workload and is not yet supported.
 
 ## Try it
 
@@ -18,7 +20,7 @@ not check whether Ribn can run the model.
 cargo run --locked -p ribn-cli -- inspect /path/model.gguf
 ```
 
-### Qwen on NVIDIA CUDA
+### Qwen3.8 on NVIDIA CUDA
 
 Use `Qwen3.8-27B-UD-Q4_K_M.gguf` from `unsloth/Qwen3.8-27B-GGUF` (16.46 GB).
 The [device qualification](benchmarks/runtime-contract.md#device-re-execution-2026-10-16-dc4aed0)
