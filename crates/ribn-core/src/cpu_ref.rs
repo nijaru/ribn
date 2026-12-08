@@ -69,6 +69,19 @@ impl CpuRefBackend {
     /// Read any [`TensorView`] back as exact `f32` values for testing / parity comparison.
     pub fn read_tensor_f32(&self, view: &TensorView) -> Result<Vec<f32>> {
         let bytes = self.get_bytes(view.buffer)?;
+        // A view may cover only part of its buffer (e.g. a per-layer KV view into a
+        // max-width scratch slice); decode exactly the view's element count.
+        let needed = view
+            .shape
+            .iter()
+            .product::<usize>()
+            .saturating_mul(view.dtype.byte_size());
+        let bytes = bytes.get(..needed).ok_or_else(|| {
+            RibnError::InvalidArgument(format!(
+                "tensor view needs {needed} bytes but buffer holds {}",
+                bytes.len()
+            ))
+        })?;
         decode_dense_f32(bytes, view.dtype)
     }
 
