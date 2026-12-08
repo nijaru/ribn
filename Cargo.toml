@@ -1,39 +1,38 @@
 [workspace]
 members = [
-    "crates/foundation",
-    "crates/safetensors",
-    "crates/hf",
-    "crates/batch",
-    "crates/bert",
-    "crates/gemma4",
-    "crates/inkling2",
-    "crates/core",
-    "crates/runtime",
-    "crates/text",
-    "crates/server",
-    "crates/qwen",
-    "crates/gguf",
-    "crates/nvidia",
-    "crates/metal",
-    "crates/cli",
+    "crates/ribn-core",
+    "crates/ribn-models",
+    "crates/ribn-cuda",
+    "crates/ribn-metal",
+    "crates/ribn-server",
+    "crates/ribn-cli",
 ]
-# Hardware-gated CUDA Rust probes: their own workspace, so the toolchain-free
-# workspace build and test above stay that way.
 exclude = ["cuda-rust-probe"]
 resolver = "2"
 
 [workspace.package]
+version = "0.0.0"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
 repository = "https://github.com/nijaru/ribn"
 
 [workspace.dependencies]
-cudarc = { version = "0.19", default-features = false, features = ["std", "cuda-13020", "dynamic-loading"] }
+llguidance = "1.9.1"
+safetensors = { version = "0.8.0", default-features = false, features = ["alloc"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-all = "warn"
-pedantic = "warn"
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
