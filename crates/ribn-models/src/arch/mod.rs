@@ -1,1 +1,12 @@
-//! Built-in model architectures (Gemma 4, Inkling 2 Mini, Qwen4-35B-A3B).
+//! Built-in model architectures.
+//!
+//! Each architecture owns its configuration parsing, declared [`ribn_core::StateLayout`], and
+//! composition of [`crate::layers`] primitives; nothing model-family specific leaks into
+//! `ribn-core`, the scheduler, or the serving adapter.
+
+pub mod gemma4;
+
+pub use gemma4::{
+    AttentionKind, DEFAULT_KV_BLOCK_TOKENS, DEFAULT_MAX_POSITION_EMBEDDINGS, Gemma4Architecture,
+    Gemma4Config, Gemma4Instance, Gemma4LayerSpec, HiddenActivation, TEXT_PREFIX, expected_tensors,
+};
