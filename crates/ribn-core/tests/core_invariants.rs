@@ -1,0 +1,836 @@
+//! Comprehensive unit & invariant tests for `ribn-core` (Milestone 1 foundation).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+use ribn_core::dtype::{
+    bf16_to_f32, f32_to_bf16, f32_to_fp16, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32,
+};
+use ribn_core::{
+    AttnMeta, BufferRef, CpuRefBackend, DType, DeviceBudget, DeviceSlice, FenceId, FinishReason,
+    GpuOps, GrammarFactory, GrammarMaskHandle, IndexerPool, InputSpan, InsertOutcome, KvBlockPool,
+    MemoryRegionId, MoeRoutingBuf, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId,
+    PrefixNamespace, RadixCache, RecurrentMeta, RecurrentPool, RequestId, RequestSpec,
+    ResidencyClass, RibnError, RopeSpec, SafeTensorsProvider, SamplingParams, Scheduler,
+    SchedulerConfig, StateLayout, StateSlotId, StateSlotSpec, StepEvent, StepOutput, StopMatcher,
+    TensorView, TensorViewMut, Utf8StreamDecoder, WeightFormat, WeightStore, WeightView,
+    apply_mask_to_logits, kl_divergence, max_top_k_logprob_diff,
+};
+
+fn ns(tenant_salt: u64) -> PrefixNamespace {
+    PrefixNamespace {
+        model_id: 1,
+        adapter_id: None,
+        tenant_salt,
+    }
+}
+
+fn simple_kv_layout(block_tokens: u32, kv_heads: u32, head_dim: u32) -> StateLayout {
+    StateLayout::new(
+        vec![StateSlotSpec::KvCache {
+            num_kv_heads: kv_heads,
+            head_dim,
+            dtype: DType::Bf16,
+            unified_k_as_v: false,
+            window: None,
+            prefix_cacheable: true,
+        }],
+        block_tokens,
+    )
+    .unwrap()
+}
+
+#[test]
+fn dtype_conversions_and_quant_formats() {
+    for &v in &[0.0_f32, -0.0, 1.0, -3.5, 128.25, 65504.0, 1e-4] {
+        let bf = bf16_to_f32(f32_to_bf16(v));
+        assert!((bf - v).abs() <= v.abs() * 0.01 + 1e-4, "bf16 mismatch for {v}: {bf}");
+        let fp16 = fp16_to_f32(f32_to_fp16(v));
+        assert!(
+            (fp16 - v).abs() <= v.abs() * 0.002 + 1e-4,
+            "fp16 mismatch for {v}: {fp16}"
+        );
+    }
+    assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
+    assert!(fp16_to_f32(f32_to_fp16(f32::INFINITY)).is_infinite());
+    assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, mant=0
+    assert!((fp8_e5m2_to_f32(0x3c) - 1.0).abs() < 1e-6); // exp=15, mant=0
+
+    assert_eq!(WeightFormat::Dense(DType::Bf16).payload_bytes(1024).unwrap(), 2048);
+    assert_eq!(WeightFormat::Mxfp8 { block_size: 32 }.payload_bytes(1024).unwrap(), 1024);
+    assert_eq!(WeightFormat::Mxfp8 { block_size: 32 }.scale_count(1024).unwrap(), 32);
+    assert_eq!(WeightFormat::Nvfp4 { block_size: 16 }.payload_bytes(1024).unwrap(), 512);
+    assert_eq!(WeightFormat::Nvfp4 { block_size: 16 }.scale_count(1024).unwrap(), 64);
+    assert!(WeightFormat::Nvfp4 { block_size: 16 }.payload_bytes(15).is_err());
+}
+
+#[test]
+fn page_arena_fence_gated_reclamation_and_conservation() {
+    // Reject invalid page sizes
+    assert!(PageArena::new(MemoryRegionId(0), 4096, 16).is_err());
+    assert!(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 0).is_err());
+
+    let mut arena = PageArena::new(MemoryRegionId(7), PAGE_SIZE_64K, 8).unwrap();
+    assert_eq!(arena.free_pages(), 8);
+    assert_eq!(arena.total_bytes(), 8 * PAGE_SIZE_64K);
+
+    let p1 = arena.alloc_pages(5).unwrap();
+    let p2 = arena.alloc_pages(3).unwrap();
+    assert_eq!(arena.free_pages(), 0);
+    assert_eq!(arena.in_use_pages(), 8);
+    assert!(arena.alloc_pages(1).is_err());
+
+    // Defer free at fence 10: pages must NOT be allocatable before fence 10 retires!
+    arena.free_deferred(FenceId(10), p1.clone()).unwrap();
+    assert_eq!(arena.free_pages(), 0);
+    assert_eq!(arena.pending_free_pages(), 5);
+    assert_eq!(arena.in_use_pages(), 3);
+    assert!(arena.alloc_pages(1).is_err());
+
+    // Double-free of pending page must be rejected.
+    assert!(arena.free_deferred(FenceId(11), vec![p1[0]]).is_err());
+
+    // Retiring fence 9 does NOT reclaim fence 10 pages.
+    assert_eq!(arena.retire_fence(FenceId(9)), 0);
+    assert_eq!(arena.free_pages(), 0);
+
+    // Retiring fence 10 reclaims all 5 pages immediately.
+    assert_eq!(arena.retire_fence(FenceId(10)), 5);
+    assert_eq!(arena.free_pages(), 5);
+    assert_eq!(arena.pending_free_pages(), 0);
+
+    // Freeing at already-retired fence 10 returns immediately to free_list.
+    arena.free_deferred(FenceId(10), p2).unwrap();
+    assert_eq!(arena.free_pages(), 8);
+    assert_eq!(arena.in_use_pages(), 0);
+    assert_eq!(arena.pending_free_pages(), 0);
+}
+
+#[test]
+fn device_budget_atomic_raii_reservation() {
+    let budget = DeviceBudget::new(1024);
+    {
+        let g1 = budget.try_reserve(600).unwrap();
+        assert_eq!(budget.reserved_bytes(), 600);
+        assert_eq!(budget.available_bytes(), 424);
+        assert!(budget.try_reserve(500).is_err());
+        let g2 = budget.try_reserve(424).unwrap();
+        assert_eq!(budget.available_bytes(), 0);
+        drop(g1);
+        assert_eq!(budget.reserved_bytes(), 424);
+        drop(g2);
+    }
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(budget.available_bytes(), 1024);
+}
+
+#[test]
+fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
+    // Gemma 4 style: 5 SWA slots + 1 Global slot with V = K, exact 64 KiB page packing!
+    // Each SWA slot: 2 kv_heads * 256 head_dim * 2 bytes (BF16) * 2 (K+V) = 2048 B/tok
+    // 5 SWA slots * 2048 B/tok * 16 tok/block = 163,840 B? Use 8 SWA slots -> 262,144 B = 4 * 64 KiB!
+    // Global slot (V=K): 2 kv_heads * 512 head_dim * 2 bytes * 1 (K only) = 2048 B/tok
+    // 2 global slots * 2048 B/tok * 16 tok/block = 65,536 B = 1 * 64 KiB!
+    let mut slots = Vec::new();
+    for _ in 0..8 {
+        slots.push(StateSlotSpec::KvCache {
+            num_kv_heads: 2,
+            head_dim: 256,
+            dtype: DType::Bf16,
+            unified_k_as_v: false,
+            window: Some(1024),
+            prefix_cacheable: true,
+        });
+    }
+    for _ in 0..2 {
+        slots.push(StateSlotSpec::KvCache {
+            num_kv_heads: 2,
+            head_dim: 512,
+            dtype: DType::Bf16,
+            unified_k_as_v: true,
+            window: None,
+            prefix_cacheable: true,
+        });
+    }
+    let gemma_layout = StateLayout::new(slots, 16).unwrap();
+    gemma_layout
+        .verify_exact_kv_page_packing(PAGE_SIZE_64K)
+        .unwrap();
+    let groups = gemma_layout.kv_groups(PAGE_SIZE_64K);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].pages_per_block, 4); // SWA group = 256 KiB = 4 * 64 KiB
+    assert_eq!(groups[1].pages_per_block, 1); // Global V=K group = 64 KiB = 1 * 64 KiB
+    assert!(!gemma_layout.requires_recurrent_sync_barrier());
+
+    // Qwen4-35B-A3B style hybrid: GDN recurrent + QSA KV + SparseIndexer
+    let qwen4_layout = StateLayout::new(
+        vec![
+            StateSlotSpec::Recurrent {
+                bytes_per_request: 131_072,
+                supports_rollback: false,
+            },
+            StateSlotSpec::KvCache {
+                num_kv_heads: 4,
+                head_dim: 128,
+                dtype: DType::Bf16,
+                unified_k_as_v: false,
+                window: None,
+                prefix_cacheable: true,
+            },
+            StateSlotSpec::SparseIndexer {
+                num_heads: 4,
+                head_dim: 64,
+                dtype: DType::Fp8E4M3,
+            },
+        ],
+        32,
+    )
+    .unwrap();
+    assert!(qwen4_layout.requires_recurrent_sync_barrier());
+
+    let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_128K, 16).unwrap();
+    let kv_pool = KvBlockPool::new(&qwen4_layout, PAGE_SIZE_128K);
+    let idx_pool = IndexerPool::new(&qwen4_layout, PAGE_SIZE_128K);
+    let rec_pool = RecurrentPool::new(&qwen4_layout, PAGE_SIZE_128K);
+
+    let kv_blk = kv_pool.alloc_block(&mut arena, kv_pool.groups()[0].group_id).unwrap();
+    let idx_pages = idx_pool.alloc_block(&mut arena).unwrap();
+    let rec_pages = rec_pool.alloc_request(&mut arena).unwrap();
+    assert!(arena.in_use_pages() > 0);
+
+    kv_pool.free_block(&mut arena, FenceId(1), kv_blk).unwrap();
+    idx_pool.free_block(&mut arena, FenceId(1), idx_pages).unwrap();
+    rec_pool.free_request(&mut arena, FenceId(1), rec_pages).unwrap();
+    arena.retire_fence(FenceId(1));
+    assert_eq!(arena.free_pages(), 16);
+}
+
+#[test]
+fn salted_radix_cache_enforces_tenant_isolation_and_lru_leaf_eviction() {
+    let mut cache = RadixCache::new(4).unwrap();
+    let tenant_a = ns(100);
+    let tenant_b = ns(200);
+    let adapter_a = PrefixNamespace {
+        model_id: 1,
+        adapter_id: Some(7),
+        tenant_salt: 100,
+    };
+
+    // Insert [1,2,3,4] -> [5,6,7,8] under tenant A
+    let n1 = match cache
+        .insert_block(tenant_a, None, vec![1, 2, 3, 4], vec![PageId(0)])
+        .unwrap()
+    {
+        InsertOutcome::Inserted { node_id } => node_id,
+        InsertOutcome::Deduplicated { .. } => panic!("expected fresh insert"),
+    };
+    let n2 = match cache
+        .insert_block(tenant_a, Some(n1), vec![5, 6, 7, 8], vec![PageId(1)])
+        .unwrap()
+    {
+        InsertOutcome::Inserted { node_id } => node_id,
+        InsertOutcome::Deduplicated { .. } => panic!("expected fresh insert"),
+    };
+
+    // Deduplication returns duplicate pages for deferred free
+    match cache
+        .insert_block(tenant_a, None, vec![1, 2, 3, 4], vec![PageId(99)])
+        .unwrap()
+    {
+        InsertOutcome::Deduplicated {
+            node_id,
+            duplicate_pages,
+        } => {
+            assert_eq!(node_id, n1);
+            assert_eq!(duplicate_pages, vec![PageId(99)]);
+        }
+        InsertOutcome::Inserted { .. } => panic!("expected deduplication"),
+    }
+    cache.unpin_nodes(&[n1]).unwrap(); // release duplicate pin
+
+    // Tenant A matches 8 tokens (when leave_at_least_one_token=true, prompt len 9 matches 8)
+    let hit_a = cache.match_prefix(tenant_a, &[1, 2, 3, 4, 5, 6, 7, 8, 9], true);
+    assert_eq!(hit_a.matched_tokens, 8);
+    assert_eq!(hit_a.pages, vec![PageId(0), PageId(1)]);
+
+    // Tenant B and adapter_id=Some(7) MUST get zero prefix match (zero cross-tenant sharing!)
+    assert_eq!(
+        cache
+            .match_prefix(tenant_b, &[1, 2, 3, 4, 5, 6, 7, 8, 9], true)
+            .matched_tokens,
+        0
+    );
+    assert_eq!(
+        cache
+            .match_prefix(adapter_a, &[1, 2, 3, 4, 5, 6, 7, 8, 9], true)
+            .matched_tokens,
+        0
+    );
+
+    // Pinned nodes cannot be evicted
+    assert!(cache.evict_lru_pages(2).is_empty());
+
+    // Unpin n2 then n1: leaf n2 evicts first, exposing n1 as a leaf which then evicts too.
+    cache.unpin_nodes(&[n2, n1]).unwrap();
+    let evicted = cache.evict_lru_pages(2);
+    assert_eq!(evicted, vec![PageId(1), PageId(0)]);
+    assert_eq!(cache.node_count(), 0);
+    assert_eq!(cache.cached_pages(), 0);
+}
+
+#[test]
+fn scheduler_fail_fast_capacity_validation() {
+    let layout = simple_kv_layout(16, 4, 128); // 4*128*2*2 = 2048 B/tok * 16 = 32 KiB -> 1 page/block
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 4).unwrap(); // max 4 blocks = 64 tokens
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 2,
+        max_model_len: 64, // needs 4 pages * 2 concurrency = 8 pages > 4!
+        max_wait_steps: 4,
+        sync_step: true,
+    };
+    let Err(err) = Scheduler::new(cfg, layout, arena) else {
+        panic!("expected CapacityExceeded");
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("max_feasible_concurrency=1"), "unexpected error: {msg}");
+    assert!(msg.contains("max_feasible_model_len=64"), "unexpected error: {msg}");
+}
+
+#[test]
+fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 6,
+        max_concurrency: 4,
+        max_model_len: 32,
+        max_wait_steps: 3,
+        sync_step: false, // async overlap enabled when eligible
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+
+    // Seed prefix [10,11,12,13] into RadixCache via request 1
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 14, 15, 16, 17])],
+            sampling: SamplingParams {
+                max_tokens: 2,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+
+    // Step 1: strict budget caps prefill chunk to 6 tokens (out of 8) -> emit_token = false
+    let p1 = sched.plan_step().unwrap().unwrap();
+    assert_eq!(p1.total_tokens(), 6);
+    assert!(!p1.sync_barrier); // async eligible
+    assert!(!p1.seqs[0].emit_token);
+    sched
+        .complete_step(StepOutput {
+            step_id: p1.step_id,
+            fence_id: FenceId(1),
+            sampled_tokens: vec![],
+            top_logprobs: None,
+        })
+        .unwrap();
+
+    // Step 2: remaining 2 prefill tokens -> emit_token = true, produces token 50
+    let p2 = sched.plan_step().unwrap().unwrap();
+    assert_eq!(p2.seqs[0].token_ids, vec![16, 17]);
+    assert!(p2.seqs[0].emit_token);
+    sched
+        .complete_step(StepOutput {
+            step_id: p2.step_id,
+            fence_id: FenceId(2),
+            sampled_tokens: vec![(1, vec![50])],
+            top_logprobs: None,
+        })
+        .unwrap();
+
+    // Enqueue a grammar-constrained request: must force sync_barrier = true!
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(2),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 88])],
+            sampling: SamplingParams {
+                max_tokens: 1,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: Some(GrammarMaskHandle(42)),
+        })
+        .unwrap();
+
+    let p3 = sched.plan_step().unwrap().unwrap();
+    assert!(p3.sync_barrier, "llguidance-constrained step must force sync_barrier=true");
+    // Request 1 gets decode priority (1 token) + Request 2 gets prefix hit of 4 tokens, so only 1 token computed!
+    assert_eq!(p3.seqs.len(), 2);
+    assert_eq!(p3.seqs[0].req_id, 1);
+    assert_eq!(p3.seqs[0].token_ids, vec![50]);
+    assert_eq!(p3.seqs[1].req_id, 2);
+    assert_eq!(p3.seqs[1].position_offset, 4);
+    assert_eq!(p3.seqs[1].token_ids, vec![88]);
+
+    let events = sched
+        .complete_step(StepOutput {
+            step_id: p3.step_id,
+            fence_id: FenceId(3),
+            sampled_tokens: vec![(1, vec![51]), (2, vec![52])],
+            top_logprobs: None,
+        })
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StepEvent::Finished {
+            req_id: RequestId(1),
+            reason: FinishReason::Length,
+            ..
+        }
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StepEvent::Finished {
+            req_id: RequestId(2),
+            reason: FinishReason::Length,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn scheduler_stress_1000_requests_with_preemption_and_cancellations_leaks_zero_pages() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let total_pages = 16u32;
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, total_pages).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 16,
+        max_concurrency: 4,
+        max_model_len: 16,
+        max_wait_steps: 4,
+        sync_step: true,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+
+    let mut next_id = 1u64;
+    let mut fence = 1u64;
+    let mut rng_state = 0x1234_5678_9abc_def0_u64;
+    let mut next_rand = || {
+        rng_state ^= rng_state << 13;
+        rng_state ^= rng_state >> 7;
+        rng_state ^= rng_state << 17;
+        rng_state
+    };
+
+    for batch in 0..250 {
+        for _ in 0..4 {
+            let tenant = (next_rand() % 3) + 1;
+            let prompt_len = 4 + ((next_rand() % 5) as usize);
+            let mut prompt = vec![100, 101, 102, 103];
+            for j in 4..prompt_len {
+                prompt.push(((next_rand() % 20) as u32) + (j as u32));
+            }
+            sched
+                .enqueue(RequestSpec {
+                    req_id: RequestId(next_id),
+                    namespace: ns(tenant),
+                    inputs: vec![InputSpan::Tokens(prompt)],
+                    sampling: SamplingParams {
+                        max_tokens: 4,
+                        ..SamplingParams::default()
+                    },
+                    eos_token_ids: vec![999],
+                    grammar_mask: if next_id.is_multiple_of(5) {
+                        Some(GrammarMaskHandle(next_id))
+                    } else {
+                        None
+                    },
+                })
+                .unwrap();
+            next_id += 1;
+        }
+
+        // Run a few steps and randomly cancel a mid-stream request
+        for step_round in 0..3 {
+            if let Some(plan) = sched.plan_step().unwrap() {
+                assert!(plan.total_tokens() <= 16);
+                let sampled: Vec<(u64, Vec<u32>)> = plan
+                    .seqs
+                    .iter()
+                    .filter(|s| s.emit_token)
+                    .map(|s| (s.req_id, vec![(batch as u32 % 50) + 1]))
+                    .collect();
+                sched
+                    .complete_step(StepOutput {
+                        step_id: plan.step_id,
+                        fence_id: FenceId(fence),
+                        sampled_tokens: sampled,
+                        top_logprobs: None,
+                    })
+                    .unwrap();
+                fence += 1;
+                if step_round == 1 && !plan.seqs.is_empty() {
+                    let victim = RequestId(plan.seqs[0].req_id);
+                    let _ = sched.cancel_request(victim).unwrap();
+                }
+            }
+        }
+    }
+
+    // Drain all remaining waiting/running requests
+    while let Some(plan) = sched.plan_step().unwrap() {
+        let sampled: Vec<(u64, Vec<u32>)> = plan
+            .seqs
+            .iter()
+            .filter(|s| s.emit_token)
+            .map(|s| (s.req_id, vec![999])) // EOS
+            .collect();
+        sched
+            .complete_step(StepOutput {
+                step_id: plan.step_id,
+                fence_id: FenceId(fence),
+                sampled_tokens: sampled,
+                top_logprobs: None,
+            })
+            .unwrap();
+        fence += 1;
+    }
+
+    assert_eq!(sched.running_len(), 0);
+    assert_eq!(sched.waiting_len(), 0);
+    sched.flush_unpinned_prefix_cache().unwrap();
+    sched.retire_fence(FenceId(fence + 1));
+    assert_eq!(sched.arena().free_pages(), total_pages as usize);
+    assert_eq!(sched.arena().in_use_pages(), 0);
+    assert_eq!(sched.arena().pending_free_pages(), 0);
+}
+
+struct ByteTokEnv {
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for ByteTokEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        s.iter().map(|&b| TokenId::from(b)).collect()
+    }
+}
+
+#[test]
+fn llguidance_cancellable_json_schema_and_cancellation() {
+    // Byte-level vocab: tokens 0..=255 are raw bytes, token 256 is EOS.
+    let mut words: Vec<Vec<u8>> = (0u8..=255).map(|b| vec![b]).collect();
+    words.push(Vec::new()); // 256 = EOS
+    let info = TokRxInfo::new(257, 256);
+    let trie = TokTrie::from(&info, &words);
+    let tok_env: llguidance::toktrie::TokEnv = Arc::new(ByteTokEnv { trie });
+
+    let factory = GrammarFactory::new(&tok_env).unwrap();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "ok": { "type": "boolean" } },
+        "required": ["ok"],
+        "additionalProperties": false
+    });
+    let mut grammar = factory.compile_json_schema(schema).unwrap();
+
+    // Step through valid JSON `{"ok":true}` byte-by-byte verifying mask allows each byte
+    for &b in br#"{"ok":true}"# {
+        let mask = grammar.compute_mask_or_eos().unwrap();
+        assert!(mask.is_allowed(u32::from(b)), "byte {:?} should be allowed", b as char);
+        let mut logits = vec![1.25_f32; 257];
+        apply_mask_to_logits(&mask, &mut logits);
+        assert!((logits[usize::from(b)] - 1.25_f32).abs() < 1e-6);
+        assert!(logits[256].is_infinite() && logits[256].is_sign_negative());
+        grammar.consume_token(u32::from(b)).unwrap();
+    }
+    assert!(grammar.is_accepting().unwrap());
+    let final_mask = grammar.compute_mask_or_eos().unwrap();
+    assert!(final_mask.is_allowed(256)); // EOS allowed!
+
+    // Verify cancellation handle aborts cleanly on mid-stream disconnect
+    let mut g2 = factory
+        .compile_json_schema(serde_json::json!({"type": "string"}))
+        .unwrap();
+    let handle = g2.cancel_handle();
+    handle.cancel();
+    assert!(g2.is_cancelled());
+    assert!(matches!(g2.compute_mask_or_eos(), Err(RibnError::Cancelled)));
+}
+
+#[test]
+fn incremental_utf8_and_stop_matcher_and_safetensors_provider() {
+    // 4-byte UTF-8 emoji '🦀' = [0xF0, 0x9F, 0xA6, 0x80] split across 4 tokens
+    let mut dec = Utf8StreamDecoder::new();
+    assert_eq!(dec.push_bytes(&[0xF0]), "");
+    assert_eq!(dec.push_bytes(&[0x9F]), "");
+    assert_eq!(dec.push_bytes(&[0xA6]), "");
+    assert_eq!(dec.push_bytes(&[0x80]), "🦀");
+    assert!(!dec.has_pending());
+
+    // Incomplete trailing byte flushes to U+FFFD on finish
+    assert_eq!(dec.push_bytes(&[0xE2, 0x82]), "");
+    assert_eq!(dec.finish(), "\u{FFFD}");
+
+    // StopMatcher withholds ambiguous prefix and truncates cleanly
+    let mut sm = StopMatcher::new(vec!["<end>".into(), "<e>".into()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(sm.push("hello <e"), "hello ");
+    assert!(!sm.is_hit());
+    assert_eq!(sm.push("nd> trailing"), "");
+    assert!(sm.is_hit());
+    assert_eq!(sm.matched_stop(), Some("<end>"));
+    assert_eq!(sm.finish(), "");
+
+    // SafeTensorsProvider validates real serialized safetensors bytes
+    let raw_f32: [f32; 4] = [1.0, -2.0, 3.5, 4.25];
+    let mut bytes_vec = Vec::new();
+    for v in raw_f32 {
+        bytes_vec.extend_from_slice(&v.to_le_bytes());
+    }
+    let tv = safetensors::tensor::TensorView::new(
+        safetensors::Dtype::F32,
+        vec![2, 2],
+        &bytes_vec,
+    )
+    .unwrap();
+    let serialized = safetensors::serialize(BTreeMap::from([("w", tv)]), None).unwrap();
+    let provider = SafeTensorsProvider::from_bytes(serialized).unwrap();
+    let store = WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice).unwrap();
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.get("w").unwrap().shape, vec![2, 2]);
+    assert_eq!(store.bytes_for_residency(ResidencyClass::PinnedDevice), 16);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() {
+    let layout = StateLayout::new(
+        vec![StateSlotSpec::KvCache {
+            num_kv_heads: 2,
+            head_dim: 4,
+            dtype: DType::Fp32,
+            unified_k_as_v: true, // test V = K unified path
+            window: None,
+            prefix_cacheable: true,
+        }],
+        4,
+    )
+    .unwrap();
+
+    let hidden = 8usize;
+    let vocab = 16usize;
+    let mut embed_w = vec![0.0_f32; vocab * hidden];
+    for t in 0..vocab {
+        for d in 0..hidden {
+            embed_w[t * hidden + d] = ((t * 7 + d * 3) as f32 * 0.05).sin();
+        }
+    }
+    let norm_w = vec![1.0_f32; hidden];
+    let mut q_w = vec![0.0_f32; hidden * hidden];
+    let mut k_w = vec![0.0_f32; hidden * hidden];
+    let mut lm_w = vec![0.0_f32; vocab * hidden];
+    for i in 0..q_w.len() {
+        q_w[i] = ((i as f32) * 0.13).cos() * 0.25;
+        k_w[i] = ((i as f32) * 0.17).sin() * 0.25;
+    }
+    for (i, v) in lm_w.iter_mut().enumerate() {
+        *v = ((i as f32) * 0.09).cos() * 0.3;
+    }
+
+    let run_forward = |backend: &mut CpuRefBackend,
+                       tokens: &[u32],
+                       pos_offset: u32,
+                       pages: Vec<PageId>|
+     -> Vec<f32> {
+        backend.scratch().reset();
+        let n = tokens.len();
+        let emb_buf = backend.register_f32(&embed_w);
+        let norm_buf = backend.register_f32(&norm_w);
+        let qw_buf = backend.register_f32(&q_w);
+        let kw_buf = backend.register_f32(&k_w);
+        let lmw_buf = backend.register_f32(&lm_w);
+        let ids_buf = backend.register_u32(tokens);
+        let positions: Vec<u32> = (0..n as u32).map(|i| pos_offset + i).collect();
+        let pos_buf = backend.register_u32(&positions);
+
+        let h_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
+        let n_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
+        let q_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
+        let k_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
+        let a_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
+        let logit_slice = backend.scratch().alloc_range(n * vocab * 4).unwrap();
+
+        let h_mut = TensorViewMut { buffer: BufferRef::Scratch(h_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let h_view = TensorView { buffer: BufferRef::Scratch(h_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let n_mut = TensorViewMut { buffer: BufferRef::Scratch(n_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let n_view = TensorView { buffer: BufferRef::Scratch(n_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let q_mut = TensorViewMut { buffer: BufferRef::Scratch(q_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let q_view = TensorView { buffer: BufferRef::Scratch(q_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let k_mut = TensorViewMut { buffer: BufferRef::Scratch(k_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let k_view = TensorView { buffer: BufferRef::Scratch(k_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let a_mut = TensorViewMut { buffer: BufferRef::Scratch(a_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let a_view = TensorView { buffer: BufferRef::Scratch(a_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
+        let l_mut = TensorViewMut { buffer: BufferRef::Scratch(logit_slice), dtype: DType::Fp32, shape: vec![n, vocab] };
+        let l_view = TensorView { buffer: BufferRef::Scratch(logit_slice), dtype: DType::Fp32, shape: vec![n, vocab] };
+
+        let emb_w_view = WeightView { buffer: emb_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![vocab, hidden] };
+        let norm_view = TensorView { buffer: norm_buf, dtype: DType::Fp32, shape: vec![hidden] };
+        let query_weight = WeightView { buffer: qw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![hidden, hidden] };
+        let key_weight = WeightView { buffer: kw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![hidden, hidden] };
+        let lmw_view = WeightView { buffer: lmw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![vocab, hidden] };
+
+        backend.embed(&emb_w_view, DeviceSlice::new(ids_buf, n), &h_mut).unwrap();
+        backend.rms_norm(&h_view, &norm_view, 1e-6, &n_mut).unwrap();
+        backend.linear(&n_view, &query_weight, &q_mut).unwrap();
+        backend.linear(&n_view, &key_weight, &k_mut).unwrap();
+
+        let rope = RopeSpec { head_dim: 4, rotary_dim: 4, theta: 10_000.0, proportional: false, interleaved: false };
+        backend.rope(&q_mut, DeviceSlice::new(pos_buf, n), rope).unwrap();
+        backend.rope(&k_mut, DeviceSlice::new(pos_buf, n), rope).unwrap();
+
+        let meta = AttnMeta {
+            num_q_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 4,
+            scale: 0.5,
+            window: None,
+            unified_k_as_v: true,
+            token_seq_indices: vec![0; n],
+            token_positions: positions,
+            seq_page_tables: vec![pages],
+            block_tokens: 4,
+        };
+        backend.kv_scatter(&k_view, None, StateSlotId(0), &meta).unwrap();
+        backend.sdpa_paged(&q_view, StateSlotId(0), &meta, &a_mut).unwrap();
+        backend.residual_add(&h_mut, &a_view, 1.0).unwrap();
+        backend.linear(&h_view, &lmw_view, &l_mut).unwrap();
+
+        let all_logits = backend.read_tensor_f32(&l_view).unwrap();
+        all_logits[(n - 1) * vocab..n * vocab].to_vec()
+    };
+
+    let full_prompt = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let pages = vec![PageId(0), PageId(1), PageId(2)];
+
+    // Cold recompute of all 12 tokens in one shot
+    let mut cold = CpuRefBackend::new(layout.clone(), 1 << 20).unwrap();
+    let cold_last_logits = run_forward(&mut cold, &full_prompt, 0, pages.clone());
+
+    // Prefix-hit path: compute first 8 tokens, then resume from pos=8 for final 4 tokens
+    let mut cached = CpuRefBackend::new(layout, 1 << 20).unwrap();
+    let _ = run_forward(&mut cached, &full_prompt[..8], 0, pages.clone());
+    let hwm_after_first = cached.scratch().high_water_mark();
+    let cached_last_logits = run_forward(&mut cached, &full_prompt[8..], 8, pages);
+    assert_eq!(cached.scratch().high_water_mark(), hwm_after_first);
+
+    let kl = kl_divergence(&cold_last_logits, &cached_last_logits).unwrap();
+    let max_lp = max_top_k_logprob_diff(&cold_last_logits, &cached_last_logits, 10).unwrap();
+    assert!(kl < 1e-6, "prefix-hit vs cold-recompute KL too high: {kl}");
+    assert!(max_lp < 1e-5, "top-10 logprob diff too high: {max_lp}");
+
+    // Also exercise MoE routing + grouped GEMM + GDN + ShortConv + GeGLU + SiLU
+    let rec_layout = StateLayout::new(
+        vec![StateSlotSpec::Recurrent {
+            bytes_per_request: 1024,
+            supports_rollback: true,
+        }],
+        4,
+    )
+    .unwrap();
+    let mut ops_ref = CpuRefBackend::new(rec_layout, 1 << 20).unwrap();
+    let x_buf = ops_ref.register_f32(&[1.0, 2.0, -1.0, 0.5]);
+    let r_logits = ops_ref.register_f32(&[0.2, 1.5, -0.3]);
+    let exp_w = ops_ref.register_f32(&[
+        1.0, 0.0, 0.0, 1.0, // expert 0: 2x2
+        0.5, 0.5, -0.5, 0.5, // expert 1: 2x2
+        2.0, 0.0, 0.0, 2.0, // expert 2: 2x2
+    ]);
+    let ids_s = ops_ref.scratch().alloc_range(4 * 4).unwrap();
+    let w_s = ops_ref.scratch().alloc_range(4 * 4).unwrap();
+    let cnt_s = ops_ref.scratch().alloc_range(3 * 4).unwrap();
+    let out_s = ops_ref.scratch().alloc_range(2 * 4).unwrap();
+    let mut routing = MoeRoutingBuf {
+        expert_ids: BufferRef::Scratch(ids_s),
+        expert_weights: BufferRef::Scratch(w_s),
+        token_counts: BufferRef::Scratch(cnt_s),
+        num_tokens: 1,
+        top_k: 2,
+        num_experts: 3,
+    };
+    ops_ref
+        .top_k_route(
+            &TensorView {
+                buffer: r_logits,
+                dtype: DType::Fp32,
+                shape: vec![1, 3],
+            },
+            2,
+            &mut routing,
+        )
+        .unwrap();
+    ops_ref
+        .moe_grouped_gemm(
+            &TensorView {
+                buffer: x_buf,
+                dtype: DType::Fp32,
+                shape: vec![1, 2],
+            },
+            &WeightView {
+                buffer: exp_w,
+                scales: None,
+                format: WeightFormat::Dense(DType::Fp32),
+                shape: vec![3, 2, 2],
+            },
+            &routing,
+            &TensorViewMut {
+                buffer: BufferRef::Scratch(out_s),
+                dtype: DType::Fp32,
+                shape: vec![1, 2],
+            },
+        )
+        .unwrap();
+    let moe_out = ops_ref
+        .read_tensor_f32(&TensorView {
+            buffer: BufferRef::Scratch(out_s),
+            dtype: DType::Fp32,
+            shape: vec![1, 2],
+        })
+        .unwrap();
+    assert_eq!(moe_out.len(), 2);
+    assert!(moe_out.iter().all(|v| v.is_finite()));
+
+    // Recurrent GDN step
+    let gdn_out_s = ops_ref.scratch().alloc_range(4 * 4).unwrap();
+    ops_ref
+        .gdn_step(
+            &TensorView {
+                buffer: x_buf,
+                dtype: DType::Fp32,
+                shape: vec![1, 4],
+            },
+            StateSlotId(0),
+            &RecurrentMeta {
+                num_heads: 2,
+                head_dim: 2,
+                token_seq_indices: vec![0],
+                seq_recurrent_pages: vec![vec![PageId(0)]],
+            },
+            &TensorViewMut {
+                buffer: BufferRef::Scratch(gdn_out_s),
+                dtype: DType::Fp32,
+                shape: vec![1, 4],
+            },
+        )
+        .unwrap();
+}

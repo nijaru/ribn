@@ -1,0 +1,20 @@
+[package]
+name = "ribn-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ribn"
+path = "src/main.rs"
+
+[dependencies]
+ribn-core = { path = "../ribn-core" }
+ribn-models = { path = "../ribn-models" }
+ribn-server = { path = "../ribn-server" }
+
+[lints]
+workspace = true

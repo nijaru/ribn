@@ -1,0 +1,343 @@
+//! Compact zero-alloc, zero-sync `GpuOps` trait (~18 portable ops) and bump-reset `ScratchArena`.
+
+use crate::dtype::{DType, WeightFormat};
+use crate::error::{Result, RibnError};
+use crate::memory::PageId;
+use crate::state::StateSlotId;
+
+/// Hardware capability flags advertised by a [`GpuOps`] implementation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct OpCapabilities {
+    pub supports_fp8: bool,
+    pub supports_mxfp8: bool,
+    pub supports_nvfp4: bool,
+    pub supports_cuda_graph: bool,
+    pub supports_async_overlap: bool,
+}
+
+/// Pre-allocated bump-reset scratch arena guaranteeing zero heap/device allocations inside
+/// `ModelInstance::forward_step`.
+#[derive(Debug)]
+pub struct ScratchArena {
+    buf: Vec<u8>,
+    offset: usize,
+    high_water_mark: usize,
+    alignment: usize,
+}
+
+impl ScratchArena {
+    /// Create a pre-allocated bump-reset scratch arena of `capacity_bytes` with `alignment`
+    /// (must be a power of two, e.g., 64 or 256 bytes).
+    pub fn new(capacity_bytes: usize, alignment: usize) -> Result<Self> {
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(RibnError::InvalidConfig(format!(
+                "ScratchArena alignment must be a power of two, got {alignment}"
+            )));
+        }
+        Ok(Self {
+            buf: vec![0u8; capacity_bytes],
+            offset: 0,
+            high_water_mark: 0,
+            alignment,
+        })
+    }
+
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[must_use]
+    pub const fn used(&self) -> usize {
+        self.offset
+    }
+
+    #[must_use]
+    pub const fn high_water_mark(&self) -> usize {
+        self.high_water_mark
+    }
+
+    /// Reset the bump pointer to 0 at step end without freeing backing memory.
+    pub fn reset(&mut self) {
+        self.offset = 0;
+    }
+
+    /// Reserve an aligned `(byte_offset, byte_len)` range inside the scratch arena.
+    pub fn alloc_range(&mut self, bytes: usize) -> Result<ScratchSlice> {
+        let mask = self.alignment - 1;
+        let aligned = (self.offset.checked_add(mask).ok_or_else(|| {
+            RibnError::OutOfMemory("ScratchArena offset overflow".into())
+        })?) & !mask;
+        let end = aligned.checked_add(bytes).ok_or_else(|| {
+            RibnError::OutOfMemory("ScratchArena allocation size overflow".into())
+        })?;
+        if end > self.buf.len() {
+            return Err(RibnError::OutOfMemory(format!(
+                "ScratchArena exhausted: requested {bytes} bytes at offset {aligned}, capacity {}",
+                self.buf.len()
+            )));
+        }
+        self.offset = end;
+        if end > self.high_water_mark {
+            self.high_water_mark = end;
+        }
+        Ok(ScratchSlice {
+            offset: aligned,
+            len: bytes,
+        })
+    }
+
+    /// Borrow an immutable byte slice for a previously allocated [`ScratchSlice`].
+    pub fn bytes(&self, slice: ScratchSlice) -> Result<&[u8]> {
+        self.buf
+            .get(slice.offset..slice.offset + slice.len)
+            .ok_or_else(|| RibnError::InvalidArgument("ScratchSlice out of bounds".into()))
+    }
+
+    /// Borrow a mutable byte slice for a previously allocated [`ScratchSlice`].
+    pub fn bytes_mut(&mut self, slice: ScratchSlice) -> Result<&mut [u8]> {
+        self.buf
+            .get_mut(slice.offset..slice.offset + slice.len)
+            .ok_or_else(|| RibnError::InvalidArgument("ScratchSlice out of bounds".into()))
+    }
+}
+
+/// Non-owning offset/length range inside a [`ScratchArena`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScratchSlice {
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// Identifier of an immutable or mutable tensor buffer owned by `ScratchArena`, `WeightStore`,
+/// or a backend buffer table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufferRef {
+    Scratch(ScratchSlice),
+    External(u64),
+}
+
+/// Non-owning read-only tensor view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorView {
+    pub buffer: BufferRef,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+}
+
+/// Non-owning mutable tensor view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorViewMut {
+    pub buffer: BufferRef,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+}
+
+/// Non-owning read-only weight tensor view carrying per-tensor [`WeightFormat`] and optional
+/// scale buffer reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WeightView {
+    pub buffer: BufferRef,
+    pub scales: Option<BufferRef>,
+    pub format: WeightFormat,
+    pub shape: Vec<usize>,
+}
+
+/// Non-owning device-resident typed slice handle (e.g., token IDs or positions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceSlice<T> {
+    pub buffer: BufferRef,
+    pub len: usize,
+    pub _marker: std::marker::PhantomData<T>,
+}
+
+impl<T> DeviceSlice<T> {
+    #[must_use]
+    pub const fn new(buffer: BufferRef, len: usize) -> Self {
+        Self {
+            buffer,
+            len,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+/// Rotary position embedding specification (supports standard, partial, and proportional `RoPE`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeSpec {
+    pub head_dim: u32,
+    pub rotary_dim: u32,
+    pub theta: f32,
+    pub proportional: bool,
+    pub interleaved: bool,
+}
+
+/// Attention execution metadata for paged ragged SDPA / SWA / QSA.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttnMeta {
+    pub num_q_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub scale: f32,
+    pub window: Option<u32>,
+    pub unified_k_as_v: bool,
+    /// Per-token sequence index and logical position within that sequence.
+    pub token_seq_indices: Vec<u32>,
+    pub token_positions: Vec<u32>,
+    /// Per-sequence KV page tables and sequence lengths.
+    pub seq_page_tables: Vec<Vec<PageId>>,
+    pub block_tokens: u32,
+}
+
+/// Recurrent-step metadata (GDN / `ShortConv`) mapping each token row to its request state page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecurrentMeta {
+    pub num_heads: u32,
+    pub head_dim: u32,
+    pub token_seq_indices: Vec<u32>,
+    pub seq_recurrent_pages: Vec<Vec<PageId>>,
+}
+
+/// On-device `MoE` routing buffer references (counts/offsets written by `top_k_route` and consumed
+/// by `moe_grouped_gemm` with zero host sync).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoeRoutingBuf {
+    pub expert_ids: BufferRef,
+    pub expert_weights: BufferRef,
+    pub token_counts: BufferRef,
+    pub num_tokens: usize,
+    pub top_k: u32,
+    pub num_experts: u32,
+}
+
+/// Output tensor returned by `ModelInstance::forward_step` (typically logits `[emit_rows, vocab]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceTensor {
+    pub view: TensorView,
+}
+
+/// Compact ~18-op portable execution surface implemented by `ribn-cuda`, `ribn-metal`, and
+/// `CpuRefBackend`.
+///
+/// Invariant 5: inside `ModelInstance::forward_step`, no op may allocate host/device memory or
+/// synchronize to host. All intermediates live in `ScratchArena`.
+pub trait GpuOps {
+    fn capabilities(&self) -> OpCapabilities;
+    fn scratch(&mut self) -> &mut ScratchArena;
+
+    fn embed(
+        &mut self,
+        weight: &WeightView,
+        ids: DeviceSlice<u32>,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn rms_norm(
+        &mut self,
+        x: &TensorView,
+        w: &TensorView,
+        eps: f32,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn add_rms_norm(
+        &mut self,
+        x: &TensorViewMut,
+        res: &TensorView,
+        w: &TensorView,
+        eps: f32,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn residual_add(
+        &mut self,
+        x: &TensorViewMut,
+        res: &TensorView,
+        scale: f32,
+    ) -> Result<()>;
+
+    fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()>;
+
+    fn rope(
+        &mut self,
+        qk: &TensorViewMut,
+        pos: DeviceSlice<u32>,
+        spec: RopeSpec,
+    ) -> Result<()>;
+
+    fn kv_scatter(
+        &mut self,
+        k: &TensorView,
+        v: Option<&TensorView>,
+        slot: StateSlotId,
+        meta: &AttnMeta,
+    ) -> Result<()>;
+
+    fn sdpa_paged(
+        &mut self,
+        q: &TensorView,
+        slot: StateSlotId,
+        meta: &AttnMeta,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn rel_pos_bias(
+        &mut self,
+        scores: &TensorViewMut,
+        bias_table: &TensorView,
+        pos: DeviceSlice<u32>,
+    ) -> Result<()>;
+
+    fn gdn_step(
+        &mut self,
+        qkv: &TensorView,
+        slot: StateSlotId,
+        meta: &RecurrentMeta,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn short_conv_step(
+        &mut self,
+        x: &TensorView,
+        w: &TensorView,
+        slot: StateSlotId,
+        meta: &RecurrentMeta,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn silu_mul(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()>;
+
+    fn geglu(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()>;
+
+    fn top_k_route(
+        &mut self,
+        logits: &TensorView,
+        k: u32,
+        routing_out: &mut MoeRoutingBuf,
+    ) -> Result<()>;
+
+    fn moe_grouped_gemm(
+        &mut self,
+        x: &TensorView,
+        experts: &WeightView,
+        routing: &MoeRoutingBuf,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn host_lookup_gather(
+        &mut self,
+        table: &WeightView,
+        ids: DeviceSlice<u32>,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
+    fn all_reduce_sum(&mut self, buf: &TensorViewMut) -> Result<()>;
+
+    fn sample_greedy(
+        &mut self,
+        logits: &TensorView,
+        softcap: Option<f32>,
+        out_tokens: DeviceSlice<u32>,
+    ) -> Result<()>;
+}
