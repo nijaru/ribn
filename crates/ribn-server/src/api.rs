@@ -1,0 +1,730 @@
+//! Wire-protocol adapters: `OpenAI` Chat Completions, `OpenAI` Responses, and Anthropic
+//! `Messages` APIs mapped onto [`crate::engine::ServingEngine`].
+//!
+//! All request bodies are parsed with strict `#[serde(deny_unknown_fields)]` types; unknown or
+//! unsupported fields yield HTTP 400.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::engine::{EngineRequest, ServingEngine, StreamEvent};
+use ribn_core::{FinishReason, SamplingParams, TokenizerBridge};
+
+/// Shared HTTP state: the serving engine, tokenizer, and model identity.
+pub struct AppState {
+    pub engine: ServingEngine,
+    pub tokenizer: Arc<dyn TokenizerBridge>,
+    pub model_name: String,
+}
+
+impl AppState {
+    fn sampling_from(
+        temperature: Option<f32>,
+        top_p: Option<f32>,
+        seed: Option<u64>,
+        max_tokens: u32,
+    ) -> SamplingParams {
+        SamplingParams {
+            temperature: temperature.unwrap_or(0.0),
+            top_p: top_p.unwrap_or(1.0),
+            top_k: 0,
+            seed: seed.unwrap_or(0),
+            max_tokens,
+            top_logprobs: None,
+        }
+    }
+}
+
+fn bad_request(message: impl std::fmt::Display) -> Response {
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        Json(
+            json!({ "error": { "message": message.to_string(), "type": "invalid_request_error" } }),
+        ),
+    )
+        .into_response()
+}
+
+fn internal_error(message: impl std::fmt::Display) -> Response {
+    (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": { "message": message.to_string(), "type": "server_error" } })),
+    )
+        .into_response()
+}
+
+fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(body).map_err(|err| bad_request(format!("invalid request body: {err}")))
+}
+
+/// OpenAI-style `role: content` prompt rendering.
+fn render_chat_prompt(messages: &[ChatMessage]) -> String {
+    messages
+        .iter()
+        .map(|m| format!("{}: {}", m.role, m.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn finish_reason_str(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Eos | FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::Cancelled => "abort",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chat Completions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// `stop` accepts a single string or an array of strings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum StopField {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StopField {
+    #[must_use]
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(s) => vec![s],
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonSchemaSpec {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub schema: Value,
+    #[serde(default)]
+    pub strict: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub json_schema: Option<JsonSchemaSpec>,
+}
+
+impl ResponseFormat {
+    /// Extract the JSON schema, rejecting unsupported format kinds.
+    pub fn schema(&self) -> Result<Option<Value>, String> {
+        match self.kind.as_str() {
+            "text" | "json_object" => Ok(None),
+            "json_schema" => match &self.json_schema {
+                Some(spec) => Ok(Some(spec.schema.clone())),
+                None => Err("response_format json_schema requires a 'schema' field".to_string()),
+            },
+            other => Err(format!("unsupported response_format type: {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatCompletionRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop: Option<StopField>,
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
+}
+
+/// `POST /v1/chat/completions` (streaming SSE and non-streaming).
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: ChatCompletionRequest = match parse_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if request.messages.is_empty() {
+        return bad_request("'messages' must contain at least one message");
+    }
+    let response_schema = match request.response_format.as_ref() {
+        Some(format) => match format.schema() {
+            Ok(schema) => schema,
+            Err(msg) => return bad_request(msg),
+        },
+        None => None,
+    };
+    let sampling = AppState::sampling_from(
+        request.temperature,
+        request.top_p,
+        request.seed,
+        request.max_tokens.unwrap_or(64),
+    );
+    let engine_request = EngineRequest {
+        prompt: render_chat_prompt(&request.messages),
+        sampling,
+        stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
+        response_schema,
+    };
+    let stream = match state.engine.submit(engine_request).await {
+        Ok(stream) => stream,
+        Err(err) => return internal_error(err),
+    };
+    let id = format!("chatcmpl-{}", stream.req_id().0);
+    let model = state.model_name.clone();
+
+    if request.stream {
+        let sse = stream
+            .flat_map(move |event| {
+                let chunk = match &event {
+                    StreamEvent::Token { text, .. } => json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }],
+                    }),
+                    StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason_str(*reason) }],
+                        "usage": {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        },
+                    }),
+                    StreamEvent::Failed { message } => json!({
+                        "error": { "message": message, "type": "server_error" },
+                    }),
+                };
+                let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
+                    vec![Ok(sse_event(&chunk))];
+                if matches!(event, StreamEvent::Finished { .. } | StreamEvent::Failed { .. }) {
+                    events.push(Ok(sse_done()));
+                }
+                futures_util::stream::iter(events)
+            })
+            .boxed();
+        axum::response::Sse::new(sse).into_response()
+    } else {
+        collect_chat(stream, id, model).await
+    }
+}
+
+async fn collect_chat(stream: crate::engine::RequestStream, id: String, model: String) -> Response {
+    let mut text = String::new();
+    let mut finish = None;
+    let mut usage = None;
+    let mut stream = stream;
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+            StreamEvent::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                finish = Some(finish_reason_str(reason));
+                usage = Some(json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }));
+                break;
+            }
+            StreamEvent::Failed { message } => return internal_error(message),
+        }
+    }
+    let Some(finish) = finish else {
+        return internal_error("stream ended without a finish event");
+    };
+    Json(json!({
+        "id": id,
+        "object": "chat.completion",
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": text },
+            "finish_reason": finish,
+        }],
+        "usage": usage.unwrap_or_else(|| json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        })),
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Responses API
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesInputItem {
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ResponsesInput {
+    Text(String),
+    Items(Vec<ResponsesInputItem>),
+}
+
+impl ResponsesInput {
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Items(items) => items
+                .iter()
+                .map(|item| match &item.role {
+                    Some(role) => format!("{role}: {}", item.content),
+                    None => item.content.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesRequest {
+    pub model: String,
+    pub input: ResponsesInput,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+}
+
+/// `POST /v1/responses` (stateless by default; streaming SSE and non-streaming).
+pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let request: ResponsesRequest = match parse_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    let prompt = request.input.render();
+    if prompt.trim().is_empty() {
+        return bad_request("'input' must not be empty");
+    }
+    let sampling = AppState::sampling_from(
+        request.temperature,
+        request.top_p,
+        None,
+        request.max_output_tokens.unwrap_or(64),
+    );
+    let engine_request = EngineRequest {
+        prompt,
+        sampling,
+        stop: Vec::new(),
+        response_schema: None,
+    };
+    let stream = match state.engine.submit(engine_request).await {
+        Ok(stream) => stream,
+        Err(err) => return internal_error(err),
+    };
+    let id = format!("resp-{}", stream.req_id().0);
+    let model = state.model_name.clone();
+
+    if request.stream {
+        let sse = stream
+            .flat_map(move |event| {
+                let events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
+                    match &event {
+                        StreamEvent::Token { text, .. } => vec![Ok(sse_event(&json!({
+                            "type": "response.output_text.delta",
+                            "response_id": id,
+                            "delta": text,
+                        })))],
+                        StreamEvent::Finished {
+                            prompt_tokens,
+                            completion_tokens,
+                            ..
+                        } => vec![
+                            Ok(sse_event(&json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": id,
+                                    "object": "response",
+                                    "model": model,
+                                    "status": "completed",
+                                    "usage": {
+                                        "input_tokens": prompt_tokens,
+                                        "output_tokens": completion_tokens,
+                                        "total_tokens": prompt_tokens + completion_tokens,
+                                    },
+                                },
+                            }))),
+                            Ok(sse_done()),
+                        ],
+                        StreamEvent::Failed { message } => vec![
+                            Ok(sse_event(&json!({ "type": "error", "message": message }))),
+                            Ok(sse_done()),
+                        ],
+                    };
+                futures_util::stream::iter(events)
+            })
+            .boxed();
+        axum::response::Sse::new(sse).into_response()
+    } else {
+        collect_responses(stream, id, model).await
+    }
+}
+
+async fn collect_responses(
+    stream: crate::engine::RequestStream,
+    id: String,
+    model: String,
+) -> Response {
+    let mut text = String::new();
+    let mut usage = None;
+    let mut stream = stream;
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+            StreamEvent::Finished {
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                usage = Some(json!({
+                    "input_tokens": prompt_tokens,
+                    "output_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }));
+                break;
+            }
+            StreamEvent::Failed { message } => return internal_error(message),
+        }
+    }
+    Json(json!({
+        "id": id,
+        "object": "response",
+        "model": model,
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": text }],
+        }],
+        "usage": usage.unwrap_or_else(|| json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        })),
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Anthropic Messages
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnthropicContentBlock {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum AnthropicContent {
+    Text(String),
+    Blocks(Vec<AnthropicContentBlock>),
+}
+
+impl AnthropicContent {
+    #[must_use]
+    pub fn render(&self) -> String {
+        match self {
+            Self::Text(text) => text.clone(),
+            Self::Blocks(blocks) => blocks
+                .iter()
+                .filter_map(|b| b.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnthropicMessage {
+    pub role: String,
+    pub content: AnthropicContent,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessagesRequest {
+    pub model: String,
+    pub messages: Vec<AnthropicMessage>,
+    pub max_tokens: u32,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub system: Option<String>,
+    #[serde(default)]
+    pub stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+}
+
+impl MessagesRequest {
+    #[must_use]
+    pub fn prompt(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(system) = &self.system {
+            parts.push(format!("system: {system}"));
+        }
+        for message in &self.messages {
+            parts.push(format!("{}: {}", message.role, message.content.render()));
+        }
+        parts.join("\n")
+    }
+}
+
+fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Eos | FinishReason::Cancelled => "end_turn",
+        FinishReason::Length => "max_tokens",
+        FinishReason::Stop => "stop_sequence",
+    }
+}
+
+/// `POST /v1/messages` (Anthropic Messages; streaming SSE and non-streaming).
+pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let request: MessagesRequest = match parse_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if request.messages.is_empty() {
+        return bad_request("'messages' must contain at least one message");
+    }
+    let sampling =
+        AppState::sampling_from(request.temperature, request.top_p, None, request.max_tokens);
+    let engine_request = EngineRequest {
+        prompt: request.prompt(),
+        sampling,
+        stop: request.stop_sequences.unwrap_or_default(),
+        response_schema: None,
+    };
+    let stream = match state.engine.submit(engine_request).await {
+        Ok(stream) => stream,
+        Err(err) => return internal_error(err),
+    };
+    let id = format!("msg_{}", stream.req_id().0);
+    let model = state.model_name.clone();
+
+    if request.stream {
+        let sse = anthropic_sse(stream, &id, &model).boxed();
+        axum::response::Sse::new(sse).into_response()
+    } else {
+        let mut text = String::new();
+        let mut usage = None;
+        let mut stop_reason = "end_turn";
+        let mut stream = stream;
+        while let Some(event) = stream.next().await {
+            match event {
+                StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+                StreamEvent::Finished {
+                    reason,
+                    prompt_tokens,
+                    completion_tokens,
+                } => {
+                    stop_reason = anthropic_stop_reason(reason);
+                    usage = Some(json!({
+                        "input_tokens": prompt_tokens,
+                        "output_tokens": completion_tokens,
+                    }));
+                    break;
+                }
+                StreamEvent::Failed { message } => return internal_error(message),
+            }
+        }
+        Json(json!({
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [{ "type": "text", "text": text }],
+            "stop_reason": stop_reason,
+            "stop_sequence": null,
+            "usage": usage.unwrap_or_else(|| json!({ "input_tokens": 0, "output_tokens": 0 })),
+        }))
+        .into_response()
+    }
+}
+
+fn anthropic_sse(
+    stream: crate::engine::RequestStream,
+    id: &str,
+    model: &str,
+) -> impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + use<>
+{
+    let message_start = axum::response::sse::Event::default()
+        .event("message_start")
+        .data(
+            json!({
+                "type": "message_start",
+                "message": {
+                    "id": id,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [],
+                    "stop_reason": null,
+                    "usage": { "input_tokens": 0, "output_tokens": 0 },
+                },
+            })
+            .to_string(),
+        );
+    futures_util::stream::once(async move { Ok(message_start) }).chain(stream.flat_map(move |event| {
+        let events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
+            match &event {
+            StreamEvent::Token { text, .. } => vec![Ok(sse_event_named(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "text_delta", "text": text },
+                }),
+            ))],
+            StreamEvent::Finished {
+                reason,
+                completion_tokens,
+                ..
+            } => vec![
+                Ok(sse_event_named(
+                    "content_block_stop",
+                    &json!({ "type": "content_block_stop", "index": 0 }),
+                )),
+                Ok(sse_event_named(
+                    "message_delta",
+                    &json!({
+                        "type": "message_delta",
+                        "delta": { "stop_reason": anthropic_stop_reason(*reason) },
+                        "usage": { "output_tokens": completion_tokens },
+                    }),
+                )),
+                Ok(sse_event_named("message_stop", &json!({ "type": "message_stop" }))),
+            ],
+            StreamEvent::Failed { message } => vec![Ok(sse_event_named(
+                "error",
+                &json!({ "type": "error", "error": { "type": "server_error", "message": message } }),
+            ))],
+        };
+        futures_util::stream::iter(events)
+    }))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CountTokensRequest {
+    pub model: String,
+    pub messages: Vec<AnthropicMessage>,
+    #[serde(default)]
+    pub system: Option<String>,
+}
+
+/// `POST /v1/messages/count_tokens` (tokenization-only; no engine admission).
+pub async fn count_tokens(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
+    let request: CountTokensRequest = match parse_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if request.messages.is_empty() {
+        return bad_request("'messages' must contain at least one message");
+    }
+    let mut prompt = String::new();
+    if let Some(system) = &request.system {
+        let _ = std::fmt::Write::write_fmt(&mut prompt, format_args!("system: {system}\n"));
+    }
+    for message in &request.messages {
+        let _ = std::fmt::Write::write_fmt(
+            &mut prompt,
+            format_args!("{}: {}\n", message.role, message.content.render()),
+        );
+    }
+    let tokens = match state.tokenizer.encode(&prompt, true) {
+        Ok(tokens) => tokens,
+        Err(err) => return internal_error(err),
+    };
+    Json(json!({ "input_tokens": tokens.len() })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// SSE helpers
+// ---------------------------------------------------------------------------
+
+fn sse_event(data: &Value) -> axum::response::sse::Event {
+    axum::response::sse::Event::default().data(data.to_string())
+}
+
+fn sse_event_named(event: &str, data: &Value) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(event)
+        .data(data.to_string())
+}
+
+fn sse_done() -> axum::response::sse::Event {
+    axum::response::sse::Event::default().data("[DONE]")
+}
+
+/// Serialize an `OpenAI` usage object (shared by tests and receipts).
+#[must_use]
+pub fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    })
+}

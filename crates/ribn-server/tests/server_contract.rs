@@ -1,0 +1,494 @@
+//! Contract tests for the Ribn v2 HTTP serving surface: real `llguidance` grammars over a real
+//! `TokTrie`, a byte-level `TokenizerBridge`, a deterministic mock `ModelRunner`, and a real
+//! `PageArena`-backed `Scheduler`. Includes the mid-stream disconnect stress test proving zero
+//! page leaks after drain + flush.
+
+use std::sync::Arc;
+
+use axum::body::{Body, HttpBody as _};
+use axum::http::{Request, StatusCode};
+use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+use ribn_core::{
+    DType, GrammarFactory, ModelRunner, PageArena, ParallelConfig, RankStepPlan, Result,
+    StateLayout, StateSlotSpec, StepOutput, TokenizerBridge,
+};
+use ribn_server::api::AppState;
+use ribn_server::engine::{EngineOptions, ServingEngine};
+use ribn_server::router::build_router;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const EOS: u32 = 256;
+const MODEL: &str = "test-model";
+
+// ---------------------------------------------------------------------------
+// Mock model runner
+// ---------------------------------------------------------------------------
+
+/// Deterministic runner emitting a fixed byte payload per request, then EOS.
+struct MockRunner {
+    layout: StateLayout,
+    output: Vec<u32>,
+    progress: std::collections::HashMap<u64, usize>,
+    fence: u64,
+}
+
+impl MockRunner {
+    fn new(output: Vec<u32>) -> Self {
+        Self {
+            layout: test_layout(),
+            output,
+            progress: std::collections::HashMap::new(),
+            fence: 0,
+        }
+    }
+}
+
+impl ModelRunner for MockRunner {
+    fn state_layout(&self) -> &StateLayout {
+        &self.layout
+    }
+
+    fn parallel_config(&self) -> ParallelConfig {
+        ParallelConfig::single_device()
+    }
+
+    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
+        self.fence += 1;
+        let mut sampled = Vec::new();
+        for plan in plans {
+            for seq in &plan.seqs {
+                if !seq.emit_token {
+                    continue;
+                }
+                let entry = self.progress.entry(seq.req_id).or_insert(0);
+                let token = if *entry < self.output.len() {
+                    let token = self.output[*entry];
+                    *entry += 1;
+                    token
+                } else {
+                    EOS
+                };
+                sampled.push((seq.req_id, vec![token]));
+            }
+        }
+        Ok(StepOutput {
+            step_id: plans.first().map_or(0, |p| p.step_id),
+            fence_id: ribn_core::FenceId(self.fence),
+            sampled_tokens: sampled,
+            top_logprobs: None,
+        })
+    }
+
+    fn wait_fence(&self, _fence_id: ribn_core::FenceId) -> Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level tokenizer bridge + grammar tokenizer env
+// ---------------------------------------------------------------------------
+
+struct ByteTokenizer;
+
+impl TokenizerBridge for ByteTokenizer {
+    fn encode(&self, text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
+        Ok(text.as_bytes().iter().map(|&b| u32::from(b)).collect())
+    }
+
+    fn token_bytes(&self, token_id: u32) -> Result<Vec<u8>> {
+        if token_id == EOS {
+            Ok(Vec::new())
+        } else {
+            Ok(vec![u8::try_from(token_id).map_err(|_| {
+                ribn_core::RibnError::InvalidArgument(format!("token {token_id} out of byte range"))
+            })?])
+        }
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        &[EOS]
+    }
+
+    fn vocab_size(&self) -> usize {
+        257
+    }
+}
+
+/// Real `llguidance` `TokTrie` over single-byte tokens (0..=255, EOS = 255 inside the trie).
+struct ByteTokEnv {
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for ByteTokEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        s.iter().map(|&b| TokenId::from(b)).collect()
+    }
+}
+
+fn byte_grammar_factory() -> Arc<GrammarFactory> {
+    let words: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    let info = TokRxInfo::new(256, 255);
+    let trie = TokTrie::from(&info, &words);
+    let env: llguidance::toktrie::TokEnv = Arc::new(ByteTokEnv { trie });
+    Arc::new(GrammarFactory::new(&env).expect("grammar factory builds"))
+}
+
+// ---------------------------------------------------------------------------
+// Shared setup
+// ---------------------------------------------------------------------------
+
+fn test_layout() -> StateLayout {
+    StateLayout::new(
+        vec![StateSlotSpec::KvCache {
+            num_kv_heads: 1,
+            head_dim: 64,
+            dtype: DType::Fp16,
+            unified_k_as_v: false,
+            window: None,
+            prefix_cacheable: true,
+        }],
+        64,
+    )
+    .expect("valid layout")
+}
+
+fn test_arena() -> PageArena {
+    PageArena::new(ribn_core::MemoryRegionId(0), ribn_core::PAGE_SIZE_64K, 256)
+        .expect("valid arena")
+}
+
+fn scheduler_config() -> ribn_core::SchedulerConfig {
+    ribn_core::SchedulerConfig {
+        max_tokens_per_step: 512,
+        max_concurrency: 16,
+        max_model_len: 1024,
+        max_wait_steps: 16,
+        sync_step: true,
+    }
+}
+
+/// Spawn an engine serving the mock output payload and wrap it in the HTTP app state.
+fn setup(output: Vec<u32>, grammar: bool) -> Arc<AppState> {
+    let engine = ServingEngine::new(
+        EngineOptions {
+            scheduler_config: scheduler_config(),
+            arena: test_arena(),
+            tokenizer: Arc::new(ByteTokenizer),
+            grammar_factory: grammar.then(byte_grammar_factory),
+            model_name: MODEL.to_owned(),
+        },
+        Box::new(MockRunner::new(output)),
+    )
+    .expect("engine spawns");
+    Arc::new(AppState {
+        engine,
+        tokenizer: Arc::new(ByteTokenizer),
+        model_name: MODEL.to_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+async fn post(app: &axum::Router, path: &str, body: Value) -> axum::response::Response {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).expect("json body")))
+        .expect("request builder");
+    app.clone().oneshot(request).await.expect("oneshot")
+}
+
+async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("body bytes")
+        .to_vec()
+}
+
+fn chat_body(stream: bool, extra: Value) -> Value {
+    let mut body = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "hi" }],
+        "stream": stream,
+        "max_tokens": 8,
+    });
+    if let (Value::Object(base), Value::Object(patch)) = (&mut body, extra) {
+        for (key, value) in patch {
+            base.insert(key, value);
+        }
+    }
+    body
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn health_and_ready_and_metrics() {
+    let state = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let app = build_router(state.clone());
+
+    let health = app.clone().oneshot(
+        Request::builder().uri("/healthz").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let ready = app.clone().oneshot(
+        Request::builder().uri("/readyz").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(ready.status(), StatusCode::OK);
+
+    let metrics = app.clone().oneshot(
+        Request::builder().uri("/metrics").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(metrics.status(), StatusCode::OK);
+    let text = String::from_utf8(body_bytes(metrics).await).unwrap();
+    assert!(text.contains("ribn_requests_total"));
+    assert!(text.contains("ribn_arena_free_pages"));
+    assert!(text.contains("ribn_arena_total_pages"));
+    assert!(text.contains("ribn_arena_pending_free_pages"));
+    assert!(text.contains("ribn_prefix_cache_pages"));
+
+    // Drain flips readiness to 503 and the arena stays fully reclaimable.
+    let report = state.engine.drain().await.expect("drain");
+    assert_eq!(report.arena.pending_free_pages, 0);
+    let ready = app.oneshot(
+        Request::builder().uri("/readyz").body(Body::empty()).unwrap(),
+    ).await.unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn chat_completions_non_stream_and_stream() {
+    let state = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let app = build_router(state);
+
+    // Non-streaming.
+    let response = post(&app, "/v1/chat/completions", chat_body(false, json!({}))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], "hi");
+    assert_eq!(value["choices"][0]["finish_reason"], "stop");
+    assert_eq!(value["usage"]["completion_tokens"], 3);
+
+    // Streaming SSE.
+    let response = post(&app, "/v1/chat/completions", chat_body(true, json!({}))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(sse.contains("chat.completion.chunk"));
+    assert!(sse.contains("\"content\":\"h\""));
+    assert!(sse.contains("\"content\":\"i\""));
+    assert!(sse.contains("[DONE]"));
+}
+
+#[tokio::test]
+async fn chat_completions_json_schema_grammar() {
+    let output = br#"{"a":"b"}"#.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
+    let state = setup(output, true);
+    let app = build_router(state);
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "required": ["a"],
+        "additionalProperties": false,
+    });
+    let body = chat_body(
+        false,
+        json!({
+            "response_format": { "type": "json_schema", "json_schema": { "name": "pair", "schema": schema } },
+            "max_tokens": 16,
+        }),
+    );
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], r#"{"a":"b"}"#);
+}
+
+#[tokio::test]
+async fn responses_api() {
+    let state = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
+    let app = build_router(state);
+
+    let body = json!({ "model": MODEL, "input": "hello", "max_output_tokens": 8 });
+    let response = post(&app, "/v1/responses", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["object"], "response");
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["output"][0]["content"][0]["text"], "ok");
+
+    let body = json!({ "model": MODEL, "input": "hello", "stream": true, "max_output_tokens": 8 });
+    let response = post(&app, "/v1/responses", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(sse.contains("response.output_text.delta"));
+    assert!(sse.contains("response.completed"));
+    assert!(sse.contains("[DONE]"));
+}
+
+#[tokio::test]
+async fn anthropic_messages_and_count_tokens() {
+    let state = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
+    let app = build_router(state);
+
+    let body = json!({
+        "model": MODEL,
+        "max_tokens": 8,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let response = post(&app, "/v1/messages", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["type"], "message");
+    assert_eq!(value["content"][0]["text"], "ok");
+    assert_eq!(value["stop_reason"], "end_turn");
+    assert_eq!(value["usage"]["output_tokens"], 3);
+
+    // Streaming.
+    let body = json!({
+        "model": MODEL,
+        "max_tokens": 8,
+        "stream": true,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let response = post(&app, "/v1/messages", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(sse.contains("message_start"));
+    assert!(sse.contains("content_block_delta"));
+    assert!(sse.contains("message_stop"));
+
+    // count_tokens: "user: hi\n" is 9 bytes.
+    let body = json!({
+        "model": MODEL,
+        "messages": [{ "role": "user", "content": "hi" }],
+    });
+    let response = post(&app, "/v1/messages/count_tokens", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["input_tokens"], 9);
+}
+
+#[tokio::test]
+async fn unknown_fields_rejected_with_400() {
+    let state = setup(vec![u32::from(b'h')], false);
+    let app = build_router(state);
+
+    let cases = [
+        ("/v1/chat/completions", chat_body(false, json!({ "bogus_field": 1 }))),
+        ("/v1/responses", json!({ "model": MODEL, "input": "hi", "bogus_field": 1 })),
+        ("/v1/messages", json!({
+            "model": MODEL,
+            "max_tokens": 8,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "bogus_field": 1,
+        })),
+        ("/v1/messages/count_tokens", json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "bogus_field": 1,
+        })),
+        // Nested unknown field inside response_format.
+        ("/v1/chat/completions", chat_body(false, json!({
+            "response_format": { "type": "text", "bogus": 1 },
+        }))),
+        // Malformed JSON is also a 400.
+        ("/v1/chat/completions", json!({ "model": MODEL })),
+    ];
+    for (path, body) in cases {
+        let request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {path} with body {body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_stream_disconnect_stress_leaks_no_pages() {
+    let output = br#"{"a":"b"}"#.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
+    let state = setup(output, true);
+    let app = build_router(state.clone());
+
+    let schema = json!({
+        "type": "object",
+        "properties": { "a": { "type": "string" } },
+        "required": ["a"],
+        "additionalProperties": false,
+    });
+    let body = chat_body(
+        true,
+        json!({
+            "response_format": { "type": "json_schema", "json_schema": { "name": "pair", "schema": schema } },
+            "max_tokens": 16,
+        }),
+    );
+
+    let total = 200usize;
+    let mut handles = Vec::with_capacity(total);
+    for index in 0..total {
+        let app = app.clone();
+        let body = body.clone();
+        handles.push(tokio::spawn(async move {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            if index % 2 == 0 {
+                // Drop the response body mid-stream: read one SSE frame, then vanish. The
+                // scoped body (and the SSE stream behind it) drops at block end, cancelling
+                // the request via the engine's drop guard.
+                let mut body = std::pin::pin!(response.into_body());
+                let _ = futures_util::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await;
+            } else {
+                let bytes = body_bytes(response).await;
+                assert!(!bytes.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&bytes).contains("[DONE]"),
+                    "completed stream missing [DONE]"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        handle.await.expect("client task");
+    }
+
+    let report = state.engine.drain().await.expect("drain");
+    let post_flush = state.engine.flush_and_arena_stats().await.expect("arena stats");
+    assert_eq!(
+        post_flush.free_pages, post_flush.total_pages,
+        "arena must be fully reclaimed after drain"
+    );
+    assert_eq!(post_flush.pending_free_pages, 0, "no pages may await fence retirement");
+    assert_eq!(post_flush.in_use_pages, 0, "no pages may stay in use");
+    assert_eq!(post_flush.prefix_cache_pages, 0, "prefix cache must be flushed");
+    assert_eq!(report.arena.free_pages, post_flush.total_pages);
+    assert!(report.cancelled_requests > 0, "dropped clients must be counted");
+
+    let snapshot = state.engine.metrics().snapshot();
+    assert_eq!(snapshot.active_requests, 0);
+    assert_eq!(snapshot.waiting_requests, 0);
+}
