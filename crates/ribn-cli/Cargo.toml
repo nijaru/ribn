@@ -15,6 +15,7 @@ path = "src/main.rs"
 ribn-core = { path = "../ribn-core" }
 ribn-models = { path = "../ribn-models" }
 ribn-server = { path = "../ribn-server" }
+serde_json.workspace = true
 
 [lints]
 workspace = true
