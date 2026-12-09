@@ -2,7 +2,7 @@
 //!
 //! Milestone 1 foundation: persistent cubin cache, vendor fast-path policy, and
 //! single-process multi-GPU communicator scaffolding. Milestone 2 bring-up: `CudaGpuOps`
-//! (deferred-launch `GpuOps` over nvcc-compiled `kernels/kernels.cu` cubins, sm_89 target)
+//! (deferred-launch `GpuOps` over nvcc-compiled `kernels/kernels.cu` cubins, `sm_89` target)
 //! and `CudaModelRunner` execute sync-step Gemma 4 on a real device, gated behind the
 //! `cuda` feature (Linux). The crate compiles with ZERO CUDA SDKs on any host; without the
 //! feature (or a device) runners fail fast rather than faking execution.
