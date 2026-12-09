@@ -768,6 +768,9 @@ pub struct Gemma4Instance {
     state_layout: StateLayout,
     /// Number of KV groups; the scheduler flattens one page per group per logical block.
     num_kv_groups: usize,
+    /// Physical pages per logical block for each KV group (a group whose block
+    /// footprint exceeds one page spans several pages per block).
+    kv_group_pages: Vec<usize>,
     /// KV group index of every declared state slot.
     group_of_slot: Vec<usize>,
     embed_name: String,
@@ -892,6 +895,7 @@ impl Gemma4Instance {
             layers,
             state_layout,
             num_kv_groups: groups.len(),
+            kv_group_pages: groups.iter().map(|g| g.pages_per_block).collect(),
             group_of_slot,
             embed_name,
             final_norm,
@@ -1139,19 +1143,39 @@ impl Gemma4Instance {
         let mut tables = Vec::with_capacity(plan.seqs.len());
         for (seq_idx, seq) in plan.seqs.iter().enumerate() {
             let flat = seq.kv_page_tables.as_slice();
-            if !flat.len().is_multiple_of(groups) {
-                return Err(RibnError::InvalidArgument(format!(
-                    "sequence {} page table holds {} pages, not a multiple of {} KV groups",
-                    seq.req_id,
-                    flat.len(),
-                    groups
-                )));
-            }
-            let blocks = flat.len() / groups;
-            let mut per_seq = Vec::with_capacity(groups);
-            for group in 0..groups {
-                per_seq.push(flat.iter().skip(group).step_by(groups).copied().collect());
-            }
+            // The scheduler flattens pages per logical block as
+            // [group0 pages, group1 pages, ...]; groups whose block footprint
+            // exceeds one page contribute several pages per block.
+            let total_ppb: usize = self.kv_group_pages.iter().sum();
+            let (blocks, per_seq) = if total_ppb == 0 {
+                (0, vec![Vec::new(); groups])
+            } else {
+                if !flat.len().is_multiple_of(total_ppb) {
+                    return Err(RibnError::InvalidArgument(format!(
+                        "sequence {} page table holds {} pages, not a multiple of {total_ppb} pages per logical block",
+                        seq.req_id,
+                        flat.len()
+                    )));
+                }
+                let blocks = flat.len() / total_ppb;
+                let mut offsets = Vec::with_capacity(groups);
+                let mut acc = 0usize;
+                for &ppb in &self.kv_group_pages {
+                    offsets.push(acc);
+                    acc += ppb;
+                }
+                // One table entry per logical block: the group's first page for
+                // that block. Remaining pages of a multi-page group block are
+                // reached by byte-offset overflow within the contiguous run.
+                let per_seq = (0..groups)
+                    .map(|g| {
+                        (0..blocks)
+                            .map(|b| flat[b * total_ppb + offsets[g]])
+                            .collect()
+                    })
+                    .collect();
+                (blocks, per_seq)
+            };
             let last_pos = seq
                 .position_offset
                 .saturating_add(seq.token_ids.len().saturating_sub(1) as u32);
