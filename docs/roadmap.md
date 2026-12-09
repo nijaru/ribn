@@ -7,6 +7,18 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
+**`v2-clean-slate` status (2026-12-09):** the active implementation candidate; `main`
+intact until replacement gates pass (the numbered order below predates the branch and
+remains the reference for unfinished items). Delivered on this branch: 6-crate
+workspace, CPU oracle, Metal and CUDA (`sm_89`) Gemma 4 E4B execution with synthetic
+and real-checkpoint parity (KL ≤ 1e-3 vs CPU), `ribn serve` on macOS/Metal and
+Linux/CUDA (`--features cuda`), host weight-store drop after device binding, and a
+Gate 0 pilot 8/8 on RTX 4090 (TTFT median 0.99 s; kernel performance is bring-up
+grade, not yet competitive). Next: adversarial review and profile-driven
+kernel/launch optimization and cold-start reduction, then Qwen4 integration once
+suitable hardware/artifacts are qualified — Qwen4-35B-A3B BF16/FP8 do not fit the
+24 GiB RTX 4090.
+
 **Top priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
 integration and serving workload. Ribn remains a general inference engine:
 keep one Rust serving owner across models and devices, and keep model-specific
