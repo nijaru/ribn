@@ -249,16 +249,16 @@ fn pair(value: &Value) -> Pair {
 }
 
 fn scheduler_for(layout: &StateLayout) -> Scheduler {
-    scheduler_for_len(layout, 64)
+    scheduler_for_len(layout, 64, 4)
 }
 
-fn scheduler_for_len(layout: &StateLayout, max_model_len: u32) -> Scheduler {
+fn scheduler_for_len(layout: &StateLayout, max_model_len: u32, max_concurrency: usize) -> Scheduler {
     let arena =
         PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena allocates");
     Scheduler::new(
         SchedulerConfig {
             max_tokens_per_step: 256,
-            max_concurrency: 4,
+            max_concurrency,
             max_model_len,
             ..SchedulerConfig::default()
         },
@@ -499,7 +499,7 @@ fn dense_hybrid_long_json() -> Value {
 fn dense_hybrid_long_context_splitk_matches_cpu_greedy() {
     let value = dense_hybrid_long_json();
     let mut pair = pair(&value);
-    let mut scheduler = scheduler_for_len(pair.cpu.state_layout(), 1024);
+    let mut scheduler = scheduler_for_len(pair.cpu.state_layout(), 1024, 1);
     let mut logits = None;
     let turn = run_turn(
         &mut pair,
