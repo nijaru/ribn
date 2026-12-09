@@ -652,7 +652,10 @@ kernel void geglu(
     float x = row[j];
     const float SQRT_2_OVER_PI = 0.7978846f;
     float inner = SQRT_2_OVER_PI * (x + 0.044715f * x * x * x);
-    float gelu = 0.5f * x * (1.0f + tanh(inner));
+    // Clamp before tanh: tanh(±20) == ±1 exactly in f32, and unclamped large
+    // arguments overflow Metal's tanh implementation (exp(2x) -> inf/inf = NaN)
+    // for |x| >~ 10, which the CPU oracle saturates correctly.
+    float gelu = 0.5f * x * (1.0f + tanh(clamp(inner, -20.0f, 20.0f)));
     ((device float*)(out + size_t(r) * n_half * 4u))[j] = gelu * row[n_half + j];
 }
 
