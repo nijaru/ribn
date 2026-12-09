@@ -1012,6 +1012,7 @@ name = "ribn-cli"
 version = "0.0.0"
 dependencies = [
  "ribn-core",
+ "ribn-cuda",
  "ribn-metal",
  "ribn-models",
  "ribn-server",

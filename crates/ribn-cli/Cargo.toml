@@ -11,8 +11,12 @@ publish = false
 name = "ribn"
 path = "src/main.rs"
 
+[features]
+cuda = ["dep:ribn-cuda", "ribn-cuda/cuda"]
+
 [dependencies]
 ribn-core = { path = "../ribn-core" }
+ribn-cuda = { path = "../ribn-cuda", optional = true }
 ribn-models = { path = "../ribn-models" }
 ribn-server = { path = "../ribn-server" }
 serde_json.workspace = true

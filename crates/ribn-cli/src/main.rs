@@ -682,15 +682,16 @@ fn run_doctor() {
 // ---------------------------------------------------------------------------
 
 fn run_serve(args: &ServeArgs) -> std::result::Result<(), CliError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
     {
-        serve_macos(args)
+        serve_impl(args)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
     {
         Err(CliError(format!(
-            "`ribn serve` on {} with model {}: the Metal ModelRunner requires macOS \
-             (this build host is {}); CUDA device execution is Milestone 2",
+            "`ribn serve` on {} with model {}: no GPU ModelRunner in this build \
+             (this build host is {}); serve requires macOS (Metal) or Linux built \
+             with --features cuda (CUDA)",
             args.bind, args.model,
             std::env::consts::OS
         )))
@@ -723,7 +724,7 @@ async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, C
 /// q/attn (2x `q_width`), k/v (2x `kv_width`), full-width logits (`vocab`), and the
 /// packed PLE buffers, with 25% headroom plus a fixed slack. Logits dominate:
 /// at the default 256-token chunk a flat 256 MiB arena exhausts scratch.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn scratch_bytes_for_chunk(
     plan: &ribn_models::ModelPlan,
     cfg: &serde_json::Value,
@@ -763,9 +764,10 @@ fn scratch_bytes_for_chunk(
         .map(|b| b.max(256 * 1024 * 1024))
 }
 
-/// Serve a Gemma 4 checkpoint directory on the Metal backend (macOS only).
-#[cfg(target_os = "macos")]
-fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
+/// Serve a Gemma 4 checkpoint directory on the host GPU backend
+/// (Metal on macOS, CUDA on Linux with the `cuda` feature).
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 
     use ribn_core::{ResidencyClass, SafeTensorsProvider, WeightStore};
@@ -839,13 +841,14 @@ fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
     let scratch_bytes = scratch_bytes_for_chunk(&plan, &cfg, scheduler_config.max_tokens_per_step)?;
 
-    let runner = cli(ribn_metal::MetalModelRunner::new(
-        &arch,
-        &plan,
-        store,
-        scratch_bytes,
-        kv_pages,
-    ))?;
+    #[cfg(target_os = "macos")]
+    let runner: Box<dyn ModelRunner> = Box::new(cli(
+        ribn_metal::MetalModelRunner::new(&arch, &plan, store, scratch_bytes, kv_pages),
+    )?);
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let runner: Box<dyn ModelRunner> = Box::new(cli(
+        ribn_cuda::CudaModelRunner::new(&arch, &plan, store, scratch_bytes, kv_pages),
+    )?);
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
@@ -866,7 +869,7 @@ fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
                 grammar_factory: None,
                 model_name: model_name.clone(),
             },
-            Box::new(runner),
+            runner,
         ))?;
         let state = Arc::new(AppState {
             engine,
