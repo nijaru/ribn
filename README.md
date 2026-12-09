@@ -1,10 +1,12 @@
 # Ribn
 
-Ribn is an early Rust inference engine for serving models across hardware.
-The experimental text paths below cover Qwen3.8 GGUF on CUDA and Gemma 4
-SafeTensors on Metal or CUDA. They are not general-purpose format loaders.
-[Qwen4-35B-A3B](benchmarks/qwen4-qualification.md) is the next integration
-workload and is not yet supported.
+Ribn is an early Rust inference engine for serving models across hardware. On this
+branch (`v2-clean-slate`), `ribn serve` runs Gemma 4 E4B BF16 SafeTensors checkpoints
+on Apple silicon (Metal) or Linux NVIDIA (`--features cuda`, `sm_89`+); it is not a
+general-purpose format loader. The `inspect`/`run` commands and Qwen3.8 GGUF paths
+described below are on `main`.
+[Qwen4-35B-A3B](benchmarks/qwen4-qualification.md) is the flagship integration target
+and is not yet supported.
 
 ## Try it
 
