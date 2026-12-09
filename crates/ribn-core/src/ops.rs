@@ -24,6 +24,9 @@ pub struct ScratchArena {
     offset: usize,
     high_water_mark: usize,
     alignment: usize,
+    /// Slices handed out via [`ScratchArena::bytes_mut`] since the last reset/take, in
+    /// write order. GPU backends copy only these host-written ranges to the device.
+    dirty: Vec<ScratchSlice>,
 }
 
 impl ScratchArena {
@@ -40,6 +43,7 @@ impl ScratchArena {
             offset: 0,
             high_water_mark: 0,
             alignment,
+            dirty: Vec::new(),
         })
     }
 
@@ -61,6 +65,14 @@ impl ScratchArena {
     /// Reset the bump pointer to 0 at step end without freeing backing memory.
     pub fn reset(&mut self) {
         self.offset = 0;
+        self.dirty.clear();
+    }
+
+    /// Drain the slices handed out via [`ScratchArena::bytes_mut`] since the last
+    /// reset or take. GPU backends use this to copy only host-written ranges to the
+    /// device instead of the whole arena high-water mark each step.
+    pub fn take_dirty_slices(&mut self) -> Vec<ScratchSlice> {
+        std::mem::take(&mut self.dirty)
     }
 
     /// Reserve an aligned `(byte_offset, byte_len)` range inside the scratch arena.
@@ -96,10 +108,17 @@ impl ScratchArena {
     }
 
     /// Borrow a mutable byte slice for a previously allocated [`ScratchSlice`].
+    ///
+    /// Records the slice as host-written (see [`ScratchArena::take_dirty_slices`]);
+    /// callers that only read must use [`ScratchArena::bytes`] so device sync stays
+    /// limited to ranges the host actually produced this step.
     pub fn bytes_mut(&mut self, slice: ScratchSlice) -> Result<&mut [u8]> {
-        self.buf
+        let out = self
+            .buf
             .get_mut(slice.offset..slice.offset + slice.len)
-            .ok_or_else(|| RibnError::InvalidArgument("ScratchSlice out of bounds".into()))
+            .ok_or_else(|| RibnError::InvalidArgument("ScratchSlice out of bounds".into()))?;
+        self.dirty.push(slice);
+        Ok(out)
     }
 }
 
