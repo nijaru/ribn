@@ -433,7 +433,33 @@ pub struct CudaGpuOps {
     /// Whether the first full-arena scratch copy has run; later steps copy only the
     /// host-written dirty slices (see `ScratchArena::take_dirty_slices`).
     scratch_primed: bool,
+    /// Captured CUDA graphs keyed by launch-sequence signature; exec handles are
+    /// stored as `usize` (raw `CUgraphExec` pointers) and destroyed in `Drop`.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    graphs: HashMap<u64, usize>,
+    /// Set when capture/instantiate failed once (or `RIBN_NO_CUDA_GRAPHS` is set):
+    /// drain then falls back to individual launches for the backend's lifetime.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    graphs_disabled: bool,
     layout: StateLayout,
+}
+
+/// Destroy every captured CUDA graph exec. Runs before fields drop, while the
+/// context `Arc` is still alive in `self`; best-effort (errors ignored at teardown).
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+impl Drop for CudaGpuOps {
+    fn drop(&mut self) {
+        if self.graphs.is_empty() {
+            return;
+        }
+        let _ = self.ctx.bind_to_thread();
+        for &exec in self.graphs.values() {
+            // SAFETY: handles were instantiated by this backend and are used nowhere else.
+            unsafe {
+                cudarc::driver::sys::cuGraphExecDestroy(exec as cudarc::driver::sys::CUgraphExec);
+            }
+        }
+    }
 }
 
 impl CudaGpuOps {
@@ -516,6 +542,8 @@ impl CudaGpuOps {
                 meta_dev,
                 pending: Vec::new(),
                 scratch_primed: false,
+                graphs: HashMap::new(),
+                graphs_disabled: std::env::var_os("RIBN_NO_CUDA_GRAPHS").is_some(),
                 layout,
             })
         }
@@ -867,6 +895,20 @@ impl CudaGpuOps {
         self.pending.clear();
     }
 
+    /// Number of captured CUDA graphs currently cached (0 when graphing is disabled
+    /// or off Linux/`cuda`).
+    #[must_use]
+    pub fn graph_count(&self) -> usize {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.graphs.len()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
     /// Copy the staged meta and host-written scratch ranges to the device.
     ///
     /// The first call after construction copies the full arena high-water mark
@@ -950,6 +992,96 @@ impl CudaGpuOps {
         }
     }
 
+    /// Hash of a pending launch sequence (kernel, grid, block, every argument): the
+    /// CUDA-graph cache key. Identical sequences replay bit-identically; any shape or
+    /// pointer change takes the capture-or-launch path instead of a stale graph.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn launch_signature(pending: &[PendingLaunch]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pending.len().hash(&mut hasher);
+        for launch in pending {
+            launch.name.hash(&mut hasher);
+            launch.grid.hash(&mut hasher);
+            launch.block.hash(&mut hasher);
+            for arg in &launch.args {
+                match arg {
+                    LaunchArg::Ptr(v) => {
+                        0u8.hash(&mut hasher);
+                        v.hash(&mut hasher);
+                    }
+                    LaunchArg::U32(v) => {
+                        1u8.hash(&mut hasher);
+                        v.hash(&mut hasher);
+                    }
+                    LaunchArg::I32(v) => {
+                        2u8.hash(&mut hasher);
+                        v.hash(&mut hasher);
+                    }
+                    LaunchArg::F32(v) => {
+                        3u8.hash(&mut hasher);
+                        v.to_bits().hash(&mut hasher);
+                    }
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    /// Submit every launch on the stream without synchronizing. Used for ordinary
+    /// drains and inside CUDA-graph capture (where kernels are recorded, not run).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn launch_all(&self, pending: &[PendingLaunch]) -> Result<()> {
+        use cudarc::driver::sys;
+        use std::ffi::c_void;
+        for launch in pending {
+            // Build the C argv: one pointer per declared kernel parameter, each pointing
+            // at the owned `LaunchArg` payload inside this launch.
+            let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
+            for arg in &launch.args {
+                let raw: *mut c_void = match arg {
+                    LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                    LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                    LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                    LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                };
+                argv.push(raw);
+            }
+            let params: *mut *mut c_void = if argv.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                argv.as_mut_ptr()
+            };
+            // SAFETY:
+            // - `launch.function` was loaded from the cubin in `new` and owns its module,
+            //   so the handle is valid for the launch; grid/block come from the `push`
+            //   helpers (nonzero, and each kernel guards threads past its logical range).
+            // - `argv` points into `launch.args`, owned by `pending`, which outlives this
+            //   call and is not mutated while the launch is being submitted. During graph
+            //   capture the driver copies the argument values into the graph.
+            // - No dynamic shared memory (0) and no extra args (null), matching every
+            //   kernel in `kernels.cu`; the context is bound by the caller and the stream
+            //   is the one all buffers were allocated/copied on.
+            let result = unsafe {
+                sys::cuLaunchKernel(
+                    launch.function.cu_function(),
+                    launch.grid.0,
+                    launch.grid.1,
+                    launch.grid.2,
+                    launch.block.0,
+                    launch.block.1,
+                    launch.block.2,
+                    0,
+                    self.stream.cu_stream(),
+                    params,
+                    std::ptr::null_mut(),
+                )
+            };
+            check_result(result, &format!("launch of kernel {}", launch.name))?;
+        }
+        Ok(())
+    }
+
     /// Launch every pending kernel on the stream in encode order, then synchronize the stream.
     ///
     /// # Errors
@@ -958,58 +1090,90 @@ impl CudaGpuOps {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             use cudarc::driver::sys;
-            use std::ffi::c_void;
             self.ctx.bind_to_thread().map_err(|err| {
                 RibnError::Execution(format!("failed to bind CUDA context: {err}"))
             })?;
             let pending = std::mem::take(&mut self.pending);
-            for launch in &pending {
-                // Build the C argv: one pointer per declared kernel parameter, each pointing
-                // at the owned `LaunchArg` payload inside this launch.
-                let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
-                for arg in &launch.args {
-                    let raw: *mut c_void = match arg {
-                        LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                        LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                        LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                        LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                    };
-                    argv.push(raw);
+            let stream = self.stream.cu_stream();
+            if !self.graphs_disabled && !pending.is_empty() {
+                let signature = Self::launch_signature(&pending);
+                if let Some(&exec) = self.graphs.get(&signature) {
+                    // SAFETY: `exec` was instantiated from this backend's own launches
+                    // (signature covers every kernel, grid, block, and argument) and is
+                    // destroyed only in `Drop`, after which no launch can reference it.
+                    let result = unsafe { sys::cuGraphLaunch(exec as sys::CUgraphExec, stream) };
+                    check_result(result, "CUDA graph launch")?;
+                    let result = unsafe { sys::cuStreamSynchronize(stream) };
+                    check_result(result, "stream synchronize after graph launch")?;
+                    return Ok(());
                 }
-                let params: *mut *mut c_void = if argv.is_empty() {
-                    std::ptr::null_mut()
-                } else {
-                    argv.as_mut_ptr()
-                };
-                // SAFETY:
-                // - `launch.function` was loaded from the cubin in `new` and owns its module,
-                //   so the handle is valid for the launch; grid/block come from the `push`
-                //   helpers (nonzero, and each kernel guards threads past its logical range).
-                // - `argv` points into `launch.args`, owned by `pending`, which outlives this
-                //   call and is not mutated while the launch is being submitted.
-                // - No dynamic shared memory (0) and no extra args (null), matching every
-                //   kernel in `kernels.cu`; the context is bound above and the stream is the
-                //   one all buffers were allocated/copied on.
-                let result = unsafe {
-                    sys::cuLaunchKernel(
-                        launch.function.cu_function(),
-                        launch.grid.0,
-                        launch.grid.1,
-                        launch.grid.2,
-                        launch.block.0,
-                        launch.block.1,
-                        launch.block.2,
-                        0,
-                        self.stream.cu_stream(),
-                        params,
-                        std::ptr::null_mut(),
+                // Cache miss: capture this sequence (recorded, not executed), instantiate
+                // it, and run this step through the graph. Any capture-stage failure
+                // disables graphing for this backend and falls through to ordinary
+                // launches below — nothing has executed yet at that point.
+                // SAFETY: the stream/context are live for this call; capture mode
+                // GLOBAL forbids other CUDA work on this thread during the window.
+                let begin = unsafe {
+                    sys::cuStreamBeginCapture_v2(
+                        stream,
+                        sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL,
                     )
                 };
-                check_result(result, &format!("launch of kernel {}", launch.name))?;
+                if begin == sys::CUresult::CUDA_SUCCESS {
+                    let launched = self.launch_all(&pending);
+                    let mut graph: sys::CUgraph = std::ptr::null_mut();
+                    let ended = unsafe {
+                        sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut graph))
+                    };
+                    let mut exec: sys::CUgraphExec = std::ptr::null_mut();
+                    if launched.is_ok()
+                        && ended == sys::CUresult::CUDA_SUCCESS
+                        && !graph.is_null()
+                    {
+                        let inst = unsafe {
+                            sys::cuGraphInstantiateWithFlags(std::ptr::from_mut(&mut exec), graph, 0)
+                        };
+                        let _ = unsafe { sys::cuGraphDestroy(graph) };
+                        if inst != sys::CUresult::CUDA_SUCCESS || exec.is_null() {
+                            exec = std::ptr::null_mut();
+                        }
+                    } else if !graph.is_null() {
+                        let _ = unsafe { sys::cuGraphDestroy(graph) };
+                    }
+                    if exec.is_null() {
+                        self.graphs_disabled = true;
+                        // Never leave the stream capturing: later launches would be
+                        // recorded instead of executed.
+                        let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+                        let _ =
+                            unsafe { sys::cuStreamIsCapturing(stream, std::ptr::from_mut(&mut status)) };
+                        if status
+                            == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
+                        {
+                            let mut stray: sys::CUgraph = std::ptr::null_mut();
+                            let _ = unsafe {
+                                sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut stray))
+                            };
+                            if !stray.is_null() {
+                                let _ = unsafe { sys::cuGraphDestroy(stray) };
+                            }
+                        }
+                    } else {
+                        self.graphs.insert(signature, exec as usize);
+                        let result = unsafe { sys::cuGraphLaunch(exec, stream) };
+                        check_result(result, "CUDA graph launch")?;
+                        let result = unsafe { sys::cuStreamSynchronize(stream) };
+                        check_result(result, "stream synchronize after graph launch")?;
+                        return Ok(());
+                    }
+                } else {
+                    self.graphs_disabled = true;
+                }
             }
+            self.launch_all(&pending)?;
             // SAFETY: `cu_stream()` is the stream created in `new`, owned by `self.stream`
             // for this call's duration; synchronizing it waits for every launch above.
-            let result = unsafe { sys::cuStreamSynchronize(self.stream.cu_stream()) };
+            let result = unsafe { sys::cuStreamSynchronize(stream) };
             check_result(result, "stream synchronize after launches")?;
             Ok(())
         }
