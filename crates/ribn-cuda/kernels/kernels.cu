@@ -383,6 +383,9 @@ extern "C" __global__ void narrow_copy(const unsigned char* src,
 // linear_gemv: x [rows, K] f32, w [N, K] (f32|bf16) -> out [rows, N] f32
 //   one 32-thread block per (row, col); shared-memory reduction identical to
 //   Metal's block_sum tree (no warp shuffle, per the port instructions).
+//   Fast paths load uint4 (8xbf16) / float4 chunks per lane when K and the
+//   weight-row alignment allow; the k-partition differs from a serial dot but
+//   stays within the parity tolerance. Scalar fallback covers odd shapes.
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void linear_gemv(const unsigned char* x,
@@ -403,8 +406,34 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
   const unsigned char* wr = w + static_cast<size_t>(col) * m->in_features * esize;
 
   float acc = 0.0f;
-  for (uint32_t k = lane; k < m->in_features; k += 32u) {
-    acc += xr[k] * load_elem(wr + static_cast<size_t>(k) * esize, m->w_dtype);
+  const uint32_t K = m->in_features;
+  const bool aligned16 = (reinterpret_cast<size_t>(wr) & 15u) == 0u;
+  if (m->w_dtype == DT_BF16 && aligned16 && K % 8u == 0u) {
+    const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+    const uint32_t blocks = K / 8u;
+    for (uint32_t b = lane; b < blocks; b += 32u) {
+      const uint4 packed = w4[b];
+      const float* xv = xr + static_cast<size_t>(b) * 8u;
+      const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (uint32_t j = 0; j < 4u; ++j) {
+        const float2 f =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[j]));
+        acc += xv[2u * j] * f.x + xv[2u * j + 1u] * f.y;
+      }
+    }
+  } else if (m->w_dtype == DT_F32 && aligned16 && K % 4u == 0u) {
+    const float4* w4 = reinterpret_cast<const float4*>(wr);
+    const uint32_t blocks = K / 4u;
+    for (uint32_t b = lane; b < blocks; b += 32u) {
+      const float4 wv = w4[b];
+      const float* xv = xr + static_cast<size_t>(b) * 4u;
+      acc += xv[0] * wv.x + xv[1] * wv.y + xv[2] * wv.z + xv[3] * wv.w;
+    }
+  } else {
+    for (uint32_t k = lane; k < K; k += 32u) {
+      acc += xr[k] * load_elem(wr + static_cast<size_t>(k) * esize, m->w_dtype);
+    }
   }
   float total = block_sum(acc, red, lane, 32u);
   if (lane == 0) {
