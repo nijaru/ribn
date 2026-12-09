@@ -1,16 +1,30 @@
-//! CUDA `ModelRunner` implementation.
+//! CUDA `ModelRunner` implementation (Linux, `sm_80`+, CUDA 13.3+).
 //!
-//! Milestone 1 establishes the runner contract without faking GPU execution:
+//! [`CudaGpuOps`](crate::ops::CudaGpuOps) never launches kernels inside
+//! `ModelInstance::forward_step`: ops encode deferred launches, the runner syncs scratch once
+//! per step, drains every pending launch (synchronizing the stream), reads the logits back,
+//! and samples greedily on the host.
+//!
+//! This module also establishes the runner contract types:
 //! - decode-only CUDA Graph batch-size bucket selection (`[1, 2, 4, 8, 16, 32, 64]`),
 //! - double-buffered 1-step-ahead step metadata slots at static device addresses,
 //! - automatic sync-barrier enforcement for `plan.sync_barrier`, forced `--sync-step`, and
-//!   recurrent slots lacking ping-pong rollback buffers,
-//! - fail-fast construction with an explicit [`RibnError::Execution`] when no CUDA device is
-//!   available (zero-SDK hosts, missing `cuda` feature, or pre-Milestone-2 runtime binding).
+//!   recurrent slots lacking ping-pong rollback buffers.
+//!
+//! On hosts without a usable CUDA device (zero-SDK hosts or a missing `cuda` feature),
+//! construction delegates to [`CudaGpuOps::new`](crate::ops::CudaGpuOps::new), which fails fast
+//! with an explicit [`RibnError::Execution`] rather than faking GPU execution.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use ribn_core::{
-    FenceId, ModelRunner, ParallelConfig, RankStepPlan, Result, RibnError, StateLayout, StepOutput,
+    BufferRef, DeviceTensor, FenceId, ModelRunner, ParallelConfig, RankStepPlan, Result,
+    RibnError, StateLayout, StepOutput, WeightStore, WeightView,
 };
+use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
+
+use crate::ops::CudaGpuOps;
 
 /// Decode-only CUDA Graph batch-size buckets. A decode step with `B` tokens runs the smallest
 /// bucket `>= B`; batches above the largest bucket or empty batches never enter a graph.
@@ -186,51 +200,173 @@ pub fn cuda_driver_probe_ok() -> bool {
     }
 }
 
-/// CUDA whole-step `ModelRunner` (Tier 1 production: Linux, `sm_80`+, CUDA 13.3+).
+/// Greedy argmax over one logit row, optionally softcapped (ties resolve to the lowest id).
+fn greedy_argmax(logits: &[f32], softcap: Option<f32>) -> Result<u32> {
+    if logits.is_empty() {
+        return Err(RibnError::InvalidArgument(
+            "cannot sample from an empty logit row".into(),
+        ));
+    }
+    let cap = |v: f32| match softcap {
+        Some(cap) if cap > 0.0 => cap * (v / cap).tanh(),
+        _ => v,
+    };
+    let mut best_id = 0u32;
+    let mut best = f32::NEG_INFINITY;
+    for (id, &raw) in logits.iter().enumerate() {
+        let value = cap(raw);
+        if value > best {
+            best = value;
+            best_id = id as u32;
+        }
+    }
+    Ok(best_id)
+}
+
+/// Synchronous single-device [`ModelRunner`] over [`CudaGpuOps`].
 ///
-/// Construction fails fast with [`RibnError::Execution`] on any host without a usable CUDA
-/// device, so a runner instance always implies executable hardware.
-#[derive(Debug)]
+/// Mirrors `CpuRefModelRunner` and `MetalModelRunner`: one [`ModelInstance`], one backend,
+/// weights registered once at construction, and host-side greedy sampling after the stream
+/// synchronizes. Construction fails fast with [`RibnError::Execution`] on any host without a
+/// usable CUDA device (via [`CudaGpuOps::new`]), so a runner instance always implies
+/// executable hardware.
 pub struct CudaModelRunner {
-    config: CudaRunnerConfig,
+    instance: Box<dyn ModelInstance>,
+    backend: CudaGpuOps,
     layout: StateLayout,
-    metadata: StepMetadataDescriptor,
+    next_fence: u64,
 }
 
 impl CudaModelRunner {
-    /// Validate the config, require a CUDA device, and initialize the runner.
+    /// Build an instance, register its weights as device buffers, and bind resolved views.
     ///
     /// # Errors
-    /// - `InvalidConfig` for malformed configuration or state layout.
-    /// - `Execution` when no CUDA device/feature is available (explicit, never a silent
-    ///   fallback to CPU or a fake GPU execution path).
-    pub fn new(config: CudaRunnerConfig, layout: StateLayout) -> Result<Self> {
-        config.validate()?;
-        if !cuda_device_available() {
-            return Err(RibnError::Execution(format!(
-                "CudaModelRunner: no CUDA device available; ribn-cuda requires Linux sm_80+ with CUDA 13.3+ and the `cuda` feature (host OS: {}, cuda feature: {})",
-                std::env::consts::OS,
-                cfg!(feature = "cuda")
-            )));
-        }
-        let metadata = StepMetadataDescriptor::new(STEP_METADATA_SLOT_BYTES, 0)?;
+    /// Propagates CUDA setup failures, architecture build failures, and missing weights.
+    pub fn new(
+        arch: &Arc<dyn ModelArchitecture>,
+        plan: &ModelPlan,
+        mut store: WeightStore,
+        scratch_bytes: usize,
+        kv_pages: u32,
+    ) -> Result<Self> {
+        let layout = plan.state_layout.clone();
+        let mut backend = CudaGpuOps::new(layout.clone(), scratch_bytes, kv_pages)?;
+        let instance = arch.build(plan, Arc::new(store.clone()))?;
+
+        let mut cache: HashMap<String, WeightView> = HashMap::new();
+        instance.bind_weights(&mut |name| {
+            if let Some(view) = cache.get(name) {
+                return Ok(view.clone());
+            }
+            let stored = store.take(name).ok_or_else(|| {
+                RibnError::NotFound(format!("weight store is missing tensor: {name}"))
+            })?;
+            let id = backend.register_weight(&stored.data)?;
+            let scales = stored
+                .scales
+                .as_ref()
+                .map(|s| backend.register_weight(s).map(BufferRef::External))
+                .transpose()?;
+            let view = WeightView {
+                buffer: BufferRef::External(id),
+                scales,
+                format: stored.format,
+                shape: stored.shape.clone(),
+            };
+            cache.insert(name.to_owned(), view.clone());
+            Ok(view)
+        })?;
+
         Ok(Self {
-            config,
+            instance,
+            backend,
             layout,
-            metadata,
+            next_fence: 1,
         })
     }
 
-    /// Borrow the runner configuration.
+    /// Borrow the CUDA backend (tests read activations through it).
     #[must_use]
-    pub const fn config(&self) -> &CudaRunnerConfig {
-        &self.config
+    pub const fn backend(&self) -> &CudaGpuOps {
+        &self.backend
     }
 
-    /// Borrow the double-buffered step metadata descriptor.
+    /// Mutably borrow the CUDA backend.
+    pub fn backend_mut(&mut self) -> &mut CudaGpuOps {
+        &mut self.backend
+    }
+
+    /// Borrow the wrapped model instance.
     #[must_use]
-    pub const fn metadata(&self) -> &StepMetadataDescriptor {
-        &self.metadata
+    pub fn instance(&self) -> &dyn ModelInstance {
+        self.instance.as_ref()
+    }
+
+    /// Execute one step, keeping the pre-sampling logits.
+    ///
+    /// Mirrors `CpuRefModelRunner::execute_step_with_logits` and
+    /// `MetalModelRunner::execute_step_with_logits`: the returned tensor lives in the scratch
+    /// arena and is only valid until the next step.
+    ///
+    /// # Errors
+    /// Propagates forward execution, submission, and sampling failures.
+    pub fn execute_step_with_logits(
+        &mut self,
+        plans: &[RankStepPlan],
+    ) -> Result<(StepOutput, DeviceTensor)> {
+        let [plan] = plans else {
+            return Err(RibnError::InvalidConfig(format!(
+                "CudaModelRunner executes a single rank per step, got {} plans",
+                plans.len()
+            )));
+        };
+        self.backend.begin_step();
+        let logits = self.instance.forward_step(plan, &mut self.backend)?;
+        self.backend.sync_scratch()?;
+        self.backend.drain_pending()?;
+
+        let mut dims = logits.view.shape.iter().rev();
+        let vocab = *dims
+            .next()
+            .ok_or_else(|| RibnError::Execution("logits tensor is missing a vocab dim".into()))?;
+        let rows: usize = dims.product();
+        let all = self.backend.read_f32(&logits.view)?;
+        if all.len() != rows * vocab {
+            return Err(RibnError::Execution(format!(
+                "logits tensor holds {} values, expected {rows}x{vocab}",
+                all.len()
+            )));
+        }
+
+        let softcap = self.instance.logit_softcap();
+        let mut sampled_tokens = Vec::new();
+        let mut row = 0usize;
+        for seq in &plan.seqs {
+            let end = row + seq.token_ids.len();
+            if end > rows {
+                return Err(RibnError::Execution(
+                    "model emitted fewer logit rows than the step planned".into(),
+                ));
+            }
+            if seq.emit_token {
+                let last = end - 1;
+                let token = greedy_argmax(&all[last * vocab..last * vocab + vocab], softcap)?;
+                sampled_tokens.push((seq.req_id, vec![token]));
+            }
+            row = end;
+        }
+
+        let fence = FenceId(self.next_fence);
+        self.next_fence = self.next_fence.saturating_add(1);
+        Ok((
+            StepOutput {
+                step_id: plan.step_id,
+                fence_id: fence,
+                sampled_tokens,
+                top_logprobs: None,
+            },
+            logits,
+        ))
     }
 }
 
@@ -244,18 +380,12 @@ impl ModelRunner for CudaModelRunner {
     }
 
     fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
-        // Unreachable on a successfully constructed runner without the Milestone 2 execution
-        // binding; kept explicit so no code path can fake device execution.
-        let _ = plans;
-        Err(RibnError::Execution(
-            "CudaModelRunner::execute_step: device execution binding lands in Milestone 2 (cutile cubin launch + CUDA Graph capture)".into(),
-        ))
+        self.execute_step_with_logits(plans)
+            .map(|(output, _logits)| output)
     }
 
-    fn wait_fence(&self, fence_id: FenceId) -> Result<()> {
-        let _ = fence_id;
-        Err(RibnError::Execution(
-            "CudaModelRunner::wait_fence: no in-flight device work; fence retirement lands with the Milestone 2 execution binding".into(),
-        ))
+    fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
+        // `drain_pending` synchronizes the stream before `execute_step` returns.
+        Ok(())
     }
 }

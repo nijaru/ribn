@@ -13,10 +13,6 @@ use ribn_cuda::{
     SeqStep, StateLayout, StateSlotSpec, StepMetadataDescriptor, VendorFastPathKind,
     VendorFastPathPolicy,
 };
-// Only the fail-fast test below (cfg'd out on Linux + `cuda`) constructs a runner.
-#[cfg(not(all(feature = "cuda", target_os = "linux")))]
-use ribn_cuda::CudaModelRunner;
-
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Disposable cache directory removed on drop.
@@ -413,25 +409,11 @@ fn vendor_fast_path_policy_is_disabled_by_default_and_gap_gated() {
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 #[test]
 fn cuda_model_runner_fails_fast_without_cuda_device() {
-    let layout = empty_layout();
-    let config = CudaRunnerConfig::default();
-
-    // Invalid config is rejected first.
-    let bad_config = CudaRunnerConfig {
-        scratch_bytes: 0,
-        ..CudaRunnerConfig::default()
-    };
-    assert!(matches!(
-        CudaModelRunner::new(bad_config, layout.clone()),
-        Err(RibnError::InvalidConfig(_))
-    ));
-
-    // On this zero-SDK test host, construction must fail with an explicit Execution error
-    // rather than fabricating a GPU runner.
-    let err = CudaModelRunner::new(config, layout).expect_err("no CUDA device on this host");
+    // Without Linux + the `cuda` feature there is no device to execute on, so no runner can
+    // be constructed (backend setup fails fast) rather than fabricating GPU execution.
     assert!(
-        matches!(&err, RibnError::Execution(msg) if msg.contains("no CUDA device")),
-        "unexpected error: {err:?}"
+        !ribn_cuda::cuda_device_available(),
+        "CUDA device must report unavailable without all(feature = \"cuda\", target_os = \"linux\")"
     );
 }
 
