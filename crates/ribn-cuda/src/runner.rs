@@ -2,8 +2,8 @@
 //!
 //! [`CudaGpuOps`](crate::ops::CudaGpuOps) never launches kernels inside
 //! `ModelInstance::forward_step`: ops encode deferred launches, the runner syncs scratch once
-//! per step, drains every pending launch (synchronizing the stream), reads the logits back,
-//! and samples greedily on the host.
+//! per step, drains every pending launch (synchronizing the stream), and samples greedily
+//! on the device (`sample_greedy`), reading back one token id per logit row.
 //!
 //! This module also establishes the runner contract types:
 //! - decode-only CUDA Graph batch-size bucket selection (`[1, 2, 4, 8, 16, 32, 64]`),
@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ribn_core::{
-    BufferRef, DeviceTensor, FenceId, ModelRunner, ParallelConfig, RankStepPlan, Result,
-    RibnError, StateLayout, StepOutput, WeightStore, WeightView,
+    BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner, ParallelConfig,
+    RankStepPlan, Result, RibnError, StateLayout, StepOutput, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -200,34 +200,11 @@ pub fn cuda_driver_probe_ok() -> bool {
     }
 }
 
-/// Greedy argmax over one logit row, optionally softcapped (ties resolve to the lowest id).
-fn greedy_argmax(logits: &[f32], softcap: Option<f32>) -> Result<u32> {
-    if logits.is_empty() {
-        return Err(RibnError::InvalidArgument(
-            "cannot sample from an empty logit row".into(),
-        ));
-    }
-    let cap = |v: f32| match softcap {
-        Some(cap) if cap > 0.0 => cap * (v / cap).tanh(),
-        _ => v,
-    };
-    let mut best_id = 0u32;
-    let mut best = f32::NEG_INFINITY;
-    for (id, &raw) in logits.iter().enumerate() {
-        let value = cap(raw);
-        if value > best {
-            best = value;
-            best_id = id as u32;
-        }
-    }
-    Ok(best_id)
-}
-
 /// Synchronous single-device [`ModelRunner`] over [`CudaGpuOps`].
 ///
 /// Mirrors `CpuRefModelRunner` and `MetalModelRunner`: one [`ModelInstance`], one backend,
-/// weights registered once at construction, and host-side greedy sampling after the stream
-/// synchronizes. Construction fails fast with [`RibnError::Execution`] on any host without a
+/// weights registered once at construction, and device-side greedy sampling
+/// (`sample_greedy`) after the stream synchronizes. Construction fails fast with [`RibnError::Execution`] on any host without a
 /// usable CUDA device (via [`CudaGpuOps::new`]), so a runner instance always implies
 /// executable hardware.
 pub struct CudaModelRunner {
@@ -322,23 +299,41 @@ impl CudaModelRunner {
         };
         self.backend.begin_step();
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
-        self.backend.sync_scratch()?;
-        self.backend.drain_pending()?;
 
+        // Device-side greedy argmax over every logit row: `sample_greedy` applies the
+        // instance softcap with lowest-id tie-breaking, matching the former host scan.
+        // Only one u32 per row comes back instead of the full [rows, vocab] logits
+        // (1 MiB per decode row at vocab 262144, far more across a prefill chunk).
         let mut dims = logits.view.shape.iter().rev();
         let vocab = *dims
             .next()
             .ok_or_else(|| RibnError::Execution("logits tensor is missing a vocab dim".into()))?;
         let rows: usize = dims.product();
-        let all = self.backend.read_f32(&logits.view)?;
-        if all.len() != rows * vocab {
+        if rows == 0 || vocab == 0 {
+            return Err(RibnError::Execution("logits tensor has an empty dim".into()));
+        }
+        let softcap = self.instance.logit_softcap();
+        let out_tokens = DeviceSlice::<u32>::new(
+            BufferRef::Scratch(
+                self.backend
+                    .scratch()
+                    .alloc_range(rows.saturating_mul(size_of::<u32>()))?,
+            ),
+            rows,
+        );
+        let token_buffer = out_tokens.buffer;
+        self.backend
+            .sample_greedy(&logits.view, softcap, out_tokens)?;
+        self.backend.sync_scratch()?;
+        self.backend.drain_pending()?;
+
+        let tokens = self.backend.read_u32s(&token_buffer, rows)?;
+        if tokens.len() != rows {
             return Err(RibnError::Execution(format!(
-                "logits tensor holds {} values, expected {rows}x{vocab}",
-                all.len()
+                "device argmax returned {} tokens, expected {rows}",
+                tokens.len()
             )));
         }
-
-        let softcap = self.instance.logit_softcap();
         let mut sampled_tokens = Vec::new();
         let mut row = 0usize;
         for seq in &plan.seqs {
@@ -349,8 +344,12 @@ impl CudaModelRunner {
                 ));
             }
             if seq.emit_token {
-                let last = end - 1;
-                let token = greedy_argmax(&all[last * vocab..last * vocab + vocab], softcap)?;
+                let token = tokens[end - 1];
+                if token == u32::MAX {
+                    return Err(RibnError::Execution(
+                        "device argmax found no finite logit in row".into(),
+                    ));
+                }
                 sampled_tokens.push((seq.req_id, vec![token]));
             }
             row = end;
