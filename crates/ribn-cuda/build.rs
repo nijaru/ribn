@@ -40,8 +40,16 @@ fn main() {
 }
 
 fn compile(nvcc: &Path, source: &Path, cubin: &Path) {
-    let status = Command::new(nvcc)
-        .args(["-O3", "-std=c++17", "-arch=sm_89", "-cubin"])
+    let mut command = Command::new(nvcc);
+    command.args(["-O3", "-std=c++17", "-arch=sm_89", "-cubin"]);
+    // nvcc 13.3 rejects host gcc > 15 (Fedora's default gcc 16); prefer gcc-15
+    // as the host compiler when present, else override nvcc's version check.
+    if Path::new("/usr/bin/gcc-15").is_file() {
+        command.args(["-ccbin", "gcc-15"]);
+    } else {
+        command.arg("-allow-unsupported-compiler");
+    }
+    let status = command
         .arg(source)
         .arg("-o")
         .arg(cubin)
