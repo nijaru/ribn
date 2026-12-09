@@ -157,6 +157,7 @@ struct SdpaMeta {
   uint32_t page_size;
   uint32_t table_off;
   uint32_t slot_off;
+  uint32_t splits;
 };
 
 struct ActMeta {
@@ -598,7 +599,10 @@ extern "C" __global__ void kv_scatter(const unsigned char* k,
 
 // ---------------------------------------------------------------------------
 // sdpa_paged: batched online-softmax paged FlashAttention over one block
-//   per (token, query head): blockIdx.x = token, blockIdx.y = qh, 128 threads.
+//   per (token, query head, split): blockIdx.x = token, blockIdx.y = qh,
+//   blockIdx.z = split-K index, 128 threads. Splits>1 write unnormalized
+//   partials ([token][qh][split][hd] f32 + [token][qh][split] float2 max/sum)
+//   merged by sdpa_reduce; splits==1 writes the normalized output directly.
 //   Supports GQA, sliding window, and unified V = K.
 // ---------------------------------------------------------------------------
 
@@ -607,6 +611,8 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
                                       const unsigned int* pos,
                                       unsigned char* kv,
                                       unsigned char* out,
+                                      float* partials,
+                                      float2* maxsums,
                                       const unsigned char* meta_ptr) {
   __shared__ float qsh[1024];
   __shared__ float wsh[128];
@@ -642,11 +648,19 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
   float running_sum = 0.0f;
 
   uint32_t kv_len = p - first + 1u;
-  for (uint32_t chunk0 = 0u; chunk0 < kv_len; chunk0 += 128u) {
+  // This split's slice of the KV range (empty when splits > kv_len chunks).
+  uint32_t splits = m->splits;
+  uint32_t per = (kv_len + splits - 1u) / splits;
+  uint32_t begin = blockIdx.z * per;
+  uint32_t end = begin + per < kv_len ? begin + per : kv_len;
+  if (begin > end) {
+    begin = end;
+  }
+  for (uint32_t chunk0 = begin; chunk0 < end; chunk0 += 128u) {
     uint32_t local = chunk0 + tid;
     float score = -1e38f;
     uint32_t kvpos = first + local;
-    bool valid = local < kv_len;
+    bool valid = local < end;
     if (valid) {
       uint32_t page_idx = kvpos / m->block_tokens;
       uint32_t page_off = kvpos - page_idx * m->block_tokens;
@@ -697,13 +711,78 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
     __syncthreads();
   }
 
-  float inv_sum = 1.0f / running_sum;
+  if (splits <= 1u) {
+    float inv_sum = 1.0f / running_sum;
+    float* op = reinterpret_cast<float*>(out + static_cast<size_t>(token) * m->num_q_heads * hd * 4u +
+                                         static_cast<size_t>(qh) * hd * 4u);
+    for (uint32_t j = 0; j < 8u; j++) {
+      uint32_t d = tid + j * 128u;
+      if (d < hd) {
+        op[d] = acc[j] * inv_sum;
+      }
+    }
+    return;
+  }
+  size_t pidx =
+      (static_cast<size_t>(token) * m->num_q_heads + qh) * splits + blockIdx.z;
+  float* pp = partials + pidx * hd;
+  for (uint32_t j = 0; j < 8u; j++) {
+    uint32_t d = tid + j * 128u;
+    if (d < hd) {
+      pp[d] = acc[j];
+    }
+  }
+  if (tid == 0u) {
+    maxsums[pidx] = make_float2(running_max, running_sum);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// sdpa_reduce: merge sdpa_paged split-K partials with exact rescaling.
+//   one 128-thread block per (token, qhead). Thread 0 folds the (max, sum)
+//   pairs into per-split weights in shared memory; all threads then combine.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void sdpa_reduce(const float2* maxsums,
+                                       const float* partials,
+                                       unsigned char* out,
+                                       const unsigned char* meta_ptr) {
+  __shared__ float wgt[16];
+  __shared__ float inv_denom;
+  const SdpaMeta* m = reinterpret_cast<const SdpaMeta*>(meta_ptr);
+  uint32_t token = blockIdx.x;
+  uint32_t qh = blockIdx.y;
+  uint32_t tid = threadIdx.x;
+  if (token >= m->num_tokens || qh >= m->num_q_heads) {
+    return;
+  }
+  const uint32_t splits = m->splits;
+  const uint32_t hd = m->head_dim;
+  const size_t base = (static_cast<size_t>(token) * m->num_q_heads + qh) * splits;
+  if (tid == 0u) {
+    float gmax = -1e38f;
+    for (uint32_t s = 0; s < splits; s++) {
+      gmax = fmaxf(gmax, maxsums[base + s].x);
+    }
+    float denom = 0.0f;
+    for (uint32_t s = 0; s < splits; s++) {
+      float w = expf(maxsums[base + s].x - gmax) * maxsums[base + s].y;
+      wgt[s] = w;
+      denom += w;
+    }
+    inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;
+  }
+  __syncthreads();
   float* op = reinterpret_cast<float*>(out + static_cast<size_t>(token) * m->num_q_heads * hd * 4u +
                                        static_cast<size_t>(qh) * hd * 4u);
   for (uint32_t j = 0; j < 8u; j++) {
     uint32_t d = tid + j * 128u;
     if (d < hd) {
-      op[d] = acc[j] * inv_sum;
+      float v = 0.0f;
+      for (uint32_t s = 0; s < splits; s++) {
+        v += partials[(base + s) * hd + d] * wgt[s];
+      }
+      op[d] = v * inv_denom;
     }
   }
 }

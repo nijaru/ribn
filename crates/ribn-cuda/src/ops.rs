@@ -40,7 +40,7 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 19] = [
+const KERNELS: [&str; 20] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -51,6 +51,7 @@ const KERNELS: [&str; 19] = [
     "rope",
     "kv_scatter",
     "sdpa_paged",
+    "sdpa_reduce",
     "silu_mul",
     "geglu",
     "top_k_route",
@@ -165,6 +166,56 @@ struct SdpaMeta {
     page_size: u32,
     table_off: u32,
     slot_off: u32,
+    /// Split-K factor for `sdpa_paged` (grid.z); 1 = direct normalized output.
+    splits: u32,
+}
+
+/// Fixed device capacity for `sdpa_paged` split-K partials (acc + max/sum pairs).
+/// Allocated once at construction so capture-era launches never allocate.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const SDPA_PARTIALS_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum split-K factor for `sdpa_paged`.
+const SDPA_MAX_SPLITS: usize = 16;
+
+/// Choose the split-K factor for one `sdpa_paged` launch. One block per
+/// (token, qhead) starves the GPU at decode (8 blocks for a single token);
+/// when the longest attended length exceeds one 128-position chunk, split
+/// the KV range across grid.z blocks targeting ~384 blocks, bounded by the
+/// persistent partials capacity. Partials merge in `sdpa_reduce` with exact
+/// online-softmax rescaling per split.
+fn sdpa_splits(meta: &AttnMeta, window: u32) -> usize {
+    let max_kv = meta
+        .token_positions
+        .iter()
+        .map(|&p| {
+            let first = if window > 0 && p + 1 > window {
+                p + 1 - window
+            } else {
+                0
+            };
+            (p - first + 1) as usize
+        })
+        .max()
+        .unwrap_or(0);
+    if max_kv <= 128 {
+        return 1;
+    }
+    let blocks = meta.token_positions.len().max(1) * meta.num_q_heads.max(1) as usize;
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(unused_mut))]
+    let mut splits = 384usize
+        .div_ceil(blocks)
+        .min(max_kv.div_ceil(128))
+        .min(SDPA_MAX_SPLITS);
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        let per_split =
+            meta.token_positions.len() * meta.num_q_heads as usize * (meta.head_dim as usize * 4 + 8);
+        if let Some(cap) = SDPA_PARTIALS_BYTES.checked_div(per_split) {
+            splits = splits.min(cap);
+        }
+    }
+    splits.max(1)
 }
 
 #[repr(C)]
@@ -425,6 +476,10 @@ pub struct CudaGpuOps {
     /// Unified physical page arena (KV tokens and recurrent state share `PageId` space).
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     kv_dev: CudaSlice<u8>,
+    /// Persistent split-K partials for `sdpa_paged`: `[token][qhead][split][head_dim]`
+    /// accumulators followed by `[token][qhead][split]` (max, sum) pairs.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    sdpa_partials: CudaSlice<u8>,
     /// Host bump staging for meta structs and index arrays; copied to `meta_dev` per step.
     meta_host: Vec<u8>,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -528,6 +583,13 @@ impl CudaGpuOps {
                         "failed to allocate {META_CAPACITY} meta bytes: {err}"
                     ))
                 })?;
+            let sdpa_partials: CudaSlice<u8> = stream
+                .alloc_zeros(SDPA_PARTIALS_BYTES)
+                .map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {SDPA_PARTIALS_BYTES} sdpa partial bytes: {err}"
+                    ))
+                })?;
             Ok(Self {
                 ctx,
                 stream,
@@ -538,6 +600,7 @@ impl CudaGpuOps {
                 weights: HashMap::new(),
                 next_weight_id: 1,
                 kv_dev,
+                sdpa_partials,
                 meta_host: Vec::new(),
                 meta_dev,
                 pending: Vec::new(),
@@ -752,6 +815,14 @@ impl CudaGpuOps {
             // Unreachable in practice: no instance can be constructed off Linux + `cuda`.
             LaunchArg::Ptr(off)
         }
+    }
+
+    /// Base device pointer of the persistent split-K partials buffer, plus `extra` bytes.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn sdpa_partials_ptr_arg(&self, extra: u64) -> LaunchArg {
+        LaunchArg::Ptr(
+            device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra),
+        )
     }
 
     /// Device pointer argument for the base of the unified KV/state arena.
@@ -1627,6 +1698,8 @@ impl GpuOps for CudaGpuOps {
         let num_seqs = meta.seq_page_tables.len();
         let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
         let table = padded_table(&meta.seq_page_tables, page_stride);
+        let window = meta.window.unwrap_or(0);
+        let splits = sdpa_splits(meta, window);
         let table_off = size_of::<SdpaMeta>().next_multiple_of(META_ALIGN);
         let base = self.stage_struct(&SdpaMeta {
             num_tokens: num_tokens as u32,
@@ -1634,7 +1707,7 @@ impl GpuOps for CudaGpuOps {
             num_kv_heads: meta.num_kv_heads,
             head_dim: meta.head_dim,
             scale: meta.scale,
-            window: meta.window.unwrap_or(0),
+            window,
             unified: u32::from(meta.unified_k_as_v),
             kv_dtype: dtype_tag(kv_dtype)?,
             block_tokens: meta.block_tokens,
@@ -1644,6 +1717,7 @@ impl GpuOps for CudaGpuOps {
             page_size: PAGE_SIZE_64K as u32,
             table_off: table_off as u32,
             slot_off: slot_off as u32,
+            splits: splits as u32,
         })?;
         let staged_table = self.stage_u32s(&table)?;
         debug_assert_eq!(staged_table, base + table_off as u64);
@@ -1651,9 +1725,22 @@ impl GpuOps for CudaGpuOps {
         let pos_off = self.stage_u32s(&meta.token_positions)?;
         let q_pair = self.resolve(&q.buffer)?;
         let out_pair = self.resolve(&out.buffer)?;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let acc_bytes = (num_tokens * meta.num_q_heads as usize * splits
+            * meta.head_dim as usize
+            * 4) as u64;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let ms_off = acc_bytes.next_multiple_of(16);
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let (partials_arg, ms_arg) = (
+            self.sdpa_partials_ptr_arg(0),
+            self.sdpa_partials_ptr_arg(ms_off),
+        );
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let (partials_arg, ms_arg) = (LaunchArg::Ptr(0), LaunchArg::Ptr(0));
         self.push(
             "sdpa_paged",
-            (dim1(num_tokens), dim1(meta.num_q_heads as usize), 1),
+            (dim1(num_tokens), dim1(meta.num_q_heads as usize), dim1(splits)),
             (128, 1, 1),
             vec![
                 ptr_arg(q_pair),
@@ -1661,9 +1748,25 @@ impl GpuOps for CudaGpuOps {
                 self.meta_ptr_arg(pos_off),
                 self.kv_ptr_arg(),
                 ptr_arg(out_pair),
+                partials_arg,
+                ms_arg,
                 self.meta_ptr_arg(base),
             ],
-        )
+        )?;
+        if splits > 1 {
+            self.push(
+                "sdpa_reduce",
+                (dim1(num_tokens), dim1(meta.num_q_heads as usize), 1),
+                (128, 1, 1),
+                vec![
+                    ms_arg,
+                    partials_arg,
+                    ptr_arg(out_pair),
+                    self.meta_ptr_arg(base),
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     fn rel_pos_bias(
