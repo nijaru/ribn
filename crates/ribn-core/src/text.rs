@@ -15,6 +15,18 @@ pub trait TokenizerBridge: Send + Sync {
     fn token_bytes(&self, token_id: u32) -> Result<Vec<u8>>;
     fn eos_token_ids(&self) -> &[u32];
     fn vocab_size(&self) -> usize;
+
+    /// Render chat `role`/`content` messages into a single prompt string.
+    ///
+    /// The default is the plain `role: content` line format; model bridges
+    /// override it with their native chat template.
+    fn render_chat(&self, messages: &[(String, String)]) -> String {
+        messages
+            .iter()
+            .map(|(role, content)| format!("{role}: {content}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Incremental UTF-8 byte-stream decoder that withholds incomplete trailing multi-byte UTF-8

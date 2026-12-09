@@ -14,7 +14,9 @@ pub enum GatedActivation {
     SwiGl,
 }
 
-/// Shared gated MLP execution.
+/// Shared gated MLP execution using caller-provided or freshly allocated `[rows, intermediate]`
+/// gate and up scratch buffers.
+#[allow(clippy::too_many_arguments)]
 fn gated_forward(
     ctx: &mut LayerCtx<'_>,
     activation: GatedActivation,
@@ -23,6 +25,7 @@ fn gated_forward(
     down_name: &str,
     x: &TensorView,
     out: &TensorViewMut,
+    reuse: Option<(ScratchSlice, ScratchSlice)>,
 ) -> Result<()> {
     let rows = *x
         .shape
@@ -44,44 +47,35 @@ fn gated_forward(
         ));
     }
 
-    // One adjacent [rows, 2 * intermediate] buffer so the gate and up halves feed the fused
-    // activation op without a copy.
-    let gate_up = scratch_slice(
-        ctx.ops(),
-        rows.saturating_mul(intermediate).saturating_mul(2),
-        dtype,
-    )?;
-    let half_bytes = rows
-        .saturating_mul(intermediate)
-        .saturating_mul(dtype.byte_size());
-    let gate_mut = view_mut(
-        ScratchSlice {
-            offset: gate_up.offset,
-            len: half_bytes,
-        },
-        dtype,
-        vec![rows, intermediate],
-    );
-    let up_mut = view_mut(
-        ScratchSlice {
-            offset: gate_up.offset + half_bytes,
-            len: half_bytes,
-        },
-        dtype,
-        vec![rows, intermediate],
-    );
+    let elems = rows.saturating_mul(intermediate);
+    let needed_bytes = elems.saturating_mul(dtype.byte_size());
+    let (gate, up) = match reuse {
+        Some((g, u)) if g.len >= needed_bytes && u.len >= needed_bytes => (g, u),
+        Some((g, u)) => {
+            return Err(RibnError::InvalidArgument(format!(
+                "reused FFN scratch too small: need {needed_bytes} bytes, got gate={} up={}",
+                g.len, u.len
+            )));
+        }
+        None => (
+            scratch_slice(ctx.ops(), elems, dtype)?,
+            scratch_slice(ctx.ops(), elems, dtype)?,
+        ),
+    };
+    let gate_mut = view_mut(gate, dtype, vec![rows, intermediate]);
+    let up_mut = view_mut(up, dtype, vec![rows, intermediate]);
     ctx.ops().linear(x, gate_w, &gate_mut)?;
     ctx.ops().linear(x, up_w, &up_mut)?;
 
-    let gate_up_view = view(gate_up, dtype, vec![rows, intermediate * 2]);
-    let act = scratch_slice(ctx.ops(), rows.saturating_mul(intermediate), dtype)?;
-    let act_mut = view_mut(act, dtype, vec![rows, intermediate]);
+    let gate_view = view(gate, dtype, vec![rows, intermediate]);
+    let up_view = view(up, dtype, vec![rows, intermediate]);
+    // Split elementwise activation writes in-place into `gate`, avoiding a third `[rows, intermediate]`
+    // buffer and preserving per-row indexing across batched (`rows > 1`) steps.
     match activation {
-        GatedActivation::GeGlu => ctx.ops().geglu(&gate_up_view, &act_mut)?,
-        GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_up_view, &act_mut)?,
+        GatedActivation::GeGlu => ctx.ops().geglu(&gate_view, Some(&up_view), &gate_mut)?,
+        GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_view, Some(&up_view), &gate_mut)?,
     }
-    let act_view = view(act, dtype, vec![rows, intermediate]);
-    ctx.ops().linear(&act_view, down_w, out)
+    ctx.ops().linear(&gate_view, down_w, out)
 }
 
 /// Dense `GeGLU` feed-forward block (`gelu_tanh(gate) * up`, then down projection).
@@ -150,6 +144,31 @@ impl GeGluFfn {
             &self.down_name,
             x,
             out,
+            None,
+        )
+    }
+
+    /// Run the block reusing pre-allocated `[rows, intermediate]` gate/up scratch slices.
+    ///
+    /// # Errors
+    /// Propagates unbound weights, shape mismatches, scratch undersizing, and backend failures.
+    pub fn forward_with_scratch(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        x: &TensorView,
+        gate: ScratchSlice,
+        up: ScratchSlice,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        gated_forward(
+            ctx,
+            GatedActivation::GeGlu,
+            &self.gate_name,
+            &self.up_name,
+            &self.down_name,
+            x,
+            out,
+            Some((gate, up)),
         )
     }
 }
@@ -220,6 +239,31 @@ impl SwiGluFfn {
             &self.down_name,
             x,
             out,
+            None,
+        )
+    }
+
+    /// Run the block reusing pre-allocated `[rows, intermediate]` gate/up scratch slices.
+    ///
+    /// # Errors
+    /// Propagates unbound weights, shape mismatches, scratch undersizing, and backend failures.
+    pub fn forward_with_scratch(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        x: &TensorView,
+        gate: ScratchSlice,
+        up: ScratchSlice,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        gated_forward(
+            ctx,
+            GatedActivation::SwiGl,
+            &self.gate_name,
+            &self.up_name,
+            &self.down_name,
+            x,
+            out,
+            Some((gate, up)),
         )
     }
 }

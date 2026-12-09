@@ -257,6 +257,19 @@ pub trait GpuOps {
         scale: f32,
     ) -> Result<()>;
 
+    /// Copy a column slice of a row-major `[rows, src_cols]` tensor into a
+    /// contiguous `[rows, out_cols]` output (`out_cols` from `out.shape[1]`),
+    /// starting at `col_offset` and multiplying by `scale`.
+    ///
+    /// `src` and `out` must not alias.
+    fn narrow_copy(
+        &mut self,
+        src: &TensorView,
+        col_offset: usize,
+        scale: f32,
+        out: &TensorViewMut,
+    ) -> Result<()>;
+
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()>;
 
     fn rope(
@@ -306,9 +319,25 @@ pub trait GpuOps {
         out: &TensorViewMut,
     ) -> Result<()>;
 
-    fn silu_mul(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()>;
+    /// `out[r, j] = silu(gate[r, j]) * up[r, j]`.
+    /// When `up` is `None`, `gate` is interleaved `[rows, 2 * width]` (`[gate_r, up_r]` per row).
+    /// When `up` is `Some(u)`, `gate` and `u` are separate `[rows, width]` tensors; `out` may alias `gate`.
+    fn silu_mul(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()>;
 
-    fn geglu(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()>;
+    /// `out[r, j] = gelu_pytorch_tanh(gate[r, j]) * up[r, j]`.
+    /// When `up` is `None`, `gate` is interleaved `[rows, 2 * width]` (`[gate_r, up_r]` per row).
+    /// When `up` is `Some(u)`, `gate` and `u` are separate `[rows, width]` tensors; `out` may alias `gate`.
+    fn geglu(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()>;
 
     fn top_k_route(
         &mut self,

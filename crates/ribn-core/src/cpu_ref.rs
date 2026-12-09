@@ -25,6 +25,14 @@ pub struct CpuRefBackend {
     recurrent: HashMap<(StateSlotId, PageId), Vec<f32>>,
 }
 
+/// Round f32 values through bf16 (round-to-nearest-even), matching device
+/// KV storage when the slot dtype is bf16.
+fn roundtrip_bf16(values: &mut [f32]) {
+    for v in values.iter_mut() {
+        *v = bf16_to_f32(f32_to_bf16(*v));
+    }
+}
+
 impl CpuRefBackend {
     /// Create a new [`CpuRefBackend`] with pre-allocated scratch memory and `layout`.
     pub fn new(layout: StateLayout, scratch_bytes: usize) -> Result<Self> {
@@ -356,6 +364,37 @@ impl GpuOps for CpuRefBackend {
         self.write_f32_to_view(x, &xv)
     }
 
+    fn narrow_copy(
+        &mut self,
+        src: &TensorView,
+        col_offset: usize,
+        scale: f32,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        if src.shape.len() != 2 || out.shape.len() != 2 {
+            return Err(RibnError::InvalidArgument(
+                "narrow_copy needs 2D src/out views".into(),
+            ));
+        }
+        let (rows, src_cols) = (src.shape[0], src.shape[1]);
+        let (out_rows, out_cols) = (out.shape[0], out.shape[1]);
+        if rows != out_rows || col_offset + out_cols > src_cols {
+            return Err(RibnError::InvalidArgument(format!(
+                "narrow_copy: src [{rows}, {src_cols}] cannot supply [{out_rows}, {out_cols}] at offset {col_offset}"
+            )));
+        }
+        let values = self.read_tensor_f32(src)?;
+        let mut dst = Vec::with_capacity(rows * out_cols);
+        for row in values.chunks_exact(src_cols) {
+            dst.extend(
+                row[col_offset..col_offset + out_cols]
+                    .iter()
+                    .map(|v| v * scale),
+            );
+        }
+        self.write_f32_to_view(out, &dst)
+    }
+
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()> {
         let xv = self.read_tensor_f32(x)?;
         let wv = self.read_weight_f32(w)?;
@@ -429,8 +468,12 @@ impl GpuOps for CpuRefBackend {
         slot: StateSlotId,
         meta: &AttnMeta,
     ) -> Result<()> {
-        let kv = self.read_tensor_f32(k)?;
-        let vv = match (meta.unified_k_as_v, v) {
+        let kv_dtype = match self.layout.slots.get(usize::from(slot.0)) {
+            Some(StateSlotSpec::KvCache { dtype, .. }) => *dtype,
+            _ => DType::Fp32,
+        };
+        let mut kv = self.read_tensor_f32(k)?;
+        let mut vv = match (meta.unified_k_as_v, v) {
             (true, _) => None,
             (false, Some(v_view)) => Some(self.read_tensor_f32(v_view)?),
             (false, None) => {
@@ -439,6 +482,12 @@ impl GpuOps for CpuRefBackend {
                 ));
             }
         };
+        if kv_dtype == DType::Bf16 {
+            roundtrip_bf16(&mut kv);
+            if let Some(values) = &mut vv {
+                roundtrip_bf16(values);
+            }
+        }
         let block_tokens = meta.block_tokens as usize;
         let kv_heads = meta.num_kv_heads as usize;
         let hd = meta.head_dim as usize;
@@ -634,35 +683,77 @@ impl GpuOps for CpuRefBackend {
         self.write_f32_to_view(out, &dst)
     }
 
-    fn silu_mul(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()> {
-        let gv = self.read_tensor_f32(gate_up)?;
-        let cols = *gate_up.shape.last().unwrap_or(&0);
-        let half = cols / 2;
-        let rows = gv.len() / cols;
-        let mut dst = Vec::with_capacity(rows * half);
-        for r in 0..rows {
-            let row = &gv[r * cols..(r + 1) * cols];
-            for j in 0..half {
-                let g = row[j];
-                let silu = g / (1.0 + (-g).exp());
-                dst.push(silu * row[half + j]);
+    fn silu_mul(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let gv = self.read_tensor_f32(gate)?;
+        let dst = if let Some(up_view) = up {
+            let uv = self.read_tensor_f32(up_view)?;
+            if gv.len() != uv.len() {
+                return Err(RibnError::InvalidArgument(format!(
+                    "silu_mul split length mismatch: gate {} vs up {}",
+                    gv.len(),
+                    uv.len()
+                )));
             }
-        }
+            gv.iter()
+                .zip(&uv)
+                .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+                .collect()
+        } else {
+            let cols = *gate.shape.last().unwrap_or(&0);
+            let half = cols / 2;
+            let rows = gv.len() / cols;
+            let mut dst = Vec::with_capacity(rows * half);
+            for r in 0..rows {
+                let row = &gv[r * cols..(r + 1) * cols];
+                for j in 0..half {
+                    let g = row[j];
+                    let silu = g / (1.0 + (-g).exp());
+                    dst.push(silu * row[half + j]);
+                }
+            }
+            dst
+        };
         self.write_f32_to_view(out, &dst)
     }
 
-    fn geglu(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()> {
-        let gv = self.read_tensor_f32(gate_up)?;
-        let cols = *gate_up.shape.last().unwrap_or(&0);
-        let half = cols / 2;
-        let rows = gv.len() / cols;
-        let mut dst = Vec::with_capacity(rows * half);
-        for r in 0..rows {
-            let row = &gv[r * cols..(r + 1) * cols];
-            for j in 0..half {
-                dst.push(gelu_pytorch_tanh(row[j]) * row[half + j]);
+    fn geglu(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let gv = self.read_tensor_f32(gate)?;
+        let dst = if let Some(up_view) = up {
+            let uv = self.read_tensor_f32(up_view)?;
+            if gv.len() != uv.len() {
+                return Err(RibnError::InvalidArgument(format!(
+                    "geglu split length mismatch: gate {} vs up {}",
+                    gv.len(),
+                    uv.len()
+                )));
             }
-        }
+            gv.iter()
+                .zip(&uv)
+                .map(|(&g, &u)| gelu_pytorch_tanh(g) * u)
+                .collect()
+        } else {
+            let cols = *gate.shape.last().unwrap_or(&0);
+            let half = cols / 2;
+            let rows = gv.len() / cols;
+            let mut dst = Vec::with_capacity(rows * half);
+            for r in 0..rows {
+                let row = &gv[r * cols..(r + 1) * cols];
+                for j in 0..half {
+                    dst.push(gelu_pytorch_tanh(row[j]) * row[half + j]);
+                }
+            }
+            dst
+        };
         self.write_f32_to_view(out, &dst)
     }
 

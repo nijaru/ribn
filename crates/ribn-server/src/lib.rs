@@ -12,7 +12,7 @@ pub mod router;
 
 pub use api::AppState;
 pub use engine::{
-    ArenaStats, DrainReport, EngineRequest, MetricsSnapshot, RequestGuard, RequestStream,
-    ServerMetrics, ServingEngine, StreamEvent,
+    ArenaStats, DrainReport, EngineOptions, EngineRequest, MetricsSnapshot, RequestGuard,
+    RequestStream, ServerMetrics, ServingEngine, StreamEvent,
 };
 pub use router::{build_router, serve_tcp};

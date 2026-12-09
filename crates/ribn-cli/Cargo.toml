@@ -16,6 +16,11 @@ ribn-core = { path = "../ribn-core" }
 ribn-models = { path = "../ribn-models" }
 ribn-server = { path = "../ribn-server" }
 serde_json.workspace = true
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ribn-metal = { path = "../ribn-metal" }
 
 [lints]
 workspace = true

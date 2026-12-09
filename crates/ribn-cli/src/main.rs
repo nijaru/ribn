@@ -7,6 +7,8 @@ use std::fmt;
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+mod tokenizer;
+
 use ribn_core::{
     CpuRefBackend, DType, GpuOps, ModelRunner, PageArena, ParallelConfig, RankStepPlan, Result,
     Scheduler, SchedulerConfig, StateLayout, StateSlotSpec, StepEvent, StepOutput,
@@ -638,19 +640,154 @@ fn run_doctor() {
 // ---------------------------------------------------------------------------
 
 fn run_serve(args: &ServeArgs) -> std::result::Result<(), CliError> {
-    if !std::path::Path::new(&args.model).exists() {
-        return Err(CliError(format!(
-            "--model path does not exist: {}",
-            args.model
-        )));
+    #[cfg(target_os = "macos")]
+    {
+        serve_macos(args)
     }
-    // Milestone 1 ships no compiled `ModelRunner` backend (ribn-cuda / ribn-metal are
-    // scaffolds). Fail loudly rather than serving a fake runner.
-    Err(CliError(format!(
-        "`ribn serve` on {} with model {}: no ModelRunner backend is available in this build \
-         (CUDA/Metal runners are pending Milestone 2)",
-        args.bind, args.model
-    )))
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CliError(format!(
+            "`ribn serve` on {} with model {}: the Metal ModelRunner requires macOS \
+             (this build host is {}); CUDA device execution is Milestone 2",
+            args.bind, args.model,
+            std::env::consts::OS
+        )))
+    }
+}
+
+/// Resolve a `HOST:PORT` bind string (hostname or IP) to a socket address.
+async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, CliError> {
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
+        return Ok(addr);
+    }
+    let (host, port) = bind
+        .split_once(':')
+        .ok_or_else(|| CliError(format!("--bind expects HOST:PORT, got '{bind}'")))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| CliError(format!("--bind port must be an integer, got '{port}'")))?;
+    let mut addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|err| CliError(format!("cannot resolve --bind host '{host}': {err}")))?;
+    addrs
+        .next()
+        .ok_or_else(|| CliError(format!("--bind host '{host}' resolves to no addresses")))
+}
+
+/// Serve a Gemma 4 checkpoint directory on the Metal backend (macOS only).
+#[cfg(target_os = "macos")]
+fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
+    use std::sync::Arc;
+
+    use ribn_core::{ResidencyClass, SafeTensorsProvider, WeightStore};
+    use ribn_models::{Gemma4Architecture, ModelArchitecture};
+    use ribn_server::{AppState, EngineOptions, ServingEngine};
+
+    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
+        result.map_err(|err| CliError(err.to_string()))
+    }
+
+    /// Cap on the flat KV arena size in 64K pages (4 GiB of KV buffer).
+    const MAX_KV_PAGES: u64 = 65_536;
+
+    let model_dir = std::path::PathBuf::from(&args.model);
+    for required in ["config.json", "model.safetensors", "tokenizer.json"] {
+        let path = model_dir.join(required);
+        if !path.is_file() {
+            return Err(CliError(format!(
+                "--model {} is missing {required} (expected a checkpoint directory)",
+                model_dir.display()
+            )));
+        }
+    }
+    let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))
+        .map_err(|err| CliError(format!("cannot read config.json: {err}")))?;
+    let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
+        .map_err(|err| CliError(format!("invalid config.json: {err}")))?;
+    let provider = cli(SafeTensorsProvider::open_files(&[
+        model_dir.join("model.safetensors"),
+    ]))?;
+    let arch: Arc<dyn ModelArchitecture> =
+        Arc::new(cli(Gemma4Architecture::new(16))?.with_kv_dtype(DType::Bf16));
+    let plan = cli(arch.inspect(&cfg, &provider))?;
+    let store = cli(WeightStore::load_from_provider(&provider, |_| {
+        ResidencyClass::PinnedDevice
+    }))?;
+    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> =
+        Arc::new(cli(tokenizer::HfTokenizerBridge::load(
+            &model_dir.join("tokenizer.json"),
+        ))?);
+
+    let defaults = SchedulerConfig::default();
+    let scheduler_config = SchedulerConfig {
+        max_tokens_per_step: args.max_tokens_per_step.unwrap_or(256),
+        max_concurrency: args.max_concurrency.unwrap_or(4),
+        max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
+        ..defaults
+    };
+
+    // Size the flat KV arena so the scheduler's capacity check passes at the
+    // configured concurrency/length (capped; infeasible configs fail loudly).
+    let total_pages_per_block: usize = plan
+        .state_layout
+        .kv_groups(PAGE_SIZE_64K)
+        .iter()
+        .map(|group| group.pages_per_block)
+        .sum();
+    let blocks_per_seq =
+        scheduler_config
+            .max_model_len
+            .div_ceil(plan.state_layout.kv_block_tokens);
+    let wanted_pages = u64::from(blocks_per_seq)
+        * u64::try_from(total_pages_per_block).unwrap_or(u64::MAX)
+        * u64::try_from(scheduler_config.max_concurrency).unwrap_or(u64::MAX);
+    let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
+        .map_err(|_| CliError("KV page count overflows u32".into()))?;
+    if wanted_pages > MAX_KV_PAGES {
+        eprintln!(
+            "ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted \
+             for concurrency {} at max_model_len {}); infeasible configs are rejected",
+            scheduler_config.max_concurrency, scheduler_config.max_model_len
+        );
+    }
+
+    let runner = cli(ribn_metal::MetalModelRunner::new(
+        &arch,
+        &plan,
+        store,
+        256 * 1024 * 1024,
+        kv_pages,
+    ))?;
+    let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
+    let model_name = model_dir.file_name().map_or_else(
+        || "model".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| CliError(format!("cannot build tokio runtime: {err}")))?;
+    runtime.block_on(async move {
+        let engine = cli(ServingEngine::new(
+            EngineOptions {
+                scheduler_config,
+                arena,
+                tokenizer: Arc::clone(&tokenizer),
+                grammar_factory: None,
+                model_name: model_name.clone(),
+            },
+            Box::new(runner),
+        ))?;
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer,
+            model_name: model_name.clone(),
+        });
+        let bind = resolve_bind(&args.bind).await?;
+        eprintln!("ribn: serving model {model_name} on {bind} (kv_pages={kv_pages})");
+        cli(ribn_server::serve_tcp(state, bind).await)
+    })
 }
 
 fn main() -> ExitCode {

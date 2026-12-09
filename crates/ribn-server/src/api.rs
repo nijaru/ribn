@@ -63,13 +63,13 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response
     serde_json::from_slice(body).map_err(|err| bad_request(format!("invalid request body: {err}")))
 }
 
-/// OpenAI-style `role: content` prompt rendering.
-fn render_chat_prompt(messages: &[ChatMessage]) -> String {
-    messages
+/// Chat prompt rendering delegates to the tokenizer bridge's chat template.
+fn render_chat_prompt(tokenizer: &dyn TokenizerBridge, messages: &[ChatMessage]) -> String {
+    let pairs: Vec<(String, String)> = messages
         .iter()
-        .map(|m| format!("{}: {}", m.role, m.content))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    tokenizer.render_chat(&pairs)
 }
 
 fn finish_reason_str(reason: FinishReason) -> &'static str {
@@ -191,7 +191,7 @@ pub async fn chat_completions(
         request.max_tokens.unwrap_or(64),
     );
     let engine_request = EngineRequest {
-        prompt: render_chat_prompt(&request.messages),
+        prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
         sampling,
         stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
         response_schema,
