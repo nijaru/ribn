@@ -430,6 +430,9 @@ pub struct CudaGpuOps {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     meta_dev: CudaSlice<u8>,
     pending: Vec<PendingLaunch>,
+    /// Whether the first full-arena scratch copy has run; later steps copy only the
+    /// host-written dirty slices (see `ScratchArena::take_dirty_slices`).
+    scratch_primed: bool,
     layout: StateLayout,
 }
 
@@ -512,6 +515,7 @@ impl CudaGpuOps {
                 meta_host: Vec::new(),
                 meta_dev,
                 pending: Vec::new(),
+                scratch_primed: false,
                 layout,
             })
         }
@@ -863,7 +867,13 @@ impl CudaGpuOps {
         self.pending.clear();
     }
 
-    /// Copy the staged meta and the host scratch arena's high-water range to the device.
+    /// Copy the staged meta and host-written scratch ranges to the device.
+    ///
+    /// The first call after construction copies the full arena high-water mark
+    /// (priming the device image); later calls copy only the slices the host
+    /// wrote via `bytes_mut` this step — typically token ids/positions (tens of
+    /// bytes/token), not the multi-MiB high-water mark. Kernel-produced device
+    /// ranges are never overwritten by stale host bytes after priming.
     ///
     /// Uses synchronous `cuMemcpyHtoD_v2` copies in this slice: they complete before this
     /// returns, so host staging may be reused immediately afterwards. (Same-stream async
@@ -872,7 +882,7 @@ impl CudaGpuOps {
     ///
     /// # Errors
     /// Propagates scratch range and device copy failures.
-    pub fn sync_scratch(&self) -> Result<()> {
+    pub fn sync_scratch(&mut self) -> Result<()> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             use cudarc::driver::sys;
@@ -892,21 +902,46 @@ impl CudaGpuOps {
                 };
                 check_result(result, "HtoD copy of staged meta")?;
             }
-            let high_water = self.scratch.high_water_mark();
-            if high_water == 0 {
+            let scratch_base = device_ptr_of(&self.scratch_dev, &self.stream);
+            if !self.scratch_primed {
+                self.scratch_primed = true;
+                let _ = self.scratch.take_dirty_slices();
+                let high_water = self.scratch.high_water_mark();
+                if high_water == 0 {
+                    return Ok(());
+                }
+                let bytes = self.scratch.bytes(ScratchSlice {
+                    offset: 0,
+                    len: high_water,
+                })?;
+                // SAFETY: `scratch_dev` holds `scratch.capacity() >= high_water` device bytes and
+                // `bytes.len() == high_water` by construction.
+                let result = unsafe {
+                    sys::cuMemcpyHtoD_v2(scratch_base, bytes.as_ptr().cast(), high_water)
+                };
+                check_result(result, "HtoD copy of scratch")?;
                 return Ok(());
             }
-            let bytes = self.scratch.bytes(ScratchSlice {
-                offset: 0,
-                len: high_water,
-            })?;
-            let scratch_base = device_ptr_of(&self.scratch_dev, &self.stream);
-            // SAFETY: `scratch_dev` holds `scratch.capacity() >= high_water` device bytes and
-            // `bytes.len() == high_water` by construction.
-            let result = unsafe {
-                sys::cuMemcpyHtoD_v2(scratch_base, bytes.as_ptr().cast(), high_water)
-            };
-            check_result(result, "HtoD copy of scratch")?;
+            let dirty = self.scratch.take_dirty_slices();
+            for slice in dirty {
+                if slice.len == 0 {
+                    continue;
+                }
+                let bytes = self.scratch.bytes(slice)?;
+                // SAFETY: `scratch_dev` holds `scratch.capacity()` device bytes and `slice`
+                // was validated against the arena when allocated (`bytes` above).
+                let result = unsafe {
+                    sys::cuMemcpyHtoD_v2(
+                        scratch_base + slice.offset as u64,
+                        bytes.as_ptr().cast(),
+                        slice.len,
+                    )
+                };
+                check_result(
+                    result,
+                    &format!("HtoD copy of scratch slice at {}", slice.offset),
+                )?;
+            }
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
