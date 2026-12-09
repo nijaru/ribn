@@ -34,11 +34,12 @@ const META_CAPACITY: usize = 1024 * 1024;
 const META_ALIGN: usize = 4;
 
 /// The kernels compiled into `ribn_metal.metallib` by `build.rs`.
-const KERNELS: [&str; 18] = [
+const KERNELS: [&str; 19] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
     "residual_add",
+    "narrow_copy",
     "linear_gemv",
     "linear_gemm",
     "rope",
@@ -85,6 +86,15 @@ struct AddRmsNormMeta {
 #[repr(C)]
 struct ResidualAddMeta {
     n: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+struct NarrowCopyMeta {
+    rows: u32,
+    src_cols: u32,
+    col_offset: u32,
+    out_cols: u32,
     scale: f32,
 }
 
@@ -146,6 +156,7 @@ struct SdpaMeta {
 struct ActMeta {
     rows: u32,
     cols: u32,
+    split: u32,
 }
 
 #[repr(C)]
@@ -806,6 +817,46 @@ impl GpuOps for MetalGpuOps {
         )
     }
 
+    fn narrow_copy(
+        &mut self,
+        src: &TensorView,
+        col_offset: usize,
+        scale: f32,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        if src.shape.len() != 2 || out.shape.len() != 2 {
+            return Err(RibnError::InvalidArgument(
+                "narrow_copy needs 2D src/out views".into(),
+            ));
+        }
+        let (rows, src_cols) = (src.shape[0], src.shape[1]);
+        let (out_rows, out_cols) = (out.shape[0], out.shape[1]);
+        if rows != out_rows || col_offset + out_cols > src_cols {
+            return Err(RibnError::InvalidArgument(format!(
+                "narrow_copy: src [{rows}, {src_cols}] cannot supply [{out_rows}, {out_cols}] at offset {col_offset}"
+            )));
+        }
+        let (src_buf, src_off) = self.resolve(&src.buffer)?;
+        let (out_buf, out_off) = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&NarrowCopyMeta {
+            rows: rows as u32,
+            src_cols: src_cols as u32,
+            col_offset: col_offset as u32,
+            out_cols: out_cols as u32,
+            scale,
+        })?;
+        self.push(
+            "narrow_copy",
+            vec![
+                (0, src_buf, src_off),
+                (1, out_buf, out_off),
+                (2, self.meta_gpu.clone(), base as u64),
+            ],
+            MTLSize::new((rows * out_cols) as u64, 1, 1),
+            MTLSize::new(256, 1, 1),
+        )
+    }
+
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()> {
         let rows = *x
             .shape
@@ -1150,12 +1201,22 @@ impl GpuOps for MetalGpuOps {
         )
     }
 
-    fn silu_mul(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()> {
-        self.gated_activation("silu_mul", gate_up, out)
+    fn silu_mul(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.gated_activation("silu_mul", gate, up, out)
     }
 
-    fn geglu(&mut self, gate_up: &TensorView, out: &TensorViewMut) -> Result<()> {
-        self.gated_activation("geglu", gate_up, out)
+    fn geglu(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.gated_activation("geglu", gate, up, out)
     }
 
     fn top_k_route(
@@ -1298,31 +1359,47 @@ impl MetalGpuOps {
     fn gated_activation(
         &mut self,
         kernel: &'static str,
-        gate_up: &TensorView,
+        gate: &TensorView,
+        up: Option<&TensorView>,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let rows = *gate_up
+        let rows = *gate
             .shape
             .first()
-            .ok_or_else(|| RibnError::InvalidArgument("gate_up must carry a row dim".into()))?;
-        let cols = *gate_up
+            .ok_or_else(|| RibnError::InvalidArgument("gate must carry a row dim".into()))?;
+        let cols = *gate
             .shape
             .last()
-            .ok_or_else(|| RibnError::InvalidArgument("gate_up must carry a width".into()))?;
-        let (gate_up_buf, gate_up_off) = self.resolve(&gate_up.buffer)?;
+            .ok_or_else(|| RibnError::InvalidArgument("gate must carry a width".into()))?;
+        let (gate_buf, gate_off) = self.resolve(&gate.buffer)?;
+        let (up_buf, up_off, split, n_half) = match up {
+            Some(up_view) => {
+                if up_view.shape != gate.shape {
+                    return Err(RibnError::InvalidArgument(format!(
+                        "{kernel}: split gate {:?} and up {:?} shapes differ",
+                        gate.shape, up_view.shape
+                    )));
+                }
+                let (buf, off) = self.resolve(&up_view.buffer)?;
+                (buf, off, 1u32, cols)
+            }
+            None => (gate_buf.clone(), gate_off, 0u32, cols / 2),
+        };
         let (out_buf, out_off) = self.resolve(&out.buffer)?;
         let base = self.stage_struct(&ActMeta {
             rows: rows as u32,
             cols: cols as u32,
+            split,
         })?;
         self.push(
             kernel,
             vec![
-                (0, gate_up_buf, gate_up_off),
-                (1, out_buf, out_off),
-                (2, self.meta_gpu.clone(), base as u64),
+                (0, gate_buf, gate_off),
+                (1, up_buf, up_off),
+                (2, out_buf, out_off),
+                (3, self.meta_gpu.clone(), base as u64),
             ],
-            MTLSize::new((rows * (cols / 2)) as u64, 1, 1),
+            MTLSize::new((rows * n_half) as u64, 1, 1),
             MTLSize::new(256, 1, 1),
         )
     }

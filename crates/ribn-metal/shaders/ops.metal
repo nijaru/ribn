@@ -63,6 +63,14 @@ struct ResidualAddMeta {
     float scale;
 };
 
+struct NarrowCopyMeta {
+    uint rows;
+    uint src_cols;
+    uint col_offset;
+    uint out_cols;
+    float scale;
+};
+
 struct LinearMeta {
     uint rows;
     uint out_features;
@@ -116,6 +124,7 @@ struct SdpaMeta {
 struct ActMeta {
     uint rows;
     uint cols;
+    uint split;
 };
 
 struct TopKRouteMeta {
@@ -315,6 +324,24 @@ kernel void residual_add(
     device float* xp = (device float*)(x + size_t(tid) * 4u);
     device const float* rp = (device const float*)(res + size_t(tid) * 4u);
     xp[0] = (xp[0] + rp[0]) * m->scale;
+}
+
+// narrow_copy: out [rows, out_cols] f32 = src[row, col_offset..] * scale
+kernel void narrow_copy(
+    device const uchar* src [[buffer(0)]],
+    device uchar* out [[buffer(1)]],
+    device const uchar* meta_ptr [[buffer(2)]],
+    uint tid [[thread_position_in_grid]])
+{
+    device const NarrowCopyMeta* m = (device const NarrowCopyMeta*)meta_ptr;
+    if (tid >= m->rows * m->out_cols) {
+        return;
+    }
+    uint row = tid / m->out_cols;
+    uint col = tid % m->out_cols;
+    device const float* sp = (device const float*)(src + (size_t(row) * m->src_cols + (m->col_offset + col)) * 4u);
+    device float* op = (device float*)(out + size_t(tid) * 4u);
+    op[0] = sp[0] * m->scale;
 }
 
 // ---------------------------------------------------------------------------
@@ -607,56 +634,78 @@ kernel void sdpa_paged(
 }
 
 // ---------------------------------------------------------------------------
-// silu_mul: out[r, j] = silu(in[r, j]) * in[r, n_half + j]
+// silu_mul:
+//   split == 0: out[r, j] = silu(gate[r, j]) * gate[r, n_half + j] (cols = 2*n_half)
+//   split != 0: out[i] = silu(gate[i]) * up[i]                     (cols = n_half)
 // ---------------------------------------------------------------------------
 
 kernel void silu_mul(
-    device const uchar* gate_up [[buffer(0)]],
-    device uchar* out [[buffer(1)]],
-    device const uchar* meta_ptr [[buffer(2)]],
+    device const uchar* gate [[buffer(0)]],
+    device const uchar* up [[buffer(1)]],
+    device uchar* out [[buffer(2)]],
+    device const uchar* meta_ptr [[buffer(3)]],
     uint tid [[thread_position_in_grid]])
 {
     device const ActMeta* m = (device const ActMeta*)meta_ptr;
-    uint n_half = m->cols / 2u;
+    uint n_half = (m->split != 0u) ? m->cols : (m->cols / 2u);
     uint total = m->rows * n_half;
     if (tid >= total) {
         return;
     }
-    uint r = tid / n_half;
-    uint j = tid - r * n_half;
-    device const float* row = (device const float*)(gate_up + size_t(r) * m->cols * 4u);
-    float g = row[j];
+    float g;
+    float u;
+    if (m->split != 0u) {
+        g = ((device const float*)gate)[tid];
+        u = ((device const float*)up)[tid];
+    } else {
+        uint r = tid / n_half;
+        uint j = tid - r * n_half;
+        device const float* row = (device const float*)(gate + size_t(r) * m->cols * 4u);
+        g = row[j];
+        u = row[n_half + j];
+    }
     float silu = g / (1.0f + exp(-g));
-    ((device float*)(out + size_t(r) * n_half * 4u))[j] = silu * row[n_half + j];
+    ((device float*)out)[tid] = silu * u;
 }
 
 // ---------------------------------------------------------------------------
-// geglu: out[r, j] = gelu_pytorch_tanh(in[r, j]) * in[r, n_half + j]
+// geglu:
+//   split == 0: out[r, j] = gelu_pytorch_tanh(gate[r, j]) * gate[r, n_half + j]
+//   split != 0: out[i] = gelu_pytorch_tanh(gate[i]) * up[i]
 // ---------------------------------------------------------------------------
 
 kernel void geglu(
-    device const uchar* gate_up [[buffer(0)]],
-    device uchar* out [[buffer(1)]],
-    device const uchar* meta_ptr [[buffer(2)]],
+    device const uchar* gate [[buffer(0)]],
+    device const uchar* up [[buffer(1)]],
+    device uchar* out [[buffer(2)]],
+    device const uchar* meta_ptr [[buffer(3)]],
     uint tid [[thread_position_in_grid]])
 {
     device const ActMeta* m = (device const ActMeta*)meta_ptr;
-    uint n_half = m->cols / 2u;
+    uint n_half = (m->split != 0u) ? m->cols : (m->cols / 2u);
     uint total = m->rows * n_half;
     if (tid >= total) {
         return;
     }
-    uint r = tid / n_half;
-    uint j = tid - r * n_half;
-    device const float* row = (device const float*)(gate_up + size_t(r) * m->cols * 4u);
-    float x = row[j];
+    float x;
+    float u;
+    if (m->split != 0u) {
+        x = ((device const float*)gate)[tid];
+        u = ((device const float*)up)[tid];
+    } else {
+        uint r = tid / n_half;
+        uint j = tid - r * n_half;
+        device const float* row = (device const float*)(gate + size_t(r) * m->cols * 4u);
+        x = row[j];
+        u = row[n_half + j];
+    }
     const float SQRT_2_OVER_PI = 0.7978846f;
     float inner = SQRT_2_OVER_PI * (x + 0.044715f * x * x * x);
     // Clamp before tanh: tanh(±20) == ±1 exactly in f32, and unclamped large
     // arguments overflow Metal's tanh implementation (exp(2x) -> inf/inf = NaN)
     // for |x| >~ 10, which the CPU oracle saturates correctly.
     float gelu = 0.5f * x * (1.0f + tanh(clamp(inner, -20.0f, 20.0f)));
-    ((device float*)(out + size_t(r) * n_half * 4u))[j] = gelu * row[n_half + j];
+    ((device float*)out)[tid] = gelu * u;
 }
 
 // ---------------------------------------------------------------------------

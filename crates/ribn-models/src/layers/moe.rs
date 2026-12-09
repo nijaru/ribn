@@ -167,8 +167,8 @@ impl MoeBlock {
         let act_mut = view_mut(act, dtype, vec![rows, expert_dim]);
         let gate_up_view = view(gate_up, dtype, vec![rows, expert_dim * 2]);
         match self.activation {
-            GatedActivation::GeGlu => ctx.ops().geglu(&gate_up_view, &act_mut)?,
-            GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_up_view, &act_mut)?,
+            GatedActivation::GeGlu => ctx.ops().geglu(&gate_up_view, None, &act_mut)?,
+            GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_up_view, None, &act_mut)?,
         }
         let act_view = view(act, dtype, vec![rows, expert_dim]);
         ctx.ops().moe_grouped_gemm(&act_view, down_w, &routing, out)

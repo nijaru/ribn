@@ -240,6 +240,8 @@ pub struct Gemma4Config {
     pub layer_types: Vec<AttentionKind>,
     /// Trailing layers that reuse an earlier layer's KV state.
     pub num_kv_shared_layers: usize,
+    /// Per-layer-embedding width (`hidden_size_per_layer_input`); zero disables PLE.
+    pub hidden_size_per_layer_input: usize,
 }
 
 impl Gemma4Config {
@@ -341,6 +343,8 @@ impl Gemma4Config {
             rope_full: parse_rope(&src, "full_attention")?,
             layer_types,
             num_kv_shared_layers,
+            hidden_size_per_layer_input: opt_usize(&src, "hidden_size_per_layer_input")?
+                .unwrap_or(0),
         };
         config.layer_specs()?;
         Ok(config)
@@ -654,6 +658,8 @@ pub fn expected_tensors(
             vec![config.vocab_size, hidden],
         ));
     }
+    let ple = config.hidden_size_per_layer_input;
+    out.extend(ple_global_tensors(config, hidden));
     for spec in specs {
         let prefix = format!("{TEXT_PREFIX}layers.{index}.", index = spec.index);
         let head_dim = spec.head_dim as usize;
@@ -673,6 +679,9 @@ pub fn expected_tensors(
             format!("{prefix}post_feedforward_layernorm.weight"),
             vec![hidden],
         ));
+        if ple > 0 {
+            push_ple_layer_tensors(&mut out, &prefix, ple, hidden);
+        }
         out.push((
             format!("{prefix}self_attn.q_proj.weight"),
             vec![q_dim, hidden],
@@ -734,6 +743,51 @@ pub fn expected_tensors(
     out
 }
 
+/// Global per-layer-embedding tensors (empty when PLE is disabled).
+fn ple_global_tensors(config: &Gemma4Config, hidden: usize) -> Vec<(String, Vec<usize>)> {
+    let ple = config.hidden_size_per_layer_input;
+    if ple == 0 {
+        return Vec::new();
+    }
+    let packed = ple * config.num_hidden_layers;
+    vec![
+        (
+            format!("{TEXT_PREFIX}embed_tokens_per_layer.weight"),
+            vec![config.vocab_size, packed],
+        ),
+        (
+            format!("{TEXT_PREFIX}per_layer_model_projection.weight"),
+            vec![packed, hidden],
+        ),
+        (
+            format!("{TEXT_PREFIX}per_layer_projection_norm.weight"),
+            vec![ple],
+        ),
+    ]
+}
+
+/// Per-layer PLE tensors for one decoder layer.
+fn push_ple_layer_tensors(
+    out: &mut Vec<(String, Vec<usize>)>,
+    prefix: &str,
+    ple: usize,
+    hidden: usize,
+) {
+    out.push((
+        format!("{prefix}per_layer_input_gate.weight"),
+        vec![ple, hidden],
+    ));
+    out.push((
+        format!("{prefix}per_layer_projection.weight"),
+        vec![hidden, ple],
+    ));
+    out.push((
+        format!("{prefix}post_per_layer_input_norm.weight"),
+        vec![hidden],
+    ));
+    out.push((format!("{prefix}layer_scalar"), vec![1]));
+}
+
 /// Per-layer runtime descriptors with checkpoint tensor names pre-resolved so `forward_step`
 /// performs no string formatting.
 struct LayerRuntime {
@@ -751,6 +805,16 @@ struct LayerRuntime {
     v_proj: Option<String>,
     o_proj: String,
     ffn: FfnRuntime,
+    ple: Option<PleBlock>,
+}
+
+/// Per-layer-embedding block: gate/projection weights, post-norm, layer scalar.
+#[derive(Clone, Debug, PartialEq)]
+struct PleBlock {
+    gate: String,
+    projection: String,
+    post_norm: RmsNorm,
+    scalar_name: String,
 }
 
 /// Feed-forward choice for one layer.
@@ -774,11 +838,42 @@ pub struct Gemma4Instance {
     /// KV group index of every declared state slot.
     group_of_slot: Vec<usize>,
     embed_name: String,
+    ple_embed_name: String,
+    ple_model_projection_name: String,
+    ple_projection_norm_name: String,
+    /// Host-decoded per-layer scalars (1.0 until `build` fills them from the store).
+    layer_scalars: Vec<f32>,
     final_norm: RmsNorm,
     lm_head_name: String,
     max_q_width: usize,
     max_kv_width: usize,
     bound: OnceLock<WeightBindings>,
+}
+
+/// Decode the single host scalar of a stored `[1]` tensor (bf16 or f32).
+fn stored_scalar(stored: &ribn_core::StoredWeight) -> Result<f32> {
+    let truncated = || {
+        RibnError::InvalidArgument(format!(
+            "scalar tensor {} is truncated",
+            stored.name
+        ))
+    };
+    match stored.format {
+        ribn_core::WeightFormat::Dense(ribn_core::DType::Fp32) => stored
+            .data
+            .get(..4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(truncated),
+        ribn_core::WeightFormat::Dense(ribn_core::DType::Bf16) => stored
+            .data
+            .get(..2)
+            .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+            .ok_or_else(truncated),
+        format => Err(RibnError::InvalidArgument(format!(
+            "layer scalar {} has unsupported format {format:?}",
+            stored.name
+        ))),
+    }
 }
 
 impl Gemma4Instance {
@@ -818,7 +913,7 @@ impl Gemma4Instance {
             config.num_attention_heads as u32,
             spec.num_kv_heads,
             spec.head_dim,
-            1.0 / f32::sqrt(spec.head_dim as f32),
+            1.0, // Gemma 4 pinned path: unscaled scores (per-head q/k RMS norms bound them).
             window,
             spec.unified_k_as_v,
             spec.kv_slot.ok_or_else(|| {
@@ -846,6 +941,15 @@ impl Gemma4Instance {
                 _ => None,
             },
             o_proj: format!("{prefix}self_attn.o_proj.weight"),
+            ple: (config.hidden_size_per_layer_input > 0).then(|| PleBlock {
+                gate: format!("{prefix}per_layer_input_gate.weight"),
+                projection: format!("{prefix}per_layer_projection.weight"),
+                post_norm: RmsNorm::new(
+                    format!("{prefix}post_per_layer_input_norm.weight"),
+                    eps,
+                ),
+                scalar_name: format!("{prefix}layer_scalar"),
+            }),
             ffn,
         })
     }
@@ -889,6 +993,7 @@ impl Gemma4Instance {
         } else {
             format!("{TEXT_PREFIX}lm_head.weight")
         };
+        let num_layers = specs.len();
         Ok(Self {
             config,
             specs,
@@ -898,6 +1003,14 @@ impl Gemma4Instance {
             kv_group_pages: groups.iter().map(|g| g.pages_per_block).collect(),
             group_of_slot,
             embed_name,
+            ple_embed_name: format!("{TEXT_PREFIX}embed_tokens_per_layer.weight"),
+            ple_model_projection_name: format!(
+                "{TEXT_PREFIX}per_layer_model_projection.weight"
+            ),
+            ple_projection_norm_name: format!(
+                "{TEXT_PREFIX}per_layer_projection_norm.weight"
+            ),
+            layer_scalars: vec![1.0; num_layers],
             final_norm,
             lm_head_name,
             max_q_width,
@@ -926,6 +1039,11 @@ impl Gemma4Instance {
             self.final_norm.weight_name().to_owned(),
             self.lm_head_name.clone(),
         ];
+        if self.config.hidden_size_per_layer_input > 0 {
+            names.push(self.ple_embed_name.clone());
+            names.push(self.ple_model_projection_name.clone());
+            names.push(self.ple_projection_norm_name.clone());
+        }
         for layer in &self.layers {
             names.push(layer.input_norm.weight_name().to_owned());
             names.push(layer.q_norm.weight_name().to_owned());
@@ -942,6 +1060,12 @@ impl Gemma4Instance {
             }
             if let Some(v) = &layer.v_proj {
                 names.push(v.clone());
+            }
+            if let Some(ple) = &layer.ple {
+                names.push(ple.gate.clone());
+                names.push(ple.projection.clone());
+                names.push(ple.post_norm.weight_name().to_owned());
+                names.push(ple.scalar_name.clone());
             }
             match &layer.ffn {
                 FfnRuntime::DenseGeGlu(f) => {
@@ -979,7 +1103,7 @@ impl Gemma4Instance {
             self.config.num_attention_heads as u32,
             spec.num_kv_heads,
             spec.head_dim,
-            1.0 / f32::sqrt(spec.head_dim as f32),
+            1.0,
             window,
             spec.unified_k_as_v,
             slot,
@@ -1092,10 +1216,20 @@ impl ModelArchitecture for Gemma4Architecture {
         let specs = config.layer_specs()?;
         let expected = expected_tensors(&config, &specs);
         check_inventory(&expected, |name| store.get(name).map(|w| w.shape.clone()))?;
-        Ok(Box::new(Gemma4Instance::new(
-            config,
-            plan.state_layout.clone(),
-        )?))
+        let ple_enabled = config.hidden_size_per_layer_input > 0;
+        let mut instance = Gemma4Instance::new(config, plan.state_layout.clone())?;
+        if ple_enabled {
+            for (slot, layer) in instance.layers.iter().enumerate() {
+                let ple = layer.ple.as_ref().ok_or_else(|| {
+                    RibnError::Execution("PLE enabled but a layer lacks its PLE block".into())
+                })?;
+                let stored = store.get(&ple.scalar_name).ok_or_else(|| {
+                    RibnError::NotFound(format!("missing layer scalar: {}", ple.scalar_name))
+                })?;
+                instance.layer_scalars[slot] = stored_scalar(stored)?;
+            }
+        }
+        Ok(Box::new(instance))
     }
 }
 
@@ -1120,11 +1254,23 @@ struct StepBuffers {
     hidden: ScratchSlice,
     tmp: ScratchSlice,
     ffn: ScratchSlice,
+    /// Reusable dense FFN gate/up buffers `[rows, intermediate]` (reused across all layers).
+    ffn_gate: Option<ScratchSlice>,
+    ffn_up: Option<ScratchSlice>,
     q: ScratchSlice,
     attn: ScratchSlice,
     k: ScratchSlice,
     v: ScratchSlice,
     logits: ScratchSlice,
+    /// Packed per-layer identity embeddings `[rows, layers*ple]` (PLE only).
+    ple_identity: Option<ScratchSlice>,
+    /// Packed per-layer model projection `[rows, layers*ple]` (PLE only).
+    ple_projection: Option<ScratchSlice>,
+    /// Per-layer combine/gate workspace `[rows, ple]` (PLE only).
+    ple_a: Option<ScratchSlice>,
+    ple_b: Option<ScratchSlice>,
+    /// Host-filled ones `[max_head_dim]` for scale-free V normalization.
+    ones: ScratchSlice,
 }
 
 impl Gemma4Instance {
@@ -1209,18 +1355,53 @@ impl Gemma4Instance {
     /// # Errors
     /// Propagates scratch exhaustion.
     fn alloc_buffers(&self, ops: &mut dyn GpuOps, rows: usize) -> Result<StepBuffers> {
+        fn ple_slice(
+            scratch: &mut ribn_core::ScratchArena,
+            count: usize,
+            enabled: bool,
+        ) -> Result<Option<ScratchSlice>> {
+            if enabled {
+                scratch.alloc_range(count).map(Some)
+            } else {
+                Ok(None)
+            }
+        }
+
         let elem = ACTIVATION_DTYPE.byte_size();
         let hidden = self.config.hidden_size;
+        let has_dense_ffn = self.layers.iter().any(|l| {
+            matches!(
+                l.ffn,
+                FfnRuntime::DenseGeGlu(_) | FfnRuntime::DenseSwiGlu(_)
+            )
+        });
+        let inter = self.config.intermediate_size;
+        let ple = self.config.hidden_size_per_layer_input;
+        let packed = ple * self.layers.len();
+        let ple_enabled = ple > 0;
+        let max_head_dim = self
+            .specs
+            .iter()
+            .map(|spec| spec.head_dim as usize)
+            .max()
+            .unwrap_or(0);
         let scratch = ops.scratch();
         Ok(StepBuffers {
             hidden: scratch.alloc_range(rows * hidden * elem)?,
             tmp: scratch.alloc_range(rows * hidden * elem)?,
             ffn: scratch.alloc_range(rows * hidden * elem)?,
+            ffn_gate: ple_slice(scratch, rows * inter * elem, has_dense_ffn)?,
+            ffn_up: ple_slice(scratch, rows * inter * elem, has_dense_ffn)?,
             q: scratch.alloc_range(rows * self.max_q_width * elem)?,
             attn: scratch.alloc_range(rows * self.max_q_width * elem)?,
             k: scratch.alloc_range(rows * self.max_kv_width * elem)?,
             v: scratch.alloc_range(rows * self.max_kv_width * elem)?,
             logits: scratch.alloc_range(rows * self.config.vocab_size * elem)?,
+            ple_identity: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
+            ple_projection: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
+            ple_a: ple_slice(scratch, rows * ple * elem, ple_enabled)?,
+            ple_b: ple_slice(scratch, rows * ple * elem, ple_enabled)?,
+            ones: scratch.alloc_range(max_head_dim * elem)?,
         })
     }
 
@@ -1306,6 +1487,9 @@ impl Gemma4Instance {
         let q_view = view(buffers.q, dtype, vec![rows, q_width]);
         let q_mut = view_mut(buffers.q, dtype, vec![rows, q_width]);
 
+        if layer.ple.is_some() {
+            self.ple_combine(ctx, buffers, index, rows)?;
+        }
         layer.input_norm.apply(
             ctx,
             &hidden_view,
@@ -1345,8 +1529,20 @@ impl Gemma4Instance {
         )?;
         let ffn_out = view_mut(buffers.ffn, dtype, vec![rows, hidden]);
         match &layer.ffn {
-            FfnRuntime::DenseGeGlu(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
-            FfnRuntime::DenseSwiGlu(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
+            FfnRuntime::DenseGeGlu(block) => {
+                let (g, u) = buffers
+                    .ffn_gate
+                    .zip(buffers.ffn_up)
+                    .ok_or_else(|| RibnError::Execution("FFN scratch not allocated".into()))?;
+                block.forward_with_scratch(ctx, &tmp_view, g, u, &ffn_out)?;
+            }
+            FfnRuntime::DenseSwiGlu(block) => {
+                let (g, u) = buffers
+                    .ffn_gate
+                    .zip(buffers.ffn_up)
+                    .ok_or_else(|| RibnError::Execution("FFN scratch not allocated".into()))?;
+                block.forward_with_scratch(ctx, &tmp_view, g, u, &ffn_out)?;
+            }
             FfnRuntime::Moe(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
         }
         layer.post_ffn_norm.apply(ctx, &ffn_view, &ffn_out)?;
@@ -1355,7 +1551,121 @@ impl Gemma4Instance {
             &ffn_view,
             1.0,
         )?;
+        if let Some(ple) = &layer.ple {
+            self.ple_tail(ctx, buffers, ple, index, rows)?;
+        }
         Ok(())
+    }
+
+    /// Materialize one layer's per-layer embedding input into `ple_a`: the
+    /// sqrt(ple)-scaled identity slice plus the RMS-normalized projection
+    /// slice (scaled by 1/sqrt(hidden)), combined by `1/sqrt(2)`.
+    ///
+    /// # Errors
+    /// Propagates unbound weights and backend execution failures.
+    fn ple_combine(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        buffers: &StepBuffers,
+        index: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let dtype = ACTIVATION_DTYPE;
+        let hidden = self.config.hidden_size;
+        let ple = self.config.hidden_size_per_layer_input;
+        let packed = ple * self.layers.len();
+        let offset = index * ple;
+        let missing = || RibnError::Execution("PLE scratch buffer was not allocated".into());
+        let identity = buffers.ple_identity.ok_or_else(missing)?;
+        let projection = buffers.ple_projection.ok_or_else(missing)?;
+        let a = buffers.ple_a.ok_or_else(missing)?;
+        let b = buffers.ple_b.ok_or_else(missing)?;
+        let bindings = ctx.weights();
+        ctx.ops().narrow_copy(
+            &view(identity, dtype, vec![rows, packed]),
+            offset,
+            (ple as f32).sqrt(),
+            &view_mut(a, dtype, vec![rows, ple]),
+        )?;
+        ctx.ops().narrow_copy(
+            &view(projection, dtype, vec![rows, packed]),
+            offset,
+            1.0 / (hidden as f32).sqrt(),
+            &view_mut(b, dtype, vec![rows, ple]),
+        )?;
+        let norm_weight = bindings.tensor(&self.ple_projection_norm_name)?;
+        ctx.ops().rms_norm(
+            &view(b, dtype, vec![rows, ple]),
+            norm_weight,
+            self.config.rms_norm_eps,
+            &view_mut(b, dtype, vec![rows, ple]),
+        )?;
+        ctx.ops().residual_add(
+            &view_mut(a, dtype, vec![rows, ple]),
+            &view(b, dtype, vec![rows, ple]),
+            std::f32::consts::FRAC_1_SQRT_2,
+        )
+    }
+
+    /// Apply one layer's PLE tail after the feed-forward residual: a
+    /// GeGLU-gated per-layer projection added back into the residual stream,
+    /// then the layer scalar multiplier.
+    ///
+    /// # Errors
+    /// Propagates unbound weights and backend execution failures.
+    fn ple_tail(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        buffers: &StepBuffers,
+        ple: &PleBlock,
+        index: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let dtype = ACTIVATION_DTYPE;
+        let hidden = self.config.hidden_size;
+        let width = self.config.hidden_size_per_layer_input;
+        let missing = || RibnError::Execution("PLE scratch buffer was not allocated".into());
+        let a = buffers.ple_a.ok_or_else(missing)?;
+        let b = buffers.ple_b.ok_or_else(missing)?;
+        let bindings = ctx.weights();
+        let hidden_view = view(buffers.hidden, dtype, vec![rows, hidden]);
+        let ffn_view = view(buffers.ffn, dtype, vec![rows, hidden]);
+        let ffn_mut = view_mut(buffers.ffn, dtype, vec![rows, hidden]);
+        ctx.ops().linear(
+            &hidden_view,
+            bindings.get(&ple.gate)?,
+            &view_mut(b, dtype, vec![rows, width]),
+        )?;
+        ctx.ops().geglu(
+            &view(b, dtype, vec![rows, width]),
+            Some(&view(a, dtype, vec![rows, width])),
+            &view_mut(b, dtype, vec![rows, width]),
+        )?;
+        ctx.ops().linear(
+            &view(b, dtype, vec![rows, width]),
+            bindings.get(&ple.projection)?,
+            &ffn_mut,
+        )?;
+        ple.post_norm
+            .apply(ctx, &ffn_view, &view_mut(buffers.tmp, dtype, vec![rows, hidden]))?;
+        ctx.ops().residual_add(
+            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
+            &view(buffers.tmp, dtype, vec![rows, hidden]),
+            1.0,
+        )?;
+        let scalar = self.layer_scalars[index];
+        ctx.ops().narrow_copy(
+            &hidden_view,
+            0,
+            scalar,
+            &ffn_mut,
+        )?;
+        ctx.ops().narrow_copy(
+            &ffn_view,
+            0,
+            1.0,
+            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
+        )
     }
 
     /// Project keys/values for a KV-owner layer and scatter them into its slot pages.
@@ -1402,6 +1712,18 @@ impl Gemma4Instance {
                 })?)?,
                 &v_mut,
             )?;
+            // Gemma 4 RMS-normalizes V per head with unit gains before caching.
+            let ones = TensorView {
+                buffer: BufferRef::Scratch(buffers.ones),
+                dtype,
+                shape: vec![spec.head_dim as usize],
+            };
+            ctx.ops().rms_norm(
+                &view(buffers.v, dtype, vec![rows, kv_width]),
+                &ones,
+                self.config.rms_norm_eps,
+                &v_mut,
+            )?;
             v_view = Some(view(buffers.v, dtype, vec![rows, kv_width]));
         }
         layer
@@ -1442,6 +1764,12 @@ impl ModelInstance for Gemma4Instance {
         }
         let buffers = self.alloc_buffers(ops, desc.rows)?;
         let (ids, positions) = Self::write_inputs(ops, &desc)?;
+        {
+            let dst = ops.scratch().bytes_mut(buffers.ones)?;
+            for chunk in dst.as_chunks_mut::<4>().0 {
+                *chunk = 1.0f32.to_le_bytes();
+            }
+        }
         let metas = self.slot_metas(&desc)?;
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
@@ -1454,6 +1782,39 @@ impl ModelInstance for Gemma4Instance {
             ids,
             &view_mut(buffers.hidden, dtype, vec![desc.rows, hidden]),
         )?;
+        // Gemma scales token embeddings by sqrt(hidden_size).
+        ctx.ops().narrow_copy(
+            &hidden_view,
+            0,
+            (hidden as f32).sqrt(),
+            &view_mut(buffers.tmp, dtype, vec![desc.rows, hidden]),
+        )?;
+        ctx.ops().narrow_copy(
+            &view(buffers.tmp, dtype, vec![desc.rows, hidden]),
+            0,
+            1.0,
+            &view_mut(buffers.hidden, dtype, vec![desc.rows, hidden]),
+        )?;
+        if self.config.hidden_size_per_layer_input > 0 {
+            let ple = self.config.hidden_size_per_layer_input;
+            let packed = ple * self.layers.len();
+            let identity = buffers.ple_identity.ok_or_else(|| {
+                RibnError::Execution("PLE identity buffer was not allocated".into())
+            })?;
+            let projection = buffers.ple_projection.ok_or_else(|| {
+                RibnError::Execution("PLE projection buffer was not allocated".into())
+            })?;
+            ctx.ops().embed(
+                bindings.get(&self.ple_embed_name)?,
+                ids,
+                &view_mut(identity, dtype, vec![desc.rows, packed]),
+            )?;
+            ctx.ops().linear(
+                &hidden_view,
+                bindings.get(&self.ple_model_projection_name)?,
+                &view_mut(projection, dtype, vec![desc.rows, packed]),
+            )?;
+        }
 
         for index in 0..self.layers.len() {
             let slot = usize::from(self.layers[index].attention.slot().0);
