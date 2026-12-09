@@ -1,11 +1,1022 @@
-// Ribn CUDA kernels (Stage 1: probe only).
+// Ribn CUDA compute kernels (Stage 2a: port of ribn-metal `shaders/ops.metal`).
 //
-// Stage 2 will port the ops.metal kernels from ribn-metal here. The cubin is
-// built for sm_89 (RTX 4090 target); sm_80 is the supported floor.
+// Built for sm_89 (RTX 4090); sm_80 is the supported floor. No fast-math flags:
+// math uses expf/tanhf/sinf/cosf/powf/rsqrtf/fmaxf/fminf, mirroring Metal's
+// exp/tanh/sin/cos/pow/rsqrt/max/clamp.
 //
-// The single kernel below is a bring-up probe: it writes 1 to *p from the
-// first thread of the first block so Stage 2 launch plumbing can be verified
-// end-to-end before real ops land.
+// Conventions (identical to the Metal shaders):
+// - Every operand is a separate kernel argument (`const unsigned char*` for
+//   device uchar buffers, `float*`/`unsigned int*` for typed buffers).
+// - Scalar metadata lives in a per-launch meta region passed as
+//   `const unsigned char*`; each kernel casts it to a struct below. The structs
+//   mirror the `#[repr(C)]` Rust definitions in ribn-metal `runner.rs`
+//   field-for-field (all fields are 4-byte, in the same order, no padding).
+// - Activations are f32. Weights and KV elements are f32 or bfloat16, selected
+//   by a dtype tag (0 = f32, 1 = bf16) via load_elem/store_elem. BF16 widening
+//   is exact; narrowing uses __float2bfloat16_rn (round-to-nearest-even),
+//   matching Metal's `bfloat(float)` conversion and `ribn_core::f32_to_bf16`.
+//
+// Launch geometry (mirrors the Metal dispatch sizes in runner.rs):
+// - "1D" kernels: blockDim.x = 256, gridDim.x = ceil(total / 256); the global
+//   thread id is blockIdx.x * blockDim.x + threadIdx.x (Metal
+//   thread_position_in_grid). embed_gather, residual_add, narrow_copy, rope,
+//   kv_scatter, silu_mul, geglu, clear_u32, moe_grouped_gemm, gdn_step,
+//   short_conv_step, rel_pos_bias.
+// - rms_norm / add_rms_norm / sample_greedy: one block per row
+//   (blockIdx.x = row), blockDim.x = 256.
+// - linear_gemv: one 32-thread block per (row, col): blockIdx.x = row,
+//   blockIdx.y = col, blockDim.x = 32 (Metal threadgroup (row, col) x 32).
+// - linear_gemm: blockDim(16, 16); blockIdx.x tiles rows, blockIdx.y tiles
+//   cols (Metal tg.x/tg.y); threadIdx.x/y map to the Metal tid.x/tid.y.
+// - sdpa_paged: one 128-thread block per (token, query head):
+//   blockIdx.x = token, blockIdx.y = qh, blockDim.x = 128.
+// - top_k_route: one block per token (blockIdx.x = token), blockDim.x = 32;
+//   thread 0 performs the serial selection, as in Metal.
+
+#include <cstddef>
+#include <cstdint>
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <math.h>
+
+namespace {
+
+constexpr uint32_t DT_F32 = 0u;
+constexpr uint32_t DT_BF16 = 1u;
+
+__device__ __forceinline__ uint32_t elem_size(uint32_t dtype) {
+  return dtype == DT_F32 ? 4u : 2u;
+}
+
+__device__ __forceinline__ float load_elem(const unsigned char* p, uint32_t dtype) {
+  if (dtype == DT_F32) {
+    return *reinterpret_cast<const float*>(p);
+  }
+  return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(p));
+}
+
+__device__ __forceinline__ void store_elem(unsigned char* p, float v, uint32_t dtype) {
+  if (dtype == DT_BF16) {
+    *reinterpret_cast<__nv_bfloat16*>(p) = __float2bfloat16_rn(v);
+  } else {
+    *reinterpret_cast<float*>(p) = v;
+  }
+}
+
+// Flattened global thread id (Metal thread_position_in_grid for 1D launches).
+__device__ __forceinline__ size_t global_tid() {
+  return static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Metadata structs (mirror ops.metal / ribn-metal runner.rs `#[repr(C)]`)
+// ---------------------------------------------------------------------------
+
+struct EmbedMeta {
+  uint32_t n;
+  uint32_t hidden;
+  uint32_t w_dtype;
+};
+
+struct RmsNormMeta {
+  uint32_t rows;
+  uint32_t d;
+  float eps;
+  uint32_t w_dtype;
+};
+
+struct AddRmsNormMeta {
+  uint32_t rows;
+  uint32_t d;
+  float eps;
+  uint32_t w_dtype;
+};
+
+struct ResidualAddMeta {
+  uint32_t n;
+  float scale;
+};
+
+struct NarrowCopyMeta {
+  uint32_t rows;
+  uint32_t src_cols;
+  uint32_t col_offset;
+  uint32_t out_cols;
+  float scale;
+};
+
+struct LinearMeta {
+  uint32_t rows;
+  uint32_t out_features;
+  uint32_t in_features;
+  uint32_t w_dtype;
+};
+
+struct RopeMeta {
+  uint32_t tokens;
+  uint32_t heads;
+  uint32_t head_dim;
+  uint32_t rotary_dim;
+  float theta;
+  uint32_t proportional;
+  uint32_t interleaved;
+};
+
+struct KvScatterMeta {
+  uint32_t tokens;
+  uint32_t kv_width;
+  uint32_t kv_heads;
+  uint32_t head_dim;
+  uint32_t block_tokens;
+  uint32_t num_seqs;
+  uint32_t page_stride;
+  uint32_t bytes_per_token;
+  uint32_t kv_dtype;
+  uint32_t unified;
+  uint32_t page_size;
+  uint32_t slot_off;
+};
+
+struct SdpaMeta {
+  uint32_t num_tokens;
+  uint32_t num_q_heads;
+  uint32_t num_kv_heads;
+  uint32_t head_dim;
+  float scale;
+  uint32_t window;
+  uint32_t unified;
+  uint32_t kv_dtype;
+  uint32_t block_tokens;
+  uint32_t num_seqs;
+  uint32_t page_stride;
+  uint32_t bytes_per_token;
+  uint32_t page_size;
+  uint32_t table_off;
+  uint32_t slot_off;
+};
+
+struct ActMeta {
+  uint32_t rows;
+  uint32_t cols;
+  uint32_t split;
+};
+
+struct TopKRouteMeta {
+  uint32_t num_tokens;
+  uint32_t num_experts;
+  uint32_t top_k;
+};
+
+struct ClearMeta {
+  uint32_t n;
+};
+
+struct MoeGemmMeta {
+  uint32_t num_tokens;
+  uint32_t out_features;
+  uint32_t in_features;
+  uint32_t top_k;
+  uint32_t w_dtype;
+};
+
+struct GdnMeta {
+  uint32_t num_tokens;
+  uint32_t num_seqs;
+  uint32_t width;
+  uint32_t state_base;
+  uint32_t page_size;
+  uint32_t pages_off;
+  uint32_t offs_off;
+  uint32_t tokidx_off;
+};
+
+struct ShortConvMeta {
+  uint32_t num_tokens;
+  uint32_t num_seqs;
+  uint32_t channels;
+  uint32_t k_len;
+  uint32_t w_dtype;
+  uint32_t state_base;
+  uint32_t page_size;
+  uint32_t pages_off;
+  uint32_t offs_off;
+  uint32_t tokidx_off;
+};
+
+struct RelPosBiasMeta {
+  uint32_t rows;
+  uint32_t stride;
+  uint32_t blen;
+};
+
+struct SampleMeta {
+  uint32_t rows;
+  uint32_t vocab;
+  float softcap;
+  uint32_t has_softcap;
+};
+
+// ---------------------------------------------------------------------------
+// Block reductions (shared memory, block size <= 256; n must be a power of
+// two, as on Metal). Same halving tree as Metal's block_max/block_sum, so the
+// floating-point reduction order is preserved exactly. Every thread in the
+// block must call these (no divergent early-out before the call).
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float block_max(float v, float* red, uint32_t tid, uint32_t n) {
+  red[tid] = v;
+  __syncthreads();
+  for (uint32_t s = n >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      red[tid] = fmaxf(red[tid], red[tid + s]);
+    }
+    __syncthreads();
+  }
+  return red[0];
+}
+
+__device__ __forceinline__ float block_sum(float v, float* red, uint32_t tid, uint32_t n) {
+  red[tid] = v;
+  __syncthreads();
+  for (uint32_t s = n >> 1; s > 0; s >>= 1) {
+    if (tid < s) {
+      red[tid] += red[tid + s];
+    }
+    __syncthreads();
+  }
+  return red[0];
+}
+
+// ---------------------------------------------------------------------------
+// embed_gather: weight [vocab, hidden] (f32|bf16), ids [n] u32 -> out [n, hidden] f32
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void embed_gather(const unsigned char* weight,
+                                        const unsigned int* ids,
+                                        unsigned char* out,
+                                        const unsigned char* meta_ptr) {
+  const EmbedMeta* m = reinterpret_cast<const EmbedMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->n) * m->hidden;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t row = static_cast<uint32_t>(tid / m->hidden);
+  uint32_t col = static_cast<uint32_t>(tid - static_cast<size_t>(row) * m->hidden);
+  uint32_t id = ids[row];
+  uint32_t esize = elem_size(m->w_dtype);
+  const unsigned char* src =
+      weight + static_cast<size_t>(id) * m->hidden * esize + static_cast<size_t>(col) * esize;
+  store_elem(out + static_cast<size_t>(row) * m->hidden * 4u + static_cast<size_t>(col) * 4u,
+             load_elem(src, m->w_dtype), DT_F32);
+}
+
+// ---------------------------------------------------------------------------
+// rms_norm: x [rows, d] f32, w [d] -> out [rows, d] f32
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void rms_norm(const unsigned char* x,
+                                    const unsigned char* w,
+                                    unsigned char* out,
+                                    const unsigned char* meta_ptr) {
+  __shared__ float red[256];
+  const RmsNormMeta* m = reinterpret_cast<const RmsNormMeta*>(meta_ptr);
+  uint32_t tg_row = blockIdx.x;
+  uint32_t tid = threadIdx.x;
+  if (tg_row >= m->rows) {
+    return;
+  }
+  const float* xr = reinterpret_cast<const float*>(x + static_cast<size_t>(tg_row) * m->d * 4u);
+  float* orow = reinterpret_cast<float*>(out + static_cast<size_t>(tg_row) * m->d * 4u);
+
+  float partial = 0.0f;
+  for (uint32_t j = tid; j < m->d; j += 256u) {
+    float v = xr[j];
+    partial += v * v;
+  }
+  float mean_sq = block_sum(partial, red, tid, 256u) / static_cast<float>(m->d);
+  float inv = rsqrtf(mean_sq + m->eps);
+  __syncthreads();
+  for (uint32_t j = tid; j < m->d; j += 256u) {
+    float wv = load_elem(w + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
+    orow[j] = xr[j] * inv * wv;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// add_rms_norm: x (in/out) += res, then normalize into out
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void add_rms_norm(unsigned char* x,
+                                        const unsigned char* res,
+                                        const unsigned char* w,
+                                        unsigned char* out,
+                                        const unsigned char* meta_ptr) {
+  __shared__ float red[256];
+  const AddRmsNormMeta* m = reinterpret_cast<const AddRmsNormMeta*>(meta_ptr);
+  uint32_t tg_row = blockIdx.x;
+  uint32_t tid = threadIdx.x;
+  if (tg_row >= m->rows) {
+    return;
+  }
+  float* xr = reinterpret_cast<float*>(x + static_cast<size_t>(tg_row) * m->d * 4u);
+  const float* rr = reinterpret_cast<const float*>(res + static_cast<size_t>(tg_row) * m->d * 4u);
+  float* orow = reinterpret_cast<float*>(out + static_cast<size_t>(tg_row) * m->d * 4u);
+
+  float partial = 0.0f;
+  for (uint32_t j = tid; j < m->d; j += 256u) {
+    float v = xr[j] + rr[j];
+    xr[j] = v;
+    partial += v * v;
+  }
+  float mean_sq = block_sum(partial, red, tid, 256u) / static_cast<float>(m->d);
+  float inv = rsqrtf(mean_sq + m->eps);
+  __syncthreads();
+  for (uint32_t j = tid; j < m->d; j += 256u) {
+    float wv = load_elem(w + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
+    orow[j] = xr[j] * inv * wv;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// residual_add: x = (x + res) * scale
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void residual_add(unsigned char* x,
+                                        const unsigned char* res,
+                                        const unsigned char* meta_ptr) {
+  const ResidualAddMeta* m = reinterpret_cast<const ResidualAddMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  if (tid >= m->n) {
+    return;
+  }
+  float* xp = reinterpret_cast<float*>(x + tid * 4u);
+  const float* rp = reinterpret_cast<const float*>(res + tid * 4u);
+  xp[0] = (xp[0] + rp[0]) * m->scale;
+}
+
+// ---------------------------------------------------------------------------
+// narrow_copy: out [rows, out_cols] f32 = src[row, col_offset..] * scale
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void narrow_copy(const unsigned char* src,
+                                       unsigned char* out,
+                                       const unsigned char* meta_ptr) {
+  const NarrowCopyMeta* m = reinterpret_cast<const NarrowCopyMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  if (tid >= static_cast<size_t>(m->rows) * m->out_cols) {
+    return;
+  }
+  uint32_t row = static_cast<uint32_t>(tid / m->out_cols);
+  uint32_t col = static_cast<uint32_t>(tid % m->out_cols);
+  const float* sp = reinterpret_cast<const float*>(
+      src + (static_cast<size_t>(row) * m->src_cols + (m->col_offset + col)) * 4u);
+  float* op = reinterpret_cast<float*>(out + tid * 4u);
+  op[0] = sp[0] * m->scale;
+}
+
+// ---------------------------------------------------------------------------
+// linear_gemv: x [rows, K] f32, w [N, K] (f32|bf16) -> out [rows, N] f32
+//   one 32-thread block per (row, col); shared-memory reduction identical to
+//   Metal's block_sum tree (no warp shuffle, per the port instructions).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void linear_gemv(const unsigned char* x,
+                                       const unsigned char* w,
+                                       unsigned char* out,
+                                       const unsigned char* meta_ptr) {
+  const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
+  __shared__ float red[32];
+  uint32_t row = blockIdx.x;
+  uint32_t col = blockIdx.y;
+  uint32_t lane = threadIdx.x;
+  if (row >= m->rows || col >= m->out_features) {
+    return;
+  }
+  const float* xr =
+      reinterpret_cast<const float*>(x + static_cast<size_t>(row) * m->in_features * 4u);
+  uint32_t esize = elem_size(m->w_dtype);
+  const unsigned char* wr = w + static_cast<size_t>(col) * m->in_features * esize;
+
+  float acc = 0.0f;
+  for (uint32_t k = lane; k < m->in_features; k += 32u) {
+    acc += xr[k] * load_elem(wr + static_cast<size_t>(k) * esize, m->w_dtype);
+  }
+  float total = block_sum(acc, red, lane, 32u);
+  if (lane == 0) {
+    reinterpret_cast<float*>(out + (static_cast<size_t>(row) * m->out_features + col) * 4u)[0] =
+        total;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// linear_gemm (prefill path): 16x16 block, K tiled by 64
+//   blockIdx.x tiles rows, blockIdx.y tiles cols (Metal tg.x/tg.y);
+//   threadIdx.x/y are the Metal tid.x/tid.y. Accumulation over k is strictly
+//   ascending within and across tiles, identical to a serial dot over K.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void linear_gemm(const unsigned char* x,
+                                       const unsigned char* w,
+                                       unsigned char* out,
+                                       const unsigned char* meta_ptr) {
+  const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
+  uint32_t row0 = blockIdx.x * 16u;
+  uint32_t col0 = blockIdx.y * 16u;
+  uint32_t K = m->in_features;
+  uint32_t esize = elem_size(m->w_dtype);
+  __shared__ float xs[16][64];
+  __shared__ float ws[16][64];
+
+  float acc = 0.0f;
+  for (uint32_t k0 = 0; k0 < K; k0 += 64u) {
+    // Cooperative tile loads: 256 threads load 16x64 elements each side.
+    uint32_t lin = threadIdx.y * 16u + threadIdx.x;
+    for (uint32_t e = lin; e < 16u * 64u; e += 256u) {
+      uint32_t r = e / 64u;
+      uint32_t k = e - r * 64u;
+      uint32_t rk = k0 + k;
+      uint32_t gr = row0 + r;
+      uint32_t gc = col0 + r;  // reuse r for the w side below
+      if (gr < m->rows && rk < K) {
+        xs[r][k] = reinterpret_cast<const float*>(x + static_cast<size_t>(gr) * K * 4u)[rk];
+      } else {
+        xs[r][k] = 0.0f;
+      }
+      if (gc < m->out_features && rk < K) {
+        ws[r][k] = load_elem(w + static_cast<size_t>(gc) * K * esize +
+                                 static_cast<size_t>(rk) * esize,
+                             m->w_dtype);
+      } else {
+        ws[r][k] = 0.0f;
+      }
+    }
+    __syncthreads();
+    uint32_t r = threadIdx.y;
+    uint32_t c = threadIdx.x;
+    uint32_t gr = row0 + r;
+    uint32_t gc = col0 + c;
+    if (gr < m->rows && gc < m->out_features) {
+      uint32_t kmax = (K - k0 < 64u) ? (K - k0) : 64u;
+      for (uint32_t k = 0; k < kmax; k++) {
+        acc += xs[r][k] * ws[c][k];
+      }
+    }
+    __syncthreads();
+  }
+  uint32_t gr = row0 + threadIdx.y;
+  uint32_t gc = col0 + threadIdx.x;
+  if (gr < m->rows && gc < m->out_features) {
+    reinterpret_cast<float*>(out + (static_cast<size_t>(gr) * m->out_features + gc) * 4u)[0] = acc;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// rope: in-place rotation of packed [tokens, heads * head_dim] f32
+//   proportional != 0: inv_freq exponent denominator is head_dim, else
+//   rotary_dim. interleaved != 0: (2j, 2j+1) pairs, else split-half (j, j+half).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void rope(unsigned char* qk,
+                                const unsigned int* pos,
+                                const unsigned char* meta_ptr) {
+  const RopeMeta* m = reinterpret_cast<const RopeMeta*>(meta_ptr);
+  uint32_t n_half = m->rotary_dim / 2u;
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->tokens) * m->heads * n_half;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t j = static_cast<uint32_t>(tid % n_half);
+  uint32_t h = static_cast<uint32_t>((tid / n_half) % m->heads);
+  uint32_t t = static_cast<uint32_t>(tid / (static_cast<size_t>(n_half) * m->heads));
+  float p = static_cast<float>(pos[t]);
+  float denom = (m->proportional != 0u) ? static_cast<float>(m->head_dim)
+                                        : static_cast<float>(m->rotary_dim);
+  float inv_freq = 1.0f / powf(m->theta, (2.0f * static_cast<float>(j)) / denom);
+  float angle = p * inv_freq;
+  float s = sinf(angle);
+  float c = cosf(angle);
+  size_t base = (static_cast<size_t>(t) * m->heads + h) * m->head_dim;
+  size_t i0, i1;
+  if (m->interleaved != 0u) {
+    i0 = base + 2u * j;
+    i1 = base + 2u * j + 1u;
+  } else {
+    i0 = base + j;
+    i1 = base + j + n_half;
+  }
+  float* qp = reinterpret_cast<float*>(qk);
+  float a = qp[i0];
+  float b = qp[i1];
+  qp[i0] = a * c - b * s;
+  qp[i1] = a * s + b * c;
+}
+
+// ---------------------------------------------------------------------------
+// kv_scatter: write K (and V unless unified) into the contiguous page arena
+//   k [tokens, kv_width] f32; page layout per token: [kv_heads, head_dim] per array.
+//   The page table immediately follows the KvScatterMeta struct.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void kv_scatter(const unsigned char* k,
+                                      const unsigned char* v,
+                                      const unsigned int* seq_idx,
+                                      const unsigned int* pos,
+                                      unsigned char* kv,
+                                      const unsigned char* meta_ptr) {
+  const KvScatterMeta* m = reinterpret_cast<const KvScatterMeta*>(meta_ptr);
+  // Page table immediately follows the struct: table[seq * page_stride + page_idx].
+  const unsigned int* table = reinterpret_cast<const unsigned int*>(m + 1);
+  uint32_t esize = elem_size(m->kv_dtype);
+  uint32_t head_elems = m->kv_heads * m->head_dim;
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->tokens) * head_elems;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t t = static_cast<uint32_t>(tid / head_elems);
+  uint32_t within = static_cast<uint32_t>(tid - static_cast<size_t>(t) * head_elems);
+  uint32_t kh = within / m->head_dim;
+  uint32_t d = within - kh * m->head_dim;
+
+  uint32_t seq = seq_idx[t];
+  uint32_t p = pos[t];
+  uint32_t page_idx = p / m->block_tokens;
+  uint32_t page_off = p - page_idx * m->block_tokens;
+  uint32_t page_id = table[seq * m->page_stride + page_idx];
+  size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                    static_cast<size_t>(page_off) * m->bytes_per_token +
+                    static_cast<size_t>(m->slot_off);
+  size_t k_off = tok_base + static_cast<size_t>(kh) * m->head_dim * esize +
+                 static_cast<size_t>(d) * esize;
+  float kv_val =
+      reinterpret_cast<const float*>(k + static_cast<size_t>(t) * m->kv_width * 4u)[within];
+  store_elem(kv + k_off, kv_val, m->kv_dtype);
+  if (m->unified == 0u) {
+    size_t v_off = tok_base +
+                   static_cast<size_t>(m->kv_heads + kh) * m->head_dim * esize +
+                   static_cast<size_t>(d) * esize;
+    float v_val =
+        reinterpret_cast<const float*>(v + static_cast<size_t>(t) * m->kv_width * 4u)[within];
+    store_elem(kv + v_off, v_val, m->kv_dtype);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// sdpa_paged: batched online-softmax paged FlashAttention over one block
+//   per (token, query head): blockIdx.x = token, blockIdx.y = qh, 128 threads.
+//   Supports GQA, sliding window, and unified V = K.
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void sdpa_paged(const unsigned char* q,
+                                      const unsigned int* seq_idx,
+                                      const unsigned int* pos,
+                                      unsigned char* kv,
+                                      unsigned char* out,
+                                      const unsigned char* meta_ptr) {
+  __shared__ float qsh[1024];
+  __shared__ float wsh[128];
+  __shared__ float red[128];
+  const SdpaMeta* m = reinterpret_cast<const SdpaMeta*>(meta_ptr);
+  const unsigned int* table = reinterpret_cast<const unsigned int*>(meta_ptr + m->table_off);
+  uint32_t token = blockIdx.x;
+  uint32_t qh = blockIdx.y;
+  uint32_t tid = threadIdx.x;
+  if (token >= m->num_tokens || qh >= m->num_q_heads) {
+    return;
+  }
+  uint32_t hd = m->head_dim;
+  uint32_t esize = elem_size(m->kv_dtype);
+  uint32_t group = m->num_q_heads / m->num_kv_heads;
+  uint32_t kh = qh / group;
+  uint32_t p = pos[token];
+  uint32_t first = (m->window > 0u) ? (p + 1u > m->window ? p + 1u - m->window : 0u) : 0u;
+  uint32_t seq = seq_idx[token];
+
+  for (uint32_t d = tid; d < hd; d += 128u) {
+    qsh[d] = reinterpret_cast<const float*>(q + static_cast<size_t>(token) * m->num_q_heads * hd *
+                                                 4u +
+                                             static_cast<size_t>(qh) * hd * 4u)[d];
+  }
+  __syncthreads();
+
+  float acc[8];
+  for (uint32_t j = 0; j < 8u; j++) {
+    acc[j] = 0.0f;
+  }
+  float running_max = -1e38f;
+  float running_sum = 0.0f;
+
+  uint32_t kv_len = p - first + 1u;
+  for (uint32_t chunk0 = 0u; chunk0 < kv_len; chunk0 += 128u) {
+    uint32_t local = chunk0 + tid;
+    float score = -1e38f;
+    uint32_t kvpos = first + local;
+    bool valid = local < kv_len;
+    if (valid) {
+      uint32_t page_idx = kvpos / m->block_tokens;
+      uint32_t page_off = kvpos - page_idx * m->block_tokens;
+      uint32_t page_id = table[seq * m->page_stride + page_idx];
+      size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                        static_cast<size_t>(page_off) * m->bytes_per_token +
+                        static_cast<size_t>(m->slot_off);
+      const unsigned char* krow = kv + tok_base + static_cast<size_t>(kh) * hd * esize;
+      float dot = 0.0f;
+      for (uint32_t d = 0; d < hd; d++) {
+        dot += qsh[d] * load_elem(krow + static_cast<size_t>(d) * esize, m->kv_dtype);
+      }
+      score = dot * m->scale;
+    }
+    float chunk_max = block_max(score, red, tid, 128u);
+    float new_max = fmaxf(running_max, chunk_max);
+    float rescale = expf(running_max - new_max);
+    float w = valid ? expf(score - new_max) : 0.0f;
+    float chunk_sum = block_sum(w, red, tid, 128u);
+    running_sum = running_sum * rescale + chunk_sum;
+    running_max = new_max;
+    wsh[tid] = w;
+    __syncthreads();
+
+    // Rescale accumulated outputs and add this chunk's contribution.
+    for (uint32_t j = 0; j < 8u; j++) {
+      uint32_t d = tid + j * 128u;
+      if (d < hd) {
+        float contrib = 0.0f;
+        for (uint32_t i = 0; i < 128u; i++) {
+          float wi = wsh[i];
+          if (wi != 0.0f) {
+            uint32_t kvpos_i = first + chunk0 + i;
+            uint32_t page_idx = kvpos_i / m->block_tokens;
+            uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
+            uint32_t page_id = table[seq * m->page_stride + page_idx];
+            size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                              static_cast<size_t>(page_off) * m->bytes_per_token +
+                              static_cast<size_t>(m->slot_off);
+            uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
+            const unsigned char* vrow = kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
+            contrib += wi * load_elem(vrow + static_cast<size_t>(d) * esize, m->kv_dtype);
+          }
+        }
+        acc[j] = acc[j] * rescale + contrib;
+      }
+    }
+    __syncthreads();
+  }
+
+  float inv_sum = 1.0f / running_sum;
+  float* op = reinterpret_cast<float*>(out + static_cast<size_t>(token) * m->num_q_heads * hd * 4u +
+                                       static_cast<size_t>(qh) * hd * 4u);
+  for (uint32_t j = 0; j < 8u; j++) {
+    uint32_t d = tid + j * 128u;
+    if (d < hd) {
+      op[d] = acc[j] * inv_sum;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// silu_mul:
+//   split == 0: out[r, j] = silu(gate[r, j]) * gate[r, n_half + j] (cols = 2*n_half)
+//   split != 0: out[i] = silu(gate[i]) * up[i]                     (cols = n_half)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void silu_mul(const unsigned char* gate,
+                                    const unsigned char* up,
+                                    unsigned char* out,
+                                    const unsigned char* meta_ptr) {
+  const ActMeta* m = reinterpret_cast<const ActMeta*>(meta_ptr);
+  uint32_t n_half = (m->split != 0u) ? m->cols : (m->cols / 2u);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->rows) * n_half;
+  if (tid >= total) {
+    return;
+  }
+  float g;
+  float u;
+  if (m->split != 0u) {
+    g = reinterpret_cast<const float*>(gate)[tid];
+    u = reinterpret_cast<const float*>(up)[tid];
+  } else {
+    uint32_t r = static_cast<uint32_t>(tid / n_half);
+    uint32_t j = static_cast<uint32_t>(tid - static_cast<size_t>(r) * n_half);
+    const float* row = reinterpret_cast<const float*>(gate + static_cast<size_t>(r) * m->cols * 4u);
+    g = row[j];
+    u = row[n_half + j];
+  }
+  float silu = g / (1.0f + expf(-g));
+  reinterpret_cast<float*>(out)[tid] = silu * u;
+}
+
+// ---------------------------------------------------------------------------
+// geglu:
+//   split == 0: out[r, j] = gelu_pytorch_tanh(gate[r, j]) * gate[r, n_half + j]
+//   split != 0: out[i] = gelu_pytorch_tanh(gate[i]) * up[i]
+//   The tanh argument is clamped to [-20, 20] before tanhf (CRITICAL: unclamped
+//   large arguments overflow tanh's exp(2x) -> inf/inf = NaN; tanh(+-20) == +-1
+//   exactly in f32, matching the Metal NaN fix).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void geglu(const unsigned char* gate,
+                                 const unsigned char* up,
+                                 unsigned char* out,
+                                 const unsigned char* meta_ptr) {
+  const ActMeta* m = reinterpret_cast<const ActMeta*>(meta_ptr);
+  uint32_t n_half = (m->split != 0u) ? m->cols : (m->cols / 2u);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->rows) * n_half;
+  if (tid >= total) {
+    return;
+  }
+  float x;
+  float u;
+  if (m->split != 0u) {
+    x = reinterpret_cast<const float*>(gate)[tid];
+    u = reinterpret_cast<const float*>(up)[tid];
+  } else {
+    uint32_t r = static_cast<uint32_t>(tid / n_half);
+    uint32_t j = static_cast<uint32_t>(tid - static_cast<size_t>(r) * n_half);
+    const float* row = reinterpret_cast<const float*>(gate + static_cast<size_t>(r) * m->cols * 4u);
+    x = row[j];
+    u = row[n_half + j];
+  }
+  const float SQRT_2_OVER_PI = 0.7978846f;
+  float inner = SQRT_2_OVER_PI * (x + 0.044715f * x * x * x);
+  float gelu = 0.5f * x * (1.0f + tanhf(fminf(fmaxf(inner, -20.0f), 20.0f)));
+  reinterpret_cast<float*>(out)[tid] = gelu * u;
+}
+
+// ---------------------------------------------------------------------------
+// top_k_route: softmax over experts, select top-k (ties -> lower index), renormalize
+//   one block per token row; thread 0 performs the serial selection (Metal
+//   computes the softmax redundantly on all threads; only thread 0's results
+//   are used, so computing them on thread 0 alone is value-identical).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void top_k_route(const unsigned char* logits,
+                                       unsigned int* expert_ids,
+                                       float* expert_weights,
+                                       unsigned int* token_counts,
+                                       const unsigned char* meta_ptr) {
+  const TopKRouteMeta* m = reinterpret_cast<const TopKRouteMeta*>(meta_ptr);
+  uint32_t tg_row = blockIdx.x;
+  uint32_t tid = threadIdx.x;
+  if (tg_row >= m->num_tokens) {
+    return;
+  }
+  if (tid != 0u) {
+    return;
+  }
+  uint32_t E = m->num_experts;
+  const float* row = reinterpret_cast<const float*>(logits + static_cast<size_t>(tg_row) * E * 4u);
+
+  // Softmax over experts (f32), matching CpuRefBackend exactly.
+  float max_v = -1e38f;
+  for (uint32_t e = 0; e < E; e++) {
+    max_v = fmaxf(max_v, row[e]);
+  }
+  float sum = 0.0f;
+  for (uint32_t e = 0; e < E; e++) {
+    sum += expf(row[e] - max_v);
+  }
+  float top_sum = 0.0f;
+  uint32_t selected[256];
+  float selected_p[256];
+  uint32_t k = (m->top_k < E) ? m->top_k : E;
+  for (uint32_t e = 0; e < E; e++) {
+    selected_p[e] = expf(row[e] - max_v) / sum;
+  }
+  for (uint32_t slot = 0u; slot < k; slot++) {
+    float best_p = -1.0f;
+    uint32_t best_e = 0u;
+    for (uint32_t e = 0; e < E; e++) {
+      if (selected_p[e] > best_p) {
+        best_p = selected_p[e];
+        best_e = e;
+      }
+    }
+    // Mask the selected expert so the next slot picks the next largest (ties -> lower id).
+    selected_p[best_e] = -2.0f;
+    selected[slot] = best_e;
+    top_sum += best_p;
+  }
+  for (uint32_t slot = 0u; slot < k; slot++) {
+    uint32_t e = selected[slot];
+    float prob = expf(row[e] - max_v) / sum;
+    size_t out_idx = static_cast<size_t>(tg_row) * m->top_k + slot;
+    expert_ids[out_idx] = e;
+    expert_weights[out_idx] = prob / top_sum;
+    atomicAdd(&token_counts[e], 1u);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// clear_u32: zero a u32 range in the arena (counts buffer pre-pass)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void clear_u32(unsigned int* dst, const unsigned char* meta_ptr) {
+  const ClearMeta* m = reinterpret_cast<const ClearMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  if (tid < m->n) {
+    dst[tid] = 0u;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// moe_grouped_gemm: one thread per (row, col); accumulate over top-k experts
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void moe_grouped_gemm(const unsigned char* x,
+                                            const unsigned char* experts,
+                                            const unsigned int* expert_ids,
+                                            const float* expert_weights,
+                                            unsigned char* out,
+                                            const unsigned char* meta_ptr) {
+  const MoeGemmMeta* m = reinterpret_cast<const MoeGemmMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->num_tokens) * m->out_features;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t row = static_cast<uint32_t>(tid / m->out_features);
+  uint32_t col = static_cast<uint32_t>(tid - static_cast<size_t>(row) * m->out_features);
+  uint32_t K = m->in_features;
+  uint32_t esize = elem_size(m->w_dtype);
+  const float* xr = reinterpret_cast<const float*>(x + static_cast<size_t>(row) * K * 4u);
+
+  float acc = 0.0f;
+  for (uint32_t slot = 0u; slot < m->top_k; slot++) {
+    size_t ridx = static_cast<size_t>(row) * m->top_k + slot;
+    uint32_t eid = expert_ids[ridx];
+    float rw = expert_weights[ridx];
+    const unsigned char* er = experts + static_cast<size_t>(eid) * m->out_features * K * esize +
+                              static_cast<size_t>(col) * K * esize;
+    float dot = 0.0f;
+    for (uint32_t k = 0; k < K; k++) {
+      dot += xr[k] * load_elem(er + static_cast<size_t>(k) * esize, m->w_dtype);
+    }
+    acc += rw * dot;
+  }
+  reinterpret_cast<float*>(out + static_cast<size_t>(row) * m->out_features * 4u)[col] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// gdn_step: recurrent gated-delta style state update, sequential per sequence
+//   state[j] = 0.9 * state[j] + x[t, j];  out[t, j] = state[j]
+//   one thread per (sequence, channel j)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void gdn_step(const unsigned char* qkv,
+                                    unsigned char* out,
+                                    unsigned char* state_buf,
+                                    const unsigned char* meta_ptr) {
+  const GdnMeta* m = reinterpret_cast<const GdnMeta*>(meta_ptr);
+  const unsigned int* pages = reinterpret_cast<const unsigned int*>(meta_ptr + m->pages_off);
+  const unsigned int* offs = reinterpret_cast<const unsigned int*>(meta_ptr + m->offs_off);
+  const unsigned int* tokidx = reinterpret_cast<const unsigned int*>(meta_ptr + m->tokidx_off);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->num_seqs) * m->width;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t seq = static_cast<uint32_t>(tid / m->width);
+  uint32_t j = static_cast<uint32_t>(tid - static_cast<size_t>(seq) * m->width);
+  uint32_t page_id = pages[seq];
+  float* state = reinterpret_cast<float*>(state_buf +
+                                          static_cast<size_t>(page_id) * m->page_size +
+                                          m->state_base);
+  for (uint32_t i = offs[seq]; i < offs[seq + 1]; i++) {
+    uint32_t t = tokidx[i];
+    float x_val = reinterpret_cast<const float*>(qkv + static_cast<size_t>(t) * m->width * 4u)[j];
+    state[j] = 0.9f * state[j] + x_val;
+    reinterpret_cast<float*>(out + static_cast<size_t>(t) * m->width * 4u)[j] = state[j];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// short_conv_step: causal depthwise convolution over a rotating per-sequence window
+//   one thread per (sequence, channel)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void short_conv_step(const unsigned char* x,
+                                           const unsigned char* w,
+                                           unsigned char* out,
+                                           unsigned char* state_buf,
+                                           const unsigned char* meta_ptr) {
+  const ShortConvMeta* m = reinterpret_cast<const ShortConvMeta*>(meta_ptr);
+  const unsigned int* pages = reinterpret_cast<const unsigned int*>(meta_ptr + m->pages_off);
+  const unsigned int* offs = reinterpret_cast<const unsigned int*>(meta_ptr + m->offs_off);
+  const unsigned int* tokidx = reinterpret_cast<const unsigned int*>(meta_ptr + m->tokidx_off);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->num_seqs) * m->channels;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t seq = static_cast<uint32_t>(tid / m->channels);
+  uint32_t c = static_cast<uint32_t>(tid - static_cast<size_t>(seq) * m->channels);
+  uint32_t page_id = pages[seq];
+  float* hist = reinterpret_cast<float*>(state_buf +
+                                         static_cast<size_t>(page_id) * m->page_size +
+                                         m->state_base);
+  uint32_t esize = elem_size(m->w_dtype);
+  const unsigned char* wr = w + static_cast<size_t>(c) * m->k_len * esize;
+
+  for (uint32_t i = offs[seq]; i < offs[seq + 1]; i++) {
+    uint32_t t = tokidx[i];
+    // Rotate the history window left by one, then push the new input.
+    for (uint32_t k = 0; k + 1u < m->k_len; k++) {
+      hist[k] = hist[k + 1u];
+    }
+    hist[m->k_len - 1u] =
+        reinterpret_cast<const float*>(x + static_cast<size_t>(t) * m->channels * 4u)[c];
+    float acc = 0.0f;
+    for (uint32_t k = 0; k < m->k_len; k++) {
+      acc += hist[k] * load_elem(wr + static_cast<size_t>(k) * esize, m->w_dtype);
+    }
+    reinterpret_cast<float*>(out + static_cast<size_t>(t) * m->channels * 4u)[c] = acc;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// rel_pos_bias: scores[i, :] += bias_table[pos[i] % blen]
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void rel_pos_bias(unsigned char* scores,
+                                       const unsigned char* bias_table,
+                                       const unsigned int* pos,
+                                       const unsigned char* meta_ptr) {
+  const RelPosBiasMeta* m = reinterpret_cast<const RelPosBiasMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  size_t total = static_cast<size_t>(m->rows) * m->stride;
+  if (tid >= total) {
+    return;
+  }
+  uint32_t row = static_cast<uint32_t>(tid / m->stride);
+  uint32_t col = static_cast<uint32_t>(tid - static_cast<size_t>(row) * m->stride);
+  uint32_t bias_idx = pos[row] % m->blen;
+  float bias = reinterpret_cast<const float*>(bias_table)[bias_idx];
+  float* sp = reinterpret_cast<float*>(scores + static_cast<size_t>(row) * m->stride * 4u);
+  sp[col] += bias;
+}
+
+// ---------------------------------------------------------------------------
+// sample_greedy: softcapped argmax per row (ties -> lowest token id)
+//   one 256-thread block per row
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void sample_greedy(const unsigned char* logits,
+                                         unsigned int* out,
+                                         const unsigned char* meta_ptr) {
+  __shared__ float val_red[256];
+  __shared__ unsigned int idx_red[256];
+  const SampleMeta* m = reinterpret_cast<const SampleMeta*>(meta_ptr);
+  uint32_t tg_row = blockIdx.x;
+  uint32_t tid = threadIdx.x;
+  if (tg_row >= m->rows) {
+    return;
+  }
+  const float* row = reinterpret_cast<const float*>(logits +
+                                                    static_cast<size_t>(tg_row) * m->vocab * 4u);
+
+  float best_val = -1e38f;
+  uint32_t best_idx = 0xffffffffu;
+  for (uint32_t i = tid; i < m->vocab; i += 256u) {
+    float v = row[i];
+    if (m->has_softcap != 0u) {
+      v = m->softcap * tanhf(v / m->softcap);
+    }
+    if (v > best_val || (v == best_val && i < best_idx)) {
+      best_val = v;
+      best_idx = i;
+    }
+  }
+  val_red[tid] = best_val;
+  idx_red[tid] = best_idx;
+  __syncthreads();
+  for (uint32_t s = 128u; s > 0u; s >>= 1) {
+    if (tid < s) {
+      float ov = val_red[tid];
+      uint32_t oi = idx_red[tid];
+      float nv = val_red[tid + s];
+      uint32_t ni = idx_red[tid + s];
+      if (nv > ov || (nv == ov && ni < oi)) {
+        val_red[tid] = nv;
+        idx_red[tid] = ni;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0u) {
+    out[tg_row] = idx_red[0];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ribn_probe (Stage 1 bring-up probe, preserved): writes 1 to *p from the
+// first thread of the first block.
+// ---------------------------------------------------------------------------
 
 extern "C" __global__ void ribn_probe(unsigned int* p) {
   if (threadIdx.x == 0 && blockIdx.x == 0) {
