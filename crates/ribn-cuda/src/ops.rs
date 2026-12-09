@@ -1,0 +1,1713 @@
+//! Deferred-launch [`GpuOps`] backend over `cudarc` (Linux + `cuda` feature).
+//!
+//! Mirrors `MetalGpuOps` in `ribn-metal`: ops never launch kernels or synchronize. Each op
+//! resolves its operands to `(device_ptr, byte_offset)` pairs, stages its `#[repr(C)]` metadata
+//! (plus host-built index arrays) into a shared host meta buffer, and appends a
+//! [`PendingLaunch`]. [`CudaGpuOps::sync_scratch`] copies scratch + meta to the device once per
+//! step and [`CudaGpuOps::drain_pending`] launches every pending kernel on the stream and
+//! synchronizes.
+//!
+//! The module compiles on every host so [`CudaGpuOps`] always exists, but construction only
+//! succeeds under `all(feature = "cuda", target_os = "linux")`; on every other configuration
+//! [`CudaGpuOps::new`] fails fast with an explicit unavailable error (never a fake device).
+
+use std::mem::{size_of, size_of_val};
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use std::collections::HashMap;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use std::sync::Arc;
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
+use ribn_core::{
+    AttnMeta, BufferRef, DeviceSlice, DType, GpuOps, MoeRoutingBuf, OpCapabilities, PageId,
+    RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, StateLayout, StateSlotId,
+    StateSlotSpec, TensorView, TensorViewMut, WeightFormat, WeightView, PAGE_SIZE_64K,
+};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use ribn_core::ScratchSlice;
+
+/// Alignment of the host scratch arena (matches the device allocation alignment guarantee).
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const SCRATCH_ALIGN: usize = 256;
+/// Capacity of the shared per-step metadata region staged into the device meta buffer.
+const META_CAPACITY: usize = 1024 * 1024;
+/// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
+const META_ALIGN: usize = 4;
+
+/// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const KERNELS: [&str; 19] = [
+    "embed_gather",
+    "rms_norm",
+    "add_rms_norm",
+    "residual_add",
+    "narrow_copy",
+    "linear_gemv",
+    "linear_gemm",
+    "rope",
+    "kv_scatter",
+    "sdpa_paged",
+    "silu_mul",
+    "geglu",
+    "top_k_route",
+    "clear_u32",
+    "moe_grouped_gemm",
+    "gdn_step",
+    "short_conv_step",
+    "rel_pos_bias",
+    "sample_greedy",
+];
+
+// ---------------------------------------------------------------------------
+// Metadata structs mirroring `kernels/kernels.cu` exactly
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct EmbedMeta {
+    n: u32,
+    hidden: u32,
+    w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RmsNormMeta {
+    rows: u32,
+    d: u32,
+    eps: f32,
+    w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct AddRmsNormMeta {
+    rows: u32,
+    d: u32,
+    eps: f32,
+    w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ResidualAddMeta {
+    n: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct NarrowCopyMeta {
+    rows: u32,
+    src_cols: u32,
+    col_offset: u32,
+    out_cols: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct LinearMeta {
+    rows: u32,
+    out_features: u32,
+    in_features: u32,
+    w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RopeMeta {
+    tokens: u32,
+    heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    theta: f32,
+    proportional: u32,
+    interleaved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct KvScatterMeta {
+    tokens: u32,
+    kv_width: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    block_tokens: u32,
+    num_seqs: u32,
+    page_stride: u32,
+    bytes_per_token: u32,
+    kv_dtype: u32,
+    unified: u32,
+    page_size: u32,
+    slot_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SdpaMeta {
+    num_tokens: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    scale: f32,
+    window: u32,
+    unified: u32,
+    kv_dtype: u32,
+    block_tokens: u32,
+    num_seqs: u32,
+    page_stride: u32,
+    bytes_per_token: u32,
+    page_size: u32,
+    table_off: u32,
+    slot_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ActMeta {
+    rows: u32,
+    cols: u32,
+    split: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct TopKRouteMeta {
+    num_tokens: u32,
+    num_experts: u32,
+    top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ClearMeta {
+    n: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct MoeGemmMeta {
+    num_tokens: u32,
+    out_features: u32,
+    in_features: u32,
+    top_k: u32,
+    w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct GdnMeta {
+    num_tokens: u32,
+    num_seqs: u32,
+    width: u32,
+    state_base: u32,
+    page_size: u32,
+    pages_off: u32,
+    offs_off: u32,
+    tokidx_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ShortConvMeta {
+    num_tokens: u32,
+    num_seqs: u32,
+    channels: u32,
+    k_len: u32,
+    w_dtype: u32,
+    state_base: u32,
+    page_size: u32,
+    pages_off: u32,
+    offs_off: u32,
+    tokidx_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RelPosBiasMeta {
+    rows: u32,
+    stride: u32,
+    blen: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SampleMeta {
+    rows: u32,
+    vocab: u32,
+    softcap: f32,
+    has_softcap: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Deferred launches
+// ---------------------------------------------------------------------------
+
+/// One owned kernel argument, stored in declaration order for a [`PendingLaunch`].
+///
+/// Every kernel in `kernels/kernels.cu` currently takes only device pointers, so ops only
+/// construct [`LaunchArg::Ptr`]; the scalar variants keep the launch encoding complete for
+/// kernels that grow scalar parameters (all `kernels.cu` signatures pass metadata by pointer).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub enum LaunchArg {
+    /// A device pointer (already base + byte offset applied).
+    Ptr(u64),
+    /// A `u32` scalar argument.
+    U32(u32),
+    /// An `i32` scalar argument.
+    I32(i32),
+    /// An `f32` scalar argument.
+    F32(f32),
+}
+
+/// One encoded kernel launch: function handle, grid/block, and owned arguments in declaration
+/// order. The function handle is only present on Linux + `cuda` builds (where launches can
+/// actually be constructed); elsewhere [`CudaGpuOps::new`] fails before any launch is pushed.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub struct PendingLaunch {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    function: CudaFunction,
+    name: &'static str,
+    grid: (u32, u32, u32),
+    block: (u32, u32, u32),
+    args: Vec<LaunchArg>,
+}
+
+/// Per-sequence recurrent staging arrays (pages, per-seq token offsets, token indices).
+struct RecurrentStaging {
+    pages: Vec<u32>,
+    offs: Vec<u32>,
+    tokidx: Vec<u32>,
+}
+
+/// Map a [`DType`] onto the kernel dtype tag (`0` = f32, `1` = bf16).
+fn dtype_tag(dtype: DType) -> Result<u32> {
+    match dtype {
+        DType::Fp32 => Ok(0),
+        DType::Bf16 => Ok(1),
+        other => Err(RibnError::TensorFormat(format!(
+            "CUDA kernels support fp32/bf16 elements only, got {other:?}"
+        ))),
+    }
+}
+
+fn numel(shape: &[usize]) -> usize {
+    shape.iter().product()
+}
+
+/// Flatten per-sequence page tables into one `page_stride`-wide row per sequence.
+fn padded_table(tables: &[Vec<PageId>], stride: usize) -> Vec<u32> {
+    let mut out = vec![0u32; tables.len().saturating_mul(stride)];
+    for (i, table) in tables.iter().enumerate() {
+        for (j, &page) in table.iter().enumerate() {
+            out[i * stride + j] = page.0;
+        }
+    }
+    out
+}
+
+/// Build the recurrent per-sequence page list, token offset ranges, and token indices.
+fn stage_recurrent(meta: &RecurrentMeta) -> Result<RecurrentStaging> {
+    let num_seqs = meta.seq_recurrent_pages.len();
+    let mut pages = Vec::with_capacity(num_seqs);
+    for table in &meta.seq_recurrent_pages {
+        let page = *table
+            .first()
+            .ok_or_else(|| RibnError::InvalidArgument("sequence declares no recurrent page".into()))?;
+        pages.push(page.0);
+    }
+    let mut offs = vec![0u32; num_seqs + 1];
+    for &seq in &meta.token_seq_indices {
+        let idx = usize::try_from(seq)
+            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        if idx >= num_seqs {
+            return Err(RibnError::InvalidArgument(format!(
+                "recurrent sequence index {seq} out of range (num_seqs {num_seqs})"
+            )));
+        }
+        offs[idx + 1] += 1;
+    }
+    let mut running = 0u32;
+    for slot in offs.iter_mut().skip(1) {
+        running += *slot;
+        *slot = running;
+    }
+    let mut cursor = offs.clone();
+    let mut tokidx = vec![0u32; meta.token_seq_indices.len()];
+    for (t, &seq) in meta.token_seq_indices.iter().enumerate() {
+        let idx = usize::try_from(seq)
+            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        tokidx[cursor[idx] as usize] = t as u32;
+        cursor[idx] += 1;
+    }
+    Ok(RecurrentStaging { pages, offs, tokidx })
+}
+
+/// One grid dimension from a host count, clamped to at least 1 (every kernel guards its
+/// out-of-range blocks, so a one-block launch of an empty range is a harmless no-op, unlike a
+/// zero-sized grid which `cuLaunchKernel` rejects).
+fn dim1(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX).max(1)
+}
+
+/// Grid for a 1D kernel: `ceil(total / 256)` blocks of 256 threads (Metal's
+/// `grid = total threads` with threadgroup 256).
+fn grid1d(total: usize) -> (u32, u32, u32) {
+    (dim1(total.div_ceil(256)), 1, 1)
+}
+
+/// Wrap a resolved `(base_ptr, byte_offset)` pair as a pointer launch argument.
+fn ptr_arg(pair: (u64, u64)) -> LaunchArg {
+    LaunchArg::Ptr(pair.0.saturating_add(pair.1))
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn device_ptr_of(buf: &CudaSlice<u8>, stream: &CudaStream) -> u64 {
+    // `device_ptr` may wait on prior writes recorded for this buffer and returns a
+    // `SyncOnDrop` that records a read event on drop. Dropping it here is sound for this
+    // backend's single stream: events and launches enqueue in program order on that stream.
+    let (ptr, _record_read) = buf.device_ptr(stream);
+    ptr
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+fn check_result(result: cudarc::driver::sys::CUresult, context: &str) -> Result<()> {
+    if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+        return Err(RibnError::Execution(format!(
+            "{context}: CUDA error {result:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+fn unavailable() -> RibnError {
+    RibnError::Execution(
+        "CUDA device unavailable: CudaGpuOps requires Linux with the `cuda` feature enabled"
+            .into(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// CudaGpuOps
+// ---------------------------------------------------------------------------
+
+/// CUDA [`GpuOps`] backend mirroring `MetalGpuOps`' deferred-launch design.
+///
+/// Ops encode only: metadata is staged into `meta_host`, operands resolve to
+/// `(device_ptr, byte_offset)` pairs, and each launch appends a [`PendingLaunch`]. The runner
+/// calls [`Self::sync_scratch`] once per step, then [`Self::drain_pending`] submits every
+/// pending launch and synchronizes the stream.
+#[allow(dead_code)]
+pub struct CudaGpuOps {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    ctx: Arc<CudaContext>,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    stream: Arc<CudaStream>,
+    /// Loaded cubin module; kept alive for the backend's lifetime (functions also hold it).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    module: Arc<CudaModule>,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    functions: HashMap<&'static str, CudaFunction>,
+    scratch: ScratchArena,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    scratch_dev: CudaSlice<u8>,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    weights: HashMap<u64, CudaSlice<u8>>,
+    next_weight_id: u64,
+    /// Unified physical page arena (KV tokens and recurrent state share `PageId` space).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    kv_dev: CudaSlice<u8>,
+    /// Host bump staging for meta structs and index arrays; copied to `meta_dev` per step.
+    meta_host: Vec<u8>,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    meta_dev: CudaSlice<u8>,
+    pending: Vec<PendingLaunch>,
+    layout: StateLayout,
+}
+
+impl CudaGpuOps {
+    /// Create the backend over a `scratch_bytes` host arena and `kv_pages` 64 KiB device pages.
+    ///
+    /// # Errors
+    /// Propagates scratch validation failures; on Linux + `cuda` also cubin/context/allocation
+    /// failures and missing kernel symbols. On every other configuration this always fails
+    /// with [`RibnError::Execution`] (CUDA device unavailable).
+    pub fn new(layout: StateLayout, scratch_bytes: usize, kv_pages: u32) -> Result<Self> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            let cubin_path = env!("RIBN_CUDA_CUBIN");
+            if cubin_path.is_empty() {
+                return Err(RibnError::Execution(
+                    "RIBN_CUDA_CUBIN is empty: build.rs found no nvcc, so no cubin was built".into(),
+                ));
+            }
+            let cubin = std::fs::read(cubin_path).map_err(|err| {
+                RibnError::Execution(format!("failed to read CUDA cubin at {cubin_path}: {err}"))
+            })?;
+            if cubin.is_empty() {
+                return Err(RibnError::Execution(format!(
+                    "CUDA cubin at {cubin_path} is empty"
+                )));
+            }
+            // SAFETY: `is_culib_present` only probes the loader for libcuda; it takes no
+            // pointers and has no preconditions (same guard as the runner probe).
+            if !unsafe { sys::is_culib_present() } {
+                return Err(RibnError::Execution(
+                    "libcuda is not present on this host; no CUDA device available".into(),
+                ));
+            }
+            let scratch = ScratchArena::new(scratch_bytes, SCRATCH_ALIGN)?;
+            let ctx = CudaContext::new(0).map_err(|err| {
+                RibnError::Execution(format!("failed to create CUDA context on device 0: {err}"))
+            })?;
+            let stream = ctx.default_stream();
+            let module = ctx
+                .load_module(cudarc::nvrtc::Ptx::from_binary(cubin))
+                .map_err(|err| {
+                    RibnError::Execution(format!("failed to load CUDA cubin {cubin_path}: {err}"))
+                })?;
+            let mut functions = HashMap::with_capacity(KERNELS.len());
+            for &kernel in &KERNELS {
+                let function = module.load_function(kernel).map_err(|err| {
+                    RibnError::Execution(format!("cubin is missing kernel {kernel}: {err}"))
+                })?;
+                functions.insert(kernel, function);
+            }
+            let scratch_dev: CudaSlice<u8> = stream
+                .alloc_zeros(scratch_bytes.max(1))
+                .map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {scratch_bytes} scratch bytes: {err}"
+                    ))
+                })?;
+            let kv_bytes = (u64::from(kv_pages) * PAGE_SIZE_64K as u64) as usize;
+            let kv_dev: CudaSlice<u8> = stream.alloc_zeros(kv_bytes.max(1)).map_err(|err| {
+                RibnError::Execution(format!("failed to allocate {kv_bytes} KV bytes: {err}"))
+            })?;
+            let meta_dev: CudaSlice<u8> =
+                stream.alloc_zeros(META_CAPACITY).map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {META_CAPACITY} meta bytes: {err}"
+                    ))
+                })?;
+            Ok(Self {
+                ctx,
+                stream,
+                module,
+                functions,
+                scratch,
+                scratch_dev,
+                weights: HashMap::new(),
+                next_weight_id: 1,
+                kv_dev,
+                meta_host: Vec::new(),
+                meta_dev,
+                pending: Vec::new(),
+                layout,
+            })
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (layout, scratch_bytes, kv_pages);
+            Err(unavailable())
+        }
+    }
+
+    /// Register a raw weight payload as a device buffer under a fresh external id.
+    ///
+    /// # Errors
+    /// Propagates device allocation/copy failures; unavailable off Linux + `cuda`.
+    pub fn register_weight(&mut self, bytes: &[u8]) -> Result<u64> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let buffer: CudaSlice<u8> = self.stream.clone_htod(bytes).map_err(|err| {
+                RibnError::Execution(format!(
+                    "failed to copy {} weight bytes to device: {err}",
+                    bytes.len()
+                ))
+            })?;
+            let id = self.next_weight_id;
+            self.next_weight_id = self.next_weight_id.saturating_add(1);
+            self.weights.insert(id, buffer);
+            Ok(id)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = bytes;
+            Err(unavailable())
+        }
+    }
+
+    /// Borrow the encoded-but-unsubmitted launches (tests and future overlap paths).
+    #[must_use]
+    pub fn pending(&self) -> &[PendingLaunch] {
+        &self.pending
+    }
+
+    /// Read a [`TensorView`] back as exact `f32` values from its device buffer.
+    ///
+    /// # Errors
+    /// Propagates unknown-buffer and out-of-range failures.
+    pub fn read_f32(&self, view: &TensorView) -> Result<Vec<f32>> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            let (base, offset) = self.resolve(&view.buffer)?;
+            let count = numel(&view.shape);
+            let elem = view.dtype.byte_size();
+            let needed = count.saturating_mul(elem);
+            let start = offset as usize;
+            let buffer_len = match &view.buffer {
+                BufferRef::Scratch(_) => self.scratch.capacity(),
+                BufferRef::External(id) => self
+                    .weights
+                    .get(id)
+                    .map_or(0, CudaSlice::len),
+            };
+            if start.saturating_add(needed) > buffer_len {
+                return Err(RibnError::InvalidArgument(format!(
+                    "tensor needs {needed} bytes at offset {start}, buffer holds {buffer_len}"
+                )));
+            }
+            let mut src = vec![0u8; needed];
+            if needed > 0 {
+                self.stream.synchronize().map_err(|err| {
+                    RibnError::Execution(format!("failed to synchronize stream before read: {err}"))
+                })?;
+                // SAFETY: `src` holds exactly `needed` bytes and `base + offset` was bounds
+                // checked against the owning buffer above; the synchronous copy completes
+                // before `src` is read.
+                let result = unsafe {
+                    sys::cuMemcpyDtoH_v2(
+                        src.as_mut_ptr().cast(),
+                        base.saturating_add(offset),
+                        needed,
+                    )
+                };
+                check_result(result, "DtoH copy in read_f32")?;
+            }
+            let mut out = Vec::with_capacity(count);
+            match view.dtype {
+                DType::Fp32 => {
+                    for &chunk in src.as_chunks::<4>().0 {
+                        out.push(f32::from_le_bytes(chunk));
+                    }
+                }
+                DType::Bf16 => {
+                    for &chunk in src.as_chunks::<2>().0 {
+                        out.push(bf16_to_f32(u16::from_le_bytes(chunk)));
+                    }
+                }
+                DType::Fp16 => {
+                    for &chunk in src.as_chunks::<2>().0 {
+                        out.push(fp16_to_f32(u16::from_le_bytes(chunk)));
+                    }
+                }
+                DType::Fp8E4M3 => {
+                    for &byte in &src {
+                        out.push(fp8_e4m3_to_f32(byte));
+                    }
+                }
+                DType::Fp8E5M2 => {
+                    for &byte in &src {
+                        out.push(fp8_e5m2_to_f32(byte));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = view;
+            Err(unavailable())
+        }
+    }
+
+    /// Resolve a buffer reference to `(device_base_ptr, byte_offset)`.
+    fn resolve(&self, r: &BufferRef) -> Result<(u64, u64)> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            match r {
+                BufferRef::Scratch(slice) => Ok((
+                    device_ptr_of(&self.scratch_dev, &self.stream),
+                    slice.offset as u64,
+                )),
+                BufferRef::External(id) => self
+                    .weights
+                    .get(id)
+                    .map(|buffer| (device_ptr_of(buffer, &self.stream), 0))
+                    .ok_or_else(|| RibnError::NotFound(format!("external buffer {id} not found"))),
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = r;
+            Err(unavailable())
+        }
+    }
+
+    fn weight_parts(&self, weight: &WeightView) -> Result<(u64, u64, DType)> {
+        let dtype = match weight.format {
+            WeightFormat::Dense(dtype) => dtype,
+            other => {
+                return Err(RibnError::TensorFormat(format!(
+                    "CUDA kernels require dense weights, got {other:?}"
+                )));
+            }
+        };
+        let (buffer, offset) = self.resolve(&weight.buffer)?;
+        Ok((buffer, offset, dtype))
+    }
+
+    /// Device pointer argument for the shared meta region at byte `off`.
+    fn meta_ptr_arg(&self, off: u64) -> LaunchArg {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            LaunchArg::Ptr(
+                device_ptr_of(&self.meta_dev, &self.stream).saturating_add(off),
+            )
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            // Unreachable in practice: no instance can be constructed off Linux + `cuda`.
+            LaunchArg::Ptr(off)
+        }
+    }
+
+    /// Device pointer argument for the base of the unified KV/state arena.
+    fn kv_ptr_arg(&self) -> LaunchArg {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            LaunchArg::Ptr(device_ptr_of(&self.kv_dev, &self.stream))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            LaunchArg::Ptr(0)
+        }
+    }
+
+    /// Resolve a KV slot to `(dtype, group_bytes_per_token, slot_off)`.
+    ///
+    /// Slots sharing `(window, prefix_cacheable)` pack their per-token footprints into one
+    /// physical page group, so the per-token stride is the group's summed footprint and the
+    /// slot lives at its cumulative byte offset among its group's preceding members (in
+    /// `layout.slots` order).
+    fn kv_slot(&self, slot: StateSlotId) -> Result<(DType, usize, usize)> {
+        let spec = self
+            .layout
+            .get(slot)
+            .ok_or_else(|| RibnError::NotFound(format!("unknown state slot {slot:?}")))?;
+        let dtype = match spec {
+            StateSlotSpec::KvCache { dtype, .. } => *dtype,
+            _ => {
+                return Err(RibnError::InvalidConfig(format!(
+                    "state slot {slot:?} is not a KV cache slot"
+                )));
+            }
+        };
+        if spec.kv_bytes_per_token().is_none() {
+            return Err(RibnError::InvalidConfig(
+                "KV slot reports no byte footprint".into(),
+            ));
+        }
+        let group = self
+            .layout
+            .kv_groups(PAGE_SIZE_64K)
+            .into_iter()
+            .find(|g| g.slots.contains(&slot))
+            .ok_or_else(|| {
+                RibnError::InvalidConfig(format!("state slot {slot:?} has no KV group"))
+            })?;
+        let slot_off = group
+            .slots
+            .iter()
+            .take_while(|s| **s != slot)
+            .map(|s| {
+                self.layout
+                    .get(*s)
+                    .and_then(StateSlotSpec::kv_bytes_per_token)
+                    .unwrap_or(0)
+            })
+            .sum();
+        Ok((dtype, group.bytes_per_token, slot_off))
+    }
+
+    fn require_recurrent_slot(&self, slot: StateSlotId) -> Result<()> {
+        match self.layout.get(slot) {
+            Some(StateSlotSpec::Recurrent { .. }) => Ok(()),
+            _ => Err(RibnError::InvalidConfig(format!(
+                "state slot {slot:?} is not a recurrent slot"
+            ))),
+        }
+    }
+
+    // -- meta staging -------------------------------------------------------
+
+    fn alloc_meta(&mut self, bytes: usize) -> Result<u64> {
+        let aligned = self.meta_host.len().next_multiple_of(META_ALIGN);
+        let end = aligned.checked_add(bytes).ok_or_else(|| {
+            RibnError::OutOfMemory("meta region offset overflow".into())
+        })?;
+        if end > META_CAPACITY {
+            return Err(RibnError::OutOfMemory(format!(
+                "meta region exhausted: {end} bytes needed, capacity {META_CAPACITY}"
+            )));
+        }
+        self.meta_host.resize(end, 0);
+        Ok(aligned as u64)
+    }
+
+    fn write_struct<T>(&mut self, off: u64, value: &T) {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            // SAFETY: `alloc_meta` reserved `size_of::<T>()` zeroed bytes at `off`, and `T` is
+            // `repr(C)` + `Copy`, so a raw byte copy is the exact struct image.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(value).cast::<u8>(),
+                    self.meta_host.as_mut_ptr().add(off as usize),
+                    size_of::<T>(),
+                );
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            // Unreachable in practice: no instance can be constructed off Linux + `cuda`.
+            let _ = (off, value);
+        }
+    }
+
+    fn write_u32s(&mut self, off: u64, values: &[u32]) {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            // SAFETY: `alloc_meta` reserved `values.len() * size_of::<u32>()` bytes at `off`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    values.as_ptr().cast::<u8>(),
+                    self.meta_host.as_mut_ptr().add(off as usize),
+                    size_of_val(values),
+                );
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (off, values);
+        }
+    }
+
+    fn stage_struct<T: Copy>(&mut self, value: &T) -> Result<u64> {
+        let off = self.alloc_meta(size_of::<T>())?;
+        self.write_struct(off, value);
+        Ok(off)
+    }
+
+    fn stage_u32s(&mut self, values: &[u32]) -> Result<u64> {
+        let off = self.alloc_meta(size_of_val(values))?;
+        self.write_u32s(off, values);
+        Ok(off)
+    }
+
+    /// Stage a metadata struct and return its byte offset (see module docs).
+    ///
+    /// # Errors
+    /// Returns `OutOfMemory` when the per-step meta capacity is exhausted.
+    pub fn stage_meta<T: Copy>(&mut self, value: &T) -> Result<u64> {
+        self.stage_struct(value)
+    }
+
+    fn push(
+        &mut self,
+        name: &'static str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: Vec<LaunchArg>,
+    ) -> Result<()> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let function = self
+            .functions
+            .get(name)
+            .cloned()
+            .ok_or_else(|| RibnError::Execution(format!("kernel {name} is missing")))?;
+        self.pending.push(PendingLaunch {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            function,
+            name,
+            grid,
+            block,
+            args,
+        });
+        Ok(())
+    }
+
+    // -- step lifecycle ----------------------------------------------------
+
+    /// Reset the host scratch bump pointer, the meta staging buffer, and the launch list.
+    pub fn begin_step(&mut self) {
+        self.scratch.reset();
+        self.meta_host.clear();
+        self.pending.clear();
+    }
+
+    /// Copy the staged meta and the host scratch arena's high-water range to the device.
+    ///
+    /// Uses synchronous `cuMemcpyHtoD_v2` copies in this slice: they complete before this
+    /// returns, so host staging may be reused immediately afterwards. (Same-stream async
+    /// copies would also order correctly before [`Self::drain_pending`]; synchronous copies
+    /// keep the pageable-host lifetime rules trivially satisfied.)
+    ///
+    /// # Errors
+    /// Propagates scratch range and device copy failures.
+    pub fn sync_scratch(&self) -> Result<()> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            self.ctx.bind_to_thread().map_err(|err| {
+                RibnError::Execution(format!("failed to bind CUDA context: {err}"))
+            })?;
+            if !self.meta_host.is_empty() {
+                let meta_base = device_ptr_of(&self.meta_dev, &self.stream);
+                // SAFETY: `meta_host` holds the staged bytes and `meta_dev` holds
+                // `META_CAPACITY >= meta_host.len()` device bytes at offset 0.
+                let result = unsafe {
+                    sys::cuMemcpyHtoD_v2(
+                        meta_base,
+                        self.meta_host.as_ptr().cast(),
+                        self.meta_host.len(),
+                    )
+                };
+                check_result(result, "HtoD copy of staged meta")?;
+            }
+            let high_water = self.scratch.high_water_mark();
+            if high_water == 0 {
+                return Ok(());
+            }
+            let bytes = self.scratch.bytes(ScratchSlice {
+                offset: 0,
+                len: high_water,
+            })?;
+            let scratch_base = device_ptr_of(&self.scratch_dev, &self.stream);
+            // SAFETY: `scratch_dev` holds `scratch.capacity() >= high_water` device bytes and
+            // `bytes.len() == high_water` by construction.
+            let result = unsafe {
+                sys::cuMemcpyHtoD_v2(scratch_base, bytes.as_ptr().cast(), high_water)
+            };
+            check_result(result, "HtoD copy of scratch")?;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            Err(unavailable())
+        }
+    }
+
+    /// Launch every pending kernel on the stream in encode order, then synchronize the stream.
+    ///
+    /// # Errors
+    /// Returns the first launch/bind/synchronize failure, naming the offending kernel.
+    pub fn drain_pending(&mut self) -> Result<()> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            use std::ffi::c_void;
+            self.ctx.bind_to_thread().map_err(|err| {
+                RibnError::Execution(format!("failed to bind CUDA context: {err}"))
+            })?;
+            let pending = std::mem::take(&mut self.pending);
+            for launch in &pending {
+                // Build the C argv: one pointer per declared kernel parameter, each pointing
+                // at the owned `LaunchArg` payload inside this launch.
+                let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
+                for arg in &launch.args {
+                    let raw: *mut c_void = match arg {
+                        LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                        LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                        LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                        LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                    };
+                    argv.push(raw);
+                }
+                let params: *mut *mut c_void = if argv.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    argv.as_mut_ptr()
+                };
+                // SAFETY:
+                // - `launch.function` was loaded from the cubin in `new` and owns its module,
+                //   so the handle is valid for the launch; grid/block come from the `push`
+                //   helpers (nonzero, and each kernel guards threads past its logical range).
+                // - `argv` points into `launch.args`, owned by `pending`, which outlives this
+                //   call and is not mutated while the launch is being submitted.
+                // - No dynamic shared memory (0) and no extra args (null), matching every
+                //   kernel in `kernels.cu`; the context is bound above and the stream is the
+                //   one all buffers were allocated/copied on.
+                let result = unsafe {
+                    sys::cuLaunchKernel(
+                        launch.function.cu_function(),
+                        launch.grid.0,
+                        launch.grid.1,
+                        launch.grid.2,
+                        launch.block.0,
+                        launch.block.1,
+                        launch.block.2,
+                        0,
+                        self.stream.cu_stream(),
+                        params,
+                        std::ptr::null_mut(),
+                    )
+                };
+                check_result(result, &format!("launch of kernel {}", launch.name))?;
+            }
+            // SAFETY: `cu_stream()` is the stream created in `new`, owned by `self.stream`
+            // for this call's duration; synchronizing it waits for every launch above.
+            let result = unsafe { sys::cuStreamSynchronize(self.stream.cu_stream()) };
+            check_result(result, "stream synchronize after launches")?;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            self.pending.clear();
+            Err(unavailable())
+        }
+    }
+
+    fn gated_activation(
+        &mut self,
+        kernel: &'static str,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let rows = *gate
+            .shape
+            .first()
+            .ok_or_else(|| RibnError::InvalidArgument("gate must carry a row dim".into()))?;
+        let cols = *gate
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("gate must carry a width".into()))?;
+        let gate_pair = self.resolve(&gate.buffer)?;
+        let (up_pair, split, n_half) = match up {
+            Some(up_view) => {
+                if up_view.shape != gate.shape {
+                    return Err(RibnError::InvalidArgument(format!(
+                        "{kernel}: split gate {:?} and up {:?} shapes differ",
+                        gate.shape, up_view.shape
+                    )));
+                }
+                let pair = self.resolve(&up_view.buffer)?;
+                (pair, 1u32, cols)
+            }
+            None => (gate_pair, 0u32, cols / 2),
+        };
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&ActMeta {
+            rows: rows as u32,
+            cols: cols as u32,
+            split,
+        })?;
+        self.push(
+            kernel,
+            grid1d(rows * n_half),
+            (256, 1, 1),
+            vec![
+                ptr_arg(gate_pair),
+                ptr_arg(up_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+}
+
+impl GpuOps for CudaGpuOps {
+    fn capabilities(&self) -> OpCapabilities {
+        OpCapabilities {
+            supports_fp8: false,
+            supports_mxfp8: false,
+            supports_nvfp4: false,
+            supports_cuda_graph: false,
+            supports_async_overlap: false,
+        }
+    }
+
+    fn scratch(&mut self) -> &mut ScratchArena {
+        &mut self.scratch
+    }
+
+    fn embed(
+        &mut self,
+        weight: &WeightView,
+        ids: DeviceSlice<u32>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let (w_buf, w_off, w_dtype) = self.weight_parts(weight)?;
+        let hidden = *weight
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("embed weight must have at least 2 dims".into()))?;
+        let ids_pair = self.resolve(&ids.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&EmbedMeta {
+            n: ids.len as u32,
+            hidden: hidden as u32,
+            w_dtype: dtype_tag(w_dtype)?,
+        })?;
+        self.push(
+            "embed_gather",
+            grid1d(ids.len * hidden),
+            (256, 1, 1),
+            vec![
+                ptr_arg((w_buf, w_off)),
+                ptr_arg(ids_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn rms_norm(
+        &mut self,
+        x: &TensorView,
+        w: &TensorView,
+        eps: f32,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let d = *w
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("rms_norm weight must carry a width".into()))?;
+        if d == 0 {
+            return Err(RibnError::InvalidArgument(
+                "rms_norm weight width must be positive".into(),
+            ));
+        }
+        // The oracle normalizes the flattened input in contiguous groups of `d` elements, so a
+        // gain sized `head_dim` normalizes per head (one group per head), not per row.
+        let rows = numel(&x.shape) / d;
+        let x_pair = self.resolve(&x.buffer)?;
+        let w_pair = self.resolve(&w.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&RmsNormMeta {
+            rows: rows as u32,
+            d: d as u32,
+            eps,
+            w_dtype: dtype_tag(w.dtype)?,
+        })?;
+        self.push(
+            "rms_norm",
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg(w_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn add_rms_norm(
+        &mut self,
+        x: &TensorViewMut,
+        res: &TensorView,
+        w: &TensorView,
+        eps: f32,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let d = *w
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("add_rms_norm weight must carry a width".into()))?;
+        if d == 0 {
+            return Err(RibnError::InvalidArgument(
+                "add_rms_norm weight width must be positive".into(),
+            ));
+        }
+        // Mirror `rms_norm`: normalize the flattened input in contiguous groups of `d` elements.
+        let rows = numel(&x.shape) / d;
+        let x_pair = self.resolve(&x.buffer)?;
+        let res_pair = self.resolve(&res.buffer)?;
+        let w_pair = self.resolve(&w.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&AddRmsNormMeta {
+            rows: rows as u32,
+            d: d as u32,
+            eps,
+            w_dtype: dtype_tag(w.dtype)?,
+        })?;
+        self.push(
+            "add_rms_norm",
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg(res_pair),
+                ptr_arg(w_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn residual_add(&mut self, x: &TensorViewMut, res: &TensorView, scale: f32) -> Result<()> {
+        let n = numel(&x.shape);
+        let x_pair = self.resolve(&x.buffer)?;
+        let res_pair = self.resolve(&res.buffer)?;
+        let base = self.stage_struct(&ResidualAddMeta {
+            n: n as u32,
+            scale,
+        })?;
+        self.push(
+            "residual_add",
+            grid1d(n),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg(res_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn narrow_copy(
+        &mut self,
+        src: &TensorView,
+        col_offset: usize,
+        scale: f32,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        if src.shape.len() != 2 || out.shape.len() != 2 {
+            return Err(RibnError::InvalidArgument(
+                "narrow_copy needs 2D src/out views".into(),
+            ));
+        }
+        let (rows, src_cols) = (src.shape[0], src.shape[1]);
+        let (out_rows, out_cols) = (out.shape[0], out.shape[1]);
+        if rows != out_rows || col_offset + out_cols > src_cols {
+            return Err(RibnError::InvalidArgument(format!(
+                "narrow_copy: src [{rows}, {src_cols}] cannot supply [{out_rows}, {out_cols}] at offset {col_offset}"
+            )));
+        }
+        let src_pair = self.resolve(&src.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&NarrowCopyMeta {
+            rows: rows as u32,
+            src_cols: src_cols as u32,
+            col_offset: col_offset as u32,
+            out_cols: out_cols as u32,
+            scale,
+        })?;
+        self.push(
+            "narrow_copy",
+            grid1d(rows * out_cols),
+            (256, 1, 1),
+            vec![
+                ptr_arg(src_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()> {
+        let rows = *x
+            .shape
+            .first()
+            .ok_or_else(|| RibnError::InvalidArgument("linear input must carry a row dim".into()))?;
+        let in_features = *x
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("linear input must carry a width".into()))?;
+        if w.shape.len() != 2 {
+            return Err(RibnError::InvalidArgument(
+                "linear weight must be 2D [N, K]".into(),
+            ));
+        }
+        let out_features = w.shape[0];
+        if w.shape[1] != in_features {
+            return Err(RibnError::TensorFormat(format!(
+                "linear weight K {} does not match input width {in_features}",
+                w.shape[1]
+            )));
+        }
+        let (w_buf, w_off, w_dtype) = self.weight_parts(w)?;
+        let x_pair = self.resolve(&x.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&LinearMeta {
+            rows: rows as u32,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            w_dtype: dtype_tag(w_dtype)?,
+        })?;
+        let (kernel, grid, block) = if rows == 1 {
+            (
+                "linear_gemv",
+                (1, dim1(out_features), 1),
+                (32, 1, 1),
+            )
+        } else {
+            (
+                "linear_gemm",
+                (
+                    dim1(rows.div_ceil(16)),
+                    dim1(out_features.div_ceil(16)),
+                    1,
+                ),
+                (16, 16, 1),
+            )
+        };
+        self.push(
+            kernel,
+            grid,
+            block,
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg((w_buf, w_off)),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn rope(&mut self, qk: &TensorViewMut, pos: DeviceSlice<u32>, spec: RopeSpec) -> Result<()> {
+        let tokens = pos.len;
+        let head_dim = spec.head_dim as usize;
+        if head_dim == 0 {
+            return Err(RibnError::InvalidArgument(
+                "rope head_dim must be positive".into(),
+            ));
+        }
+        let heads = match qk.shape.get(1) {
+            Some(width) => width / head_dim,
+            None => {
+                return Err(RibnError::InvalidArgument(
+                    "rope input must be [tokens, heads * head_dim]".into(),
+                ));
+            }
+        };
+        let qk_pair = self.resolve(&qk.buffer)?;
+        let pos_pair = self.resolve(&pos.buffer)?;
+        let base = self.stage_struct(&RopeMeta {
+            tokens: tokens as u32,
+            heads: heads as u32,
+            head_dim: spec.head_dim,
+            rotary_dim: spec.rotary_dim,
+            theta: spec.theta,
+            proportional: u32::from(spec.proportional),
+            interleaved: u32::from(spec.interleaved),
+        })?;
+        let n_half = spec.rotary_dim / 2;
+        self.push(
+            "rope",
+            grid1d(tokens * heads * n_half as usize),
+            (256, 1, 1),
+            vec![
+                ptr_arg(qk_pair),
+                ptr_arg(pos_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn kv_scatter(
+        &mut self,
+        k: &TensorView,
+        v: Option<&TensorView>,
+        slot: StateSlotId,
+        meta: &AttnMeta,
+    ) -> Result<()> {
+        let (kv_dtype, bytes_per_token, slot_off) = self.kv_slot(slot)?;
+        let tokens = meta.token_positions.len();
+        let kv_width = (meta.num_kv_heads * meta.head_dim) as usize;
+        let num_seqs = meta.seq_page_tables.len();
+        let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
+        let table = padded_table(&meta.seq_page_tables, page_stride);
+        // The kernel reads the page table immediately after the struct: `(uint*)(m + 1)`.
+        let base = self.stage_struct(&KvScatterMeta {
+            tokens: tokens as u32,
+            kv_width: kv_width as u32,
+            kv_heads: meta.num_kv_heads,
+            head_dim: meta.head_dim,
+            block_tokens: meta.block_tokens,
+            num_seqs: num_seqs as u32,
+            page_stride: page_stride as u32,
+            bytes_per_token: bytes_per_token as u32,
+            kv_dtype: dtype_tag(kv_dtype)?,
+            unified: u32::from(meta.unified_k_as_v),
+            page_size: PAGE_SIZE_64K as u32,
+            slot_off: slot_off as u32,
+        })?;
+        let table_off = self.stage_u32s(&table)?;
+        debug_assert_eq!(table_off, base + size_of::<KvScatterMeta>() as u64);
+        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let k_pair = self.resolve(&k.buffer)?;
+        let v_pair = match v {
+            Some(v_view) => self.resolve(&v_view.buffer)?,
+            // Unified slots never read V; re-binding K keeps the argument valid.
+            None => k_pair,
+        };
+        self.push(
+            "kv_scatter",
+            grid1d(tokens * kv_width),
+            (256, 1, 1),
+            vec![
+                ptr_arg(k_pair),
+                ptr_arg(v_pair),
+                self.meta_ptr_arg(seq_off),
+                self.meta_ptr_arg(pos_off),
+                self.kv_ptr_arg(),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn sdpa_paged(
+        &mut self,
+        q: &TensorView,
+        slot: StateSlotId,
+        meta: &AttnMeta,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let (kv_dtype, bytes_per_token, slot_off) = self.kv_slot(slot)?;
+        let num_tokens = meta.token_positions.len();
+        let num_seqs = meta.seq_page_tables.len();
+        let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
+        let table = padded_table(&meta.seq_page_tables, page_stride);
+        let table_off = size_of::<SdpaMeta>().next_multiple_of(META_ALIGN);
+        let base = self.stage_struct(&SdpaMeta {
+            num_tokens: num_tokens as u32,
+            num_q_heads: meta.num_q_heads,
+            num_kv_heads: meta.num_kv_heads,
+            head_dim: meta.head_dim,
+            scale: meta.scale,
+            window: meta.window.unwrap_or(0),
+            unified: u32::from(meta.unified_k_as_v),
+            kv_dtype: dtype_tag(kv_dtype)?,
+            block_tokens: meta.block_tokens,
+            num_seqs: num_seqs as u32,
+            page_stride: page_stride as u32,
+            bytes_per_token: bytes_per_token as u32,
+            page_size: PAGE_SIZE_64K as u32,
+            table_off: table_off as u32,
+            slot_off: slot_off as u32,
+        })?;
+        let staged_table = self.stage_u32s(&table)?;
+        debug_assert_eq!(staged_table, base + table_off as u64);
+        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let q_pair = self.resolve(&q.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        self.push(
+            "sdpa_paged",
+            (dim1(num_tokens), dim1(meta.num_q_heads as usize), 1),
+            (128, 1, 1),
+            vec![
+                ptr_arg(q_pair),
+                self.meta_ptr_arg(seq_off),
+                self.meta_ptr_arg(pos_off),
+                self.kv_ptr_arg(),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn rel_pos_bias(
+        &mut self,
+        scores: &TensorViewMut,
+        bias_table: &TensorView,
+        pos: DeviceSlice<u32>,
+    ) -> Result<()> {
+        if bias_table.dtype != DType::Fp32 {
+            return Err(RibnError::TensorFormat(format!(
+                "rel_pos_bias table must be fp32, got {:?}",
+                bias_table.dtype
+            )));
+        }
+        let rows = pos.len;
+        let stride = numel(&scores.shape) / rows.max(1);
+        let blen = numel(&bias_table.shape);
+        let scores_pair = self.resolve(&scores.buffer)?;
+        let table_pair = self.resolve(&bias_table.buffer)?;
+        let pos_pair = self.resolve(&pos.buffer)?;
+        let base = self.stage_struct(&RelPosBiasMeta {
+            rows: rows as u32,
+            stride: stride as u32,
+            blen: blen as u32,
+        })?;
+        self.push(
+            "rel_pos_bias",
+            grid1d(rows * stride),
+            (256, 1, 1),
+            vec![
+                ptr_arg(scores_pair),
+                ptr_arg(table_pair),
+                ptr_arg(pos_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn gdn_step(
+        &mut self,
+        qkv: &TensorView,
+        slot: StateSlotId,
+        meta: &RecurrentMeta,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.require_recurrent_slot(slot)?;
+        let width = (meta.num_heads * meta.head_dim) as usize;
+        let staging = stage_recurrent(meta)?;
+        let num_seqs = staging.offs.len() - 1;
+        let base = self.alloc_meta(size_of::<GdnMeta>())?;
+        let pages_off = self.alloc_meta(staging.pages.len() * size_of::<u32>())?;
+        let offs_off = self.alloc_meta(staging.offs.len() * size_of::<u32>())?;
+        let tokidx_off = self.alloc_meta(staging.tokidx.len() * size_of::<u32>())?;
+        self.write_struct(
+            base,
+            &GdnMeta {
+                num_tokens: meta.token_seq_indices.len() as u32,
+                num_seqs: num_seqs as u32,
+                width: width as u32,
+                state_base: 0,
+                page_size: PAGE_SIZE_64K as u32,
+                pages_off: (pages_off - base) as u32,
+                offs_off: (offs_off - base) as u32,
+                tokidx_off: (tokidx_off - base) as u32,
+            },
+        );
+        self.write_u32s(pages_off, &staging.pages);
+        self.write_u32s(offs_off, &staging.offs);
+        self.write_u32s(tokidx_off, &staging.tokidx);
+        let qkv_pair = self.resolve(&qkv.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        self.push(
+            "gdn_step",
+            grid1d(num_seqs * width),
+            (256, 1, 1),
+            vec![
+                ptr_arg(qkv_pair),
+                ptr_arg(out_pair),
+                self.kv_ptr_arg(),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn short_conv_step(
+        &mut self,
+        x: &TensorView,
+        w: &TensorView,
+        slot: StateSlotId,
+        meta: &RecurrentMeta,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.require_recurrent_slot(slot)?;
+        let channels = *x
+            .shape
+            .get(1)
+            .ok_or_else(|| RibnError::InvalidArgument("short_conv input must be [tokens, channels]".into()))?;
+        let k_len = *w
+            .shape
+            .get(1)
+            .ok_or_else(|| RibnError::InvalidArgument("short_conv weight must be [channels, k_len]".into()))?;
+        let staging = stage_recurrent(meta)?;
+        let num_seqs = staging.offs.len() - 1;
+        let base = self.alloc_meta(size_of::<ShortConvMeta>())?;
+        let pages_off = self.alloc_meta(staging.pages.len() * size_of::<u32>())?;
+        let offs_off = self.alloc_meta(staging.offs.len() * size_of::<u32>())?;
+        let tokidx_off = self.alloc_meta(staging.tokidx.len() * size_of::<u32>())?;
+        self.write_struct(
+            base,
+            &ShortConvMeta {
+                num_tokens: meta.token_seq_indices.len() as u32,
+                num_seqs: num_seqs as u32,
+                channels: channels as u32,
+                k_len: k_len as u32,
+                w_dtype: dtype_tag(w.dtype)?,
+                state_base: 0,
+                page_size: PAGE_SIZE_64K as u32,
+                pages_off: (pages_off - base) as u32,
+                offs_off: (offs_off - base) as u32,
+                tokidx_off: (tokidx_off - base) as u32,
+            },
+        );
+        self.write_u32s(pages_off, &staging.pages);
+        self.write_u32s(offs_off, &staging.offs);
+        self.write_u32s(tokidx_off, &staging.tokidx);
+        let x_pair = self.resolve(&x.buffer)?;
+        let w_pair = self.resolve(&w.buffer)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        self.push(
+            "short_conv_step",
+            grid1d(num_seqs * channels),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg(w_pair),
+                ptr_arg(out_pair),
+                self.kv_ptr_arg(),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn silu_mul(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.gated_activation("silu_mul", gate, up, out)
+    }
+
+    fn geglu(
+        &mut self,
+        gate: &TensorView,
+        up: Option<&TensorView>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.gated_activation("geglu", gate, up, out)
+    }
+
+    fn top_k_route(
+        &mut self,
+        logits: &TensorView,
+        k: u32,
+        routing_out: &mut MoeRoutingBuf,
+    ) -> Result<()> {
+        let num_tokens = routing_out.num_tokens;
+        let num_experts = routing_out.num_experts;
+        // Zero the counts before the atomic accumulation pre-pass the kernel expects.
+        let counts_pair = self.resolve(&routing_out.token_counts)?;
+        let clear_off = self.stage_struct(&ClearMeta { n: num_experts })?;
+        self.push(
+            "clear_u32",
+            grid1d(num_experts as usize),
+            (256, 1, 1),
+            vec![
+                ptr_arg(counts_pair),
+                self.meta_ptr_arg(clear_off),
+            ],
+        )?;
+        let ids_pair = self.resolve(&routing_out.expert_ids)?;
+        let weights_pair = self.resolve(&routing_out.expert_weights)?;
+        let logits_pair = self.resolve(&logits.buffer)?;
+        let base = self.stage_struct(&TopKRouteMeta {
+            num_tokens: num_tokens as u32,
+            num_experts,
+            top_k: k,
+        })?;
+        self.push(
+            "top_k_route",
+            (dim1(num_tokens), 1, 1),
+            (32, 1, 1),
+            vec![
+                ptr_arg(logits_pair),
+                ptr_arg(ids_pair),
+                ptr_arg(weights_pair),
+                ptr_arg(counts_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn moe_grouped_gemm(
+        &mut self,
+        x: &TensorView,
+        experts: &WeightView,
+        routing: &MoeRoutingBuf,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        if experts.shape.len() != 3 {
+            return Err(RibnError::InvalidArgument(
+                "packed expert weights must be 3D [num_experts, out, in]".into(),
+            ));
+        }
+        let out_features = experts.shape[1];
+        let in_features = experts.shape[2];
+        let (experts_buf, experts_off, w_dtype) = self.weight_parts(experts)?;
+        let x_pair = self.resolve(&x.buffer)?;
+        let ids_pair = self.resolve(&routing.expert_ids)?;
+        let weights_pair = self.resolve(&routing.expert_weights)?;
+        let out_pair = self.resolve(&out.buffer)?;
+        let base = self.stage_struct(&MoeGemmMeta {
+            num_tokens: routing.num_tokens as u32,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            top_k: routing.top_k,
+            w_dtype: dtype_tag(w_dtype)?,
+        })?;
+        self.push(
+            "moe_grouped_gemm",
+            grid1d(routing.num_tokens * out_features),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x_pair),
+                ptr_arg((experts_buf, experts_off)),
+                ptr_arg(ids_pair),
+                ptr_arg(weights_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+
+    fn host_lookup_gather(
+        &mut self,
+        table: &WeightView,
+        ids: DeviceSlice<u32>,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        self.embed(table, ids, out)
+    }
+
+    fn all_reduce_sum(&mut self, _buf: &TensorViewMut) -> Result<()> {
+        // Single-rank Milestone 1: no collective to run.
+        Ok(())
+    }
+
+    fn sample_greedy(
+        &mut self,
+        logits: &TensorView,
+        softcap: Option<f32>,
+        out_tokens: DeviceSlice<u32>,
+    ) -> Result<()> {
+        let vocab = *logits
+            .shape
+            .last()
+            .ok_or_else(|| RibnError::InvalidArgument("logits must carry a vocab dim".into()))?;
+        let rows = *logits
+            .shape
+            .first()
+            .ok_or_else(|| RibnError::InvalidArgument("logits must carry a row dim".into()))?;
+        let logits_pair = self.resolve(&logits.buffer)?;
+        let out_pair = self.resolve(&out_tokens.buffer)?;
+        let base = self.stage_struct(&SampleMeta {
+            rows: rows as u32,
+            vocab: vocab as u32,
+            softcap: softcap.unwrap_or(0.0),
+            has_softcap: u32::from(softcap.is_some()),
+        })?;
+        self.push(
+            "sample_greedy",
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            vec![
+                ptr_arg(logits_pair),
+                ptr_arg(out_pair),
+                self.meta_ptr_arg(base),
+            ],
+        )
+    }
+}
