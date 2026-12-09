@@ -10,12 +10,14 @@
 
 pub mod comm;
 pub mod cutile_kernels;
+pub mod ops;
 pub mod runner;
 pub mod vendor_fastpath;
 
 pub use comm::{MAX_TP_SIZE, CudaComm};
 pub use cutile_kernels::cache::{CubinCache, CubinCacheMetrics, CubinKey};
 pub use cutile_kernels::{CUTILE_KERNEL_SPECS, MIN_SM_ARCH, CutileKernelSpec, GpuOpId};
+pub use ops::{CudaGpuOps, LaunchArg, PendingLaunch};
 pub use ribn_core::{
     Comm, DType, FenceId, ModelRunner, ParallelConfig, RankStepPlan, Result, RibnError,
     SamplingParams, SeqStep, StateLayout, StateSlotSpec, StepOutput,
