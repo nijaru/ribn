@@ -22,6 +22,9 @@ ribn-models = { path = "../ribn-models" }
 # `cudarc::driver` behind that feature directly (see cuda-rust-probe/interop on main).
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-13020", "dynamic-loading", "nvrtc"], optional = true }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 # Mirrors ribn-metal: cargo forbids overriding `workspace.lints` alongside
 # `lints.workspace = true`, so the workspace clippy set is spelled out here
 # with unsafe_code allowed (overriding the workspace forbid).
