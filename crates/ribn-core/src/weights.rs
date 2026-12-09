@@ -449,6 +449,18 @@ impl WeightStore {
         self.tensors.get(name)
     }
 
+    /// Remove and return the named tensor, decrementing `total_bytes`.
+    ///
+    /// Returns `None` if no tensor with `name` is present. Callers that have
+    /// copied a tensor to device storage can use this to free the host copy
+    /// without retaining the whole store.
+    pub fn take(&mut self, name: &str) -> Option<StoredWeight> {
+        let weight = self.tensors.remove(name)?;
+        let bytes = weight.data.len() + weight.scales.as_ref().map_or(0, |s| s.len());
+        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        Some(weight)
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.tensors.len()
