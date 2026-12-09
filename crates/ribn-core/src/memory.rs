@@ -240,13 +240,36 @@ impl PageArena {
                 self.total_pages
             )));
         }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let page = self.free_list.pop().expect("checked free_list.len() >= count");
-            debug_assert!(!self.allocated[page.0 as usize]);
-            self.allocated[page.0 as usize] = true;
-            out.push(page);
+        // Multi-page allocations must be one contiguous ascending run: device
+        // KV addressing reaches a logical block's later pages by byte-offset
+        // overflow from the block's first page. Fail loudly when fragmented
+        // instead of silently returning a scattered run.
+        let mut run_start: Option<u32> = None;
+        let mut run_len = 0usize;
+        for id in 0..self.total_pages {
+            if self.allocated[id as usize] {
+                run_len = 0;
+            } else {
+                run_len += 1;
+                if run_len == count {
+                    run_start = Some(id + 1 - count as u32);
+                    break;
+                }
+            }
         }
+        let Some(start) = run_start else {
+            return Err(RibnError::OutOfMemory(format!(
+                "no contiguous run of {count} pages (free={}, total={})",
+                self.free_list.len(),
+                self.total_pages
+            )));
+        };
+        let end = start + count as u32;
+        let out: Vec<PageId> = (start..end).map(PageId).collect();
+        for page in &out {
+            self.allocated[page.0 as usize] = true;
+        }
+        self.free_list.retain(|p| p.0 < start || p.0 >= end);
         Ok(out)
     }
 
