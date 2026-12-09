@@ -138,9 +138,9 @@ impl StepMetadataDescriptor {
 
 /// Whether this host can execute CUDA work at all.
 ///
-/// Requires the `cuda` feature, a Linux `x86_64` target, and (Milestone 2) a live driver probe
-/// against an `sm_80`+ device with CUDA 13.3+. The probe stays closed in Milestone 1: real
-/// device execution is feature-gated and never faked on SDK-less hosts.
+/// Requires the `cuda` feature, a Linux `x86_64` target, and a live driver probe
+/// against an `sm_80`+ device with CUDA 13.3+ (see [`cuda_driver_probe_ok`]). Device execution
+/// is feature-gated and never faked on SDK-less hosts.
 #[must_use]
 pub fn cuda_device_available() -> bool {
     if !cfg!(all(
@@ -155,10 +155,35 @@ pub fn cuda_device_available() -> bool {
 
 /// Driver/device probe backing [`cuda_device_available`].
 ///
-/// Returns `false` until the Milestone 2 `cuda-core` binding lands; the `cuda` feature alone is
-/// not sufficient to claim a working device.
-fn cuda_driver_probe_ok() -> bool {
-    false
+/// Under `all(feature = "cuda", target_os = "linux")` this initializes a `cudarc` context on
+/// device 0 and requires compute capability `>= (8, 0)` (`sm_80` floor); the result is cached
+/// in a `OnceLock`. On every other configuration it returns `false`: the `cuda` feature alone
+/// is not sufficient to claim a working device.
+#[must_use]
+pub fn cuda_driver_probe_ok() -> bool {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    {
+        use std::sync::OnceLock;
+        static PROBE: OnceLock<bool> = OnceLock::new();
+        *PROBE.get_or_init(|| {
+            // `CudaContext::new` panics (inside cudarc's dynamic loader) when libcuda is
+            // absent, so guard with `is_culib_present()` first: a GPU-less Linux host must
+            // probe as `false`, not crash.
+            // SAFETY: `is_culib_present` only probes the loader for libcuda; it takes no
+            // pointers and has no other preconditions.
+            if !unsafe { cudarc::driver::sys::is_culib_present() } {
+                return false;
+            }
+            let Ok(ctx) = cudarc::driver::CudaContext::new(0) else {
+                return false;
+            };
+            matches!(ctx.compute_capability(), Ok(cap) if cap >= (8, 0))
+        })
+    }
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    {
+        false
+    }
 }
 
 /// CUDA whole-step `ModelRunner` (Tier 1 production: Linux, `sm_80`+, CUDA 13.3+).

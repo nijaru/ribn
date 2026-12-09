@@ -14,11 +14,12 @@ use ribn_core::DType;
 /// Minimum supported NVIDIA compute capability (`sm_80`, Ampere) for Tier 1 production.
 pub const MIN_SM_ARCH: u32 = 80;
 
-/// One of the ~18 portable `GpuOps` kernels backed by a `cutile-rs` cubin.
+/// One of the ~19 portable `GpuOps` kernels backed by a `cutile-rs` cubin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GpuOpId {
     Embed,
+    NarrowCopy,
     RmsNorm,
     AddRmsNorm,
     ResidualAdd,
@@ -44,6 +45,7 @@ impl GpuOpId {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Embed => "embed",
+            Self::NarrowCopy => "narrow_copy",
             Self::RmsNorm => "rms_norm",
             Self::AddRmsNorm => "add_rms_norm",
             Self::ResidualAdd => "residual_add",
@@ -98,12 +100,18 @@ impl CutileKernelSpec {
     }
 }
 
-/// The ~18 `GpuOps` kernels shipped as `cutile-rs` cubins in Milestone 1.
+/// The ~19 `GpuOps` kernels shipped as `cutile-rs` cubins in Milestone 1.
 pub const CUTILE_KERNEL_SPECS: &[CutileKernelSpec] = &[
     CutileKernelSpec {
         kernel_name: "ribn_embed",
         op: GpuOpId::Embed,
         dtypes: &[DType::Bf16, DType::Fp16, DType::Fp32],
+        min_sm_arch: MIN_SM_ARCH,
+    },
+    CutileKernelSpec {
+        kernel_name: "ribn_narrow_copy",
+        op: GpuOpId::NarrowCopy,
+        dtypes: &[DType::Bf16, DType::Fp32],
         min_sm_arch: MIN_SM_ARCH,
     },
     CutileKernelSpec {
