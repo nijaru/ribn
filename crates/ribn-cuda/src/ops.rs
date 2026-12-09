@@ -633,6 +633,7 @@ impl CudaGpuOps {
     }
 
     /// Resolve a buffer reference to `(device_base_ptr, byte_offset)`.
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
     fn resolve(&self, r: &BufferRef) -> Result<(u64, u64)> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -669,6 +670,7 @@ impl CudaGpuOps {
     }
 
     /// Device pointer argument for the shared meta region at byte `off`.
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
     fn meta_ptr_arg(&self, off: u64) -> LaunchArg {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -684,6 +686,7 @@ impl CudaGpuOps {
     }
 
     /// Device pointer argument for the base of the unified KV/state arena.
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
     fn kv_ptr_arg(&self) -> LaunchArg {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -766,6 +769,7 @@ impl CudaGpuOps {
         Ok(aligned as u64)
     }
 
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
     fn write_struct<T>(&mut self, off: u64, value: &T) {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -786,6 +790,7 @@ impl CudaGpuOps {
         }
     }
 
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
     fn write_u32s(&mut self, off: u64, values: &[u32]) {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -824,6 +829,7 @@ impl CudaGpuOps {
         self.stage_struct(value)
     }
 
+    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unnecessary_wraps))]
     fn push(
         &mut self,
         name: &'static str,
