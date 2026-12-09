@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ribn_cuda::{
-    CUTILE_KERNEL_SPECS, Comm, CubinCache, CubinKey, CudaComm, CudaModelRunner, CudaRunnerConfig,
+    CUTILE_KERNEL_SPECS, Comm, CubinCache, CubinKey, CudaComm, CudaRunnerConfig,
     DECODE_GRAPH_BATCH_BUCKETS, GpuOpId, ParallelConfig, RankStepPlan, RibnError, SamplingParams,
     SeqStep, StateLayout, StateSlotSpec, StepMetadataDescriptor, VendorFastPathKind,
     VendorFastPathPolicy,
 };
+// Only the fail-fast test below (cfg'd out on Linux + `cuda`) constructs a runner.
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
+use ribn_cuda::CudaModelRunner;
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -180,7 +183,7 @@ fn cubin_cache_tracks_hit_miss_store_evict_metrics() {
 
 #[test]
 fn cutile_kernel_specs_cover_all_gpu_ops() {
-    assert_eq!(CUTILE_KERNEL_SPECS.len(), 18, "one spec per GpuOps kernel");
+    assert_eq!(CUTILE_KERNEL_SPECS.len(), 19, "one spec per GpuOps kernel");
     let mut names: Vec<&str> = CUTILE_KERNEL_SPECS.iter().map(|s| s.kernel_name).collect();
     names.sort_unstable();
     let unique_len = {
@@ -407,6 +410,7 @@ fn vendor_fast_path_policy_is_disabled_by_default_and_gap_gated() {
 // CudaModelRunner fail-fast
 // ---------------------------------------------------------------------------
 
+#[cfg(not(all(feature = "cuda", target_os = "linux")))]
 #[test]
 fn cuda_model_runner_fails_fast_without_cuda_device() {
     let layout = empty_layout();
@@ -428,5 +432,36 @@ fn cuda_model_runner_fails_fast_without_cuda_device() {
     assert!(
         matches!(&err, RibnError::Execution(msg) if msg.contains("no CUDA device")),
         "unexpected error: {err:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Real-device probe + cubin (Linux + `cuda` feature only)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[test]
+fn cuda_device_probe_and_cubin_on_linux() {
+    // On a GPU-less Linux host the probe is expected to be false; only a real device
+    // (e.g. the RTX 4090 desktop) takes the assertion path below.
+    if !ribn_cuda::runner::cuda_driver_probe_ok() {
+        eprintln!(
+            "cuda_driver_probe_ok() is false; no usable CUDA device on this host, skipping device assertions"
+        );
+        return;
+    }
+    assert!(ribn_cuda::runner::cuda_driver_probe_ok());
+    assert!(ribn_cuda::cuda_device_available());
+
+    let cubin_path = env!("RIBN_CUDA_CUBIN");
+    assert!(
+        !cubin_path.is_empty(),
+        "RIBN_CUDA_CUBIN is empty; build.rs found no nvcc"
+    );
+    let metadata = std::fs::metadata(cubin_path).expect("RIBN_CUDA_CUBIN file exists");
+    assert!(metadata.is_file(), "RIBN_CUDA_CUBIN is a file: {cubin_path}");
+    assert!(
+        metadata.len() > 0,
+        "RIBN_CUDA_CUBIN is non-empty: {cubin_path}"
     );
 }
