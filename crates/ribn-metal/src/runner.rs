@@ -1440,7 +1440,6 @@ fn greedy_argmax(logits: &[f32], softcap: Option<f32>) -> Result<u32> {
 pub struct MetalModelRunner {
     instance: Box<dyn ModelInstance>,
     backend: MetalGpuOps,
-    store: WeightStore,
     layout: StateLayout,
     next_fence: u64,
 }
@@ -1453,7 +1452,7 @@ impl MetalModelRunner {
     pub fn new(
         arch: &Arc<dyn ModelArchitecture>,
         plan: &ModelPlan,
-        store: WeightStore,
+        mut store: WeightStore,
         scratch_bytes: usize,
         kv_pages: u32,
     ) -> Result<Self> {
@@ -1466,7 +1465,7 @@ impl MetalModelRunner {
             if let Some(view) = cache.get(name) {
                 return Ok(view.clone());
             }
-            let stored = store.get(name).ok_or_else(|| {
+            let stored = store.take(name).ok_or_else(|| {
                 RibnError::NotFound(format!("weight store is missing tensor: {name}"))
             })?;
             let id = backend.register_weight(&stored.data)?;
@@ -1488,7 +1487,6 @@ impl MetalModelRunner {
         Ok(Self {
             instance,
             backend,
-            store,
             layout,
             next_fence: 1,
         })
@@ -1509,12 +1507,6 @@ impl MetalModelRunner {
     #[must_use]
     pub fn instance(&self) -> &dyn ModelInstance {
         self.instance.as_ref()
-    }
-
-    /// Borrow the registered weight store.
-    #[must_use]
-    pub const fn weights(&self) -> &WeightStore {
-        &self.store
     }
 
     /// Execute one step, keeping the pre-sampling logits.

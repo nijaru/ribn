@@ -23,7 +23,6 @@ pub const DEFAULT_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 pub struct CpuRefModelRunner {
     instance: Box<dyn ModelInstance>,
     backend: CpuRefBackend,
-    weights: WeightStore,
     layout: StateLayout,
     next_fence: u64,
 }
@@ -36,7 +35,7 @@ impl CpuRefModelRunner {
     pub fn new(
         arch: &Arc<dyn ModelArchitecture>,
         plan: &ModelPlan,
-        store: WeightStore,
+        mut store: WeightStore,
         scratch_bytes: usize,
     ) -> Result<Self> {
         let mut backend = CpuRefBackend::new(plan.state_layout.clone(), scratch_bytes)?;
@@ -48,7 +47,7 @@ impl CpuRefModelRunner {
             if let Some(view) = cache.get(name) {
                 return Ok(view.clone());
             }
-            let stored = store.get(name).ok_or_else(|| {
+            let stored = store.take(name).ok_or_else(|| {
                 RibnError::NotFound(format!("weight store is missing tensor: {name}"))
             })?;
             let buffer = backend.register_buffer(stored.data.to_vec());
@@ -69,7 +68,6 @@ impl CpuRefModelRunner {
         Ok(Self {
             instance,
             backend,
-            weights: store,
             layout,
             next_fence: 1,
         })
@@ -162,12 +160,6 @@ impl CpuRefModelRunner {
             },
             logits,
         ))
-    }
-
-    /// Borrow the registered weight store.
-    #[must_use]
-    pub const fn weights(&self) -> &WeightStore {
-        &self.weights
     }
 }
 
