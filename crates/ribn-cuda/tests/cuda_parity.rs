@@ -252,7 +252,7 @@ fn scheduler_for(layout: &StateLayout) -> Scheduler {
     scheduler_for_len(layout, 64)
 }
 
-fn scheduler_for_len(layout: &StateLayout, max_model_len: usize) -> Scheduler {
+fn scheduler_for_len(layout: &StateLayout, max_model_len: u32) -> Scheduler {
     let arena =
         PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena allocates");
     Scheduler::new(
