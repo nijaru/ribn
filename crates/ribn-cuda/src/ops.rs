@@ -1255,9 +1255,11 @@ impl GpuOps for CudaGpuOps {
             w_dtype: dtype_tag(w_dtype)?,
         })?;
         let (kernel, grid, block) = if rows == 1 {
+            // Axes swapped vs Metal: gridDim.y caps at 65535 but out_features
+            // reaches vocab size (262144); the kernel reads col from blockIdx.x.
             (
                 "linear_gemv",
-                (1, dim1(out_features), 1),
+                (dim1(out_features), dim1(rows), 1),
                 (32, 1, 1),
             )
         } else {

@@ -24,8 +24,10 @@
 //   short_conv_step, rel_pos_bias.
 // - rms_norm / add_rms_norm / sample_greedy: one block per row
 //   (blockIdx.x = row), blockDim.x = 256.
-// - linear_gemv: one 32-thread block per (row, col): blockIdx.x = row,
-//   blockIdx.y = col, blockDim.x = 32 (Metal threadgroup (row, col) x 32).
+// - linear_gemv: one 32-thread block per (row, col): blockIdx.x = col,
+//   blockIdx.y = row, blockDim.x = 32. Axes swapped vs Metal because
+//   gridDim.y is capped at 65535 while out_features can reach vocab size
+//   (262144 for Gemma 4); gridDim.x allows up to 2^31-1 blocks.
 // - linear_gemm: blockDim(16, 16); blockIdx.x tiles rows, blockIdx.y tiles
 //   cols (Metal tg.x/tg.y); threadIdx.x/y map to the Metal tid.x/tid.y.
 // - sdpa_paged: one 128-thread block per (token, query head):
@@ -389,8 +391,8 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
                                        const unsigned char* meta_ptr) {
   const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
   __shared__ float red[32];
-  uint32_t row = blockIdx.x;
-  uint32_t col = blockIdx.y;
+  uint32_t row = blockIdx.y;
+  uint32_t col = blockIdx.x;
   uint32_t lane = threadIdx.x;
   if (row >= m->rows || col >= m->out_features) {
     return;
