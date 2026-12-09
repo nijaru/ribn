@@ -249,13 +249,17 @@ fn pair(value: &Value) -> Pair {
 }
 
 fn scheduler_for(layout: &StateLayout) -> Scheduler {
+    scheduler_for_len(layout, 64)
+}
+
+fn scheduler_for_len(layout: &StateLayout, max_model_len: usize) -> Scheduler {
     let arena =
         PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena allocates");
     Scheduler::new(
         SchedulerConfig {
             max_tokens_per_step: 256,
             max_concurrency: 4,
-            max_model_len: 64,
+            max_model_len,
             ..SchedulerConfig::default()
         },
         layout.clone(),
@@ -319,7 +323,7 @@ fn run_turn(
     let mut guard = 0;
     loop {
         guard += 1;
-        assert!(guard < 256, "generation failed to converge");
+        assert!(guard < 2048, "generation failed to converge");
         let Some(plan) = scheduler.plan_step().expect("step plans") else {
             break;
         };
@@ -477,6 +481,41 @@ fn dense_hybrid_prefix_hit_matches_cold_recompute() {
     assert!(
         diff < LOGPROB_LIMIT,
         "prefix-hit top-{TOP_K} logprob delta {diff} exceeds {LOGPROB_LIMIT}"
+    );
+}
+
+/// Dense hybrid with a position budget reaching split-K territory.
+fn dense_hybrid_long_json() -> Value {
+    let mut value = dense_hybrid_json();
+    value["max_position_embeddings"] = json!(1024);
+    value
+}
+
+/// Split-K SDPA: a long decode must reproduce the CPU oracle's greedy stream
+/// once positions pass the 128-position chunk — the host then splits the KV
+/// range across blocks (grid.z) and `sdpa_reduce` merges the partials with
+/// exact online-softmax rescaling. The sliding-window layer stays unsplit.
+#[test]
+fn dense_hybrid_long_context_splitk_matches_cpu_greedy() {
+    let value = dense_hybrid_long_json();
+    let mut pair = pair(&value);
+    let mut scheduler = scheduler_for_len(pair.cpu.state_layout(), 1024);
+    let mut logits = None;
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[3, 17, 5, 23, 11, 2, 7, 13],
+        400,
+        &mut logits,
+    );
+    assert_eq!(turn.tokens.len(), 400, "long turn generates every token");
+    // Positions reached 407, so decode ran split factors 1, 2, 3, and 4 on
+    // the global layer; each distinct launch signature captures its own graph.
+    assert!(
+        pair.cuda.backend().graph_count() >= 3,
+        "expected split-K graph variants captured, got {}",
+        pair.cuda.backend().graph_count()
     );
 }
 
