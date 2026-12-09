@@ -553,7 +553,12 @@ impl CudaGpuOps {
             let ctx = CudaContext::new(0).map_err(|err| {
                 RibnError::Execution(format!("failed to create CUDA context on device 0: {err}"))
             })?;
-            let stream = ctx.default_stream();
+            // A real non-blocking stream, not cudarc's legacy default stream:
+            // CUDA-graph capture rejects the legacy stream, which would silently
+            // disable graphing for the backend's lifetime.
+            let stream = ctx.new_stream().map_err(|err| {
+                RibnError::Execution(format!("failed to create CUDA stream: {err}"))
+            })?;
             let module = ctx
                 .load_module(cudarc::nvrtc::Ptx::from_binary(cubin))
                 .map_err(|err| {
