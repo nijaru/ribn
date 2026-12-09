@@ -16,6 +16,9 @@ use ribn_core::Result;
 /// Build the full router (APIs + `/metrics`, `/healthz`, `/readyz`).
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
+        .route("/v1/models", get(api::list_models))
+        .route("/v1/models/{model}", get(api::get_model))
+        .route("/v1/completions", post(api::completions))
         .route("/v1/chat/completions", post(api::chat_completions))
         .route("/v1/responses", post(api::responses))
         .route("/v1/messages", post(api::messages))

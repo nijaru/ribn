@@ -33,8 +33,13 @@ impl fmt::Display for CliError {
 struct ServeArgs {
     bind: String,
     model: String,
+    model_name: Option<String>,
     max_tokens_per_step: Option<usize>,
     max_concurrency: Option<usize>,
+    max_requests: Option<usize>,
+    max_connections: Option<usize>,
+    max_output_tokens: Option<u32>,
+    connection_deadline_secs: Option<u64>,
     max_model_len: Option<u32>,
     sync_step: bool,
 }
@@ -114,8 +119,13 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     let mut parsed = ServeArgs {
         bind: "127.0.0.1:8080".into(),
         model: String::new(),
+        model_name: None,
         max_tokens_per_step: None,
         max_concurrency: None,
+        max_requests: None,
+        max_connections: None,
+        max_output_tokens: None,
+        connection_deadline_secs: None,
         max_model_len: None,
         sync_step: false,
     };
@@ -129,6 +139,29 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
             }
             "--model" => {
                 parsed.model = String::from(next_value(args, index, flag)?);
+                index += 2;
+            }
+            "--model-name" => {
+                parsed.model_name = Some(String::from(next_value(args, index, flag)?));
+                index += 2;
+            }
+            "--max-requests" => {
+                parsed.max_requests = Some(parse_usize(flag, next_value(args, index, flag)?)?);
+                index += 2;
+            }
+            "--max-connections" => {
+                parsed.max_connections =
+                    Some(parse_usize(flag, next_value(args, index, flag)?)?);
+                index += 2;
+            }
+            "--max-output-tokens" => {
+                parsed.max_output_tokens =
+                    Some(parse_u32(flag, next_value(args, index, flag)?)?);
+                index += 2;
+            }
+            "--connection-deadline-secs" => {
+                parsed.connection_deadline_secs =
+                    Some(parse_usize(flag, next_value(args, index, flag)?)? as u64);
                 index += 2;
             }
             "--max-tokens-per-step" => {
@@ -149,11 +182,20 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 parsed.sync_step = true;
                 index += 1;
             }
+            other if !other.starts_with('-') => {
+                if !parsed.model.is_empty() {
+                    return Err(CliError(format!(
+                        "unexpected positional argument '{other}' for `ribn serve` (model path already set)"
+                    )));
+                }
+                parsed.model = String::from(other);
+                index += 1;
+            }
             other => return Err(CliError(format!("unrecognized flag '{other}' for `ribn serve`"))),
         }
     }
     if parsed.model.is_empty() {
-        return Err(CliError("`ribn serve` requires --model PATH".into()));
+        return Err(CliError("`ribn serve` requires --model PATH or a positional checkpoint path".into()));
     }
     let (host, port) = parsed
         .bind
@@ -674,6 +716,53 @@ async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, C
         .ok_or_else(|| CliError(format!("--bind host '{host}' resolves to no addresses")))
 }
 
+/// Activation scratch bytes for one full scheduler step (`chunk_rows` rows).
+///
+/// Mirrors `Gemma4Instance::alloc_buffers`: f32 activations for hidden/tmp/ffn
+/// (3x hidden), dense FFN gate/up (2x intermediate, reused across layers),
+/// q/attn (2x `q_width`), k/v (2x `kv_width`), full-width logits (`vocab`), and the
+/// packed PLE buffers, with 25% headroom plus a fixed slack. Logits dominate:
+/// at the default 256-token chunk a flat 256 MiB arena exhausts scratch.
+#[cfg(target_os = "macos")]
+fn scratch_bytes_for_chunk(
+    plan: &ribn_models::ModelPlan,
+    cfg: &serde_json::Value,
+    chunk_rows: usize,
+) -> std::result::Result<usize, CliError> {
+    let text_cfg = cfg.get("text_config").unwrap_or(cfg);
+    let cfg_usize = |key: &str, fallback: usize| -> usize {
+        text_cfg
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .map_or(fallback, |v| usize::try_from(v).unwrap_or(fallback))
+    };
+    let hidden = plan.hidden_size;
+    let head_dim = cfg_usize("head_dim", 0);
+    let max_head_dim = head_dim.max(cfg_usize("global_head_dim", head_dim));
+    let ple = cfg_usize("hidden_size_per_layer_input", 0);
+    let per_row_bytes = 4
+        * (plan.vocab_size
+            + 3 * hidden
+            + 2 * cfg_usize("intermediate_size", hidden)
+            + 2 * cfg_usize("num_attention_heads", 0) * max_head_dim
+            + 2 * cfg_usize("num_key_value_heads", 0) * max_head_dim
+            + 2 * ple * cfg_usize("num_hidden_layers", 0)
+            + 2 * ple
+            + max_head_dim);
+    per_row_bytes
+        .checked_mul(chunk_rows)
+        .and_then(|b| b.checked_mul(5))
+        .map(|b| b / 4 + 16 * 1024 * 1024)
+        .filter(|b| *b <= 4 * 1024 * 1024 * 1024)
+        .ok_or_else(|| {
+            CliError(format!(
+                "--max-tokens-per-step {chunk_rows} needs a scratch arena beyond the 4 GiB cap \
+                 ({per_row_bytes} bytes/row for this checkpoint); lower the chunk size"
+            ))
+        })
+        .map(|b| b.max(256 * 1024 * 1024))
+}
+
 /// Serve a Gemma 4 checkpoint directory on the Metal backend (macOS only).
 #[cfg(target_os = "macos")]
 fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
@@ -721,7 +810,8 @@ fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
         max_tokens_per_step: args.max_tokens_per_step.unwrap_or(256),
-        max_concurrency: args.max_concurrency.unwrap_or(4),
+        // `--max-requests` (Gate 0 harness spelling) aliases `--max-concurrency`.
+        max_concurrency: args.max_requests.or(args.max_concurrency).unwrap_or(4),
         max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
         ..defaults
     };
@@ -744,25 +834,24 @@ fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
         .map_err(|_| CliError("KV page count overflows u32".into()))?;
     if wanted_pages > MAX_KV_PAGES {
-        eprintln!(
-            "ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted \
-             for concurrency {} at max_model_len {}); infeasible configs are rejected",
-            scheduler_config.max_concurrency, scheduler_config.max_model_len
-        );
+        eprintln!("ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected");
     }
+
+    let scratch_bytes = scratch_bytes_for_chunk(&plan, &cfg, scheduler_config.max_tokens_per_step)?;
 
     let runner = cli(ribn_metal::MetalModelRunner::new(
         &arch,
         &plan,
         store,
-        256 * 1024 * 1024,
+        scratch_bytes,
         kv_pages,
     ))?;
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
-    let model_name = model_dir.file_name().map_or_else(
-        || "model".to_owned(),
-        |name| name.to_string_lossy().into_owned(),
-    );
+    let model_name = args.model_name.clone().unwrap_or_else(|| {
+        model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
+    });
+    // Harness-compat flags accepted but not yet enforced (listener limits pending).
+    let _ = (args.max_connections, args.connection_deadline_secs);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -783,6 +872,7 @@ fn serve_macos(args: &ServeArgs) -> std::result::Result<(), CliError> {
             engine,
             tokenizer,
             model_name: model_name.clone(),
+            default_max_tokens: args.max_output_tokens.unwrap_or(64),
         });
         let bind = resolve_bind(&args.bind).await?;
         eprintln!("ribn: serving model {model_name} on {bind} (kv_pages={kv_pages})");
@@ -870,12 +960,42 @@ mod tests {
             CliCommand::Serve(ServeArgs {
                 bind: "0.0.0.0:9090".into(),
                 model: "/tmp/model".into(),
+                model_name: None,
                 max_tokens_per_step: Some(1024),
                 max_concurrency: Some(32),
+                max_requests: None,
+                max_connections: None,
+                max_output_tokens: None,
+                connection_deadline_secs: None,
                 max_model_len: Some(4096),
                 sync_step: true,
             })
         );
+        // Gate 0 harness spelling: positional artifact plus compatibility flags.
+        let harness = parse(&args(&[
+            "serve",
+            "/tmp/model",
+            "--bind",
+            "127.0.0.1:1234",
+            "--model-name",
+            "matched-gemma",
+            "--max-requests",
+            "8",
+            "--max-connections",
+            "16",
+            "--max-output-tokens",
+            "64",
+            "--connection-deadline-secs",
+            "120",
+        ]))
+        .expect("harness serve");
+        let CliCommand::Serve(harness) = harness else {
+            panic!("expected serve command");
+        };
+        assert_eq!(harness.model, "/tmp/model");
+        assert_eq!(harness.model_name.as_deref(), Some("matched-gemma"));
+        assert_eq!(harness.max_requests, Some(8));
+        assert_eq!(harness.max_output_tokens, Some(64));
     }
 
     #[test]

@@ -189,6 +189,7 @@ fn setup(output: Vec<u32>, grammar: bool) -> Arc<AppState> {
         engine,
         tokenizer: Arc::new(ByteTokenizer),
         model_name: MODEL.to_owned(),
+        default_max_tokens: 64,
     })
 }
 
