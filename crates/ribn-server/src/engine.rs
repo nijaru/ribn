@@ -159,8 +159,11 @@ impl ServerMetrics {
 /// Engine admission request handed to [`ServingEngine::submit`].
 #[derive(Clone, Debug)]
 pub struct EngineRequest {
-    /// Raw prompt text; encoded with the engine's [`TokenizerBridge`].
+    /// Raw prompt text; encoded with the engine's [`TokenizerBridge`] unless
+    /// `prompt_tokens` is set.
     pub prompt: String,
+    /// Pre-tokenized prompt ids (`OpenAI` `prompt: [ids]`); used verbatim when set.
+    pub prompt_tokens: Option<Vec<u32>>,
     /// Sampling configuration applied to generated tokens.
     pub sampling: SamplingParams,
     /// Stop sequences (bounded per `ribn-core::text` limits).
@@ -431,7 +434,10 @@ impl ServingEngine {
                 "server is draining; refusing new requests".into(),
             ));
         }
-        let tokens = self.tokenizer.encode(&request.prompt, true)?;
+        let tokens = match request.prompt_tokens.as_deref() {
+            Some(ids) => ids.to_vec(),
+            None => self.tokenizer.encode(&request.prompt, true)?,
+        };
         if tokens.is_empty() {
             return Err(RibnError::InvalidArgument(
                 "prompt encoded to zero tokens".into(),

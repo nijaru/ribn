@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -21,6 +21,8 @@ pub struct AppState {
     pub engine: ServingEngine,
     pub tokenizer: Arc<dyn TokenizerBridge>,
     pub model_name: String,
+    /// `max_tokens` applied when a request omits it (`--max-output-tokens`).
+    pub default_max_tokens: u32,
 }
 
 impl AppState {
@@ -188,10 +190,11 @@ pub async fn chat_completions(
         request.temperature,
         request.top_p,
         request.seed,
-        request.max_tokens.unwrap_or(64),
+        request.max_tokens.unwrap_or(state.default_max_tokens),
     );
     let engine_request = EngineRequest {
         prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
+        prompt_tokens: None,
         sampling,
         stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
         response_schema,
@@ -288,6 +291,240 @@ async fn collect_chat(stream: crate::engine::RequestStream, id: String, model: S
 }
 
 // ---------------------------------------------------------------------------
+// Models & Completions (OpenAI legacy surface, incl. the Gate 0 SSE client)
+// ---------------------------------------------------------------------------
+
+fn model_json(model_name: &str) -> Value {
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    json!({
+        "id": model_name,
+        "object": "model",
+        "created": created,
+        "owned_by": "ribn",
+    })
+}
+
+/// `GET /v1/models`.
+pub async fn list_models(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({
+        "object": "list",
+        "data": [model_json(&state.model_name)],
+    }))
+    .into_response()
+}
+
+/// `GET /v1/models/{model}`.
+pub async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    if id == state.model_name {
+        Json(model_json(&state.model_name)).into_response()
+    } else {
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(json!({ "error": {
+                "message": format!("model '{id}' not found"),
+                "type": "invalid_request_error",
+            } })),
+        )
+            .into_response()
+    }
+}
+
+/// Completion finish reason: `OpenAI` completions admit only `stop`/`length`
+/// (a cancelled generation surfaces as `stop` to legacy clients).
+fn completion_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Length => "length",
+        FinishReason::Eos | FinishReason::Stop | FinishReason::Cancelled => "stop",
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
+/// `prompt` accepts raw text, a token-id array, or a singleton text array.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum CompletionPrompt {
+    Text(String),
+    Tokens(Vec<u32>),
+    Texts(Vec<String>),
+}
+
+impl CompletionPrompt {
+    fn into_parts(self) -> Result<(String, Option<Vec<u32>>), String> {
+        match self {
+            Self::Text(text) => Ok((text, None)),
+            Self::Tokens(ids) => Ok((String::new(), Some(ids))),
+            Self::Texts(mut texts) if texts.len() == 1 => Ok((texts.pop().expect("len checked"), None)),
+            Self::Texts(_) => Err("multiple prompts are not supported; send exactly one".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionRequest {
+    pub model: String,
+    pub prompt: CompletionPrompt,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub max_completion_tokens: Option<u32>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub stop: Option<StopField>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default)]
+    pub n: Option<u32>,
+}
+
+/// `POST /v1/completions` (streaming SSE and non-streaming).
+pub async fn completions(
+    State(state): State<Arc<AppState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let request: CompletionRequest = match parse_body(&body) {
+        Ok(req) => req,
+        Err(resp) => return resp,
+    };
+    if request.n.is_some_and(|n| n != 1) {
+        return bad_request("'n' other than 1 is not supported");
+    }
+    let (prompt, prompt_tokens) = match request.prompt.into_parts() {
+        Ok(parts) => parts,
+        Err(msg) => return bad_request(msg),
+    };
+    if prompt.is_empty() && prompt_tokens.as_deref().is_none_or(<[u32]>::is_empty) {
+        return bad_request("'prompt' must not be empty");
+    }
+    let sampling = AppState::sampling_from(
+        request.temperature,
+        request.top_p,
+        request.seed,
+        request
+            .max_tokens
+            .or(request.max_completion_tokens)
+            .unwrap_or(state.default_max_tokens),
+    );
+    let engine_request = EngineRequest {
+        prompt,
+        prompt_tokens,
+        sampling,
+        stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
+        response_schema: None,
+    };
+    let stream = match state.engine.submit(engine_request).await {
+        Ok(stream) => stream,
+        Err(err) => return internal_error(err),
+    };
+    let id = format!("cmpl-{}", stream.req_id().0);
+    let model = state.model_name.clone();
+    let include_usage = request.stream_options.is_some_and(|opts| opts.include_usage);
+
+    if request.stream {
+        let sse = stream
+            .flat_map(move |event| {
+                let chunk = match &event {
+                    StreamEvent::Token { text, .. } => json!({
+                        "id": id,
+                        "object": "text_completion",
+                        "model": model,
+                        "choices": [{ "index": 0, "text": text, "finish_reason": null }],
+                    }),
+                    StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => {
+                        let mut frame = json!({
+                            "id": id,
+                            "object": "text_completion",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "text": "",
+                                "finish_reason": completion_finish_reason(*reason),
+                            }],
+                        });
+                        if include_usage {
+                            frame["usage"] = json!({
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "total_tokens": prompt_tokens + completion_tokens,
+                            });
+                        }
+                        frame
+                    }
+                    StreamEvent::Failed { message } => json!({
+                        "error": { "message": message, "type": "server_error" },
+                    }),
+                };
+                let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
+                    vec![Ok(sse_event(&chunk))];
+                if matches!(event, StreamEvent::Finished { .. } | StreamEvent::Failed { .. }) {
+                    events.push(Ok(sse_done()));
+                }
+                futures_util::stream::iter(events)
+            })
+            .boxed();
+        axum::response::Sse::new(sse).into_response()
+    } else {
+        collect_completions(stream, id, model).await
+    }
+}
+
+async fn collect_completions(stream: crate::engine::RequestStream, id: String, model: String) -> Response {
+    let mut text = String::new();
+    let mut finish = None;
+    let mut usage = None;
+    let mut stream = stream;
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+            StreamEvent::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                finish = Some(completion_finish_reason(reason));
+                usage = Some(json!({
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                }));
+                break;
+            }
+            StreamEvent::Failed { message } => return internal_error(message),
+        }
+    }
+    let Some(finish) = finish else {
+        return internal_error("stream ended without a finish event");
+    };
+    Json(json!({
+        "id": id,
+        "object": "text_completion",
+        "model": model,
+        "choices": [{ "index": 0, "text": text, "finish_reason": finish }],
+        "usage": usage.unwrap_or_else(|| json!({
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+        })),
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Responses API
 // ---------------------------------------------------------------------------
 
@@ -354,10 +591,11 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
         request.temperature,
         request.top_p,
         None,
-        request.max_output_tokens.unwrap_or(64),
+        request.max_output_tokens.unwrap_or(state.default_max_tokens),
     );
     let engine_request = EngineRequest {
         prompt,
+        prompt_tokens: None,
         sampling,
         stop: Vec::new(),
         response_schema: None,
@@ -553,6 +791,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
         AppState::sampling_from(request.temperature, request.top_p, None, request.max_tokens);
     let engine_request = EngineRequest {
         prompt: request.prompt(),
+        prompt_tokens: None,
         sampling,
         stop: request.stop_sequences.unwrap_or_default(),
         response_schema: None,
