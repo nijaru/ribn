@@ -1224,12 +1224,13 @@ impl CudaGpuOps {
                 // it, and run this step through the graph. Any capture-stage failure
                 // disables graphing for this backend and falls through to ordinary
                 // launches below — nothing has executed yet at that point.
-                // SAFETY: the stream/context are live for this call; capture mode
-                // GLOBAL forbids other CUDA work on this thread during the window.
+                // SAFETY: the stream/context are live for this call; RELAXED capture
+                // only restricts work on this stream during the window, and the
+                // window contains nothing but launches on it.
                 let begin = unsafe {
                     sys::cuStreamBeginCapture_v2(
                         stream,
-                        sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_GLOBAL,
+                        sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
                     )
                 };
                 if begin == sys::CUresult::CUDA_SUCCESS {
