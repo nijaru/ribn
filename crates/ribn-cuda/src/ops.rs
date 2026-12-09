@@ -592,41 +592,9 @@ impl CudaGpuOps {
     pub fn read_f32(&self, view: &TensorView) -> Result<Vec<f32>> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            use cudarc::driver::sys;
-            let (base, offset) = self.resolve(&view.buffer)?;
             let count = numel(&view.shape);
-            let elem = view.dtype.byte_size();
-            let needed = count.saturating_mul(elem);
-            let start = offset as usize;
-            let buffer_len = match &view.buffer {
-                BufferRef::Scratch(_) => self.scratch.capacity(),
-                BufferRef::External(id) => self
-                    .weights
-                    .get(id)
-                    .map_or(0, CudaSlice::len),
-            };
-            if start.saturating_add(needed) > buffer_len {
-                return Err(RibnError::InvalidArgument(format!(
-                    "tensor needs {needed} bytes at offset {start}, buffer holds {buffer_len}"
-                )));
-            }
-            let mut src = vec![0u8; needed];
-            if needed > 0 {
-                self.stream.synchronize().map_err(|err| {
-                    RibnError::Execution(format!("failed to synchronize stream before read: {err}"))
-                })?;
-                // SAFETY: `src` holds exactly `needed` bytes and `base + offset` was bounds
-                // checked against the owning buffer above; the synchronous copy completes
-                // before `src` is read.
-                let result = unsafe {
-                    sys::cuMemcpyDtoH_v2(
-                        src.as_mut_ptr().cast(),
-                        base.saturating_add(offset),
-                        needed,
-                    )
-                };
-                check_result(result, "DtoH copy in read_f32")?;
-            }
+            let needed = count.saturating_mul(view.dtype.byte_size());
+            let src = self.copy_to_host(&view.buffer, 0, needed)?;
             let mut out = Vec::with_capacity(count);
             match view.dtype {
                 DType::Fp32 => {
@@ -660,6 +628,75 @@ impl CudaGpuOps {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = view;
+            Err(unavailable())
+        }
+    }
+
+    /// Read `count` device `u32` values from `buffer` (e.g. `sample_greedy` token ids).
+    ///
+    /// # Errors
+    /// Propagates unknown-buffer and out-of-range failures.
+    pub fn read_u32s(&self, buffer: &BufferRef, count: usize) -> Result<Vec<u32>> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let src = self.copy_to_host(buffer, 0, count.saturating_mul(4))?;
+            Ok(src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| u32::from_le_bytes(*chunk))
+                .collect())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (buffer, count);
+            Err(unavailable())
+        }
+    }
+
+    /// Synchronously copy `needed` bytes from `buffer` starting at byte `offset` into a
+    /// fresh host vec, after synchronizing the stream.
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self, dead_code)
+    )]
+    fn copy_to_host(&self, buffer: &BufferRef, offset: usize, needed: usize) -> Result<Vec<u8>> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            let (base, rel) = self.resolve(buffer)?;
+            let start = (rel as usize).saturating_add(offset);
+            let buffer_len = match buffer {
+                BufferRef::Scratch(_) => self.scratch.capacity(),
+                BufferRef::External(id) => self.weights.get(id).map_or(0, CudaSlice::len),
+            };
+            if start.saturating_add(needed) > buffer_len {
+                return Err(RibnError::InvalidArgument(format!(
+                    "copy needs {needed} bytes at offset {start}, buffer holds {buffer_len}"
+                )));
+            }
+            let mut src = vec![0u8; needed];
+            if needed > 0 {
+                self.stream.synchronize().map_err(|err| {
+                    RibnError::Execution(format!("failed to synchronize stream before read: {err}"))
+                })?;
+                // SAFETY: `src` holds exactly `needed` bytes and `base + start` was bounds
+                // checked against the owning buffer above; the synchronous copy completes
+                // before `src` is read.
+                let result = unsafe {
+                    sys::cuMemcpyDtoH_v2(
+                        src.as_mut_ptr().cast(),
+                        base.saturating_add(start as u64),
+                        needed,
+                    )
+                };
+                check_result(result, "DtoH copy")?;
+            }
+            Ok(src)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (buffer, offset, needed);
             Err(unavailable())
         }
     }
