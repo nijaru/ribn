@@ -817,6 +817,74 @@ fn sized_kv_pages(
 /// Serve a Gemma 4 checkpoint directory on the host GPU backend
 /// (Metal on macOS, CUDA on Linux with the `cuda` feature).
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+fn build_runner(
+    arch: &std::sync::Arc<dyn ribn_models::ModelArchitecture>,
+    plan: &ribn_models::ModelPlan,
+    provider: &ribn_core::SafeTensorsProvider,
+    keep: &std::collections::HashSet<String>,
+    scratch_bytes: usize,
+    kv_pages: u32,
+    timer: &mut PhaseTimer,
+) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
+        result.map_err(|err| CliError(err.to_string()))
+    }
+    // Linux/CUDA streams tensors provider->device (reads overlap H2D);
+    // other platforms materialize the host store first, as before.
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    {
+        let runner: Box<dyn ribn_core::ModelRunner> =
+            Box::new(cli(ribn_cuda::CudaModelRunner::new_streaming(
+                arch, plan, provider, keep, scratch_bytes, kv_pages,
+            ))?);
+        timer.mark("runner bind + H2D");
+        Ok(runner)
+    }
+    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
+    {
+        build_runner_fallback(arch, plan, provider, keep, scratch_bytes, kv_pages, timer)
+    }
+}
+
+#[cfg(not(all(target_os = "linux", feature = "cuda")))]
+fn build_runner_fallback(
+    arch: &std::sync::Arc<dyn ribn_models::ModelArchitecture>,
+    plan: &ribn_models::ModelPlan,
+    provider: &ribn_core::SafeTensorsProvider,
+    keep: &std::collections::HashSet<String>,
+    scratch_bytes: usize,
+    kv_pages: u32,
+    timer: &mut PhaseTimer,
+) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
+    use ribn_core::{ResidencyClass, WeightStore};
+    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
+        result.map_err(|err| CliError(err.to_string()))
+    }
+    let store = cli(WeightStore::load_from_provider_filtered(
+        provider,
+        |_| ResidencyClass::PinnedDevice,
+        keep,
+    ))?;
+    timer.mark("weight load (host)");
+    #[cfg(target_os = "macos")]
+    {
+        let runner: Box<dyn ribn_core::ModelRunner> =
+            Box::new(cli(ribn_metal::MetalModelRunner::new(
+                arch, plan, store, scratch_bytes, kv_pages,
+            ))?);
+        timer.mark("runner bind + H2D");
+        Ok(runner)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(store);
+        Err(CliError(
+            "ribn serve on this platform requires the `cuda` feature (Linux) or macOS/Metal".into(),
+        ))
+    }
+}
+
 fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 
@@ -884,46 +952,15 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
     let scratch_bytes = scratch_bytes_for_chunk(&plan, &cfg, scheduler_config.max_tokens_per_step)?;
 
-    // Linux/CUDA streams tensors provider->device (reads overlap H2D);
-    // other platforms materialize the host store first, as before.
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    let runner: Box<dyn ModelRunner> = Box::new(cli(ribn_cuda::CudaModelRunner::new_streaming(
+    let runner = build_runner(
         &arch,
         &plan,
         &provider,
         &keep,
         scratch_bytes,
         kv_pages,
-    ))?);
-    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
-    let runner: Box<dyn ModelRunner> = {
-        use ribn_core::{ResidencyClass, WeightStore};
-        let store = cli(WeightStore::load_from_provider_filtered(
-            &provider,
-            |_| ResidencyClass::PinnedDevice,
-            &keep,
-        ))?;
-        timer.mark("weight load (host)");
-        #[cfg(target_os = "macos")]
-        {
-            Box::new(cli(ribn_metal::MetalModelRunner::new(
-                &arch,
-                &plan,
-                store,
-                scratch_bytes,
-                kv_pages,
-            ))?)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            drop(store);
-            return Err(CliError(
-                "ribn serve on this platform requires the `cuda` feature (Linux) or macOS/Metal"
-                    .into(),
-            ));
-        }
-    };
-    timer.mark("runner bind + H2D");
+        &mut timer,
+    )?;
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
