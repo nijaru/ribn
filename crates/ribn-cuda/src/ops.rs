@@ -1648,7 +1648,7 @@ impl GpuOps for CudaGpuOps {
             (
                 "linear_gemm",
                 (dim1(rows.div_ceil(64)), dim1(out_features.div_ceil(64)), 1),
-                (16, 16, 1),
+                (256, 1, 1),
             )
         };
         self.push(

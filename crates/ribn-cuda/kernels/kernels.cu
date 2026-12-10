@@ -28,8 +28,8 @@
 //   blockIdx.y = row, blockDim.x = 32. Axes swapped vs Metal because
 //   gridDim.y is capped at 65535 while out_features can reach vocab size
 //   (262144 for Gemma 4); gridDim.x allows up to 2^31-1 blocks.
-// - linear_gemm: blockDim(16, 16); blockIdx.x tiles rows, blockIdx.y tiles
-//   cols (Metal tg.x/tg.y); threadIdx.x/y map to the Metal tid.x/tid.y.
+// - linear_gemm: TF32 tensor-core WMMA (see kernel); blockDim(256, 1, 1),
+//   blockIdx.x tiles rows by 64, blockIdx.y tiles cols by 64.
 // - sdpa_paged: one 128-thread block per (token, query head):
 //   blockIdx.x = token, blockIdx.y = qh, blockDim.x = 128.
 // - top_k_route: one block per token (blockIdx.x = token), blockDim.x = 32;
@@ -40,6 +40,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <mma.h>
 
 namespace {
 
@@ -576,80 +577,102 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 }
 
 // ---------------------------------------------------------------------------
-// linear_gemm (prefill path): 16x16 threads, each computes a 4x4 output
-// tile (64x64 block tile), K tiled by 32 through shared memory.
-//   blockIdx.x tiles rows, blockIdx.y tiles cols; threadIdx.x/y pick the
-//   thread's 4x4 micro-tile. Accumulation over k is strictly ascending
-//   within and across tiles for every output, identical to a serial dot
-//   over K (register blocking only reuses loaded operands).
+// linear_gemm (prefill path): TF32 tensor-core WMMA.
+//   Block tile 64x64, K tiled by 32 through shared memory; 8 warps in a
+//   2x4 grid each own a 32x16 micro-tile (two m16n16k16 accumulator
+//   fragments). blockIdx.x tiles rows, blockIdx.y tiles cols.
+//   Activations (f32) round to TF32 on the shared-memory load;
+//   bf16 weights widen to TF32 exactly, f32 weights round like the
+//   activations. Accumulation over k is ascending in 16-wide MMA steps
+//   within and across K tiles, so results are identical for a given
+//   output regardless of the step's row count (chunked == single-step).
+//   Out-of-range tile lanes are zero-filled and stores are staged
+//   through shared memory with per-element bounds checks.
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ __launch_bounds__(256, 4) void linear_gemm(const unsigned char* x,
+__device__ __forceinline__ float to_tf32(float v) {
+  uint32_t r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
+  return __uint_as_float(r);
+}
+
+__device__ __forceinline__ float weight_to_tf32(const unsigned char* p, uint32_t dtype) {
+  if (dtype == DT_BF16) {
+    uint32_t bits = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p)) << 16;
+    return __uint_as_float(bits);
+  }
+  return to_tf32(*reinterpret_cast<const float*>(p));
+}
+
+extern "C" __global__ void linear_gemm(const unsigned char* x,
                                        const unsigned char* w,
                                        unsigned char* out,
                                        const unsigned char* meta_ptr) {
-  constexpr uint32_t TILE = 64u;   // block tile rows/cols
-  constexpr uint32_t KT = 64u;     // K tile
-  constexpr uint32_t WSTRIDE = 65u;  // padded: ws column reads stay bank-distinct
+  constexpr uint32_t BM = 64u;
+  constexpr uint32_t BN = 64u;
+  constexpr uint32_t BK = 32u;
   const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
-  uint32_t row0 = blockIdx.x * TILE;
-  uint32_t col0 = blockIdx.y * TILE;
+  uint32_t row0 = blockIdx.x * BM;
+  uint32_t col0 = blockIdx.y * BN;
   uint32_t K = m->in_features;
   uint32_t esize = elem_size(m->w_dtype);
-  __shared__ float xs[TILE][KT];
-  __shared__ float ws[TILE][WSTRIDE];
+  __shared__ float xs[BM][BK];
+  __shared__ float ws[BN][BK];
+  __shared__ float os[BM][BN];
 
-  uint32_t r0 = threadIdx.y * 4u;
-  uint32_t c0 = threadIdx.x * 4u;
-  float acc[4][4] = {};
-  for (uint32_t k0 = 0; k0 < K; k0 += KT) {
-    // Cooperative tile loads: 256 threads load 64x32 elements each side.
-    uint32_t lin = threadIdx.y * 16u + threadIdx.x;
-    for (uint32_t e = lin; e < TILE * KT; e += 256u) {
-      uint32_t r = e / KT;
-      uint32_t k = e - r * KT;
+  uint32_t tid = threadIdx.x;
+  uint32_t warp = tid >> 5;
+  uint32_t warp_row = (warp >> 2) * 32u;  // 2 warp rows
+  uint32_t warp_col = (warp & 3u) * 16u;  // 4 warp cols
+
+  using namespace nvcuda;
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
+  wmma::fill_fragment(acc0, 0.0f);
+  wmma::fill_fragment(acc1, 0.0f);
+
+  for (uint32_t k0 = 0; k0 < K; k0 += BK) {
+    // Cooperative operand loads: 256 threads load 64x32 elements each side.
+    for (uint32_t e = tid; e < BM * BK; e += 256u) {
+      uint32_t r = e / BK;
+      uint32_t k = e - r * BK;
       uint32_t rk = k0 + k;
       uint32_t gr = row0 + r;
       uint32_t gc = col0 + r;  // reuse r for the w side below
-      if (gr < m->rows && rk < K) {
-        xs[r][k] = reinterpret_cast<const float*>(x + static_cast<size_t>(gr) * K * 4u)[rk];
-      } else {
-        xs[r][k] = 0.0f;
-      }
-      if (gc < m->out_features && rk < K) {
-        ws[r][k] = load_elem(w + static_cast<size_t>(gc) * K * esize +
-                                 static_cast<size_t>(rk) * esize,
-                             m->w_dtype);
-      } else {
-        ws[r][k] = 0.0f;
-      }
+      xs[r][k] = (gr < m->rows && rk < K)
+                     ? to_tf32(reinterpret_cast<const float*>(
+                                   x + static_cast<size_t>(gr) * K * 4u)[rk])
+                     : 0.0f;
+      ws[r][k] = (gc < m->out_features && rk < K)
+                     ? weight_to_tf32(w + static_cast<size_t>(gc) * K * esize +
+                                          static_cast<size_t>(rk) * esize,
+                                      m->w_dtype)
+                     : 0.0f;
     }
     __syncthreads();
-    uint32_t kmax = (K - k0 < KT) ? (K - k0) : KT;
-    for (uint32_t k = 0; k < kmax; k++) {
-      float xv[4] = {xs[r0][k], xs[r0 + 1][k], xs[r0 + 2][k], xs[r0 + 3][k]};
-      float wv[4] = {ws[c0][k], ws[c0 + 1][k], ws[c0 + 2][k], ws[c0 + 3][k]};
-      #pragma unroll
-      for (uint32_t i = 0; i < 4u; i++) {
-        #pragma unroll
-        for (uint32_t j = 0; j < 4u; j++) {
-          acc[i][j] += xv[i] * wv[j];
-        }
-      }
+    #pragma unroll
+    for (uint32_t kk = 0; kk < BK; kk += 16u) {
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, wmma::precision::tf32, wmma::row_major> a0, a1;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, wmma::precision::tf32, wmma::col_major> b0;
+      wmma::load_matrix_sync(a0, &xs[warp_row][kk], BK);
+      wmma::load_matrix_sync(a1, &xs[warp_row + 16u][kk], BK);
+      wmma::load_matrix_sync(b0, &ws[warp_col][kk], BK);
+      wmma::mma_sync(acc0, a0, b0, acc0);
+      wmma::mma_sync(acc1, a1, b0, acc1);
     }
     __syncthreads();
   }
-  uint32_t gr = row0 + r0;
-  uint32_t gc = col0 + c0;
-  #pragma unroll
-  for (uint32_t i = 0; i < 4u; i++) {
-    #pragma unroll
-    for (uint32_t j = 0; j < 4u; j++) {
-      if (gr + i < m->rows && gc + j < m->out_features) {
-        reinterpret_cast<float*>(out +
-                                 (static_cast<size_t>(gr + i) * m->out_features + gc + j) * 4u)[0] =
-            acc[i][j];
-      }
+  wmma::store_matrix_sync(&os[warp_row][warp_col], acc0, BN, wmma::mem_row_major);
+  wmma::store_matrix_sync(&os[warp_row + 16u][warp_col], acc1, BN, wmma::mem_row_major);
+  __syncthreads();
+  // Guarded cooperative store of the staged tile.
+  for (uint32_t e = tid; e < BM * BN; e += 256u) {
+    uint32_t r = e / BN;
+    uint32_t c = e - r * BN;
+    uint32_t gr = row0 + r;
+    uint32_t gc = col0 + c;
+    if (gr < m->rows && gc < m->out_features) {
+      reinterpret_cast<float*>(out +
+                               (static_cast<size_t>(gr) * m->out_features + gc) * 4u)[0] = os[r][c];
     }
   }
 }
