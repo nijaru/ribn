@@ -259,6 +259,7 @@ impl CudaModelRunner {
             cache.insert(name.to_owned(), view.clone());
             Ok(view)
         })?;
+        backend.flush_pending_direct()?;
 
         Ok(Self {
             instance,
@@ -375,6 +376,7 @@ impl CudaModelRunner {
                 Ok(view)
             })
         })?;
+        backend.flush_pending_direct()?;
         Ok(Self {
             instance,
             backend,
