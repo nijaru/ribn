@@ -595,6 +595,19 @@ fn kv_dump(value: &Value, prompt: &[u32], budget: usize) -> Vec<u8> {
         .plan_step()
         .expect("step plans")
         .expect("one step");
+    eprintln!(
+        "kv_dump budget={budget} prompt_len={} plan_seqs={:?}",
+        prompt.len(),
+        plan.seqs
+            .iter()
+            .map(|s| (
+                s.token_ids.len(),
+                s.position_offset,
+                s.emit_token,
+                s.kv_page_tables.clone()
+            ))
+            .collect::<Vec<_>>()
+    );
     let (out, _) = pair
         .cuda
         .execute_step_with_logits(std::slice::from_ref(&plan))
@@ -702,6 +715,12 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
             }
         }
     }
+    let first_nz = |d: &[u8]| d.iter().position(|&b| b != 0);
+    eprintln!(
+        "kv dump probe: chunked first_nz={:?} single first_nz={:?}",
+        first_nz(&chunked_dump),
+        first_nz(&single_dump)
+    );
     match first_diff {
         None => eprintln!("kv dump probe: chunk1 KV identical to single-step KV"),
         Some(off) => eprintln!(
