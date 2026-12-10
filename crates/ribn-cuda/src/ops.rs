@@ -1336,7 +1336,6 @@ impl CudaGpuOps {
                         let _ = unsafe { sys::cuGraphDestroy(graph) };
                     }
                     if exec.is_null() {
-                        self.graphs_disabled = true;
                         // Never leave the stream capturing: later launches would be
                         // recorded instead of executed.
                         let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
