@@ -57,11 +57,29 @@ current depth-1 synchronous execution, output-capacity reservation proof
 for the runner scratch path, and physical retirement/quarantine for
 uncertain device completion once overlap exists.
 
+**Continuation-state accounting (`fbf16b1`):** the capacity envelope now
+matches allocation. `pages_for_sequence` counts sliding-window groups at
+full history (the scheduler allocates absolute-addressed full-history blocks;
+window-capped retention is future runner-addressing work, and counting it
+made `Scheduler::new` accept infeasible configs). Prefix reuse is explicitly
+disabled for layouts with `Recurrent` slots: admission allocates fresh
+recurrent pages and forwards only the uncached suffix, so a prefix hit would
+silently drop recurrent history — KV blocks are still inserted into the radix
+(their contents are valid) but never matched for such layouts, until
+checkpoint/restore parity exists. Layouts with `SparseIndexer` slots are
+rejected fail-fast by `Scheduler::new` (no runner path consumes indexer pages
+— `SeqStep` has no indexer page table — so charging capacity for them would
+be fictitious). Prefix-cache identity now mixes a weights-snapshot
+fingerprint (CLI: canonical model dir + config/index bytes + shard listing)
+into the namespace id, so distinct checkpoints under one `--model-name`
+never share KV entries.
+
 Next gates, in order:
-1. Continuation-state accounting (§4 of the stabilization brief): sliding-
-   window capacity vs actual allocation, recurrent/sparse-indexer state in
-   prefix restore, snapshot-tied prefix identity. Disable unsupported cache
-   reuse explicitly until restoration parity is established.
+1. CUDA execution hardening (§5): bounded, structurally keyed CUDA Graph
+   cache; sampling/grammar/logprob semantics made honest (runners are greedy
+   today — implement sampling or reject unsupported options explicitly;
+   wire the CLI grammar factory or keep the explicit refusal); hot-path
+   allocation/transfer reduction only where measured.
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
