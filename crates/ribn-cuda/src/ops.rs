@@ -21,14 +21,14 @@ use std::sync::Arc;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
+use ribn_core::ScratchSlice;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
-    AttnMeta, BufferRef, DeviceSlice, DType, GpuOps, MoeRoutingBuf, OpCapabilities, PageId,
-    RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, StateLayout, StateSlotId,
-    StateSlotSpec, TensorView, TensorViewMut, WeightFormat, WeightView, PAGE_SIZE_64K,
+    AttnMeta, BufferRef, DType, DeviceSlice, GpuOps, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K,
+    PageId, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, StateLayout, StateSlotId,
+    StateSlotSpec, TensorView, TensorViewMut, WeightFormat, WeightView,
 };
-#[cfg(all(feature = "cuda", target_os = "linux"))]
-use ribn_core::ScratchSlice;
 
 /// Alignment of the host scratch arena (matches the device allocation alignment guarantee).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -218,8 +218,9 @@ fn sdpa_splits(meta: &AttnMeta, window: u32) -> usize {
         .min(SDPA_MAX_SPLITS);
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     {
-        let per_split =
-            meta.token_positions.len() * meta.num_q_heads as usize * (meta.head_dim as usize * 4 + 8);
+        let per_split = meta.token_positions.len()
+            * meta.num_q_heads as usize
+            * (meta.head_dim as usize * 4 + 8);
         if let Some(cap) = SDPA_PARTIALS_BYTES.checked_div(per_split) {
             splits = splits.min(cap);
         }
@@ -379,15 +380,16 @@ fn stage_recurrent(meta: &RecurrentMeta) -> Result<RecurrentStaging> {
     let num_seqs = meta.seq_recurrent_pages.len();
     let mut pages = Vec::with_capacity(num_seqs);
     for table in &meta.seq_recurrent_pages {
-        let page = *table
-            .first()
-            .ok_or_else(|| RibnError::InvalidArgument("sequence declares no recurrent page".into()))?;
+        let page = *table.first().ok_or_else(|| {
+            RibnError::InvalidArgument("sequence declares no recurrent page".into())
+        })?;
         pages.push(page.0);
     }
     let mut offs = vec![0u32; num_seqs + 1];
     for &seq in &meta.token_seq_indices {
-        let idx = usize::try_from(seq)
-            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        let idx = usize::try_from(seq).map_err(|_| {
+            RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range"))
+        })?;
         if idx >= num_seqs {
             return Err(RibnError::InvalidArgument(format!(
                 "recurrent sequence index {seq} out of range (num_seqs {num_seqs})"
@@ -403,12 +405,17 @@ fn stage_recurrent(meta: &RecurrentMeta) -> Result<RecurrentStaging> {
     let mut cursor = offs.clone();
     let mut tokidx = vec![0u32; meta.token_seq_indices.len()];
     for (t, &seq) in meta.token_seq_indices.iter().enumerate() {
-        let idx = usize::try_from(seq)
-            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        let idx = usize::try_from(seq).map_err(|_| {
+            RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range"))
+        })?;
         tokidx[cursor[idx] as usize] = t as u32;
         cursor[idx] += 1;
     }
-    Ok(RecurrentStaging { pages, offs, tokidx })
+    Ok(RecurrentStaging {
+        pages,
+        offs,
+        tokidx,
+    })
 }
 
 /// One grid dimension from a host count, clamped to at least 1 (every kernel guards its
@@ -451,8 +458,7 @@ fn check_result(result: cudarc::driver::sys::CUresult, context: &str) -> Result<
 #[cfg(not(all(feature = "cuda", target_os = "linux")))]
 fn unavailable() -> RibnError {
     RibnError::Execution(
-        "CUDA device unavailable: CudaGpuOps requires Linux with the `cuda` feature enabled"
-            .into(),
+        "CUDA device unavailable: CudaGpuOps requires Linux with the `cuda` feature enabled".into(),
     )
 }
 
@@ -544,7 +550,8 @@ impl CudaGpuOps {
             let cubin_path = env!("RIBN_CUDA_CUBIN");
             if cubin_path.is_empty() {
                 return Err(RibnError::Execution(
-                    "RIBN_CUDA_CUBIN is empty: build.rs found no nvcc, so no cubin was built".into(),
+                    "RIBN_CUDA_CUBIN is empty: build.rs found no nvcc, so no cubin was built"
+                        .into(),
                 ));
             }
             let cubin = std::fs::read(cubin_path).map_err(|err| {
@@ -584,9 +591,8 @@ impl CudaGpuOps {
                 })?;
                 functions.insert(kernel, function);
             }
-            let scratch_dev: CudaSlice<u8> = stream
-                .alloc_zeros(scratch_bytes.max(1))
-                .map_err(|err| {
+            let scratch_dev: CudaSlice<u8> =
+                stream.alloc_zeros(scratch_bytes.max(1)).map_err(|err| {
                     RibnError::Execution(format!(
                         "failed to allocate {scratch_bytes} scratch bytes: {err}"
                     ))
@@ -595,22 +601,19 @@ impl CudaGpuOps {
             let kv_dev: CudaSlice<u8> = stream.alloc_zeros(kv_bytes.max(1)).map_err(|err| {
                 RibnError::Execution(format!("failed to allocate {kv_bytes} KV bytes: {err}"))
             })?;
-            let meta_dev: CudaSlice<u8> =
-                stream.alloc_zeros(META_CAPACITY).map_err(|err| {
-                    RibnError::Execution(format!(
-                        "failed to allocate {META_CAPACITY} meta bytes: {err}"
-                    ))
-                })?;
-            let sdpa_partials: CudaSlice<u8> = stream
-                .alloc_zeros(SDPA_PARTIALS_BYTES)
-                .map_err(|err| {
+            let meta_dev: CudaSlice<u8> = stream.alloc_zeros(META_CAPACITY).map_err(|err| {
+                RibnError::Execution(format!(
+                    "failed to allocate {META_CAPACITY} meta bytes: {err}"
+                ))
+            })?;
+            let sdpa_partials: CudaSlice<u8> =
+                stream.alloc_zeros(SDPA_PARTIALS_BYTES).map_err(|err| {
                     RibnError::Execution(format!(
                         "failed to allocate {SDPA_PARTIALS_BYTES} sdpa partial bytes: {err}"
                     ))
                 })?;
-            let argmax_partials: CudaSlice<u8> = stream
-                .alloc_zeros(ARGMAX_PARTIALS_BYTES)
-                .map_err(|err| {
+            let argmax_partials: CudaSlice<u8> =
+                stream.alloc_zeros(ARGMAX_PARTIALS_BYTES).map_err(|err| {
                     RibnError::Execution(format!(
                         "failed to allocate {ARGMAX_PARTIALS_BYTES} argmax partial bytes: {err}"
                     ))
@@ -743,6 +746,42 @@ impl CudaGpuOps {
         }
     }
 
+    /// Read raw KV-arena bytes (parity debugging; serving paths never call this).
+    pub fn read_kv_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            if offset.saturating_add(len) > self.kv_dev.len() {
+                return Err(RibnError::InvalidArgument(
+                    "KV readback out of bounds".into(),
+                ));
+            }
+            let mut dst = vec![0u8; len];
+            if len > 0 {
+                self.stream.synchronize().map_err(|err| {
+                    RibnError::Execution(format!("failed to synchronize stream before read: {err}"))
+                })?;
+                // SAFETY: `dst` holds exactly `len` bytes and the offset/length were
+                // bounds-checked against the arena above; the synchronous copy
+                // completes before `dst` is read.
+                let result = unsafe {
+                    sys::cuMemcpyDtoH_v2(
+                        dst.as_mut_ptr().cast(),
+                        device_ptr_of(&self.kv_dev, &self.stream).saturating_add(offset as u64),
+                        len,
+                    )
+                };
+                check_result(result, "KV DtoH copy")?;
+            }
+            Ok(dst)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (offset, len);
+            Err(unavailable())
+        }
+    }
+
     /// Synchronously copy `needed` bytes from `buffer` starting at byte `offset` into a
     /// fresh host vec, after synchronizing the stream.
     #[cfg_attr(
@@ -791,7 +830,10 @@ impl CudaGpuOps {
     }
 
     /// Resolve a buffer reference to `(device_base_ptr, byte_offset)`.
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     fn resolve(&self, r: &BufferRef) -> Result<(u64, u64)> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -828,13 +870,14 @@ impl CudaGpuOps {
     }
 
     /// Device pointer argument for the shared meta region at byte `off`.
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     fn meta_ptr_arg(&self, off: u64) -> LaunchArg {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            LaunchArg::Ptr(
-                device_ptr_of(&self.meta_dev, &self.stream).saturating_add(off),
-            )
+            LaunchArg::Ptr(device_ptr_of(&self.meta_dev, &self.stream).saturating_add(off))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
@@ -846,9 +889,7 @@ impl CudaGpuOps {
     /// Base device pointer of the persistent split-K partials buffer, plus `extra` bytes.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     fn sdpa_partials_ptr_arg(&self, extra: u64) -> LaunchArg {
-        LaunchArg::Ptr(
-            device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra),
-        )
+        LaunchArg::Ptr(device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra))
     }
 
     /// Base device pointer of the persistent split-argmax partials buffer.
@@ -858,7 +899,10 @@ impl CudaGpuOps {
     }
 
     /// Device pointer argument for the base of the unified KV/state arena.
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     fn kv_ptr_arg(&self) -> LaunchArg {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -929,9 +973,9 @@ impl CudaGpuOps {
 
     fn alloc_meta(&mut self, bytes: usize) -> Result<u64> {
         let aligned = self.meta_host.len().next_multiple_of(META_ALIGN);
-        let end = aligned.checked_add(bytes).ok_or_else(|| {
-            RibnError::OutOfMemory("meta region offset overflow".into())
-        })?;
+        let end = aligned
+            .checked_add(bytes)
+            .ok_or_else(|| RibnError::OutOfMemory("meta region offset overflow".into()))?;
         if end > META_CAPACITY {
             return Err(RibnError::OutOfMemory(format!(
                 "meta region exhausted: {end} bytes needed, capacity {META_CAPACITY}"
@@ -941,7 +985,10 @@ impl CudaGpuOps {
         Ok(aligned as u64)
     }
 
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     fn write_struct<T>(&mut self, off: u64, value: &T) {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -962,7 +1009,10 @@ impl CudaGpuOps {
         }
     }
 
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unused_self))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unused_self)
+    )]
     fn write_u32s(&mut self, off: u64, values: &[u32]) {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -1001,7 +1051,10 @@ impl CudaGpuOps {
         self.stage_struct(value)
     }
 
-    #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(clippy::unnecessary_wraps))]
+    #[cfg_attr(
+        not(all(feature = "cuda", target_os = "linux")),
+        allow(clippy::unnecessary_wraps)
+    )]
     fn push(
         &mut self,
         name: &'static str,
@@ -1263,16 +1316,17 @@ impl CudaGpuOps {
                 if begin == sys::CUresult::CUDA_SUCCESS {
                     let launched = self.launch_all(&pending);
                     let mut graph: sys::CUgraph = std::ptr::null_mut();
-                    let ended = unsafe {
-                        sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut graph))
-                    };
+                    let ended =
+                        unsafe { sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut graph)) };
                     let mut exec: sys::CUgraphExec = std::ptr::null_mut();
-                    if launched.is_ok()
-                        && ended == sys::CUresult::CUDA_SUCCESS
-                        && !graph.is_null()
+                    if launched.is_ok() && ended == sys::CUresult::CUDA_SUCCESS && !graph.is_null()
                     {
                         let inst = unsafe {
-                            sys::cuGraphInstantiateWithFlags(std::ptr::from_mut(&mut exec), graph, 0)
+                            sys::cuGraphInstantiateWithFlags(
+                                std::ptr::from_mut(&mut exec),
+                                graph,
+                                0,
+                            )
                         };
                         let _ = unsafe { sys::cuGraphDestroy(graph) };
                         if inst != sys::CUresult::CUDA_SUCCESS || exec.is_null() {
@@ -1286,11 +1340,10 @@ impl CudaGpuOps {
                         // Never leave the stream capturing: later launches would be
                         // recorded instead of executed.
                         let mut status = sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
-                        let _ =
-                            unsafe { sys::cuStreamIsCapturing(stream, std::ptr::from_mut(&mut status)) };
-                        if status
-                            == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE
-                        {
+                        let _ = unsafe {
+                            sys::cuStreamIsCapturing(stream, std::ptr::from_mut(&mut status))
+                        };
+                        if status == sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE {
                             let mut stray: sys::CUgraph = std::ptr::null_mut();
                             let _ = unsafe {
                                 sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut stray))
@@ -1396,10 +1449,9 @@ impl GpuOps for CudaGpuOps {
         out: &TensorViewMut,
     ) -> Result<()> {
         let (w_buf, w_off, w_dtype) = self.weight_parts(weight)?;
-        let hidden = *weight
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("embed weight must have at least 2 dims".into()))?;
+        let hidden = *weight.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("embed weight must have at least 2 dims".into())
+        })?;
         let ids_pair = self.resolve(&ids.buffer)?;
         let out_pair = self.resolve(&out.buffer)?;
         let base = self.stage_struct(&EmbedMeta {
@@ -1427,10 +1479,9 @@ impl GpuOps for CudaGpuOps {
         eps: f32,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let d = *w
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("rms_norm weight must carry a width".into()))?;
+        let d = *w.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("rms_norm weight must carry a width".into())
+        })?;
         if d == 0 {
             return Err(RibnError::InvalidArgument(
                 "rms_norm weight width must be positive".into(),
@@ -1469,10 +1520,9 @@ impl GpuOps for CudaGpuOps {
         eps: f32,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let d = *w
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("add_rms_norm weight must carry a width".into()))?;
+        let d = *w.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("add_rms_norm weight must carry a width".into())
+        })?;
         if d == 0 {
             return Err(RibnError::InvalidArgument(
                 "add_rms_norm weight width must be positive".into(),
@@ -1508,19 +1558,12 @@ impl GpuOps for CudaGpuOps {
         let n = numel(&x.shape);
         let x_pair = self.resolve(&x.buffer)?;
         let res_pair = self.resolve(&res.buffer)?;
-        let base = self.stage_struct(&ResidualAddMeta {
-            n: n as u32,
-            scale,
-        })?;
+        let base = self.stage_struct(&ResidualAddMeta { n: n as u32, scale })?;
         self.push(
             "residual_add",
             grid1d(n),
             (256, 1, 1),
-            vec![
-                ptr_arg(x_pair),
-                ptr_arg(res_pair),
-                self.meta_ptr_arg(base),
-            ],
+            vec![ptr_arg(x_pair), ptr_arg(res_pair), self.meta_ptr_arg(base)],
         )
     }
 
@@ -1565,10 +1608,9 @@ impl GpuOps for CudaGpuOps {
     }
 
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()> {
-        let rows = *x
-            .shape
-            .first()
-            .ok_or_else(|| RibnError::InvalidArgument("linear input must carry a row dim".into()))?;
+        let rows = *x.shape.first().ok_or_else(|| {
+            RibnError::InvalidArgument("linear input must carry a row dim".into())
+        })?;
         let in_features = *x
             .shape
             .last()
@@ -1605,11 +1647,7 @@ impl GpuOps for CudaGpuOps {
         } else {
             (
                 "linear_gemm",
-                (
-                    dim1(rows.div_ceil(16)),
-                    dim1(out_features.div_ceil(16)),
-                    1,
-                ),
+                (dim1(rows.div_ceil(16)), dim1(out_features.div_ceil(16)), 1),
                 (16, 16, 1),
             )
         };
@@ -1658,11 +1696,7 @@ impl GpuOps for CudaGpuOps {
             "rope",
             grid1d(tokens * heads * n_half as usize),
             (256, 1, 1),
-            vec![
-                ptr_arg(qk_pair),
-                ptr_arg(pos_pair),
-                self.meta_ptr_arg(base),
-            ],
+            vec![ptr_arg(qk_pair), ptr_arg(pos_pair), self.meta_ptr_arg(base)],
         )
     }
 
@@ -1759,9 +1793,8 @@ impl GpuOps for CudaGpuOps {
         let q_pair = self.resolve(&q.buffer)?;
         let out_pair = self.resolve(&out.buffer)?;
         #[cfg(all(feature = "cuda", target_os = "linux"))]
-        let acc_bytes = (num_tokens * meta.num_q_heads as usize * splits
-            * meta.head_dim as usize
-            * 4) as u64;
+        let acc_bytes =
+            (num_tokens * meta.num_q_heads as usize * splits * meta.head_dim as usize * 4) as u64;
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let ms_off = acc_bytes.next_multiple_of(16);
         #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -1773,7 +1806,11 @@ impl GpuOps for CudaGpuOps {
         let (partials_arg, ms_arg) = (LaunchArg::Ptr(0), LaunchArg::Ptr(0));
         self.push(
             "sdpa_paged",
-            (dim1(num_tokens), dim1(meta.num_q_heads as usize), dim1(splits)),
+            (
+                dim1(num_tokens),
+                dim1(meta.num_q_heads as usize),
+                dim1(splits),
+            ),
             (128, 1, 1),
             vec![
                 ptr_arg(q_pair),
@@ -1893,14 +1930,12 @@ impl GpuOps for CudaGpuOps {
         out: &TensorViewMut,
     ) -> Result<()> {
         self.require_recurrent_slot(slot)?;
-        let channels = *x
-            .shape
-            .get(1)
-            .ok_or_else(|| RibnError::InvalidArgument("short_conv input must be [tokens, channels]".into()))?;
-        let k_len = *w
-            .shape
-            .get(1)
-            .ok_or_else(|| RibnError::InvalidArgument("short_conv weight must be [channels, k_len]".into()))?;
+        let channels = *x.shape.get(1).ok_or_else(|| {
+            RibnError::InvalidArgument("short_conv input must be [tokens, channels]".into())
+        })?;
+        let k_len = *w.shape.get(1).ok_or_else(|| {
+            RibnError::InvalidArgument("short_conv weight must be [channels, k_len]".into())
+        })?;
         let staging = stage_recurrent(meta)?;
         let num_seqs = staging.offs.len() - 1;
         let base = self.alloc_meta(size_of::<ShortConvMeta>())?;
@@ -1975,10 +2010,7 @@ impl GpuOps for CudaGpuOps {
             "clear_u32",
             grid1d(num_experts as usize),
             (256, 1, 1),
-            vec![
-                ptr_arg(counts_pair),
-                self.meta_ptr_arg(clear_off),
-            ],
+            vec![ptr_arg(counts_pair), self.meta_ptr_arg(clear_off)],
         )?;
         let ids_pair = self.resolve(&routing_out.expert_ids)?;
         let weights_pair = self.resolve(&routing_out.expert_weights)?;
@@ -2112,11 +2144,7 @@ impl GpuOps for CudaGpuOps {
                 "argmax_reduce",
                 (dim1(rows), 1, 1),
                 (32, 1, 1),
-                vec![
-                    partials_arg,
-                    ptr_arg(out_pair),
-                    self.meta_ptr_arg(base),
-                ],
+                vec![partials_arg, ptr_arg(out_pair), self.meta_ptr_arg(base)],
             )?;
         }
         Ok(())
