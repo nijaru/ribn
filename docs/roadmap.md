@@ -22,13 +22,27 @@ reported local gains; matched incumbent goodput and numerical equivalence remain
 unqualified. Prioritize runtime and numerical correctness over further GEMV/startup
 tuning. The source fixes at `25ded6c` and `d281409` preserve BF16 storage, prevent
 reuse of pending pages, protect planned rows and admission prefix pins, and reject
-unexpected graph capture failure rather than silently falling back. These fixes
-require local host/device requalification. The explicit graphs-off diagnostic
-still has a known first-request corruption; do not promote it.
+unexpected graph capture failure rather than silently falling back. Host gates
+(boundaries, fmt, workspace tests, clippy incl. `cuda` feature) and device gates
+(synthetic parity 7/7, real E4B parity) pass at `05046f3`.
+
+**Direct-launch cold-start corruption fixed at `1c17f13`:** the first step after
+construction copied the full scratch high-water mark through the legacy default
+stream (`cuMemcpyHtoD_v2`) while kernels ran on the backend's non-blocking
+stream. With serve-sized allocations and an immediate first step this corrupts
+the first request on a fresh server (nondeterministically, graphs-off only);
+later requests are correct. Removing the priming copy (device scratch is
+zero-initialized at construction; dirty-slice copies already covered every
+host-written range from step 2 on) eliminates it. Evidence: the new
+`cold_start_parity` gate (serve construction, immediate first step, fresh
+process) passes graphs-off and graphs-on; real E4B parity passes graphs-off;
+a cold `ribn serve` chat-first request is correct in both modes. Capture
+failure still fails closed (`d281409`); do not add automatic direct fallback.
 
 Next gates, in order:
-1. Reproduce and fix direct-launch cold-state corruption; requalify capture failure,
-   full/chunked prefill and cached/fresh numerical behavior.
+1. Execution-ownership completion (below): transactional preparation,
+   completion validation before mutation, cancellation of prepared/submitted
+   work, and bounded nonblocking delivery. Keep capture failure fail-closed.
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
