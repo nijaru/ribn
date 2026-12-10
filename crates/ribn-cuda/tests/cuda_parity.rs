@@ -675,5 +675,11 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
         max_diff(&cuda_chunked, &cpu_chunked)
     );
     let base_diff = max_diff(&cuda_chunked, &cuda_single);
-    assert_eq!(base_diff.to_bits(), 0, "base config must chunk identically");
+    // Bitwise equality holds for the CPU oracle; CUDA chunked vs single may
+    // reassociate (GEMV split-K vs GEMM serial-k), so gate at noise level —
+    // a dropped-chunk regression shows up ~1000x above this bound.
+    assert!(
+        base_diff < 1e-6,
+        "cuda chunked logits differ from single-step by {base_diff}"
+    );
 }
