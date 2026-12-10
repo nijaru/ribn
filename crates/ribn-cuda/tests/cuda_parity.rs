@@ -252,7 +252,11 @@ fn scheduler_for(layout: &StateLayout) -> Scheduler {
     scheduler_for_len(layout, 64, 4)
 }
 
-fn scheduler_for_len(layout: &StateLayout, max_model_len: u32, max_concurrency: usize) -> Scheduler {
+fn scheduler_for_len(
+    layout: &StateLayout,
+    max_model_len: u32,
+    max_concurrency: usize,
+) -> Scheduler {
     let arena =
         PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena allocates");
     Scheduler::new(
@@ -367,7 +371,8 @@ fn run_turn(
         for event in events {
             if let StepEvent::Token {
                 req_id: id,
-                token_id, ..
+                token_id,
+                ..
             } = event
                 && id.0 == req_id
             {
@@ -406,16 +411,20 @@ fn dense_hybrid_cuda_matches_cpu_greedy() {
     let mut pair = pair(&value);
     let mut scheduler = scheduler_for(pair.cpu.state_layout());
     let mut logits = None;
-    let turn = run_turn(&mut pair, &mut scheduler, 0, &[3, 17, 5, 23, 11, 2], 8, &mut logits);
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[3, 17, 5, 23, 11, 2],
+        8,
+        &mut logits,
+    );
     assert_eq!(
         turn.tokens.len(),
         8,
         "turn one generates the requested tokens"
     );
-    assert_logits_parity(
-        &logits.expect("first-step logits recorded"),
-        "dense hybrid",
-    );
+    assert_logits_parity(&logits.expect("first-step logits recorded"), "dense hybrid");
 }
 
 /// The same gate over the 3-layer KV-shared routed-`MoE` configuration.
@@ -425,9 +434,19 @@ fn moe_kv_shared_cuda_matches_cpu_greedy() {
     let mut pair = pair(&value);
     let mut scheduler = scheduler_for(pair.cpu.state_layout());
     let mut logits = None;
-    let turn = run_turn(&mut pair, &mut scheduler, 0, &[5, 2, 19, 8, 1, 27], 8, &mut logits);
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[5, 2, 19, 8, 1, 27],
+        8,
+        &mut logits,
+    );
     assert_eq!(turn.tokens.len(), 8);
-    assert_logits_parity(&logits.expect("first-step logits recorded"), "moe kv-shared");
+    assert_logits_parity(
+        &logits.expect("first-step logits recorded"),
+        "moe kv-shared",
+    );
 }
 
 /// Prefix-hit vs cold-recompute parity on the CUDA runner: a warm radix cache must not change
@@ -477,8 +496,8 @@ fn dense_hybrid_prefix_hit_matches_cold_recompute() {
     let warm_pair = warm_logits.expect("warm logits");
     let kl = kl_divergence(&cold_pair.1, &warm_pair.1).expect("KL computes");
     assert!(kl < KL_LIMIT, "prefix-hit KL {kl} exceeds {KL_LIMIT}");
-    let diff = max_top_k_logprob_diff(&cold_pair.1, &warm_pair.1, TOP_K)
-        .expect("logprob diff computes");
+    let diff =
+        max_top_k_logprob_diff(&cold_pair.1, &warm_pair.1, TOP_K).expect("logprob diff computes");
     assert!(
         diff < LOGPROB_LIMIT,
         "prefix-hit top-{TOP_K} logprob delta {diff} exceeds {LOGPROB_LIMIT}"
@@ -539,12 +558,7 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
             break;
         };
         let output = pair.cuda.execute_step(&[plan]).expect("step executes");
-        marks.push(
-            pair.cuda
-                .backend_mut()
-                .scratch()
-                .high_water_mark(),
-        );
+        marks.push(pair.cuda.backend_mut().scratch().high_water_mark());
         scheduler.complete_step(output).expect("step commits");
     }
 
@@ -559,104 +573,88 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
 }
 
 /// Chunked prefill parity: with a per-step token budget smaller than the
-/// prompt, CUDA must reproduce the CPU oracle's stream across chunk
-/// boundaries — continuation steps (emit=false chunks followed by an emitting
-/// tail) must not change a single token.
+/// prompt, chunk boundaries must not change the emitting-step logits at all.
+/// Every op in the forward pass is per-row/per-token independent, so CUDA
+/// chunked logits must be bitwise identical to CUDA single-step logits for
+/// the same prompt — any difference is lost state across the chunk boundary,
+/// not numeric noise. (Cross-backend argmax near-ties on random synthetic
+/// weights are expected and covered by the KL gates elsewhere instead of
+/// token equality here.)
 #[test]
-fn dense_hybrid_chunked_prefill_cuda_matches_cpu_greedy() {
+fn dense_hybrid_chunked_prefill_matches_single_step() {
     let value = dense_hybrid_json();
-    let mut pair = pair(&value);
-    let layout = pair.cpu.state_layout().clone();
-    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
-    let mut scheduler = Scheduler::new(
-        SchedulerConfig {
-            max_tokens_per_step: 32,
-            max_concurrency: 1,
-            max_model_len: 64,
-            ..SchedulerConfig::default()
-        },
-        layout,
-        arena,
-    )
-    .expect("scheduler validates");
-    // 33 tokens at a budget of 32: chunk one covers positions 0..32 (no emit),
-    // chunk two is the single-token emitting continuation at position 32 —
-    // the shape serving hits when a prefix hit leaves a 1-token remainder.
+    // 33 tokens: at a budget of 32, chunk one covers positions 0..32 (no
+    // emit) and chunk two is the single-token emitting continuation at
+    // position 32 — the shape serving hits when a prefix hit leaves a
+    // 1-token remainder.
     let prompt: Vec<u32> = (0..33_u32).map(|i| (i * 7 + 3) % 96).collect();
-    scheduler
-        .enqueue(request(0, &prompt, 8))
-        .expect("request enqueues");
-    let mut logits: Option<(Vec<f32>, Vec<f32>)> = None;
-    let mut tokens = Vec::new();
-    let mut saw_chunked = false;
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        assert!(guard < 2048, "generation failed to converge");
-        let Some(plan) = scheduler.plan_step().expect("step plans") else {
-            break;
-        };
-        if plan.total_tokens() < prompt.len() {
-            saw_chunked = true;
-        }
-        let (cpu_out, cpu_tensor) = pair
-            .cpu
-            .execute_step_with_logits(std::slice::from_ref(&plan))
-            .expect("cpu step executes");
-        let (cuda_out, cuda_tensor) = pair
-            .cuda
-            .execute_step_with_logits(std::slice::from_ref(&plan))
-            .expect("cuda step executes");
-        let emitted = !cpu_out.sampled_tokens.is_empty();
-        if logits.is_none() && emitted {
-            let cpu_all = pair
-                .cpu
-                .backend()
-                .read_tensor_f32(&cpu_tensor.view)
-                .expect("cpu logits read back");
-            let cuda_all = pair
-                .cuda
-                .backend()
-                .read_f32(&cuda_tensor.view)
-                .expect("cuda logits read back");
-            logits = Some((cpu_all.clone(), cuda_all.clone()));
-            assert_eq!(
-                cpu_out.sampled_tokens, cuda_out.sampled_tokens,
-                "greedy tokens diverged at step {} plan={:?} cpu_top={:?} cuda_top={:?}",
-                plan.step_id,
-                plan.seqs
-                    .iter()
-                    .map(|s| (s.token_ids.len(), s.position_offset, s.emit_token))
-                    .collect::<Vec<_>>(),
-                {
-                    let mut idx: Vec<usize> = (0..cpu_all.len()).collect();
-                    idx.sort_by(|&a, &b| cpu_all[b].partial_cmp(&cpu_all[a]).unwrap());
-                    idx[..5].iter().map(|&i| (i, cpu_all[i])).collect::<Vec<_>>()
-                },
-                {
-                    let mut idx: Vec<usize> = (0..cuda_all.len()).collect();
-                    idx.sort_by(|&a, &b| cuda_all[b].partial_cmp(&cuda_all[a]).unwrap());
-                    idx[..5].iter().map(|&i| (i, cuda_all[i])).collect::<Vec<_>>()
-                }
-            );
-        }
-        let events = scheduler.complete_step(cuda_out).expect("step commits");
-        for event in events {
-            if let StepEvent::Token { token_id, .. } = event {
-                tokens.push(token_id);
+
+    // Drive one fresh CUDA runner through a turn at the given per-step
+    // budget, returning the emitting-step logits and whether chunking happened.
+    fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> (Vec<f32>, bool) {
+        let mut pair = pair(value);
+        let layout = pair.cuda.state_layout().clone();
+        let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
+        let mut scheduler = Scheduler::new(
+            SchedulerConfig {
+                max_tokens_per_step: budget,
+                max_concurrency: 1,
+                max_model_len: 64,
+                ..SchedulerConfig::default()
+            },
+            layout,
+            arena,
+        )
+        .expect("scheduler validates");
+        scheduler.enqueue(request(0, prompt, 8)).expect("enqueue");
+        let mut saw_chunked = false;
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            assert!(guard < 2048, "generation failed to converge");
+            let Some(plan) = scheduler.plan_step().expect("step plans") else {
+                break;
+            };
+            if plan.total_tokens() < prompt.len() {
+                saw_chunked = true;
             }
+            let (out, tensor) = pair
+                .cuda
+                .execute_step_with_logits(std::slice::from_ref(&plan))
+                .expect("cuda step executes");
+            if !out.sampled_tokens.is_empty() {
+                let logits = pair
+                    .cuda
+                    .backend()
+                    .read_f32(&tensor.view)
+                    .expect("logits read back");
+                return (logits, saw_chunked);
+            }
+            scheduler.complete_step(out).expect("step commits");
         }
-        // Stop at the first emitting (continuation) step: later decode steps
-        // on random synthetic weights can legitimately flip near-tie argmaxes,
-        // which is not what this gate is about.
-        if logits.is_some() {
-            break;
+        panic!("turn ended without an emitting step");
+    }
+
+    let (chunked, did_chunk) = emit_logits(&value, &prompt, 32);
+    let (single, _) = emit_logits(&value, &prompt, 64);
+    assert!(
+        did_chunk,
+        "budget-32 run must actually chunk the 33-token prompt"
+    );
+    assert_eq!(chunked.len(), single.len(), "logit row widths differ");
+    let mut max_diff = 0.0f32;
+    let mut worst = 0usize;
+    for (i, (a, b)) in chunked.iter().zip(&single).enumerate() {
+        let d = (*a - *b).abs();
+        if d > max_diff {
+            max_diff = d;
+            worst = i;
         }
     }
-    assert!(saw_chunked, "prompt must actually chunk across steps");
-    assert_eq!(tokens.len(), 1, "continuation step emits exactly one token");
-    assert_logits_parity(
-        &logits.expect("emitting-step logits recorded"),
-        "chunked prefill",
+    assert!(
+        max_diff == 0.0,
+        "chunked logits differ from single-step: max|d|={max_diff} at {worst} ({} vs {})",
+        chunked[worst],
+        single[worst]
     );
 }
