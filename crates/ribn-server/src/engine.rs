@@ -440,6 +440,34 @@ impl ServingEngine {
                 "server is draining; refusing new requests".into(),
             ));
         }
+        // Every runner samples greedily (device argmax); temperature/top_p/
+        // top_k/logprob options are not implemented anywhere in the stack.
+        // Reject them explicitly instead of silently serving greedy tokens
+        // for a request that asked for stochastic decoding.
+        let sampling = &request.sampling;
+        if !sampling.temperature.is_finite() || sampling.temperature < 0.0 {
+            return Err(RibnError::InvalidArgument(format!(
+                "temperature must be finite and >= 0, got {}",
+                sampling.temperature
+            )));
+        }
+        if !(0.0 < sampling.top_p && sampling.top_p <= 1.0) {
+            return Err(RibnError::InvalidArgument(format!(
+                "top_p must be in (0, 1], got {}",
+                sampling.top_p
+            )));
+        }
+        if sampling.temperature > 0.0
+            || sampling.top_p < 1.0
+            || sampling.top_k != 0
+            || sampling.top_logprobs.is_some()
+        {
+            return Err(RibnError::InvalidArgument(
+                "non-greedy sampling is not implemented; only greedy decoding \
+                 (temperature=0, top_p=1, top_k=0, no logprobs) is served"
+                    .into(),
+            ));
+        }
         let tokens = match request.prompt_tokens.as_deref() {
             Some(ids) => ids.to_vec(),
             None => self.tokenizer.encode(&request.prompt, true)?,
