@@ -588,3 +588,35 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
     assert_eq!(report.arena.pending_free_pages, 0);
     drop(slow);
 }
+
+#[tokio::test]
+async fn non_greedy_sampling_is_rejected_with_400_not_served_greedily() {
+    let state = setup(vec![u32::from(b'a')], false);
+    let app = build_router(state);
+    // All runners sample greedily; the API must refuse stochastic decoding
+    // explicitly instead of silently returning deterministic tokens.
+    for extra in [
+        json!({ "temperature": 0.7 }),
+        json!({ "top_p": 0.9 }),
+        json!({ "temperature": -1.0 }),
+    ] {
+        let response = post(
+            &app,
+            "/v1/chat/completions",
+            chat_body(false, extra.clone()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "extra={extra} must be rejected"
+        );
+    }
+    let response = post(
+        &app,
+        "/v1/chat/completions",
+        chat_body(false, json!({ "temperature": 0.0, "top_p": 1.0 })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}

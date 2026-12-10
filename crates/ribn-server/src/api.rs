@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::{EngineRequest, ServingEngine, StreamEvent};
-use ribn_core::{FinishReason, SamplingParams, TokenizerBridge};
+use ribn_core::{FinishReason, RibnError, SamplingParams, TokenizerBridge};
 
 /// Shared HTTP state: the serving engine, tokenizer, and model identity.
 pub struct AppState {
@@ -59,6 +59,15 @@ fn internal_error(message: impl std::fmt::Display) -> Response {
         Json(json!({ "error": { "message": message.to_string(), "type": "server_error" } })),
     )
         .into_response()
+}
+
+/// Map an engine admission failure: invalid arguments are the client's
+/// fault (400); everything else is an internal fault (500).
+fn submit_error(err: RibnError) -> Response {
+    match err {
+        RibnError::InvalidArgument(_) => bad_request(err),
+        _ => internal_error(err),
+    }
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
@@ -201,7 +210,7 @@ pub async fn chat_completions(
     };
     let stream = match state.engine.submit(engine_request).await {
         Ok(stream) => stream,
-        Err(err) => return internal_error(err),
+        Err(err) => return submit_error(err),
     };
     let id = format!("chatcmpl-{}", stream.req_id().0);
     let model = state.model_name.clone();
@@ -430,7 +439,7 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
     };
     let stream = match state.engine.submit(engine_request).await {
         Ok(stream) => stream,
-        Err(err) => return internal_error(err),
+        Err(err) => return submit_error(err),
     };
     let id = format!("cmpl-{}", stream.req_id().0);
     let model = state.model_name.clone();
@@ -618,7 +627,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
     };
     let stream = match state.engine.submit(engine_request).await {
         Ok(stream) => stream,
-        Err(err) => return internal_error(err),
+        Err(err) => return submit_error(err),
     };
     let id = format!("resp-{}", stream.req_id().0);
     let model = state.model_name.clone();
@@ -814,7 +823,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
     };
     let stream = match state.engine.submit(engine_request).await {
         Ok(stream) => stream,
-        Err(err) => return internal_error(err),
+        Err(err) => return submit_error(err),
     };
     let id = format!("msg_{}", stream.req_id().0);
     let model = state.model_name.clone();

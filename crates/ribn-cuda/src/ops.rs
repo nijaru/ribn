@@ -14,7 +14,15 @@
 use std::mem::{size_of, size_of_val};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+/// Upper bound on cached CUDA graph execs. Distinct launch signatures (shapes,
+/// batch sizes, chunk splits, pointer sets) accumulate over a long-running
+/// server; past this bound the least-recently-used graph is destroyed and
+/// evicted so device/host graph memory cannot grow without limit. Execution
+/// is depth-1 synchronous (every launch path synchronizes the stream), so no
+/// evicted graph can be in flight.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const MAX_CACHED_GRAPHS: usize = 128;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use std::sync::Arc;
 
@@ -505,11 +513,16 @@ pub struct CudaGpuOps {
     meta_dev: CudaSlice<u8>,
     pending: Vec<PendingLaunch>,
     /// Captured CUDA graphs keyed by launch-sequence signature; exec handles are
-    /// stored as `usize` (raw `CUgraphExec` pointers) and destroyed in `Drop`.
+    /// stored as `usize` (raw `CUgraphExec` pointers) and destroyed in `Drop`
+    /// (or at eviction time once the cache exceeds `MAX_CACHED_GRAPHS`).
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     graphs: HashMap<u64, usize>,
-    /// Set when capture/instantiate failed once (or `RIBN_NO_CUDA_GRAPHS` is set):
-    /// drain then falls back to individual launches for the backend's lifetime.
+    /// Least-to-most-recently-used signature order mirroring `graphs` keys.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    graph_order: VecDeque<u64>,
+    /// Diagnostic opt-out only (`RIBN_NO_CUDA_GRAPHS` set): drain launches
+    /// individually. Unexpected capture failures do NOT set this — they fault
+    /// the caller, because the direct path is not independently qualified.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     graphs_disabled: bool,
     layout: StateLayout,
@@ -631,6 +644,7 @@ impl CudaGpuOps {
                 meta_dev,
                 pending: Vec::new(),
                 graphs: HashMap::new(),
+                graph_order: VecDeque::new(),
                 graphs_disabled: std::env::var_os("RIBN_NO_CUDA_GRAPHS").is_some(),
                 layout,
             })
@@ -1256,6 +1270,26 @@ impl CudaGpuOps {
         Ok(())
     }
 
+    /// Evict least-recently-used captured graphs until the cache is within
+    /// `MAX_CACHED_GRAPHS`. Depth-1 synchronous execution (every launch path
+    /// synchronizes the stream) guarantees no evicted exec is in flight, and
+    /// each evicted handle is removed from the cache before being destroyed
+    /// exactly once.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn evict_graphs_if_needed(&mut self) {
+        use cudarc::driver::sys;
+        while self.graphs.len() > MAX_CACHED_GRAPHS {
+            let Some(oldest) = self.graph_order.pop_front() else {
+                break;
+            };
+            if let Some(old_exec) = self.graphs.remove(&oldest) {
+                // SAFETY: handle instantiated by this backend; no launch can
+                // reference it once removed and the stream is synchronized.
+                let _ = unsafe { sys::cuGraphExecDestroy(old_exec as sys::CUgraphExec) };
+            }
+        }
+    }
+
     /// Launch every pending kernel on the stream in encode order, then synchronize the stream.
     ///
     /// # Errors
@@ -1272,6 +1306,10 @@ impl CudaGpuOps {
             if !self.graphs_disabled && !pending.is_empty() {
                 let signature = Self::launch_signature(&pending);
                 if let Some(&exec) = self.graphs.get(&signature) {
+                    if let Some(pos) = self.graph_order.iter().position(|s| *s == signature) {
+                        let sig = self.graph_order.remove(pos).expect("position checked");
+                        self.graph_order.push_back(sig);
+                    }
                     // SAFETY: `exec` was instantiated from this backend's own launches
                     // (signature covers every kernel, grid, block, and argument) and is
                     // destroyed only in `Drop`, after which no launch can reference it.
@@ -1337,6 +1375,8 @@ impl CudaGpuOps {
                         ));
                     } else {
                         self.graphs.insert(signature, exec as usize);
+                        self.graph_order.push_back(signature);
+                        self.evict_graphs_if_needed();
                         let result = unsafe { sys::cuGraphLaunch(exec, stream) };
                         check_result(result, "CUDA graph launch")?;
                         let result = unsafe { sys::cuStreamSynchronize(stream) };
