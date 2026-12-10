@@ -1197,3 +1197,139 @@ fn admission_alloc_failure_rolls_back_without_losing_request() {
     assert_eq!(sched.running_len(), 0);
     assert_eq!(sched.waiting_len(), 1);
 }
+
+#[test]
+fn sliding_window_capacity_counts_full_history_allocation() {
+    // SWA group: 8 heads * 256 dim * 2 (K+V) * 2 B = 8192 B/token; a 16-token
+    // block is 128 KiB = 2 pages. 64 tokens are 4 blocks = 8 pages. A
+    // window-capped envelope (window 16 -> 2 blocks) would claim 4 pages, but
+    // the scheduler allocates absolute-addressed full-history blocks, so the
+    // envelope must count 8 or validation accepts infeasible configs.
+    let layout = StateLayout::new(
+        vec![StateSlotSpec::KvCache {
+            num_kv_heads: 8,
+            head_dim: 256,
+            dtype: DType::Bf16,
+            unified_k_as_v: false,
+            window: Some(16),
+            prefix_cacheable: true,
+        }],
+        16,
+    )
+    .unwrap();
+    assert_eq!(layout.pages_for_sequence(64, PAGE_SIZE_64K), 8);
+
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 1,
+        max_model_len: 64,
+        max_wait_steps: 3,
+        sync_step: true,
+    };
+    let capped_arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 4).unwrap();
+    assert!(Scheduler::new(cfg.clone(), layout.clone(), capped_arena).is_err());
+    let full_arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 8).unwrap();
+    assert!(Scheduler::new(cfg, layout, full_arena).is_ok());
+}
+
+#[test]
+fn scheduler_rejects_sparse_indexer_layouts_until_backed() {
+    let layout = StateLayout::new(
+        vec![
+            StateSlotSpec::KvCache {
+                num_kv_heads: 4,
+                head_dim: 128,
+                dtype: DType::Bf16,
+                unified_k_as_v: false,
+                window: None,
+                prefix_cacheable: true,
+            },
+            StateSlotSpec::SparseIndexer {
+                num_heads: 4,
+                head_dim: 64,
+                dtype: DType::Fp8E4M3,
+            },
+        ],
+        16,
+    )
+    .unwrap();
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let Err(err) = Scheduler::new(SchedulerConfig::default(), layout, arena) else {
+        panic!("sparse-indexer layout must be rejected")
+    };
+    assert!(err.to_string().contains("SparseIndexer"), "{err}");
+}
+
+#[test]
+fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
+    fn second_admission(layout: StateLayout) -> (usize, u32) {
+        let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+        let cfg = SchedulerConfig {
+            max_tokens_per_step: 64,
+            max_concurrency: 2,
+            max_model_len: 64,
+            max_wait_steps: 3,
+            sync_step: true,
+        };
+        let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+        let prompt: Vec<u32> = (1..=20).collect();
+        let spec = |req_id: u64| RequestSpec {
+            req_id: RequestId(req_id),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(prompt.clone())],
+            sampling: SamplingParams {
+                max_tokens: 8,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        };
+        // First request computes the full prompt and inserts block [0..16]
+        // into the radix cache on completion.
+        sched.enqueue(spec(1)).unwrap();
+        let plan = sched.plan_step().unwrap().unwrap();
+        sched
+            .complete_step(StepOutput {
+                step_id: plan.step_id,
+                fence_id: FenceId(1),
+                sampled_tokens: vec![(1, vec![999])],
+                top_logprobs: None,
+            })
+            .unwrap();
+        // Second request with the identical prompt: observe what admission
+        // actually forwards.
+        sched.enqueue(spec(2)).unwrap();
+        let plan2 = sched.plan_step().unwrap().unwrap();
+        let seq = &plan2.seqs[0];
+        (seq.token_ids.len(), seq.position_offset)
+    }
+
+    let kv_slot = || StateSlotSpec::KvCache {
+        num_kv_heads: 8,
+        head_dim: 256,
+        dtype: DType::Bf16,
+        unified_k_as_v: false,
+        window: None,
+        prefix_cacheable: true,
+    };
+
+    // Plain KV layout: the 16-token prefix block is reused.
+    let plain = StateLayout::new(vec![kv_slot()], 16).unwrap();
+    assert_eq!(second_admission(plain), (4, 16));
+
+    // Recurrent layout: recurrent state cannot be restored from a prefix hit
+    // (fresh pages, suffix-only forward), so admission must recompute all 20
+    // tokens from position 0 instead of silently reusing the KV prefix.
+    let recurrent = StateLayout::new(
+        vec![
+            kv_slot(),
+            StateSlotSpec::Recurrent {
+                bytes_per_request: 1024,
+                supports_rollback: true,
+            },
+        ],
+        16,
+    )
+    .unwrap();
+    assert_eq!(second_admission(recurrent), (20, 0));
+}

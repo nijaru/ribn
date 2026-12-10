@@ -824,6 +824,43 @@ impl PhaseTimer {
     }
 }
 
+/// Snapshot identity for prefix-cache namespacing: canonical model dir plus
+/// config/index file bytes and the safetensors shard listing (names + sizes).
+/// Distinct snapshots served under one `--model-name` get distinct namespace
+/// ids, so their KV entries can never be shared across different weights.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+fn model_snapshot_fingerprint(model_dir: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let canonical = model_dir
+        .canonicalize()
+        .unwrap_or_else(|_| model_dir.to_path_buf());
+    canonical.hash(&mut hasher);
+    for name in [
+        "config.json",
+        "model.safetensors.index.json",
+        "generation_config.json",
+    ] {
+        if let Ok(bytes) = std::fs::read(model_dir.join(name)) {
+            name.hash(&mut hasher);
+            bytes.hash(&mut hasher);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(model_dir) {
+        let mut shards: Vec<(String, u64)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.ends_with(".safetensors")
+                    .then(|| (name, e.metadata().map_or(0, |m| m.len())))
+            })
+            .collect();
+        shards.sort();
+        shards.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Size the flat KV arena so the scheduler's capacity check passes at the configured
 /// concurrency/length (capped; infeasible configs are rejected by the scheduler).
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
@@ -1028,6 +1065,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
                 tokenizer: Arc::clone(&tokenizer),
                 grammar_factory: None,
                 model_name: model_name.clone(),
+                model_fingerprint: model_snapshot_fingerprint(&model_dir),
             },
             runner,
         ))?;

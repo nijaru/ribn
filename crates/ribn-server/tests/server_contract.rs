@@ -181,6 +181,7 @@ fn setup(output: Vec<u32>, grammar: bool) -> Arc<AppState> {
             tokenizer: Arc::new(ByteTokenizer),
             grammar_factory: grammar.then(byte_grammar_factory),
             model_name: MODEL.to_owned(),
+            model_fingerprint: 0,
         },
         Box::new(MockRunner::new(output)),
     )
