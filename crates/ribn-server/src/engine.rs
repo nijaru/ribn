@@ -332,11 +332,17 @@ pub struct EngineOptions {
     pub grammar_factory: Option<Arc<GrammarFactory>>,
     /// Human-readable model name used to derive the prefix-cache namespace id.
     pub model_name: String,
+    /// Snapshot identity of the loaded weights (0 when the caller cannot
+    /// supply one). Mixed into the prefix-cache namespace id so two different
+    /// checkpoints served under the same model name never share KV entries:
+    /// K/V contents are a function of the weights, not the name.
+    pub model_fingerprint: u64,
 }
 
-fn model_id_of(name: &str) -> u64 {
+fn model_id_of(name: &str, fingerprint: u64) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     name.hash(&mut hasher);
+    fingerprint.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -380,10 +386,11 @@ impl ServingEngine {
             tokenizer,
             grammar_factory,
             model_name,
+            model_fingerprint,
         } = options;
         let layout: StateLayout = runner.state_layout().clone();
         let scheduler = Scheduler::new(scheduler_config, layout, arena)?;
-        let model_id = model_id_of(&model_name);
+        let model_id = model_id_of(&model_name, model_fingerprint);
         let worker_tokenizer = Arc::clone(&tokenizer);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let engine = Self {
@@ -966,4 +973,16 @@ async fn run_worker(
     worker.fail_all("serving engine worker exited");
     worker.metrics.active_requests.store(0, Ordering::Relaxed);
     worker.metrics.waiting_requests.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model_id_of;
+
+    #[test]
+    fn model_id_distinguishes_snapshots_under_one_name() {
+        assert_ne!(model_id_of("ribn", 1), model_id_of("ribn", 2));
+        assert_ne!(model_id_of("ribn", 1), model_id_of("other", 1));
+        assert_eq!(model_id_of("ribn", 7), model_id_of("ribn", 7));
+    }
 }

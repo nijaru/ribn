@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
-use crate::radix::{InsertOutcome, PrefixNamespace, RadixCache, RadixNodeId};
+use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 use crate::runner::{
     GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput,
 };
@@ -174,6 +174,14 @@ impl Scheduler {
         }
         if config.max_model_len == 0 {
             return Err(RibnError::InvalidConfig("max_model_len must be > 0".into()));
+        }
+        if layout.has_sparse_indexer_slots() {
+            return Err(RibnError::InvalidConfig(
+                "SparseIndexer slots are not yet backed by the scheduler/runner path \
+                 (SeqStep carries no indexer page table); refusing a layout whose \
+                 capacity envelope charges indexer pages no runner can consume"
+                    .into(),
+            ));
         }
 
         let report = Self::capacity_report(&layout, &arena, config.max_model_len);
@@ -506,9 +514,23 @@ impl Scheduler {
         {
             let best_wait_idx = self.pick_next_waiting(current_step);
             let candidate = &self.waiting[best_wait_idx];
-            let prefix =
+            // Recurrent state is not restored on prefix reuse: admission allocates
+            // fresh recurrent pages and forwards only the uncached suffix, which
+            // would silently drop the prefix's recurrent history. Prefix reuse
+            // therefore stays disabled for recurrent layouts until checkpoint/
+            // restore parity is implemented and qualified. KV blocks are still
+            // inserted into the radix on completion (their contents are valid);
+            // they are simply never matched here.
+            let prefix = if self.layout.has_recurrent_slots() {
+                PrefixMatch {
+                    nodes: Vec::new(),
+                    matched_tokens: 0,
+                    pages: Vec::new(),
+                }
+            } else {
                 self.radix
-                    .match_prefix(candidate.spec.namespace, &candidate.all_tokens, true);
+                    .match_prefix(candidate.spec.namespace, &candidate.all_tokens, true)
+            };
             let uncached_tokens = candidate.all_tokens.len() - prefix.matched_tokens;
             let chunk = uncached_tokens.min(*remaining_budget);
             let total_after_chunk = prefix.matched_tokens + chunk;

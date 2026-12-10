@@ -246,24 +246,44 @@ impl StateLayout {
         Ok(())
     }
 
+    /// True if any `Recurrent` slot exists. Recurrent state is not restored on
+    /// prefix-cache reuse (admission allocates fresh pages and forwards only the
+    /// uncached suffix), so the scheduler disables prefix reuse for such layouts
+    /// until checkpoint/restore parity is implemented and qualified.
+    #[must_use]
+    pub fn has_recurrent_slots(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|spec| matches!(spec, StateSlotSpec::Recurrent { .. }))
+    }
+
+    /// True if any `SparseIndexer` slot exists. No runner path consumes indexer
+    /// pages yet (`SeqStep` carries no indexer page table), so the scheduler
+    /// rejects such layouts instead of charging capacity for unbacked pages.
+    #[must_use]
+    pub fn has_sparse_indexer_slots(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|spec| matches!(spec, StateSlotSpec::SparseIndexer { .. }))
+    }
+
     /// Compute the exact number of physical pages required to hold one full sequence of length
-    /// `seq_len` tokens (accounting for sliding-window caps on SWA KV groups).
+    /// `seq_len` tokens.
+    ///
+    /// Every KV group — including sliding-window groups — is counted at full
+    /// history. That matches what the scheduler actually allocates: block sets
+    /// are allocated per logical block for the whole sequence and page tables
+    /// are absolute-addressed, so a windowed group currently retains every
+    /// block. Window-capped retention is a future runner-addressing change;
+    /// until it lands, counting it here would make the capacity envelope
+    /// unsound (admission could fail for configs validation accepted).
     #[must_use]
     pub fn pages_for_sequence(&self, seq_len: u32, page_size_bytes: usize) -> usize {
         let total_blocks = seq_len.div_ceil(self.kv_block_tokens) as usize;
         let kv_pages: usize = self
             .kv_groups(page_size_bytes)
             .iter()
-            .map(|g| {
-                let group_blocks = match g.window {
-                    Some(w) => {
-                        let max_win_blocks = w.div_ceil(self.kv_block_tokens) as usize + 1;
-                        total_blocks.min(max_win_blocks)
-                    }
-                    None => total_blocks,
-                };
-                group_blocks * g.pages_per_block
-            })
+            .map(|g| total_blocks * g.pages_per_block)
             .sum();
         let indexer_pages = total_blocks * self.indexer_pages_per_block(page_size_bytes);
         let recurrent_pages = self.recurrent_pages_per_request(page_size_bytes);
