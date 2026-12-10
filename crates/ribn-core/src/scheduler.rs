@@ -416,7 +416,7 @@ impl Scheduler {
             }
             let req_id = self.running[idx].spec.req_id;
             let needed_blocks = self.additional_kv_blocks_needed(&self.running[idx], 1);
-            if !self.ensure_kv_blocks_with_preemption(req_id, needed_blocks)? {
+            if !self.ensure_kv_blocks_with_preemption(req_id, needed_blocks, scheduled_req_ids)? {
                 idx += 1;
                 continue;
             }
@@ -518,12 +518,22 @@ impl Scheduler {
             let pages_needed = new_blocks * self.kv_pages_per_logical_block()
                 + self.recurrent_pool.pages_per_request();
 
-            if !self.try_ensure_free_pages(pages_needed)? {
-                break;
+            // Protect the selected prefix before pressure eviction; otherwise
+            // the capacity check can evict the very nodes this plan will use.
+            self.radix.pin_nodes(&prefix.nodes)?;
+            match self.try_ensure_free_pages(pages_needed) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.radix.unpin_nodes(&prefix.nodes)?;
+                    break;
+                }
+                Err(err) => {
+                    self.radix.unpin_nodes(&prefix.nodes)?;
+                    return Err(err);
+                }
             }
 
             let waiting_req = self.waiting.remove(best_wait_idx);
-            self.radix.pin_nodes(&prefix.nodes)?;
             let recurrent_pages = self.recurrent_pool.alloc_request(&mut self.arena)?;
             let mut owned_kv_blocks = Vec::with_capacity(new_blocks);
             for _ in 0..new_blocks {
@@ -731,6 +741,7 @@ impl Scheduler {
         &mut self,
         protected_req_id: RequestId,
         needed_blocks: usize,
+        scheduled_req_ids: &[RequestId],
     ) -> Result<bool> {
         let needed_pages = needed_blocks * self.kv_pages_per_logical_block();
         if self.try_ensure_free_pages(needed_pages)? {
@@ -742,7 +753,10 @@ impl Scheduler {
                 .running
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| r.spec.req_id != protected_req_id)
+                .filter(|(_, r)| {
+                    r.spec.req_id != protected_req_id
+                        && !scheduled_req_ids.contains(&r.spec.req_id)
+                })
                 .max_by_key(|(_, r)| r.admitted_step)
                 .map(|(i, _)| i);
             let Some(vpos) = victim_pos else {
