@@ -310,10 +310,16 @@ impl CudaModelRunner {
             .ok_or_else(|| RibnError::Execution("logits tensor is missing a vocab dim".into()))?;
         let rows: usize = dims.product();
         if vocab == 0 {
-            return Err(RibnError::Execution("logits tensor has an empty vocab dim".into()));
+            return Err(RibnError::Execution(
+                "logits tensor has an empty vocab dim".into(),
+            ));
         }
-        // rows == 0 is a pure-prefill step (no emitting seqs): nothing to sample.
+        // rows == 0 is a pure-prefill step (no emitting seqs): nothing to
+        // sample, but the forward launches must still drain — otherwise the
+        // whole chunk (KV writes included) is silently dropped.
         let tokens = if rows == 0 {
+            self.backend.sync_scratch()?;
+            self.backend.drain_pending()?;
             Vec::new()
         } else {
             let softcap = self.instance.logit_softcap();
@@ -364,9 +370,6 @@ impl CudaModelRunner {
             return Err(RibnError::Execution(format!(
                 "model emitted {rows} logit rows for {emit_row} emitting seqs"
             )));
-        }
-        if std::env::var_os("RIBN_DEBUG_HEAD").is_some() {
-            eprintln!("ribn-debug sampled: {sampled_tokens:?}");
         }
 
         let fence = FenceId(self.next_fence);
