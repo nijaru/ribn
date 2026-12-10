@@ -551,3 +551,39 @@ async fn mid_stream_disconnect_stress_leaks_no_pages() {
     assert_eq!(snapshot.active_requests, 0);
     assert_eq!(snapshot.waiting_requests, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_client_is_cancelled_without_stalling_engine() {
+    // Enough tokens to overflow the bounded per-request mailbox (capacity 64)
+    // when the client never polls its stream.
+    let output = vec![u32::from(b'a'); 200];
+    let state = setup(output, false);
+
+    let slow = state
+        .engine
+        .submit(ribn_server::engine::EngineRequest {
+            prompt: "hi".to_owned(),
+            prompt_tokens: None,
+            sampling: ribn_core::SamplingParams {
+                max_tokens: 200,
+                ..ribn_core::SamplingParams::default()
+            },
+            stop: Vec::new(),
+            response_schema: None,
+        })
+        .await
+        .expect("submit slow request");
+    // Deliberately never poll `slow`: its mailbox fills and the execution
+    // owner must cancel it instead of blocking behind it forever.
+    let report = tokio::time::timeout(std::time::Duration::from_secs(15), state.engine.drain())
+        .await
+        .expect("engine must not stall behind the slow client")
+        .expect("drain");
+    assert!(
+        report.cancelled_requests >= 1,
+        "slow client should be cancelled, got {report:?}"
+    );
+    assert_eq!(report.arena.free_pages, report.arena.total_pages);
+    assert_eq!(report.arena.pending_free_pages, 0);
+    drop(slow);
+}

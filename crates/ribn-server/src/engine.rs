@@ -675,7 +675,7 @@ impl Worker {
     }
 
     /// Run one scheduler step (no-op when idle). Returns `None` on fatal engine errors.
-    async fn run_step(&mut self) -> Option<bool> {
+    fn run_step(&mut self) -> Option<bool> {
         if self.active.is_empty() {
             return Some(true);
         }
@@ -732,7 +732,7 @@ impl Worker {
             }
         };
         for event in events {
-            self.dispatch_event(event).await;
+            self.dispatch_event(&event);
         }
         Some(true)
     }
@@ -761,12 +761,12 @@ impl Worker {
         cancelled
     }
 
-    async fn dispatch_event(&mut self, event: StepEvent) {
+    fn dispatch_event(&mut self, event: &StepEvent) {
         match event {
             StepEvent::Token {
                 req_id, token_id, ..
             } => {
-                self.dispatch_token(req_id, token_id).await;
+                self.dispatch_token(*req_id, *token_id);
             }
             StepEvent::Finished {
                 req_id,
@@ -774,7 +774,7 @@ impl Worker {
                 prompt_tokens,
                 generated_tokens,
             } => {
-                let Some(mut ar) = self.active.remove(&req_id) else {
+                let Some(mut ar) = self.active.remove(req_id) else {
                     return;
                 };
                 let tail = ar.decoder.finish();
@@ -782,23 +782,21 @@ impl Worker {
                     Some(stop) => format!("{}{}", stop.finish(), tail),
                     None => tail,
                 };
+                // Best-effort terminal delivery: the request is already
+                // settled in the scheduler, so a saturated mailbox must not
+                // stall the execution owner; the channel closing on drop
+                // still terminates the client's stream.
                 if !tail.is_empty() {
-                    let _ = ar
-                        .tx
-                        .send(StreamEvent::Token {
-                            token_id: u32::MAX,
-                            text: tail,
-                        })
-                        .await;
+                    let _ = ar.tx.try_send(StreamEvent::Token {
+                        token_id: u32::MAX,
+                        text: tail,
+                    });
                 }
-                let _ = ar
-                    .tx
-                    .send(StreamEvent::Finished {
-                        reason,
-                        prompt_tokens,
-                        completion_tokens: generated_tokens,
-                    })
-                    .await;
+                let _ = ar.tx.try_send(StreamEvent::Finished {
+                    reason: *reason,
+                    prompt_tokens: *prompt_tokens,
+                    completion_tokens: *generated_tokens,
+                });
                 self.completed_total += 1;
             }
         }
@@ -806,7 +804,7 @@ impl Worker {
 
     /// Deliver one sampled token: grammar advance, decoding, stop matching, timings, and
     /// disconnect detection.
-    async fn dispatch_token(&mut self, req_id: RequestId, token_id: u32) {
+    fn dispatch_token(&mut self, req_id: RequestId, token_id: u32) {
         if !self.active.contains_key(&req_id) {
             return;
         }
@@ -843,18 +841,15 @@ impl Worker {
             // Publish only the safe prefix, then finish with a `Stop` reason.
             if !text.is_empty() {
                 let ar = self.active.get_mut(&req_id).expect("presence checked");
-                let _ = ar.tx.send(StreamEvent::Token { token_id, text }).await;
+                let _ = ar.tx.try_send(StreamEvent::Token { token_id, text });
             }
             if let Some(ar) = self.active.remove(&req_id) {
                 let _ = self.scheduler.cancel_request(req_id);
-                let _ = ar
-                    .tx
-                    .send(StreamEvent::Finished {
-                        reason: FinishReason::Stop,
-                        prompt_tokens: 0,
-                        completion_tokens: ar.generated + 1,
-                    })
-                    .await;
+                let _ = ar.tx.try_send(StreamEvent::Finished {
+                    reason: FinishReason::Stop,
+                    prompt_tokens: 0,
+                    completion_tokens: ar.generated + 1,
+                });
                 self.completed_total += 1;
             }
             return;
@@ -885,12 +880,13 @@ impl Worker {
             self.metrics.itl_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        // A failed send means the client dropped; cancel so pages are reclaimed.
+        // A failed or full mailbox means the client dropped or stopped
+        // draining; cancel so pages are reclaimed instead of letting one
+        // slow client stall the execution owner for every other request.
         let send_failed = {
             let ar = self.active.get_mut(&req_id).expect("presence checked");
             ar.tx
-                .send(StreamEvent::Token { token_id, text })
-                .await
+                .try_send(StreamEvent::Token { token_id, text })
                 .is_err()
         };
         if send_failed {
@@ -933,7 +929,7 @@ async fn run_worker(
             continue;
         }
 
-        let Some(executed) = worker.run_step().await else {
+        let Some(executed) = worker.run_step() else {
             break;
         };
         worker.update_metrics();
