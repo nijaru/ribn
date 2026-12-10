@@ -502,9 +502,12 @@ impl WeightStore {
         };
         // Shard reads dominate cold start; fan them out across cores. The Unix
         // `read_at` path is offset-independent, so chunks proceed in parallel.
+        // Chunks are byte-balanced, not count-balanced: tensor sizes vary by
+        // orders of magnitude (embeddings vs norms), so count chunks leave
+        // one worker reading the largest tensors while the others idle.
         let workers = std::thread::available_parallelism()
             .map_or(1, std::num::NonZero::get)
-            .min(8)
+            .min(16)
             .min(metas.len());
         let mut store = Self::new();
         if workers <= 1 {
@@ -513,13 +516,26 @@ impl WeightStore {
             }
             return Ok(store);
         }
-        let chunk = metas.len().div_ceil(workers);
+        let total_bytes: usize = metas.iter().map(|meta| meta.byte_len).sum();
+        let target = total_bytes.div_ceil(workers);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut acc = 0usize;
+        for (idx, meta) in metas.iter().enumerate() {
+            acc += meta.byte_len;
+            if acc >= target && idx + 1 < metas.len() && ranges.len() + 1 < workers {
+                ranges.push((start, idx + 1));
+                start = idx + 1;
+                acc = 0;
+            }
+        }
+        ranges.push((start, metas.len()));
         let mut loaded: Vec<Result<StoredWeight>> = Vec::with_capacity(metas.len());
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
-            for (chunk_idx, part) in metas.chunks(chunk).enumerate() {
-                let offset = chunk_idx * chunk;
-                let part_res = &residencies[offset..offset + part.len()];
+            for &(offset, end) in &ranges {
+                let part = &metas[offset..end];
+                let part_res = &residencies[offset..end];
                 let fetch_ref = &fetch;
                 handles.push(scope.spawn(move || {
                     part.iter()
