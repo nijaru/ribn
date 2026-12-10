@@ -16,13 +16,16 @@ use std::collections::HashMap;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
-use metal::{Buffer, CommandQueue, ComputePipelineState, Device, Library, MTLResourceOptions, MTLSize};
+use metal::{
+    Buffer, CommandQueue, ComputePipelineState, Device, Library, MTLResourceOptions, MTLSize,
+};
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
-    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, MoeRoutingBuf,
-    ModelRunner, OpCapabilities, PageId, ParallelConfig, RankStepPlan, RecurrentMeta, Result,
-    RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec,
-    StepOutput, TensorView, TensorViewMut, WeightFormat, WeightStore, WeightView, PAGE_SIZE_64K,
+    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner,
+    MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig, RankStepPlan,
+    RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout,
+    StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, WeightFormat, WeightStore,
+    WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -272,15 +275,16 @@ fn stage_recurrent(meta: &RecurrentMeta) -> Result<RecurrentStaging> {
     let num_seqs = meta.seq_recurrent_pages.len();
     let mut pages = Vec::with_capacity(num_seqs);
     for table in &meta.seq_recurrent_pages {
-        let page = *table
-            .first()
-            .ok_or_else(|| RibnError::InvalidArgument("sequence declares no recurrent page".into()))?;
+        let page = *table.first().ok_or_else(|| {
+            RibnError::InvalidArgument("sequence declares no recurrent page".into())
+        })?;
         pages.push(page.0);
     }
     let mut offs = vec![0u32; num_seqs + 1];
     for &seq in &meta.token_seq_indices {
-        let idx = usize::try_from(seq)
-            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        let idx = usize::try_from(seq).map_err(|_| {
+            RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range"))
+        })?;
         if idx >= num_seqs {
             return Err(RibnError::InvalidArgument(format!(
                 "recurrent sequence index {seq} out of range (num_seqs {num_seqs})"
@@ -296,12 +300,17 @@ fn stage_recurrent(meta: &RecurrentMeta) -> Result<RecurrentStaging> {
     let mut cursor = offs.clone();
     let mut tokidx = vec![0u32; meta.token_seq_indices.len()];
     for (t, &seq) in meta.token_seq_indices.iter().enumerate() {
-        let idx = usize::try_from(seq)
-            .map_err(|_| RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range")))?;
+        let idx = usize::try_from(seq).map_err(|_| {
+            RibnError::InvalidArgument(format!("recurrent sequence index {seq} out of range"))
+        })?;
         tokidx[cursor[idx] as usize] = t as u32;
         cursor[idx] += 1;
     }
-    Ok(RecurrentStaging { pages, offs, tokidx })
+    Ok(RecurrentStaging {
+        pages,
+        offs,
+        tokidx,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +352,7 @@ impl MetalGpuOps {
         let queue = device.new_command_queue();
         let library = device
             .new_library_with_file(env!("RIBN_METAL_METALLIB"))
-            .map_err(|err| {
-                RibnError::Execution(format!("failed to load ribn metallib: {err}"))
-            })?;
+            .map_err(|err| RibnError::Execution(format!("failed to load ribn metallib: {err}")))?;
         let mut pipelines = HashMap::with_capacity(KERNELS.len());
         for &kernel in &KERNELS {
             let function = library.get_function(kernel, None).map_err(|err| {
@@ -428,10 +435,7 @@ impl MetalGpuOps {
         }
         // SAFETY: `contents` spans the whole buffer and `start..start + needed` is in bounds.
         let src = unsafe {
-            std::slice::from_raw_parts(
-                (buffer.contents().cast::<u8>()).add(start),
-                needed,
-            )
+            std::slice::from_raw_parts((buffer.contents().cast::<u8>()).add(start), needed)
         };
         let mut out = Vec::with_capacity(count);
         match view.dtype {
@@ -689,10 +693,9 @@ impl GpuOps for MetalGpuOps {
         out: &TensorViewMut,
     ) -> Result<()> {
         let (w_buf, w_off, w_dtype) = self.weight_parts(weight)?;
-        let hidden = *weight
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("embed weight must have at least 2 dims".into()))?;
+        let hidden = *weight.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("embed weight must have at least 2 dims".into())
+        })?;
         let (ids_buf, ids_off) = self.resolve(&ids.buffer)?;
         let (out_buf, out_off) = self.resolve(&out.buffer)?;
         let base = self.stage_struct(&EmbedMeta {
@@ -720,10 +723,9 @@ impl GpuOps for MetalGpuOps {
         eps: f32,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let d = *w
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("rms_norm weight must carry a width".into()))?;
+        let d = *w.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("rms_norm weight must carry a width".into())
+        })?;
         if d == 0 {
             return Err(RibnError::InvalidArgument(
                 "rms_norm weight width must be positive".into(),
@@ -762,10 +764,9 @@ impl GpuOps for MetalGpuOps {
         eps: f32,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let d = *w
-            .shape
-            .last()
-            .ok_or_else(|| RibnError::InvalidArgument("add_rms_norm weight must carry a width".into()))?;
+        let d = *w.shape.last().ok_or_else(|| {
+            RibnError::InvalidArgument("add_rms_norm weight must carry a width".into())
+        })?;
         if d == 0 {
             return Err(RibnError::InvalidArgument(
                 "add_rms_norm weight width must be positive".into(),
@@ -801,10 +802,7 @@ impl GpuOps for MetalGpuOps {
         let n = numel(&x.shape);
         let (x_buf, x_off) = self.resolve(&x.buffer)?;
         let (res_buf, res_off) = self.resolve(&res.buffer)?;
-        let base = self.stage_struct(&ResidualAddMeta {
-            n: n as u32,
-            scale,
-        })?;
+        let base = self.stage_struct(&ResidualAddMeta { n: n as u32, scale })?;
         self.push(
             "residual_add",
             vec![
@@ -858,10 +856,9 @@ impl GpuOps for MetalGpuOps {
     }
 
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()> {
-        let rows = *x
-            .shape
-            .first()
-            .ok_or_else(|| RibnError::InvalidArgument("linear input must carry a row dim".into()))?;
+        let rows = *x.shape.first().ok_or_else(|| {
+            RibnError::InvalidArgument("linear input must carry a row dim".into())
+        })?;
         let in_features = *x
             .shape
             .last()
@@ -1152,14 +1149,12 @@ impl GpuOps for MetalGpuOps {
         out: &TensorViewMut,
     ) -> Result<()> {
         self.require_recurrent_slot(slot)?;
-        let channels = *x
-            .shape
-            .get(1)
-            .ok_or_else(|| RibnError::InvalidArgument("short_conv input must be [tokens, channels]".into()))?;
-        let k_len = *w
-            .shape
-            .get(1)
-            .ok_or_else(|| RibnError::InvalidArgument("short_conv weight must be [channels, k_len]".into()))?;
+        let channels = *x.shape.get(1).ok_or_else(|| {
+            RibnError::InvalidArgument("short_conv input must be [tokens, channels]".into())
+        })?;
+        let k_len = *w.shape.get(1).ok_or_else(|| {
+            RibnError::InvalidArgument("short_conv weight must be [channels, k_len]".into())
+        })?;
         let staging = stage_recurrent(meta)?;
         let num_seqs = staging.offs.len() - 1;
         let base = self.alloc_meta(size_of::<ShortConvMeta>())?;
@@ -1297,11 +1292,7 @@ impl GpuOps for MetalGpuOps {
                 (4, out_buf, out_off),
                 (5, self.meta_gpu.clone(), base as u64),
             ],
-            MTLSize::new(
-                (routing.num_tokens * out_features) as u64,
-                1,
-                1,
-            ),
+            MTLSize::new((routing.num_tokens * out_features) as u64, 1, 1),
             MTLSize::new(256, 1, 1),
         )
     }

@@ -16,9 +16,8 @@ fn main() {
         return;
     }
 
-    let manifest_dir = PathBuf::from(
-        env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"),
-    );
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let source = manifest_dir.join("shaders").join("ops.metal");
     let air = out_dir.join("ribn_metal_ops.air");
@@ -26,7 +25,10 @@ fn main() {
 
     compile(&source, &air, &metallib);
 
-    println!("cargo::rustc-env=RIBN_METAL_METALLIB={}", metallib.display());
+    println!(
+        "cargo::rustc-env=RIBN_METAL_METALLIB={}",
+        metallib.display()
+    );
 }
 
 fn compile(source: &Path, air: &Path, metallib: &Path) {

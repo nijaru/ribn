@@ -36,12 +36,12 @@ For CUDA assembly, backend or CLI changes, also run:
 cargo clippy --workspace --all-targets --locked --features cuda -- -D warnings
 ```
 
-For Metal decoder, text assembly or CLI changes on macOS:
+For Metal runner changes on macOS (the `ribn-metal` crate is macOS-targeted;
+`ribn-cli` picks it up automatically on macOS):
 
 ```sh
-cargo clippy -p engine-gemma4 -p ribn-text -p ribn-cli --all-targets --locked --features metal -- -D warnings
-RIBN_GEMMA_PACKAGE=<package> RIBN_GEMMA_REFERENCE=<reference.json> \
-  cargo test -p engine-gemma4 --features metal --release --test metal_decoder -- --ignored --test-threads=1
+cargo clippy -p ribn-metal -p ribn-cli --all-targets --locked -- -D warnings
+cargo test -p ribn-metal --release --test metal_parity -- --ignored --test-threads=1
 ```
 
 The ignored Metal gate is release-only; a missing device is a permitted skip,

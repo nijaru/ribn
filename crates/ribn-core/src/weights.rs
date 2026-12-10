@@ -101,9 +101,12 @@ impl PackageConfinement {
     pub fn resolve_member(&self, relative: impl AsRef<Path>) -> Result<PathBuf> {
         let rel = relative.as_ref();
         if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                )
+            })
         {
             return Err(RibnError::InvalidArgument(format!(
                 "invalid relative package member path: {}",
@@ -209,7 +212,9 @@ impl SafeTensorsProvider {
     pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self> {
         let bytes = bytes.into();
         if bytes.len() < 8 {
-            return Err(RibnError::TensorFormat("safetensors header too short".into()));
+            return Err(RibnError::TensorFormat(
+                "safetensors header too short".into(),
+            ));
         }
         let header_len = parse_header_len(&bytes[..8], bytes.len())?;
         let data_offset = 8 + header_len;
@@ -258,12 +263,14 @@ impl TensorProvider for SafeTensorsProvider {
                 use std::os::unix::fs::FileExt;
                 let mut done = 0usize;
                 while done < dst.len() {
-                    match file.read_at(&mut dst[done..], entry.data_range.start as u64 + done as u64)
-                    {
+                    match file.read_at(
+                        &mut dst[done..],
+                        entry.data_range.start as u64 + done as u64,
+                    ) {
                         Ok(0) => {
                             return Err(RibnError::Execution(
                                 "unexpected EOF reading safetensors shard".into(),
-                            ))
+                            ));
                         }
                         Ok(n) => done += n,
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
@@ -274,9 +281,9 @@ impl TensorProvider for SafeTensorsProvider {
             }
             #[cfg(not(unix))]
             SafeTensorsBacking::File(file_mutex) => {
-                let mut file = file_mutex.lock().map_err(|_| {
-                    RibnError::Execution("safetensors file lock poisoned".into())
-                })?;
+                let mut file = file_mutex
+                    .lock()
+                    .map_err(|_| RibnError::Execution("safetensors file lock poisoned".into()))?;
                 file.seek(SeekFrom::Start(entry.data_range.start as u64))?;
                 file.read_exact(dst)?;
                 Ok(())
@@ -309,7 +316,10 @@ fn parse_header_len(prefix: &[u8], total_len: usize) -> Result<usize> {
             "safetensors header length {header_len} out of bounds (1..={MAX_SAFETENSORS_HEADER_BYTES})"
         )));
     }
-    if 8usize.checked_add(header_len).is_none_or(|end| end > total_len) {
+    if 8usize
+        .checked_add(header_len)
+        .is_none_or(|end| end > total_len)
+    {
         return Err(RibnError::TensorFormat(
             "safetensors header extends past end of file".into(),
         ));
@@ -319,7 +329,9 @@ fn parse_header_len(prefix: &[u8], total_len: usize) -> Result<usize> {
 
 fn read_validated_header_from_file(file: &mut File, file_len: usize) -> Result<(usize, Vec<u8>)> {
     if file_len < 8 {
-        return Err(RibnError::TensorFormat("safetensors header too short".into()));
+        return Err(RibnError::TensorFormat(
+            "safetensors header too short".into(),
+        ));
     }
     let mut prefix = [0u8; 8];
     file.read_exact(&mut prefix)?;
@@ -481,8 +493,7 @@ impl WeightStore {
             .iter()
             .filter(|meta| keep.is_none_or(|keep| keep.contains(&meta.name)))
             .collect();
-        let residencies: Vec<ResidencyClass> =
-            metas.iter().map(|meta| classify(meta)).collect();
+        let residencies: Vec<ResidencyClass> = metas.iter().map(|meta| classify(meta)).collect();
         let fetch = |meta: &TensorMeta, residency: ResidencyClass| -> Result<StoredWeight> {
             let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
                 Arc::from(slice)

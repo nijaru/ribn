@@ -15,17 +15,17 @@ pub mod ops;
 pub mod runner;
 pub mod vendor_fastpath;
 
-pub use comm::{MAX_TP_SIZE, CudaComm};
+pub use comm::{CudaComm, MAX_TP_SIZE};
 pub use cutile_kernels::cache::{CubinCache, CubinCacheMetrics, CubinKey};
-pub use cutile_kernels::{CUTILE_KERNEL_SPECS, MIN_SM_ARCH, CutileKernelSpec, GpuOpId};
+pub use cutile_kernels::{CUTILE_KERNEL_SPECS, CutileKernelSpec, GpuOpId, MIN_SM_ARCH};
 pub use ops::{CudaGpuOps, LaunchArg, PendingLaunch};
 pub use ribn_core::{
     Comm, DType, FenceId, ModelRunner, ParallelConfig, RankStepPlan, Result, RibnError,
     SamplingParams, SeqStep, StateLayout, StateSlotSpec, StepOutput,
 };
 pub use runner::{
-    DECODE_GRAPH_BATCH_BUCKETS, DEFAULT_CUDA_SCRATCH_BYTES, STEP_METADATA_SLOT_BYTES,
-    CudaModelRunner, CudaRunnerConfig, StepMetadataDescriptor, cuda_device_available,
+    CudaModelRunner, CudaRunnerConfig, DECODE_GRAPH_BATCH_BUCKETS, DEFAULT_CUDA_SCRATCH_BYTES,
+    STEP_METADATA_SLOT_BYTES, StepMetadataDescriptor, cuda_device_available,
 };
 pub use vendor_fastpath::{
     PROFILED_GAP_THRESHOLD_PERCENT, VENDOR_FAST_PATH_DESCRIPTORS, VendorFastPathDescriptor,

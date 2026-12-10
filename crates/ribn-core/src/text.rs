@@ -61,10 +61,9 @@ impl Utf8StreamDecoder {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        let valid = std::str::from_utf8(
-                            &self.pending[offset..offset + valid_up_to],
-                        )
-                        .expect("valid_up_to guarantees valid UTF-8");
+                        let valid =
+                            std::str::from_utf8(&self.pending[offset..offset + valid_up_to])
+                                .expect("valid_up_to guarantees valid UTF-8");
                         out.push_str(valid);
                         offset += valid_up_to;
                     }
@@ -129,9 +128,9 @@ pub fn validate_stop_sequences(sequences: &[String]) -> Result<()> {
                 "stop sequences must not be empty".into(),
             ));
         }
-        total_bytes = total_bytes
-            .checked_add(stop.len())
-            .ok_or_else(|| RibnError::InvalidArgument("stop sequence byte count overflow".into()))?;
+        total_bytes = total_bytes.checked_add(stop.len()).ok_or_else(|| {
+            RibnError::InvalidArgument("stop sequence byte count overflow".into())
+        })?;
     }
     if total_bytes > MAX_STOP_BYTES {
         return Err(RibnError::InvalidArgument(format!(
@@ -231,9 +230,7 @@ impl StopMatcher {
                     continue;
                 }
                 let start = self.held.len() - prefix_len;
-                if self.held.is_char_boundary(start)
-                    && self.held[start..] == stop[..prefix_len]
-                {
+                if self.held.is_char_boundary(start) && self.held[start..] == stop[..prefix_len] {
                     keep = keep.max(prefix_len);
                     break;
                 }

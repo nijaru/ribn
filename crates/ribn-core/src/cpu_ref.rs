@@ -3,7 +3,10 @@
 
 use std::collections::HashMap;
 
-use crate::dtype::{DType, WeightFormat, bf16_to_f32, f32_to_bf16, f32_to_fp16, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
+use crate::dtype::{
+    DType, WeightFormat, bf16_to_f32, f32_to_bf16, f32_to_fp16, fp8_e4m3_to_f32, fp8_e5m2_to_f32,
+    fp16_to_f32,
+};
 use crate::error::{Result, RibnError};
 use crate::memory::PageId;
 use crate::ops::{
@@ -97,7 +100,9 @@ impl CpuRefBackend {
     pub fn read_u32_slice(&self, slice: DeviceSlice<u32>) -> Result<Vec<u32>> {
         let bytes = self.get_bytes(slice.buffer)?;
         if bytes.len() < slice.len * 4 {
-            return Err(RibnError::InvalidArgument("u32 slice buffer too small".into()));
+            return Err(RibnError::InvalidArgument(
+                "u32 slice buffer too small".into(),
+            ));
         }
         Ok(bytes[..slice.len * 4]
             .as_chunks::<4>()
@@ -144,10 +149,10 @@ impl CpuRefBackend {
             WeightFormat::Dense(dt) => decode_dense_f32(self.get_bytes(w.buffer)?, dt),
             WeightFormat::Mxfp8 { block_size } => {
                 let raw = self.get_bytes(w.buffer)?;
-                let scales = self.get_bytes(
-                    w.scales
-                        .ok_or_else(|| RibnError::InvalidArgument("mxfp8 missing scales".into()))?,
-                )?;
+                let scales = self
+                    .get_bytes(w.scales.ok_or_else(|| {
+                        RibnError::InvalidArgument("mxfp8 missing scales".into())
+                    })?)?;
                 let bs = usize::from(block_size);
                 let mut out = Vec::with_capacity(raw.len());
                 for (idx, &byte) in raw.iter().enumerate() {
@@ -159,14 +164,14 @@ impl CpuRefBackend {
             }
             WeightFormat::Nvfp4 { block_size } => {
                 const E2M1: [f32; 16] = [
-                    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-                    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+                    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0,
+                    -4.0, -6.0,
                 ];
                 let raw = self.get_bytes(w.buffer)?;
-                let scales = self.get_bytes(
-                    w.scales
-                        .ok_or_else(|| RibnError::InvalidArgument("nvfp4 missing scales".into()))?,
-                )?;
+                let scales = self
+                    .get_bytes(w.scales.ok_or_else(|| {
+                        RibnError::InvalidArgument("nvfp4 missing scales".into())
+                    })?)?;
                 let bs = usize::from(block_size);
                 let mut out = Vec::with_capacity(raw.len() * 2);
                 for (byte_idx, &packed) in raw.iter().enumerate() {
@@ -345,12 +350,7 @@ impl GpuOps for CpuRefBackend {
         self.write_f32_to_view(out, &dst)
     }
 
-    fn residual_add(
-        &mut self,
-        x: &TensorViewMut,
-        res: &TensorView,
-        scale: f32,
-    ) -> Result<()> {
+    fn residual_add(&mut self, x: &TensorViewMut, res: &TensorView, scale: f32) -> Result<()> {
         let x_view = TensorView {
             buffer: x.buffer,
             dtype: x.dtype,
@@ -399,7 +399,9 @@ impl GpuOps for CpuRefBackend {
         let xv = self.read_tensor_f32(x)?;
         let wv = self.read_weight_f32(w)?;
         if w.shape.len() != 2 {
-            return Err(RibnError::InvalidArgument("linear weight must be 2D [N, K]".into()));
+            return Err(RibnError::InvalidArgument(
+                "linear weight must be 2D [N, K]".into(),
+            ));
         }
         let out_features = w.shape[0];
         let in_features = w.shape[1];
@@ -799,7 +801,9 @@ impl GpuOps for CpuRefBackend {
             (routing_out.token_counts, count_bytes),
         ] {
             match buf {
-                BufferRef::Scratch(s) => self.scratch.bytes_mut(s)?[..src.len()].copy_from_slice(&src),
+                BufferRef::Scratch(s) => {
+                    self.scratch.bytes_mut(s)?[..src.len()].copy_from_slice(&src);
+                }
                 BufferRef::External(id) => {
                     self.external_buffers
                         .get_mut(&id)
@@ -824,7 +828,10 @@ impl GpuOps for CpuRefBackend {
         let n = experts.shape[1];
         let k = experts.shape[2];
         let top_k = routing.top_k as usize;
-        let ids = self.read_u32_slice(DeviceSlice::new(routing.expert_ids, routing.num_tokens * top_k))?;
+        let ids = self.read_u32_slice(DeviceSlice::new(
+            routing.expert_ids,
+            routing.num_tokens * top_k,
+        ))?;
         let w_view = TensorView {
             buffer: routing.expert_weights,
             dtype: DType::Fp32,
@@ -917,7 +924,10 @@ pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
         .fold(f64::NEG_INFINITY, f64::max);
     let sum_exp: f64 = logits.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
     let log_z = max_v + sum_exp.ln();
-    logits.iter().map(|&x| (f64::from(x) - log_z) as f32).collect()
+    logits
+        .iter()
+        .map(|&x| (f64::from(x) - log_z) as f32)
+        .collect()
 }
 
 /// Compute KL divergence `KL(P_ref || Q_cand)` from raw logit vectors for `ribn verify` parity.

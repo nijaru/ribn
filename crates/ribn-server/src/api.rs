@@ -361,8 +361,12 @@ impl CompletionPrompt {
         match self {
             Self::Text(text) => Ok((text, None)),
             Self::Tokens(ids) => Ok((String::new(), Some(ids))),
-            Self::Texts(mut texts) if texts.len() == 1 => Ok((texts.pop().expect("len checked"), None)),
-            Self::Texts(_) => Err("multiple prompts are not supported; send exactly one".to_string()),
+            Self::Texts(mut texts) if texts.len() == 1 => {
+                Ok((texts.pop().expect("len checked"), None))
+            }
+            Self::Texts(_) => {
+                Err("multiple prompts are not supported; send exactly one".to_string())
+            }
         }
     }
 }
@@ -393,10 +397,7 @@ pub struct CompletionRequest {
 }
 
 /// `POST /v1/completions` (streaming SSE and non-streaming).
-pub async fn completions(
-    State(state): State<Arc<AppState>>,
-    body: axum::body::Bytes,
-) -> Response {
+pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
     let request: CompletionRequest = match parse_body(&body) {
         Ok(req) => req,
         Err(resp) => return resp,
@@ -433,7 +434,9 @@ pub async fn completions(
     };
     let id = format!("cmpl-{}", stream.req_id().0);
     let model = state.model_name.clone();
-    let include_usage = request.stream_options.is_some_and(|opts| opts.include_usage);
+    let include_usage = request
+        .stream_options
+        .is_some_and(|opts| opts.include_usage);
 
     if request.stream {
         let sse = stream
@@ -445,7 +448,11 @@ pub async fn completions(
                         "model": model,
                         "choices": [{ "index": 0, "text": text, "finish_reason": null }],
                     }),
-                    StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => {
+                    StreamEvent::Finished {
+                        reason,
+                        prompt_tokens,
+                        completion_tokens,
+                    } => {
                         let mut frame = json!({
                             "id": id,
                             "object": "text_completion",
@@ -471,7 +478,10 @@ pub async fn completions(
                 };
                 let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
                     vec![Ok(sse_event(&chunk))];
-                if matches!(event, StreamEvent::Finished { .. } | StreamEvent::Failed { .. }) {
+                if matches!(
+                    event,
+                    StreamEvent::Finished { .. } | StreamEvent::Failed { .. }
+                ) {
                     events.push(Ok(sse_done()));
                 }
                 futures_util::stream::iter(events)
@@ -483,7 +493,11 @@ pub async fn completions(
     }
 }
 
-async fn collect_completions(stream: crate::engine::RequestStream, id: String, model: String) -> Response {
+async fn collect_completions(
+    stream: crate::engine::RequestStream,
+    id: String,
+    model: String,
+) -> Response {
     let mut text = String::new();
     let mut finish = None;
     let mut usage = None;
@@ -591,7 +605,9 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
         request.temperature,
         request.top_p,
         None,
-        request.max_output_tokens.unwrap_or(state.default_max_tokens),
+        request
+            .max_output_tokens
+            .unwrap_or(state.default_max_tokens),
     );
     let engine_request = EngineRequest {
         prompt,

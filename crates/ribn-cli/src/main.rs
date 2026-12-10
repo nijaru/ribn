@@ -10,9 +10,9 @@ use std::time::Instant;
 mod tokenizer;
 
 use ribn_core::{
-    CpuRefBackend, DType, GpuOps, ModelRunner, PageArena, ParallelConfig, RankStepPlan, Result,
-    Scheduler, SchedulerConfig, StateLayout, StateSlotSpec, StepEvent, StepOutput,
-    MemoryRegionId, PAGE_SIZE_64K, TensorView, TensorViewMut, WeightFormat, WeightView,
+    CpuRefBackend, DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
+    ParallelConfig, RankStepPlan, Result, Scheduler, SchedulerConfig, StateLayout, StateSlotSpec,
+    StepEvent, StepOutput, TensorView, TensorViewMut, WeightFormat, WeightView,
 };
 
 // ---------------------------------------------------------------------------
@@ -100,7 +100,10 @@ fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
             if rest.is_empty() {
                 Ok(CliCommand::Doctor)
             } else {
-                Err(CliError(format!("doctor accepts no flags, got '{}'", rest[0])))
+                Err(CliError(format!(
+                    "doctor accepts no flags, got '{}'",
+                    rest[0]
+                )))
             }
         }
         other => Err(CliError(format!(
@@ -109,7 +112,11 @@ fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
     }
 }
 
-fn next_value<'a>(args: &'a [String], index: usize, flag: &str) -> std::result::Result<&'a str, CliError> {
+fn next_value<'a>(
+    args: &'a [String],
+    index: usize,
+    flag: &str,
+) -> std::result::Result<&'a str, CliError> {
     args.get(index + 1)
         .map(String::as_str)
         .ok_or_else(|| CliError(format!("{flag} expects a value")))
@@ -150,13 +157,11 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 index += 2;
             }
             "--max-connections" => {
-                parsed.max_connections =
-                    Some(parse_usize(flag, next_value(args, index, flag)?)?);
+                parsed.max_connections = Some(parse_usize(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
             "--max-output-tokens" => {
-                parsed.max_output_tokens =
-                    Some(parse_u32(flag, next_value(args, index, flag)?)?);
+                parsed.max_output_tokens = Some(parse_u32(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
             "--connection-deadline-secs" => {
@@ -174,8 +179,7 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 index += 2;
             }
             "--max-model-len" => {
-                parsed.max_model_len =
-                    Some(parse_u32(flag, next_value(args, index, flag)?)?);
+                parsed.max_model_len = Some(parse_u32(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
             "--sync-step" => {
@@ -191,11 +195,17 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 parsed.model = String::from(other);
                 index += 1;
             }
-            other => return Err(CliError(format!("unrecognized flag '{other}' for `ribn serve`"))),
+            other => {
+                return Err(CliError(format!(
+                    "unrecognized flag '{other}' for `ribn serve`"
+                )));
+            }
         }
     }
     if parsed.model.is_empty() {
-        return Err(CliError("`ribn serve` requires --model PATH or a positional checkpoint path".into()));
+        return Err(CliError(
+            "`ribn serve` requires --model PATH or a positional checkpoint path".into(),
+        ));
     }
     let (host, port) = parsed
         .bind
@@ -230,7 +240,11 @@ fn parse_verify(args: &[String]) -> std::result::Result<VerifyArgs, CliError> {
                 parsed.prompts = parse_usize(flag, next_value(args, index, flag)?)?;
                 index += 2;
             }
-            other => return Err(CliError(format!("unrecognized flag '{other}' for `ribn verify`"))),
+            other => {
+                return Err(CliError(format!(
+                    "unrecognized flag '{other}' for `ribn verify`"
+                )));
+            }
         }
     }
     Ok(parsed)
@@ -258,7 +272,11 @@ fn parse_bench(args: &[String]) -> std::result::Result<BenchArgs, CliError> {
                 parsed.output_tokens = parse_usize(flag, next_value(args, index, flag)?)?;
                 index += 2;
             }
-            other => return Err(CliError(format!("unrecognized flag '{other}' for `ribn bench`"))),
+            other => {
+                return Err(CliError(format!(
+                    "unrecognized flag '{other}' for `ribn bench`"
+                )));
+            }
         }
     }
     Ok(parsed)
@@ -371,7 +389,9 @@ fn synthetic_namespace() -> ribn_core::PrefixNamespace {
 }
 
 fn synthetic_request(scheduler: &mut Scheduler, req_id: u64, prompt_tokens: usize) -> Result<()> {
-    let tokens: Vec<u32> = (0..prompt_tokens).map(|i| u32::try_from(i % 256).expect("byte")).collect();
+    let tokens: Vec<u32> = (0..prompt_tokens)
+        .map(|i| u32::try_from(i % 256).expect("byte"))
+        .collect();
     scheduler.enqueue(ribn_core::RequestSpec {
         req_id: ribn_core::RequestId(req_id),
         namespace: synthetic_namespace(),
@@ -413,11 +433,14 @@ fn drain_scheduler(
 
 fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
     // 1. Numerical parity: `CpuRefBackend::linear` vs a naive f32 matmul.
-    let mut backend = CpuRefBackend::new(synthetic_layout(), 1 << 20).map_err(|err| CliError(err.to_string()))?;
+    let mut backend =
+        CpuRefBackend::new(synthetic_layout(), 1 << 20).map_err(|err| CliError(err.to_string()))?;
     let rows = 2usize;
     let in_features = 4usize;
     let out_features = 3usize;
-    let x_values: Vec<f32> = (0..rows * in_features).map(|i| (i as f32) * 0.25 - 0.5).collect();
+    let x_values: Vec<f32> = (0..rows * in_features)
+        .map(|i| (i as f32) * 0.25 - 0.5)
+        .collect();
     let w_values: Vec<f32> = (0..out_features * in_features)
         .map(|i| ((i as f32) * 0.125).sin())
         .collect();
@@ -461,7 +484,8 @@ fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
             for k in 0..in_features {
                 expected += x_values[row * in_features + k] * w_values[col * in_features + k];
             }
-            max_abs_diff = max_abs_diff.max((backend_out[row * out_features + col] - expected).abs());
+            max_abs_diff =
+                max_abs_diff.max((backend_out[row * out_features + col] - expected).abs());
         }
     }
     let numerical_pass = max_abs_diff < 1e-5;
@@ -471,7 +495,8 @@ fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
     let mut scheduler = synthetic_scheduler(256).map_err(|err| CliError(err.to_string()))?;
     let mut runner = SyntheticRunner::new();
     synthetic_request(&mut scheduler, 1, prompt_tokens).map_err(|err| CliError(err.to_string()))?;
-    let (first_finished, _) = drain_scheduler(&mut scheduler, &mut runner).map_err(|err| CliError(err.to_string()))?;
+    let (first_finished, _) =
+        drain_scheduler(&mut scheduler, &mut runner).map_err(|err| CliError(err.to_string()))?;
     let cached_pages = scheduler.radix().cached_pages();
 
     let tokens: Vec<u32> = (0..prompt_tokens).map(|i| i as u32 % 256).collect();
@@ -555,16 +580,20 @@ fn peak_rss_bytes() -> u64 {
 fn model_hash_of(args: BenchArgs) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("synthetic:{}:{}:{}", args.prompts, args.concurrency, args.output_tokens)
-        .hash(&mut hasher);
+    format!(
+        "synthetic:{}:{}:{}",
+        args.prompts, args.concurrency, args.output_tokens
+    )
+    .hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
 fn run_bench(args: BenchArgs) -> std::result::Result<(), CliError> {
     let prompts = args.prompts;
-    let mut scheduler =
-        synthetic_scheduler(64 * u32::try_from(prompts).map_err(|_| CliError("too many prompts".into()))?)
-            .map_err(|err| CliError(err.to_string()))?;
+    let mut scheduler = synthetic_scheduler(
+        64 * u32::try_from(prompts).map_err(|_| CliError("too many prompts".into()))?,
+    )
+    .map_err(|err| CliError(err.to_string()))?;
     let mut runner = SyntheticRunner::new();
 
     let start = Instant::now();
@@ -582,11 +611,19 @@ fn run_bench(args: BenchArgs) -> std::result::Result<(), CliError> {
     let mut finished = 0;
     let mut generated = 0usize;
     while scheduler.waiting_len() + scheduler.running_len() > 0 {
-        let Some(plan) = scheduler.plan_step().map_err(|err| CliError(err.to_string()))? else {
+        let Some(plan) = scheduler
+            .plan_step()
+            .map_err(|err| CliError(err.to_string()))?
+        else {
             break;
         };
-        let output = runner.execute_step(&[plan]).map_err(|err| CliError(err.to_string()))?;
-        for event in scheduler.complete_step(output).map_err(|err| CliError(err.to_string()))? {
+        let output = runner
+            .execute_step(&[plan])
+            .map_err(|err| CliError(err.to_string()))?;
+        for event in scheduler
+            .complete_step(output)
+            .map_err(|err| CliError(err.to_string()))?
+        {
             match event {
                 StepEvent::Token { req_id, .. } => {
                     let id = req_id.0;
@@ -655,10 +692,8 @@ fn run_doctor() {
     println!("os: {}", std::env::consts::OS);
     println!("family: {}", std::env::consts::FAMILY);
     println!("arch: {}", std::env::consts::ARCH);
-    let cores = std::thread::available_parallelism().map_or_else(
-        |_| "unknown".to_owned(),
-        |n| n.get().to_string(),
-    );
+    let cores = std::thread::available_parallelism()
+        .map_or_else(|_| "unknown".to_owned(), |n| n.get().to_string());
     println!("cpu_cores: {cores}");
 
     // CUDA: probe for nvidia-smi (device qualification itself is Milestone 2+).
@@ -692,7 +727,8 @@ fn run_serve(args: &ServeArgs) -> std::result::Result<(), CliError> {
             "`ribn serve` on {} with model {}: no GPU ModelRunner in this build \
              (this build host is {}); serve requires macOS (Metal) or Linux built \
              with --features cuda (CUDA)",
-            args.bind, args.model,
+            args.bind,
+            args.model,
             std::env::consts::OS
         )))
     }
@@ -809,7 +845,9 @@ fn sized_kv_pages(
     let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
         .map_err(|_| CliError("KV page count overflows u32".to_owned()))?;
     if wanted_pages > MAX_KV_PAGES {
-        eprintln!("ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected");
+        eprintln!(
+            "ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected"
+        );
     }
     Ok(kv_pages)
 }
@@ -836,7 +874,12 @@ fn build_runner(
     {
         let runner: Box<dyn ribn_core::ModelRunner> =
             Box::new(cli(ribn_cuda::CudaModelRunner::new_streaming(
-                arch, plan, provider, keep, scratch_bytes, kv_pages,
+                arch,
+                plan,
+                provider,
+                keep,
+                scratch_bytes,
+                kv_pages,
             ))?);
         timer.mark("runner bind + H2D");
         Ok(runner)
@@ -869,10 +912,9 @@ fn build_runner_fallback(
     timer.mark("weight load (host)");
     #[cfg(target_os = "macos")]
     {
-        let runner: Box<dyn ribn_core::ModelRunner> =
-            Box::new(cli(ribn_metal::MetalModelRunner::new(
-                arch, plan, store, scratch_bytes, kv_pages,
-            ))?);
+        let runner: Box<dyn ribn_core::ModelRunner> = Box::new(cli(
+            ribn_metal::MetalModelRunner::new(arch, plan, store, scratch_bytes, kv_pages),
+        )?);
         timer.mark("runner bind + H2D");
         Ok(runner)
     }
@@ -913,7 +955,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
         .map_err(|err| CliError(format!("invalid config.json: {err}")))?;
     let provider = cli(SafeTensorsProvider::open_files(&[
-        model_dir.join("model.safetensors"),
+        model_dir.join("model.safetensors")
     ]))?;
     timer.mark("provider open");
     let arch: Arc<dyn ModelArchitecture> =
@@ -961,15 +1003,15 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         kv_pages,
         &mut timer,
     )?;
-    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(
-        tokenizer_thread
-            .join()
-            .map_err(|_| CliError("tokenizer load thread panicked".into()))?,
-    )?);
+    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(tokenizer_thread
+        .join()
+        .map_err(|_| CliError("tokenizer load thread panicked".into()))?)?);
     timer.mark("tokenizer");
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
-        model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
+        model_dir
+            .file_name()
+            .map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
     });
     // Harness-compat flags accepted but not yet enforced (listener limits pending).
     let _ = (args.max_connections, args.connection_deadline_secs);
@@ -1135,8 +1177,16 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(&args(&["bench", "--prompts", "16", "--concurrency", "2", "--output-tokens", "7"]))
-                .unwrap(),
+            parse(&args(&[
+                "bench",
+                "--prompts",
+                "16",
+                "--concurrency",
+                "2",
+                "--output-tokens",
+                "7"
+            ]))
+            .unwrap(),
             CliCommand::Bench(BenchArgs {
                 prompts: 16,
                 concurrency: 2,

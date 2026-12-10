@@ -18,7 +18,6 @@ jobs:
           toolchain: 1.98.0
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
-      - run: cargo test -p engine-qwen --no-default-features --test model_config --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo doc --workspace --no-deps --locked
@@ -49,13 +48,7 @@ jobs:
         with:
           toolchain: 1.98.0
           components: clippy, rustfmt
-      - run: cargo clippy -p engine-nvidia --features cuda --all-targets --locked -- -D warnings
-      - run: cargo clippy -p ribn-text --features cuda --all-targets --locked -- -D warnings
+      - run: cargo clippy -p ribn-cuda --features cuda --all-targets --locked -- -D warnings
       - run: cargo clippy -p ribn-cli --features cuda --all-targets --locked -- -D warnings
-      - run: cargo clippy -p engine-qwen --features cuda --all-targets --locked -- -D warnings
-      - run: cargo test -p engine-nvidia --features cuda --lib --locked
-      - run: cargo test -p engine-bert --features cuda --locked
-      - run: cargo test -p engine-qwen --features cuda --locked
-      - run: cargo test -p engine-qwen --features cuda --example qwen_serving_bench --locked
-      - run: cargo test -p ribn-text --features cuda --locked
+      - run: cargo test -p ribn-cuda --features cuda --lib --locked
       - run: cargo test -p ribn-cli --features cuda --locked

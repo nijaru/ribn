@@ -7,9 +7,9 @@ flagship model ambition but does not fit the RTX 4090 (BF16 needs 72.7 GiB GPU) 
 must not be claimed qualified from 4090 runs; Gemma 4 E4B is the current qualified
 bring-up vehicle, Qwen3.8 a control. Use qualified vendor kernels where they win.
 
-- Work on `v2-clean-slate`; keep `main` intact until replacement gates pass. v0
-  APIs are unstable; replace flawed contracts rather than adding compatibility
-  shims for obsolete paths.
+- Work on `main` (the six-crate v2 workspace replaced the v0 tree there in
+  Dec 2026; `v2-clean-slate` is retired). v0 APIs are unstable; replace flawed
+  contracts rather than adding compatibility shims for obsolete paths.
 - Use [decision milestones](docs/roadmap.md#decision-milestones) to select open-ended
   work. If device access is unavailable, advance a concrete baseline or model
   integration prerequisite instead of stacking unqualified device changes.
