@@ -592,9 +592,7 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
   uint32_t K = m->in_features;
   uint32_t esize = elem_size(m->w_dtype);
   __shared__ float xs[16][64];
-  // Padded stride: threads read ws[c][k] down a column; stride 64 puts every
-  // column in the same shared-memory banks (16-way conflicts).
-  __shared__ float ws[16][68];
+  __shared__ float ws[16][64];
 
   float acc = 0.0f;
   for (uint32_t k0 = 0; k0 < K; k0 += 64u) {
