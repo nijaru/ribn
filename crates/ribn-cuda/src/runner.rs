@@ -15,12 +15,13 @@
 //! construction delegates to [`CudaGpuOps::new`](crate::ops::CudaGpuOps::new), which fails fast
 //! with an explicit [`RibnError::Execution`] rather than faking GPU execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner, ParallelConfig,
-    RankStepPlan, Result, RibnError, StateLayout, StepOutput, WeightStore, WeightView,
+    RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput, StoredWeight,
+    TensorMeta, TensorProvider, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -259,6 +260,176 @@ impl CudaModelRunner {
             backend,
             layout,
             next_fence: 1,
+        })
+    }
+
+    /// Streaming-bind variant of [`Self::new`]: large tensors are read from
+    /// `provider` by parallel reader threads and uploaded as they arrive,
+    /// so shard reads overlap H2D copies instead of serializing behind a
+    /// full host materialization. Tensors up to 1 MiB are fetched
+    /// synchronously first because `arch.build` may read their data (e.g.
+    /// PLE scalars); larger tensors enter the build store as
+    /// metadata-only entries and stream in during `bind_weights`.
+    ///
+    /// # Errors
+    /// Propagates provider read failures, CUDA setup failures, and missing weights.
+    pub fn new_streaming(
+        arch: &Arc<dyn ModelArchitecture>,
+        plan: &ModelPlan,
+        provider: &dyn TensorProvider,
+        keep: &HashSet<String>,
+        scratch_bytes: usize,
+        kv_pages: u32,
+    ) -> Result<Self> {
+        const SMALL_SYNC_BYTES: usize = 1 << 20;
+        let layout = plan.state_layout.clone();
+        let mut backend = CudaGpuOps::new(layout.clone(), scratch_bytes, kv_pages)?;
+        let metas: Vec<&TensorMeta> = provider
+            .list_tensors()
+            .iter()
+            .filter(|meta| keep.contains(&meta.name))
+            .collect();
+        let mut store = WeightStore::new();
+        let mut small_names: HashSet<String> = HashSet::new();
+        let mut large: Vec<&TensorMeta> = Vec::new();
+        for meta in &metas {
+            if meta.byte_len <= SMALL_SYNC_BYTES {
+                small_names.insert(meta.name.clone());
+                store.insert(Self::fetch_stored_weight(provider, meta)?)?;
+            } else {
+                large.push(meta);
+                store.insert(StoredWeight {
+                    name: meta.name.clone(),
+                    shape: meta.shape.clone(),
+                    format: meta.format,
+                    residency: ResidencyClass::PinnedDevice,
+                    data: Arc::from(&[][..]),
+                    scales: None,
+                })?;
+            }
+        }
+        let instance = arch.build(plan, Arc::new(store.clone()))?;
+        let mut cache: HashMap<String, WeightView> = HashMap::new();
+        let mut uploaded: HashMap<String, WeightView> = HashMap::new();
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<StoredWeight>>(8);
+            if !large.is_empty() {
+                for &(lo, hi) in &Self::streaming_ranges(&large) {
+                    let part = &large[lo..hi];
+                    let tx = tx.clone();
+                    scope.spawn(move || {
+                        for meta in part {
+                            match Self::fetch_stored_weight(provider, meta) {
+                                Ok(weight) => {
+                                    if tx.send(Ok(weight)).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(Err(err));
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            drop(tx);
+            instance.bind_weights(&mut |name| {
+                if let Some(view) = cache.get(name) {
+                    return Ok(view.clone());
+                }
+                if small_names.contains(name) {
+                    let stored = store.take(name).ok_or_else(|| {
+                        RibnError::NotFound(format!("weight store is missing tensor: {name}"))
+                    })?;
+                    let view = Self::register_stored(&mut backend, &stored)?;
+                    cache.insert(name.to_owned(), view.clone());
+                    return Ok(view);
+                }
+                while !uploaded.contains_key(name) {
+                    match rx.recv() {
+                        Ok(Ok(stored)) => {
+                            let view = Self::register_stored(&mut backend, &stored)?;
+                            uploaded.insert(stored.name.clone(), view);
+                        }
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err(RibnError::NotFound(format!(
+                                "weight store is missing tensor: {name}"
+                            )))
+                        }
+                    }
+                }
+                let Some(view) = uploaded.get(name).cloned() else {
+                    return Err(RibnError::NotFound(format!(
+                        "weight store is missing tensor: {name}"
+                    )));
+                };
+                cache.insert(name.to_owned(), view.clone());
+                Ok(view)
+            })
+        })?;
+        Ok(Self {
+            instance,
+            backend,
+            layout,
+            next_fence: 1,
+        })
+    }
+
+    fn register_stored(backend: &mut CudaGpuOps, stored: &StoredWeight) -> Result<WeightView> {
+        let id = backend.register_weight(&stored.data)?;
+        let scales = stored
+            .scales
+            .as_ref()
+            .map(|s| backend.register_weight(s).map(BufferRef::External))
+            .transpose()?;
+        Ok(WeightView {
+            buffer: BufferRef::External(id),
+            scales,
+            format: stored.format,
+            shape: stored.shape.clone(),
+        })
+    }
+
+    /// Byte-balanced contiguous ranges over `large` for reader threads.
+    fn streaming_ranges(large: &[&TensorMeta]) -> Vec<(usize, usize)> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(16)
+            .min(large.len());
+        let total: usize = large.iter().map(|meta| meta.byte_len).sum();
+        let target = total.div_ceil(workers.max(1));
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let (mut start, mut acc) = (0usize, 0usize);
+        for (idx, meta) in large.iter().enumerate() {
+            acc += meta.byte_len;
+            if acc >= target && idx + 1 < large.len() && ranges.len() + 1 < workers {
+                ranges.push((start, idx + 1));
+                start = idx + 1;
+                acc = 0;
+            }
+        }
+        ranges.push((start, large.len()));
+        ranges
+    }
+
+    fn fetch_stored_weight(provider: &dyn TensorProvider, meta: &TensorMeta) -> Result<StoredWeight> {
+        let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
+            Arc::from(slice)
+        } else {
+            let mut buf = vec![0u8; meta.byte_len];
+            provider.read_tensor_into(&meta.name, &mut buf)?;
+            Arc::from(buf)
+        };
+        Ok(StoredWeight {
+            name: meta.name.clone(),
+            shape: meta.shape.clone(),
+            format: meta.format,
+            residency: ResidencyClass::PinnedDevice,
+            data,
+            scales: None,
         })
     }
 
