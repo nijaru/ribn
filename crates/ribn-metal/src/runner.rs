@@ -1545,21 +1545,27 @@ impl MetalModelRunner {
         }
 
         let softcap = self.instance.logit_softcap();
+        // The instance returns logits compacted to emitting rows only (last
+        // row of each emitting segment, in plan order); consume them in order.
         let mut sampled_tokens = Vec::new();
-        let mut row = 0usize;
+        let mut emit_row = 0usize;
         for seq in &plan.seqs {
-            let end = row + seq.token_ids.len();
-            if end > rows {
-                return Err(RibnError::Execution(
-                    "model emitted fewer logit rows than the step planned".into(),
-                ));
-            }
-            if seq.emit_token {
-                let last = end - 1;
-                let token = greedy_argmax(&all[last * vocab..last * vocab + vocab], softcap)?;
+            if seq.emit_token && !seq.token_ids.is_empty() {
+                if emit_row >= rows {
+                    return Err(RibnError::Execution(
+                        "model emitted fewer logit rows than the step planned".into(),
+                    ));
+                }
+                let token =
+                    greedy_argmax(&all[emit_row * vocab..emit_row * vocab + vocab], softcap)?;
                 sampled_tokens.push((seq.req_id, vec![token]));
+                emit_row += 1;
             }
-            row = end;
+        }
+        if emit_row != rows {
+            return Err(RibnError::Execution(format!(
+                "model emitted {rows} logit rows for {emit_row} emitting seqs"
+            )));
         }
 
         let fence = FenceId(self.next_fence);

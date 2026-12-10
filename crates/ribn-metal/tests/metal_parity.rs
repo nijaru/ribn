@@ -285,12 +285,13 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
 
 /// Index of the logit row that emits a token for a single-sequence plan.
 fn emitting_row_index(plan: &RankStepPlan) -> usize {
-    let mut offset = 0usize;
+    // Logits come back compacted to emitting rows (last row of each emitting
+    // segment, in plan order), so for these single-sequence plans the
+    // emitting row is row 0 whatever its absolute position was.
     for seq in &plan.seqs {
-        if seq.emit_token {
-            return offset + seq.token_ids.len() - 1;
+        if seq.emit_token && !seq.token_ids.is_empty() {
+            return 0;
         }
-        offset += seq.token_ids.len();
     }
     panic!("plan has no emitting sequence");
 }
