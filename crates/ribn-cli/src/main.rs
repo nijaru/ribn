@@ -764,6 +764,56 @@ fn scratch_bytes_for_chunk(
         .map(|b| b.max(256 * 1024 * 1024))
 }
 
+/// Optional per-phase startup timings (`RIBN_STARTUP_TIMING=1`), stderr only.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+struct PhaseTimer {
+    enabled: bool,
+    last: Instant,
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+impl PhaseTimer {
+    fn new() -> Self {
+        Self {
+            enabled: std::env::var_os("RIBN_STARTUP_TIMING").is_some(),
+            last: Instant::now(),
+        }
+    }
+
+    fn mark(&mut self, label: &str) {
+        if self.enabled {
+            eprintln!("ribn: startup {label}: {:?}", self.last.elapsed());
+        }
+        self.last = Instant::now();
+    }
+}
+
+/// Size the flat KV arena so the scheduler's capacity check passes at the configured
+/// concurrency/length (capped; infeasible configs are rejected by the scheduler).
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+fn sized_kv_pages(
+    layout: &StateLayout,
+    max_model_len: u32,
+    max_concurrency: usize,
+) -> std::result::Result<u32, CliError> {
+    const MAX_KV_PAGES: u64 = 65_536;
+    let total_pages_per_block: usize = layout
+        .kv_groups(PAGE_SIZE_64K)
+        .iter()
+        .map(|group| group.pages_per_block)
+        .sum();
+    let blocks_per_seq = max_model_len.div_ceil(layout.kv_block_tokens);
+    let wanted_pages = u64::from(blocks_per_seq)
+        * u64::try_from(total_pages_per_block).unwrap_or(u64::MAX)
+        * u64::try_from(max_concurrency).unwrap_or(u64::MAX);
+    let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
+        .map_err(|_| CliError("KV page count overflows u32".to_owned()))?;
+    if wanted_pages > MAX_KV_PAGES {
+        eprintln!("ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected");
+    }
+    Ok(kv_pages)
+}
+
 /// Serve a Gemma 4 checkpoint directory on the host GPU backend
 /// (Metal on macOS, CUDA on Linux with the `cuda` feature).
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
@@ -778,18 +828,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         result.map_err(|err| CliError(err.to_string()))
     }
 
-    // Optional per-phase startup timings (`RIBN_STARTUP_TIMING=1`), stderr only.
-    let timing = std::env::var_os("RIBN_STARTUP_TIMING").is_some();
-    let mut last_mark = std::time::Instant::now();
-    let mut mark = |label: &str| {
-        if timing {
-            eprintln!("ribn: startup {label}: {:?}", last_mark.elapsed());
-        }
-        last_mark = std::time::Instant::now();
-    };
-
-    /// Cap on the flat KV arena size in 64K pages (4 GiB of KV buffer).
-    const MAX_KV_PAGES: u64 = 65_536;
+    let mut timer = PhaseTimer::new();
 
     let model_dir = std::path::PathBuf::from(&args.model);
     for required in ["config.json", "model.safetensors", "tokenizer.json"] {
@@ -808,20 +847,19 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let provider = cli(SafeTensorsProvider::open_files(&[
         model_dir.join("model.safetensors"),
     ]))?;
-    mark("provider open");
+    timer.mark("provider open");
     let arch: Arc<dyn ModelArchitecture> =
         Arc::new(cli(Gemma4Architecture::new(16))?.with_kv_dtype(DType::Bf16));
     let plan = cli(arch.inspect(&cfg, &provider))?;
-    mark("inspect");
     let store = cli(WeightStore::load_from_provider(&provider, |_| {
         ResidencyClass::PinnedDevice
     }))?;
-    mark("weight load (host)");
+    timer.mark("weight load (host)");
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> =
         Arc::new(cli(tokenizer::HfTokenizerBridge::load(
             &model_dir.join("tokenizer.json"),
         ))?);
-    mark("tokenizer");
+    timer.mark("tokenizer");
 
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
@@ -832,26 +870,11 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         ..defaults
     };
 
-    // Size the flat KV arena so the scheduler's capacity check passes at the
-    // configured concurrency/length (capped; infeasible configs fail loudly).
-    let total_pages_per_block: usize = plan
-        .state_layout
-        .kv_groups(PAGE_SIZE_64K)
-        .iter()
-        .map(|group| group.pages_per_block)
-        .sum();
-    let blocks_per_seq =
-        scheduler_config
-            .max_model_len
-            .div_ceil(plan.state_layout.kv_block_tokens);
-    let wanted_pages = u64::from(blocks_per_seq)
-        * u64::try_from(total_pages_per_block).unwrap_or(u64::MAX)
-        * u64::try_from(scheduler_config.max_concurrency).unwrap_or(u64::MAX);
-    let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
-        .map_err(|_| CliError("KV page count overflows u32".into()))?;
-    if wanted_pages > MAX_KV_PAGES {
-        eprintln!("ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected");
-    }
+    let kv_pages = sized_kv_pages(
+        &plan.state_layout,
+        scheduler_config.max_model_len,
+        scheduler_config.max_concurrency,
+    )?;
 
     let scratch_bytes = scratch_bytes_for_chunk(&plan, &cfg, scheduler_config.max_tokens_per_step)?;
 
@@ -863,7 +886,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let runner: Box<dyn ModelRunner> = Box::new(cli(
         ribn_cuda::CudaModelRunner::new(&arch, &plan, store, scratch_bytes, kv_pages),
     )?);
-    mark("runner bind + H2D");
+    timer.mark("runner bind + H2D");
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
