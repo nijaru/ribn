@@ -219,7 +219,21 @@ struct SampleMeta {
   uint32_t vocab;
   float softcap;
   uint32_t has_softcap;
+  uint32_t splits;
 };
+
+// One argmax candidate step: optional softcap, then keep the larger value
+// (ties resolve to the lowest token id). Shared by sample_greedy's scan.
+__device__ __forceinline__ void argmax_consider(float v, uint32_t i, bool has_cap, float cap,
+                                                float& best_val, uint32_t& best_idx) {
+  if (has_cap) {
+    v = cap * tanhf(v / cap);
+  }
+  if (v > best_val || (v == best_val && i < best_idx)) {
+    best_val = v;
+    best_idx = i;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Block reductions (shared memory, block size <= 256; n must be a power of
@@ -293,18 +307,71 @@ extern "C" __global__ void rms_norm(const unsigned char* x,
   }
   const float* xr = reinterpret_cast<const float*>(x + static_cast<size_t>(tg_row) * m->d * 4u);
   float* orow = reinterpret_cast<float*>(out + static_cast<size_t>(tg_row) * m->d * 4u);
+  const unsigned char* wrow = w;
+  const bool xvec = ((reinterpret_cast<size_t>(xr) & 15u) == 0u) && (m->d % 4u == 0u);
+  const bool wvec_f32 =
+      xvec && m->w_dtype == DT_F32 && ((reinterpret_cast<size_t>(wrow) & 15u) == 0u);
+  const bool wvec_bf16 =
+      xvec && m->w_dtype == DT_BF16 && (m->d % 8u == 0u) &&
+      ((reinterpret_cast<size_t>(wrow) & 15u) == 0u);
 
   float partial = 0.0f;
-  for (uint32_t j = tid; j < m->d; j += 256u) {
-    float v = xr[j];
-    partial += v * v;
+  if (xvec) {
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const uint32_t n4 = m->d / 4u;
+    for (uint32_t j = tid; j < n4; j += 256u) {
+      const float4 v = x4[j];
+      partial += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  } else {
+    for (uint32_t j = tid; j < m->d; j += 256u) {
+      const float v = xr[j];
+      partial += v * v;
+    }
   }
   float mean_sq = block_sum(partial, red, tid, 256u) / static_cast<float>(m->d);
   float inv = rsqrtf(mean_sq + m->eps);
   __syncthreads();
-  for (uint32_t j = tid; j < m->d; j += 256u) {
-    float wv = load_elem(w + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
-    orow[j] = xr[j] * inv * wv;
+  if (wvec_f32) {
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const float4* w4 = reinterpret_cast<const float4*>(wrow);
+    float4* o4 = reinterpret_cast<float4*>(orow);
+    const uint32_t n4 = m->d / 4u;
+    for (uint32_t j = tid; j < n4; j += 256u) {
+      const float4 xv = x4[j];
+      const float4 wv = w4[j];
+      o4[j] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y, xv.z * inv * wv.z,
+                          xv.w * inv * wv.w);
+    }
+  } else if (wvec_bf16) {
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    const uint32_t n8 = m->d / 8u;
+    for (uint32_t j = tid; j < n8; j += 256u) {
+      const uint4 packed = w4[j];
+      const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+      float4 out_lo;
+      float4 out_hi;
+#pragma unroll
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const float2 f =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[k]));
+        const uint32_t d0 = j * 8u + 2u * k;
+        if (k < 2u) {
+          (&out_lo.x)[2u * k] = xr[d0] * inv * f.x;
+          (&out_lo.x)[2u * k + 1u] = xr[d0 + 1u] * inv * f.y;
+        } else {
+          (&out_hi.x)[2u * (k - 2u)] = xr[d0] * inv * f.x;
+          (&out_hi.x)[2u * (k - 2u) + 1u] = xr[d0 + 1u] * inv * f.y;
+        }
+      }
+      reinterpret_cast<float4*>(orow)[2u * j] = out_lo;
+      reinterpret_cast<float4*>(orow)[2u * j + 1u] = out_hi;
+    }
+  } else {
+    for (uint32_t j = tid; j < m->d; j += 256u) {
+      float wv = load_elem(wrow + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
+      orow[j] = xr[j] * inv * wv;
+    }
   }
 }
 
@@ -328,18 +395,75 @@ extern "C" __global__ void add_rms_norm(unsigned char* x,
   const float* rr = reinterpret_cast<const float*>(res + static_cast<size_t>(tg_row) * m->d * 4u);
   float* orow = reinterpret_cast<float*>(out + static_cast<size_t>(tg_row) * m->d * 4u);
 
+  const bool xvec = ((reinterpret_cast<size_t>(xr) & 15u) == 0u) && (m->d % 4u == 0u);
+  const bool wvec_f32 =
+      xvec && m->w_dtype == DT_F32 && ((reinterpret_cast<size_t>(w) & 15u) == 0u);
+  const bool wvec_bf16 =
+      xvec && m->w_dtype == DT_BF16 && (m->d % 8u == 0u) &&
+      ((reinterpret_cast<size_t>(w) & 15u) == 0u);
+
   float partial = 0.0f;
-  for (uint32_t j = tid; j < m->d; j += 256u) {
-    float v = xr[j] + rr[j];
-    xr[j] = v;
-    partial += v * v;
+  if (xvec) {
+    float4* x4 = reinterpret_cast<float4*>(xr);
+    const float4* r4 = reinterpret_cast<const float4*>(rr);
+    const uint32_t n4 = m->d / 4u;
+    for (uint32_t j = tid; j < n4; j += 256u) {
+      const float4 xv = x4[j];
+      const float4 rv = r4[j];
+      const float4 s = make_float4(xv.x + rv.x, xv.y + rv.y, xv.z + rv.z, xv.w + rv.w);
+      x4[j] = s;
+      partial += s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+    }
+  } else {
+    for (uint32_t j = tid; j < m->d; j += 256u) {
+      float v = xr[j] + rr[j];
+      xr[j] = v;
+      partial += v * v;
+    }
   }
   float mean_sq = block_sum(partial, red, tid, 256u) / static_cast<float>(m->d);
   float inv = rsqrtf(mean_sq + m->eps);
   __syncthreads();
-  for (uint32_t j = tid; j < m->d; j += 256u) {
-    float wv = load_elem(w + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
-    orow[j] = xr[j] * inv * wv;
+  if (wvec_f32) {
+    const float4* x4 = reinterpret_cast<const float4*>(xr);
+    const float4* w4 = reinterpret_cast<const float4*>(w);
+    float4* o4 = reinterpret_cast<float4*>(out + static_cast<size_t>(tg_row) * m->d * 4u);
+    const uint32_t n4 = m->d / 4u;
+    for (uint32_t j = tid; j < n4; j += 256u) {
+      const float4 xv = x4[j];
+      const float4 wv = w4[j];
+      o4[j] = make_float4(xv.x * inv * wv.x, xv.y * inv * wv.y, xv.z * inv * wv.z,
+                          xv.w * inv * wv.w);
+    }
+  } else if (wvec_bf16) {
+    const uint4* w4 = reinterpret_cast<const uint4*>(w);
+    const uint32_t n8 = m->d / 8u;
+    for (uint32_t j = tid; j < n8; j += 256u) {
+      const uint4 packed = w4[j];
+      const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+      float4 out_lo;
+      float4 out_hi;
+#pragma unroll
+      for (uint32_t k = 0; k < 4u; ++k) {
+        const float2 f =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[k]));
+        const uint32_t d0 = j * 8u + 2u * k;
+        if (k < 2u) {
+          (&out_lo.x)[2u * k] = xr[d0] * inv * f.x;
+          (&out_lo.x)[2u * k + 1u] = xr[d0 + 1u] * inv * f.y;
+        } else {
+          (&out_hi.x)[2u * (k - 2u)] = xr[d0] * inv * f.x;
+          (&out_hi.x)[2u * (k - 2u) + 1u] = xr[d0 + 1u] * inv * f.y;
+        }
+      }
+      reinterpret_cast<float4*>(orow)[2u * j] = out_lo;
+      reinterpret_cast<float4*>(orow)[2u * j + 1u] = out_hi;
+    }
+  } else {
+    for (uint32_t j = tid; j < m->d; j += 256u) {
+      float wv = load_elem(w + static_cast<size_t>(j) * elem_size(m->w_dtype), m->w_dtype);
+      orow[j] = xr[j] * inv * wv;
+    }
   }
 }
 
@@ -1073,33 +1197,55 @@ extern "C" __global__ void rel_pos_bias(unsigned char* scores,
 
 // ---------------------------------------------------------------------------
 // sample_greedy: softcapped argmax per row (ties -> lowest token id)
-//   one 256-thread block per row
+//   one 256-thread block per (row, split): blockIdx.x = row, blockIdx.y =
+//   vocab split. Splits>1 write (value-bits, idx) partials merged by
+//   argmax_reduce; splits==1 writes the token directly. A single block per
+//   row needed ~300us of latency-bound scanning at vocab 262144; splitting
+//   across blocks plus float4 loads brings it to microseconds.
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void sample_greedy(const unsigned char* logits,
                                          unsigned int* out,
+                                         uint2* partials,
                                          const unsigned char* meta_ptr) {
   __shared__ float val_red[256];
   __shared__ unsigned int idx_red[256];
   const SampleMeta* m = reinterpret_cast<const SampleMeta*>(meta_ptr);
   uint32_t tg_row = blockIdx.x;
+  uint32_t split = blockIdx.y;
   uint32_t tid = threadIdx.x;
-  if (tg_row >= m->rows) {
+  if (tg_row >= m->rows || split >= m->splits) {
     return;
   }
   const float* row = reinterpret_cast<const float*>(logits +
                                                     static_cast<size_t>(tg_row) * m->vocab * 4u);
+  const bool has_cap = m->has_softcap != 0u;
+  const float cap = m->softcap;
 
   float best_val = -1e38f;
   uint32_t best_idx = 0xffffffffu;
-  for (uint32_t i = tid; i < m->vocab; i += 256u) {
-    float v = row[i];
-    if (m->has_softcap != 0u) {
-      v = m->softcap * tanhf(v / m->softcap);
+  if (m->vocab % 4u == 0u) {
+    const uint32_t total4 = m->vocab / 4u;
+    const uint32_t per4 = (total4 + m->splits - 1u) / m->splits;
+    uint32_t beg4 = split * per4;
+    uint32_t end4 = beg4 + per4 < total4 ? beg4 + per4 : total4;
+    if (beg4 < end4) {
+      const float4* row4 = reinterpret_cast<const float4*>(row);
+      for (uint32_t f4 = beg4 + tid; f4 < end4; f4 += 256u) {
+        const float4 v = row4[f4];
+        const uint32_t base = f4 * 4u;
+        argmax_consider(v.x, base, has_cap, cap, best_val, best_idx);
+        argmax_consider(v.y, base + 1u, has_cap, cap, best_val, best_idx);
+        argmax_consider(v.z, base + 2u, has_cap, cap, best_val, best_idx);
+        argmax_consider(v.w, base + 3u, has_cap, cap, best_val, best_idx);
+      }
     }
-    if (v > best_val || (v == best_val && i < best_idx)) {
-      best_val = v;
-      best_idx = i;
+  } else {
+    const uint32_t per = (m->vocab + m->splits - 1u) / m->splits;
+    uint32_t beg = split * per;
+    uint32_t end = beg + per < m->vocab ? beg + per : m->vocab;
+    for (uint32_t i = beg + tid; i < end; i += 256u) {
+      argmax_consider(row[i], i, has_cap, cap, best_val, best_idx);
     }
   }
   val_red[tid] = best_val;
@@ -1119,7 +1265,46 @@ extern "C" __global__ void sample_greedy(const unsigned char* logits,
     __syncthreads();
   }
   if (tid == 0u) {
-    out[tg_row] = idx_red[0];
+    if (m->splits <= 1u) {
+      out[tg_row] = idx_red[0];
+    } else {
+      partials[static_cast<size_t>(tg_row) * m->splits + split] =
+          make_uint2(__float_as_uint(val_red[0]), idx_red[0]);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// argmax_reduce: merge sample_greedy split partials, one warp per row
+//   (ties -> lowest token id; lanes past `splits` carry losing dummies)
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void argmax_reduce(const uint2* partials,
+                                         unsigned int* out,
+                                         const unsigned char* meta_ptr) {
+  const SampleMeta* m = reinterpret_cast<const SampleMeta*>(meta_ptr);
+  uint32_t row = blockIdx.x;
+  uint32_t lane = threadIdx.x;
+  if (row >= m->rows) {
+    return;
+  }
+  const uint2* p = partials + static_cast<size_t>(row) * m->splits;
+  float best_val = -1e38f;
+  uint32_t best_idx = 0xffffffffu;
+  if (lane < m->splits) {
+    best_val = __uint_as_float(p[lane].x);
+    best_idx = p[lane].y;
+  }
+  for (uint32_t off = 16u; off > 0u; off >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, best_val, off);
+    const uint32_t oi = __shfl_down_sync(0xffffffffu, best_idx, off);
+    if (ov > best_val || (ov == best_val && oi < best_idx)) {
+      best_val = ov;
+      best_idx = oi;
+    }
+  }
+  if (lane == 0u) {
+    out[row] = best_idx;
   }
 }
 
