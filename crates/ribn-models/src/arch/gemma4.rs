@@ -1866,6 +1866,9 @@ impl Gemma4Instance {
             }
         }
         let emit_count = emit_rows.len();
+        if std::env::var_os("RIBN_DEBUG_HEAD").is_some() {
+            eprintln!("ribn-debug head: rows={rows} emit_count={emit_count} emit_rows={emit_rows:?}");
+        }
         let lm_head = ctx.weights().get(&self.lm_head_name)?;
         if emit_count == rows {
             // Identity gather (pure decode): norm output is already compact.
