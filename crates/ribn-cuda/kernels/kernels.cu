@@ -222,6 +222,14 @@ struct SampleMeta {
   uint32_t splits;
 };
 
+__device__ __forceinline__ float4 f4_mul(float4 a, float s) {
+  return make_float4(a.x * s, a.y * s, a.z * s, a.w * s);
+}
+
+__device__ __forceinline__ float4 f4_add(float4 a, float4 b) {
+  return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
 // One argmax candidate step: optional softcap, then keep the larger value
 // (ties resolve to the lowest token id). Shared by sample_greedy's scan.
 __device__ __forceinline__ void argmax_consider(float v, uint32_t i, bool has_cap, float cap,
@@ -764,9 +772,25 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
   }
   __syncthreads();
 
+  // Vectorized KV loads need 16B-aligned K/V rows. Every loop-invariant part is
+  // checkable once: kv base, page multiples (page_size, bytes_per_token,
+  // slot_off), and head offsets (hd-multiples of the element size).
+  const bool kv_align16 = ((reinterpret_cast<size_t>(kv) & 15u) == 0u) &&
+                          (m->bytes_per_token % 16u == 0u) && (m->slot_off % 16u == 0u) &&
+                          (m->page_size % 16u == 0u);
+  const bool qvec_bf16 = kv_align16 && m->kv_dtype == DT_BF16 && hd % 8u == 0u;
+  const bool qvec_f32 = kv_align16 && m->kv_dtype == DT_F32 && hd % 4u == 0u;
+  const size_t out_off = (static_cast<size_t>(token) * m->num_q_heads + qh) * hd * 4u;
+  const bool vvec = (qvec_bf16 || qvec_f32) &&
+                    (((reinterpret_cast<size_t>(out) + out_off) & 15u) == 0u);
+
   float acc[8];
   for (uint32_t j = 0; j < 8u; j++) {
     acc[j] = 0.0f;
+  }
+  float4 vacc[4];
+  for (uint32_t j = 0; j < 4u; j++) {
+    vacc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
   }
   float running_max = -1e38f;
   float running_sum = 0.0f;
@@ -794,8 +818,49 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
                         static_cast<size_t>(m->slot_off);
       const unsigned char* krow = kv + tok_base + static_cast<size_t>(kh) * hd * esize;
       float dot = 0.0f;
-      for (uint32_t d = 0; d < hd; d++) {
-        dot += qsh[d] * load_elem(krow + static_cast<size_t>(d) * esize, m->kv_dtype);
+      if (qvec_bf16) {
+        const uint4* k4 = reinterpret_cast<const uint4*>(krow);
+        const uint32_t n8 = hd / 8u;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (uint32_t b = 0; b < n8; b++) {
+          const uint4 packed = k4[b];
+          const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+          const float* qs = qsh + b * 8u;
+#pragma unroll
+          for (uint32_t k = 0; k < 4u; ++k) {
+            const float2 f =
+                __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[k]));
+            if (k == 0u) {
+              d0 += qs[0] * f.x + qs[1] * f.y;
+            } else if (k == 1u) {
+              d1 += qs[2] * f.x + qs[3] * f.y;
+            } else if (k == 2u) {
+              d2 += qs[4] * f.x + qs[5] * f.y;
+            } else {
+              d3 += qs[6] * f.x + qs[7] * f.y;
+            }
+          }
+        }
+        dot = (d0 + d1) + (d2 + d3);
+      } else if (qvec_f32) {
+        const float4* k4 = reinterpret_cast<const float4*>(krow);
+        const uint32_t n4 = hd / 4u;
+        float d0 = 0.0f, d1 = 0.0f;
+        for (uint32_t b = 0; b < n4; b++) {
+          const float4 v = k4[b];
+          const float* qs = qsh + b * 4u;
+          const float part = qs[0] * v.x + qs[1] * v.y + qs[2] * v.z + qs[3] * v.w;
+          if ((b & 1u) == 0u) {
+            d0 += part;
+          } else {
+            d1 += part;
+          }
+        }
+        dot = d0 + d1;
+      } else {
+        for (uint32_t d = 0; d < hd; d++) {
+          dot += qsh[d] * load_elem(krow + static_cast<size_t>(d) * esize, m->kv_dtype);
+        }
       }
       score = dot * m->scale;
     }
@@ -810,29 +875,145 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
     __syncthreads();
 
     // Rescale accumulated outputs and add this chunk's contribution.
-    for (uint32_t j = 0; j < 8u; j++) {
-      uint32_t d = tid + j * 128u;
-      if (d < hd) {
-        float contrib = 0.0f;
-        for (uint32_t i = 0; i < 128u; i++) {
-          float wi = wsh[i];
-          if (wi != 0.0f) {
-            uint32_t kvpos_i = first + chunk0 + i;
-            uint32_t page_idx = kvpos_i / m->block_tokens;
-            uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
-            uint32_t page_id = table[seq * m->page_stride + page_idx];
-            size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
-                              static_cast<size_t>(page_off) * m->bytes_per_token +
-                              static_cast<size_t>(m->slot_off);
-            uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
-            const unsigned char* vrow = kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
-            contrib += wi * load_elem(vrow + static_cast<size_t>(d) * esize, m->kv_dtype);
+    if (vvec) {
+      if (qvec_bf16) {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c8 = tid + j * 128u;
+          if (c8 * 8u < hd) {
+            vacc[2u * j] = f4_mul(vacc[2u * j], rescale);
+            vacc[2u * j + 1u] = f4_mul(vacc[2u * j + 1u], rescale);
+            for (uint32_t i = 0; i < 128u; i++) {
+              const float wi = wsh[i];
+              if (wi != 0.0f) {
+                const uint32_t kvpos_i = first + chunk0 + i;
+                const uint32_t page_idx = kvpos_i / m->block_tokens;
+                const uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
+                const uint32_t page_id = table[seq * m->page_stride + page_idx];
+                const size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                                        static_cast<size_t>(page_off) * m->bytes_per_token +
+                                        static_cast<size_t>(m->slot_off);
+                const uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
+                const unsigned char* vrow =
+                    kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
+                const uint4 packed =
+                    reinterpret_cast<const uint4*>(vrow)[c8];
+                const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+                const float2 f0 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[0]));
+                const float2 f1 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[1]));
+                const float2 f2 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[2]));
+                const float2 f3 =
+                    __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[3]));
+                vacc[2u * j] =
+                    f4_add(vacc[2u * j], f4_mul(make_float4(f0.x, f0.y, f1.x, f1.y), wi));
+                vacc[2u * j + 1u] =
+                    f4_add(vacc[2u * j + 1u], f4_mul(make_float4(f2.x, f2.y, f3.x, f3.y), wi));
+              }
+            }
           }
         }
-        acc[j] = acc[j] * rescale + contrib;
+      } else {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c4 = tid + j * 128u;
+          if (c4 * 4u < hd) {
+            vacc[j] = f4_mul(vacc[j], rescale);
+            for (uint32_t i = 0; i < 128u; i++) {
+              const float wi = wsh[i];
+              if (wi != 0.0f) {
+                const uint32_t kvpos_i = first + chunk0 + i;
+                const uint32_t page_idx = kvpos_i / m->block_tokens;
+                const uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
+                const uint32_t page_id = table[seq * m->page_stride + page_idx];
+                const size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                                        static_cast<size_t>(page_off) * m->bytes_per_token +
+                                        static_cast<size_t>(m->slot_off);
+                const uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
+                const unsigned char* vrow =
+                    kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
+                vacc[j] = f4_add(
+                    vacc[j],
+                    f4_mul(reinterpret_cast<const float4*>(vrow)[c4], wi));
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (uint32_t j = 0; j < 8u; j++) {
+        uint32_t d = tid + j * 128u;
+        if (d < hd) {
+          float contrib = 0.0f;
+          for (uint32_t i = 0; i < 128u; i++) {
+            float wi = wsh[i];
+            if (wi != 0.0f) {
+              uint32_t kvpos_i = first + chunk0 + i;
+              uint32_t page_idx = kvpos_i / m->block_tokens;
+              uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
+              uint32_t page_id = table[seq * m->page_stride + page_idx];
+              size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
+                                static_cast<size_t>(page_off) * m->bytes_per_token +
+                                static_cast<size_t>(m->slot_off);
+              uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
+              const unsigned char* vrow = kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
+              contrib += wi * load_elem(vrow + static_cast<size_t>(d) * esize, m->kv_dtype);
+            }
+          }
+          acc[j] = acc[j] * rescale + contrib;
+        }
       }
     }
     __syncthreads();
+  }
+
+  if (vvec) {
+    if (splits <= 1u) {
+      const float inv = 1.0f / running_sum;
+      float4* op4 = reinterpret_cast<float4*>(
+          out + static_cast<size_t>(token) * m->num_q_heads * hd * 4u +
+          static_cast<size_t>(qh) * hd * 4u);
+      if (qvec_bf16) {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c8 = tid + j * 128u;
+          if (c8 * 8u < hd) {
+            op4[2u * c8] = f4_mul(vacc[2u * j], inv);
+            op4[2u * c8 + 1u] = f4_mul(vacc[2u * j + 1u], inv);
+          }
+        }
+      } else {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c4 = tid + j * 128u;
+          if (c4 * 4u < hd) {
+            op4[c4] = f4_mul(vacc[j], inv);
+          }
+        }
+      }
+    } else {
+      const size_t pidx =
+          (static_cast<size_t>(token) * m->num_q_heads + qh) * splits + blockIdx.z;
+      float4* pp4 = reinterpret_cast<float4*>(partials + pidx * hd);
+      if (qvec_bf16) {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c8 = tid + j * 128u;
+          if (c8 * 8u < hd) {
+            pp4[2u * c8] = vacc[2u * j];
+            pp4[2u * c8 + 1u] = vacc[2u * j + 1u];
+          }
+        }
+      } else {
+        for (uint32_t j = 0; j < 2u; j++) {
+          const uint32_t c4 = tid + j * 128u;
+          if (c4 * 4u < hd) {
+            pp4[c4] = vacc[j];
+          }
+        }
+      }
+      if (tid == 0u) {
+        maxsums[pidx] = make_float2(running_max, running_sum);
+      }
+    }
+    return;
   }
 
   if (splits <= 1u) {
