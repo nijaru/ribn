@@ -665,21 +665,22 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
         "cpu chunked logits differ from cpu single-step"
     );
     assert!(
-        max_diff(&cuda_single, &cpu_single) < 1e-6,
+        max_diff(&cuda_single, &cpu_single) < 1e-5,
         "cuda single-step logits differ from cpu by {}",
         max_diff(&cuda_single, &cpu_single)
     );
     assert!(
-        max_diff(&cuda_chunked, &cpu_chunked) < 1e-6,
+        max_diff(&cuda_chunked, &cpu_chunked) < 1e-5,
         "cuda chunked logits differ from cpu by {}",
         max_diff(&cuda_chunked, &cpu_chunked)
     );
     let base_diff = max_diff(&cuda_chunked, &cuda_single);
-    // Bitwise equality holds for the CPU oracle; CUDA chunked vs single may
-    // reassociate (GEMV split-K vs GEMM serial-k), so gate at noise level —
-    // a dropped-chunk regression shows up ~1000x above this bound.
+    // Bitwise equality holds for the CPU oracle; CUDA prefill GEMM rounds
+    // activations to FP16 tensor-core operands (and GEMV reassociates), so
+    // gate CUDA comparisons at 1e-5 — a dropped-chunk regression shows up
+    // at ~3e-3, ~300x above this bound.
     assert!(
-        base_diff < 1e-6,
+        base_diff < 1e-5,
         "cuda chunked logits differ from single-step by {base_diff}"
     );
 }
