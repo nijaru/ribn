@@ -842,7 +842,9 @@ extern "C" __global__ void kv_scatter(const unsigned char* k,
 //   blockIdx.z = split-K index, 128 threads. Splits>1 write unnormalized
 //   partials ([token][qh][split][hd] f32 + [token][qh][split] float2 max/sum)
 //   merged by sdpa_reduce; splits==1 writes the normalized output directly.
-//   Supports GQA, sliding window, and unified V = K.
+//   Supports GQA, sliding window, and unified V = K. Softmax exponentials
+//   use __expf (MUFU-based, ~2 ulp): far inside the parity gates, and the
+//   dominant cost of the online-softmax rescoring loop at long context.
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void sdpa_paged(const unsigned char* q,
@@ -856,6 +858,7 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
   __shared__ float qsh[1024];
   __shared__ float wsh[128];
   __shared__ float red[128];
+  __shared__ size_t tokb[128];  // per-position KV token bases, filled in QK phase
   const SdpaMeta* m = reinterpret_cast<const SdpaMeta*>(meta_ptr);
   const unsigned int* table = reinterpret_cast<const unsigned int*>(meta_ptr + m->table_off);
   uint32_t token = blockIdx.x;
@@ -923,6 +926,7 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
       size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
                         static_cast<size_t>(page_off) * m->bytes_per_token +
                         static_cast<size_t>(m->slot_off);
+      tokb[tid] = tok_base;
       const unsigned char* krow = kv + tok_base + static_cast<size_t>(kh) * hd * esize;
       float dot = 0.0f;
       if (qvec_bf16) {
@@ -973,8 +977,8 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
     }
     float chunk_max = block_max(score, red, tid, 128u);
     float new_max = fmaxf(running_max, chunk_max);
-    float rescale = expf(running_max - new_max);
-    float w = valid ? expf(score - new_max) : 0.0f;
+    float rescale = __expf(running_max - new_max);
+    float w = valid ? __expf(score - new_max) : 0.0f;
     float chunk_sum = block_sum(w, red, tid, 128u);
     running_sum = running_sum * rescale + chunk_sum;
     running_max = new_max;
@@ -992,13 +996,7 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
             for (uint32_t i = 0; i < 128u; i++) {
               const float wi = wsh[i];
               if (wi != 0.0f) {
-                const uint32_t kvpos_i = first + chunk0 + i;
-                const uint32_t page_idx = kvpos_i / m->block_tokens;
-                const uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
-                const uint32_t page_id = table[seq * m->page_stride + page_idx];
-                const size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
-                                        static_cast<size_t>(page_off) * m->bytes_per_token +
-                                        static_cast<size_t>(m->slot_off);
+                const size_t tok_base = tokb[i];
                 const uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
                 const unsigned char* vrow =
                     kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
@@ -1029,13 +1027,7 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
             for (uint32_t i = 0; i < 128u; i++) {
               const float wi = wsh[i];
               if (wi != 0.0f) {
-                const uint32_t kvpos_i = first + chunk0 + i;
-                const uint32_t page_idx = kvpos_i / m->block_tokens;
-                const uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
-                const uint32_t page_id = table[seq * m->page_stride + page_idx];
-                const size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
-                                        static_cast<size_t>(page_off) * m->bytes_per_token +
-                                        static_cast<size_t>(m->slot_off);
+                const size_t tok_base = tokb[i];
                 const uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
                 const unsigned char* vrow =
                     kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
@@ -1055,13 +1047,7 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
           for (uint32_t i = 0; i < 128u; i++) {
             float wi = wsh[i];
             if (wi != 0.0f) {
-              uint32_t kvpos_i = first + chunk0 + i;
-              uint32_t page_idx = kvpos_i / m->block_tokens;
-              uint32_t page_off = kvpos_i - page_idx * m->block_tokens;
-              uint32_t page_id = table[seq * m->page_stride + page_idx];
-              size_t tok_base = static_cast<size_t>(page_id) * m->page_size +
-                                static_cast<size_t>(page_off) * m->bytes_per_token +
-                                static_cast<size_t>(m->slot_off);
+              size_t tok_base = tokb[i];
               uint32_t v_head = (m->unified != 0u) ? kh : (m->num_kv_heads + kh);
               const unsigned char* vrow = kv + tok_base + static_cast<size_t>(v_head) * hd * esize;
               contrib += wi * load_elem(vrow + static_cast<size_t>(d) * esize, m->kv_dtype);
@@ -1178,7 +1164,7 @@ extern "C" __global__ void sdpa_reduce(const float2* maxsums,
     }
     float denom = 0.0f;
     for (uint32_t s = 0; s < splits; s++) {
-      float w = expf(maxsums[base + s].x - gmax) * maxsums[base + s].y;
+      float w = __expf(maxsums[base + s].x - gmax) * maxsums[base + s].y;
       wgt[s] = w;
       denom += w;
     }
