@@ -576,33 +576,38 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 }
 
 // ---------------------------------------------------------------------------
-// linear_gemm (prefill path): 16x16 block, K tiled by 64
-//   blockIdx.x tiles rows, blockIdx.y tiles cols (Metal tg.x/tg.y);
-//   threadIdx.x/y are the Metal tid.x/tid.y. Accumulation over k is strictly
-//   ascending within and across tiles, identical to a serial dot over K.
+// linear_gemm (prefill path): 16x16 threads, each computes a 4x4 output
+// tile (64x64 block tile), K tiled by 32 through shared memory.
+//   blockIdx.x tiles rows, blockIdx.y tiles cols; threadIdx.x/y pick the
+//   thread's 4x4 micro-tile. Accumulation over k is strictly ascending
+//   within and across tiles for every output, identical to a serial dot
+//   over K (register blocking only reuses loaded operands).
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void linear_gemm(const unsigned char* x,
                                        const unsigned char* w,
                                        unsigned char* out,
                                        const unsigned char* meta_ptr) {
+  constexpr uint32_t TILE = 64u;   // block tile rows/cols
+  constexpr uint32_t KT = 32u;     // K tile
+  constexpr uint32_t WSTRIDE = 33u;  // padded: ws column reads stay bank-distinct
   const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
-  uint32_t row0 = blockIdx.x * 16u;
-  uint32_t col0 = blockIdx.y * 16u;
+  uint32_t row0 = blockIdx.x * TILE;
+  uint32_t col0 = blockIdx.y * TILE;
   uint32_t K = m->in_features;
   uint32_t esize = elem_size(m->w_dtype);
-  __shared__ float xs[16][64];
-  // Padded stride: threads read ws[c][k] down a column; stride 64 puts every
-  // column in the same shared-memory banks (16-way conflicts).
-  __shared__ float ws[16][68];
+  __shared__ float xs[TILE][KT];
+  __shared__ float ws[TILE][WSTRIDE];
 
-  float acc = 0.0f;
-  for (uint32_t k0 = 0; k0 < K; k0 += 64u) {
-    // Cooperative tile loads: 256 threads load 16x64 elements each side.
+  uint32_t r0 = threadIdx.y * 4u;
+  uint32_t c0 = threadIdx.x * 4u;
+  float acc[4][4] = {};
+  for (uint32_t k0 = 0; k0 < K; k0 += KT) {
+    // Cooperative tile loads: 256 threads load 64x32 elements each side.
     uint32_t lin = threadIdx.y * 16u + threadIdx.x;
-    for (uint32_t e = lin; e < 16u * 64u; e += 256u) {
-      uint32_t r = e / 64u;
-      uint32_t k = e - r * 64u;
+    for (uint32_t e = lin; e < TILE * KT; e += 256u) {
+      uint32_t r = e / KT;
+      uint32_t k = e - r * KT;
       uint32_t rk = k0 + k;
       uint32_t gr = row0 + r;
       uint32_t gc = col0 + r;  // reuse r for the w side below
@@ -620,22 +625,32 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
       }
     }
     __syncthreads();
-    uint32_t r = threadIdx.y;
-    uint32_t c = threadIdx.x;
-    uint32_t gr = row0 + r;
-    uint32_t gc = col0 + c;
-    if (gr < m->rows && gc < m->out_features) {
-      uint32_t kmax = (K - k0 < 64u) ? (K - k0) : 64u;
-      for (uint32_t k = 0; k < kmax; k++) {
-        acc += xs[r][k] * ws[c][k];
+    uint32_t kmax = (K - k0 < KT) ? (K - k0) : KT;
+    for (uint32_t k = 0; k < kmax; k++) {
+      float xv[4] = {xs[r0][k], xs[r0 + 1][k], xs[r0 + 2][k], xs[r0 + 3][k]};
+      float wv[4] = {ws[c0][k], ws[c0 + 1][k], ws[c0 + 2][k], ws[c0 + 3][k]};
+      #pragma unroll
+      for (uint32_t i = 0; i < 4u; i++) {
+        #pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) {
+          acc[i][j] += xv[i] * wv[j];
+        }
       }
     }
     __syncthreads();
   }
-  uint32_t gr = row0 + threadIdx.y;
-  uint32_t gc = col0 + threadIdx.x;
-  if (gr < m->rows && gc < m->out_features) {
-    reinterpret_cast<float*>(out + (static_cast<size_t>(gr) * m->out_features + gc) * 4u)[0] = acc;
+  uint32_t gr = row0 + r0;
+  uint32_t gc = col0 + c0;
+  #pragma unroll
+  for (uint32_t i = 0; i < 4u; i++) {
+    #pragma unroll
+    for (uint32_t j = 0; j < 4u; j++) {
+      if (gr + i < m->rows && gc + j < m->out_features) {
+        reinterpret_cast<float*>(out +
+                                 (static_cast<size_t>(gr + i) * m->out_features + gc + j) * 4u)[0] =
+            acc[i][j];
+      }
+    }
   }
 }
 
