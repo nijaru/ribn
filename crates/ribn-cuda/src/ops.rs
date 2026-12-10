@@ -1437,6 +1437,22 @@ impl CudaGpuOps {
             if pending.is_empty() {
                 return Ok(());
             }
+            // Bind-time launches read staged meta from the device buffer, but
+            // the usual H2D meta copy happens in `sync_scratch` (first step) —
+            // copy it now or the kernels would read the zeroed buffer.
+            if !self.meta_host.is_empty() {
+                let meta_base = device_ptr_of(&self.meta_dev, &self.stream);
+                // SAFETY: `meta_host` holds the staged bytes and `meta_dev` holds
+                // `META_CAPACITY >= meta_host.len()` device bytes at offset 0.
+                let result = unsafe {
+                    sys::cuMemcpyHtoD_v2(
+                        meta_base,
+                        self.meta_host.as_ptr().cast(),
+                        self.meta_host.len(),
+                    )
+                };
+                check_result(result, "HtoD copy of staged meta (direct flush)")?;
+            }
             let stream = self.stream.cu_stream();
             self.launch_all(&pending)?;
             // SAFETY: `stream` is owned by `self.stream` for this call; synchronizing
