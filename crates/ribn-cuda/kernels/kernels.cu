@@ -593,12 +593,21 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 //   through shared memory with per-element bounds checks.
 // ---------------------------------------------------------------------------
 
+__device__ __forceinline__ float clampf(float v) {
+  return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
 __device__ __forceinline__ __half act_to_half(float v) {
-  return __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
+  return __float2half_rn(clampf(v));
 }
 
 __device__ __forceinline__ __half weight_to_half(const unsigned char* p, uint32_t dtype) {
   return __float2half_rn(load_elem(p, dtype));
+}
+
+__device__ __forceinline__ __half2 bf16x2_to_half2(uint32_t packed) {
+  __nv_bfloat162 p = *reinterpret_cast<__nv_bfloat162*>(&packed);
+  return __float22half2_rn(__bfloat1622float2(p));
 }
 
 extern "C" __global__ void linear_gemm(const unsigned char* x,
@@ -621,6 +630,8 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
   uint32_t warp = tid >> 5;
   uint32_t warp_row = (warp >> 2) * 32u;  // 2 warp rows
   uint32_t warp_col = (warp & 3u) * 16u;  // 4 warp cols
+  bool x_aligned = (reinterpret_cast<uintptr_t>(x) & 15u) == 0u;
+  bool w_aligned = (reinterpret_cast<uintptr_t>(w) & 15u) == 0u;
 
   using namespace nvcuda;
   wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc0, acc1;
@@ -629,21 +640,80 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
 
   for (uint32_t k0 = 0; k0 < K; k0 += BK) {
     // Cooperative operand loads: 256 threads load 64x32 elements each side.
-    for (uint32_t e = tid; e < BM * BK; e += 256u) {
-      uint32_t r = e / BK;
-      uint32_t k = e - r * BK;
+    // Vectorized fast paths (float4 activations; uint4 bf16 or float4 f32
+    // weights) with per-chunk scalar fallback for edge tiles and
+    // misaligned rows. Packed conversions round identically to the
+    // scalar act_to_half/weight_to_half helpers.
+    const __half zero_h = __float2half_rn(0.0f);
+    for (uint32_t c = tid; c < BM * (BK / 4u); c += 256u) {
+      uint32_t r = c / (BK / 4u);
+      uint32_t k = (c - r * (BK / 4u)) * 4u;
       uint32_t rk = k0 + k;
       uint32_t gr = row0 + r;
-      uint32_t gc = col0 + r;  // reuse r for the w side below
-      xs[r][k] = (gr < m->rows && rk < K)
-                     ? act_to_half(reinterpret_cast<const float*>(
-                                       x + static_cast<size_t>(gr) * K * 4u)[rk])
-                     : __float2half_rn(0.0f);
-      ws[r][k] = (gc < m->out_features && rk < K)
-                     ? weight_to_half(w + static_cast<size_t>(gc) * K * esize +
-                                          static_cast<size_t>(rk) * esize,
-                                      m->w_dtype)
-                     : __float2half_rn(0.0f);
+      if (x_aligned && gr < m->rows && rk + 4u <= K && (((gr * K + rk) & 3u) == 0u)) {
+        float4 v = *reinterpret_cast<const float4*>(
+            x + static_cast<size_t>(gr) * K * 4u + static_cast<size_t>(rk) * 4u);
+        *reinterpret_cast<__half2*>(&xs[r][k]) =
+            __float22half2_rn(make_float2(clampf(v.x), clampf(v.y)));
+        *reinterpret_cast<__half2*>(&xs[r][k + 2u]) =
+            __float22half2_rn(make_float2(clampf(v.z), clampf(v.w)));
+      } else {
+        const float* xrow = reinterpret_cast<const float*>(
+            x + static_cast<size_t>(gr) * K * 4u);
+        #pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) {
+          xs[r][k + j] = (gr < m->rows && rk + j < K) ? act_to_half(xrow[rk + j]) : zero_h;
+        }
+      }
+    }
+    if (m->w_dtype == DT_BF16) {
+      for (uint32_t c = tid; c < BN * (BK / 8u); c += 256u) {
+        uint32_t r = c / (BK / 8u);
+        uint32_t k = (c - r * (BK / 8u)) * 8u;
+        uint32_t rk = k0 + k;
+        uint32_t gc = col0 + r;
+        if (w_aligned && gc < m->out_features && rk + 8u <= K && (((gc * K + rk) & 7u) == 0u)) {
+          uint4 u = *reinterpret_cast<const uint4*>(
+              w + static_cast<size_t>(gc) * K * 2u + static_cast<size_t>(rk) * 2u);
+          *reinterpret_cast<__half2*>(&ws[r][k]) = bf16x2_to_half2(u.x);
+          *reinterpret_cast<__half2*>(&ws[r][k + 2u]) = bf16x2_to_half2(u.y);
+          *reinterpret_cast<__half2*>(&ws[r][k + 4u]) = bf16x2_to_half2(u.z);
+          *reinterpret_cast<__half2*>(&ws[r][k + 6u]) = bf16x2_to_half2(u.w);
+        } else {
+          #pragma unroll
+          for (uint32_t j = 0; j < 8u; j++) {
+            ws[r][k + j] = (gc < m->out_features && rk + j < K)
+                               ? weight_to_half(w + static_cast<size_t>(gc) * K * esize +
+                                                    static_cast<size_t>(rk + j) * esize,
+                                                m->w_dtype)
+                               : zero_h;
+          }
+        }
+      }
+    } else {
+      for (uint32_t c = tid; c < BN * (BK / 4u); c += 256u) {
+        uint32_t r = c / (BK / 4u);
+        uint32_t k = (c - r * (BK / 4u)) * 4u;
+        uint32_t rk = k0 + k;
+        uint32_t gc = col0 + r;
+        if (w_aligned && gc < m->out_features && rk + 4u <= K && (((gc * K + rk) & 3u) == 0u)) {
+          float4 v = *reinterpret_cast<const float4*>(
+              w + static_cast<size_t>(gc) * K * 4u + static_cast<size_t>(rk) * 4u);
+          *reinterpret_cast<__half2*>(&ws[r][k]) =
+              __float22half2_rn(make_float2(v.x, v.y));
+          *reinterpret_cast<__half2*>(&ws[r][k + 2u]) =
+              __float22half2_rn(make_float2(v.z, v.w));
+        } else {
+          const float* wrow = reinterpret_cast<const float*>(
+              w + static_cast<size_t>(gc) * K * 4u);
+          #pragma unroll
+          for (uint32_t j = 0; j < 4u; j++) {
+            ws[r][k + j] = (gc < m->out_features && rk + j < K)
+                               ? __float2half_rn(wrow[rk + j])
+                               : zero_h;
+          }
+        }
+      }
     }
     __syncthreads();
     #pragma unroll
