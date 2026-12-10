@@ -29,7 +29,6 @@ use std::sync::Arc;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-use ribn_core::ScratchSlice;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
