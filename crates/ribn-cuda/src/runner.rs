@@ -21,7 +21,7 @@ use std::sync::Arc;
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner, ParallelConfig,
     RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput, StoredWeight,
-    TensorMeta, TensorProvider, WeightStore, WeightView,
+    DType, TensorMeta, TensorProvider, WeightFormat, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -240,6 +240,11 @@ impl CudaModelRunner {
                 RibnError::NotFound(format!("weight store is missing tensor: {name}"))
             })?;
             let id = backend.register_weight(&stored.data)?;
+            let mut format = stored.format;
+            if format == WeightFormat::Dense(DType::Bf16) {
+                backend.convert_weight_bf16_to_fp16(id, stored.data.len() / 2)?;
+                format = WeightFormat::Dense(DType::Fp16);
+            }
             let scales = stored
                 .scales
                 .as_ref()
@@ -248,7 +253,7 @@ impl CudaModelRunner {
             let view = WeightView {
                 buffer: BufferRef::External(id),
                 scales,
-                format: stored.format,
+                format,
                 shape: stored.shape.clone(),
             };
             cache.insert(name.to_owned(), view.clone());
@@ -380,6 +385,13 @@ impl CudaModelRunner {
 
     fn register_stored(backend: &mut CudaGpuOps, stored: &StoredWeight) -> Result<WeightView> {
         let id = backend.register_weight(&stored.data)?;
+        let mut format = stored.format;
+        if format == WeightFormat::Dense(DType::Bf16) {
+            // Lossless in-place pre-conversion: GEMM/GEMV weight loads then
+            // skip per-element bf16->fp16 conversion on the hot path.
+            backend.convert_weight_bf16_to_fp16(id, stored.data.len() / 2)?;
+            format = WeightFormat::Dense(DType::Fp16);
+        }
         let scales = stored
             .scales
             .as_ref()
@@ -388,7 +400,7 @@ impl CudaModelRunner {
         Ok(WeightView {
             buffer: BufferRef::External(id),
             scales,
-            format: stored.format,
+            format,
             shape: stored.shape.clone(),
         })
     }
