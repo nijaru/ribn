@@ -1331,7 +1331,12 @@ impl CudaGpuOps {
                         sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED,
                     )
                 };
-                if begin == sys::CUresult::CUDA_SUCCESS {
+                if begin != sys::CUresult::CUDA_SUCCESS {
+                    return Err(RibnError::Execution(format!(
+                        "CUDA graph capture could not begin: {begin:?}; direct fallback is not qualified"
+                    )));
+                }
+                {
                     let launched = self.launch_all(&pending);
                     let mut graph: sys::CUgraph = std::ptr::null_mut();
                     let ended =
@@ -1372,20 +1377,15 @@ impl CudaGpuOps {
                         return Err(RibnError::Execution(
                             "CUDA graph capture or instantiation failed; direct fallback is not qualified".into(),
                         ));
-                    } else {
-                        self.graphs.insert(signature, exec as usize);
-                        self.graph_order.push_back(signature);
-                        self.evict_graphs_if_needed();
-                        let result = unsafe { sys::cuGraphLaunch(exec, stream) };
-                        check_result(result, "CUDA graph launch")?;
-                        let result = unsafe { sys::cuStreamSynchronize(stream) };
-                        check_result(result, "stream synchronize after graph launch")?;
-                        return Ok(());
                     }
-                } else {
-                    return Err(RibnError::Execution(format!(
-                        "CUDA graph capture could not begin: {begin:?}; direct fallback is not qualified"
-                    )));
+                    self.graphs.insert(signature, exec as usize);
+                    self.graph_order.push_back(signature);
+                    self.evict_graphs_if_needed();
+                    let result = unsafe { sys::cuGraphLaunch(exec, stream) };
+                    check_result(result, "CUDA graph launch")?;
+                    let result = unsafe { sys::cuStreamSynchronize(stream) };
+                    check_result(result, "stream synchronize after graph launch")?;
+                    return Ok(());
                 }
             }
             self.launch_all(&pending)?;
