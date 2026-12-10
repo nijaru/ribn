@@ -584,13 +584,13 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 //   over K (register blocking only reuses loaded operands).
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void linear_gemm(const unsigned char* x,
+extern "C" __global__ __launch_bounds__(256, 4) void linear_gemm(const unsigned char* x,
                                        const unsigned char* w,
                                        unsigned char* out,
                                        const unsigned char* meta_ptr) {
   constexpr uint32_t TILE = 64u;   // block tile rows/cols
-  constexpr uint32_t KT = 32u;     // K tile
-  constexpr uint32_t WSTRIDE = 33u;  // padded: ws column reads stay bank-distinct
+  constexpr uint32_t KT = 64u;     // K tile
+  constexpr uint32_t WSTRIDE = 65u;  // padded: ws column reads stay bank-distinct
   const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
   uint32_t row0 = blockIdx.x * TILE;
   uint32_t col0 = blockIdx.y * TILE;
