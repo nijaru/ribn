@@ -929,11 +929,11 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
             .map(|(name, _shape)| name)
             .collect()
     };
-    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> =
-        Arc::new(cli(tokenizer::HfTokenizerBridge::load(
-            &model_dir.join("tokenizer.json"),
-        ))?);
-    timer.mark("tokenizer");
+    // Tokenizer parsing is pure CPU work; run it on a side thread so it
+    // overlaps runner construction (streaming reads/uploads) below.
+    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_thread =
+        std::thread::spawn(move || tokenizer::HfTokenizerBridge::load(&tokenizer_path));
 
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
@@ -961,6 +961,12 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         kv_pages,
         &mut timer,
     )?;
+    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(
+        tokenizer_thread
+            .join()
+            .map_err(|_| CliError("tokenizer load thread panicked".into()))?,
+    )?);
+    timer.mark("tokenizer");
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
