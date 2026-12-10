@@ -309,50 +309,61 @@ impl CudaModelRunner {
             .next()
             .ok_or_else(|| RibnError::Execution("logits tensor is missing a vocab dim".into()))?;
         let rows: usize = dims.product();
-        if rows == 0 || vocab == 0 {
-            return Err(RibnError::Execution("logits tensor has an empty dim".into()));
+        if vocab == 0 {
+            return Err(RibnError::Execution("logits tensor has an empty vocab dim".into()));
         }
-        let softcap = self.instance.logit_softcap();
-        let out_tokens = DeviceSlice::<u32>::new(
-            BufferRef::Scratch(
-                self.backend
-                    .scratch()
-                    .alloc_range(rows.saturating_mul(size_of::<u32>()))?,
-            ),
-            rows,
-        );
-        let token_buffer = out_tokens.buffer;
-        self.backend
-            .sample_greedy(&logits.view, softcap, out_tokens)?;
-        self.backend.sync_scratch()?;
-        self.backend.drain_pending()?;
-
-        let tokens = self.backend.read_u32s(&token_buffer, rows)?;
-        if tokens.len() != rows {
-            return Err(RibnError::Execution(format!(
-                "device argmax returned {} tokens, expected {rows}",
-                tokens.len()
-            )));
-        }
-        let mut sampled_tokens = Vec::new();
-        let mut row = 0usize;
-        for seq in &plan.seqs {
-            let end = row + seq.token_ids.len();
-            if end > rows {
-                return Err(RibnError::Execution(
-                    "model emitted fewer logit rows than the step planned".into(),
-                ));
+        // rows == 0 is a pure-prefill step (no emitting seqs): nothing to sample.
+        let tokens = if rows == 0 {
+            Vec::new()
+        } else {
+            let softcap = self.instance.logit_softcap();
+            let out_tokens = DeviceSlice::<u32>::new(
+                BufferRef::Scratch(
+                    self.backend
+                        .scratch()
+                        .alloc_range(rows.saturating_mul(size_of::<u32>()))?,
+                ),
+                rows,
+            );
+            let token_buffer = out_tokens.buffer;
+            self.backend
+                .sample_greedy(&logits.view, softcap, out_tokens)?;
+            self.backend.sync_scratch()?;
+            self.backend.drain_pending()?;
+            let tokens = self.backend.read_u32s(&token_buffer, rows)?;
+            if tokens.len() != rows {
+                return Err(RibnError::Execution(format!(
+                    "device argmax returned {} tokens, expected {rows}",
+                    tokens.len()
+                )));
             }
-            if seq.emit_token {
-                let token = tokens[end - 1];
+            tokens
+        };
+        // The instance returns logits compacted to emitting rows only (last
+        // row of each emitting segment, in plan order); consume them in order.
+        let mut sampled_tokens = Vec::new();
+        let mut emit_row = 0usize;
+        for seq in &plan.seqs {
+            if seq.emit_token && !seq.token_ids.is_empty() {
+                if emit_row >= rows {
+                    return Err(RibnError::Execution(
+                        "model emitted fewer logit rows than the step planned".into(),
+                    ));
+                }
+                let token = tokens[emit_row];
                 if token == u32::MAX {
                     return Err(RibnError::Execution(
                         "device argmax found no finite logit in row".into(),
                     ));
                 }
                 sampled_tokens.push((seq.req_id, vec![token]));
+                emit_row += 1;
             }
-            row = end;
+        }
+        if emit_row != rows {
+            return Err(RibnError::Execution(format!(
+                "model emitted {rows} logit rows for {emit_row} emitting seqs"
+            )));
         }
 
         let fence = FenceId(self.next_fence);

@@ -743,7 +743,7 @@ fn scratch_bytes_for_chunk(
     let ple = cfg_usize("hidden_size_per_layer_input", 0);
     let per_row_bytes = 4
         * (plan.vocab_size
-            + 3 * hidden
+            + 4 * hidden
             + 2 * cfg_usize("intermediate_size", hidden)
             + 2 * cfg_usize("num_attention_heads", 0) * max_head_dim
             + 2 * cfg_usize("num_key_value_heads", 0) * max_head_dim

@@ -1262,6 +1262,9 @@ struct StepBuffers {
     k: ScratchSlice,
     v: ScratchSlice,
     logits: ScratchSlice,
+    /// Gather target for emitting rows feeding the `lm_head` `[rows, hidden]`
+    /// (only the sampled rows are filled; see the head of `forward_step`).
+    emit_hidden: ScratchSlice,
     /// Packed per-layer identity embeddings `[rows, layers*ple]` (PLE only).
     ple_identity: Option<ScratchSlice>,
     /// Packed per-layer model projection `[rows, layers*ple]` (PLE only).
@@ -1397,6 +1400,7 @@ impl Gemma4Instance {
             k: scratch.alloc_range(rows * self.max_kv_width * elem)?,
             v: scratch.alloc_range(rows * self.max_kv_width * elem)?,
             logits: scratch.alloc_range(rows * self.config.vocab_size * elem)?,
+            emit_hidden: scratch.alloc_range(rows * hidden * elem)?,
             ple_identity: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
             ple_projection: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
             ple_a: ple_slice(scratch, rows * ple * elem, ple_enabled)?,
@@ -1773,7 +1777,6 @@ impl ModelInstance for Gemma4Instance {
         let metas = self.slot_metas(&desc)?;
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
-        let vocab = self.config.vocab_size;
 
         let mut ctx = LayerCtx::new(bindings, ops);
         let hidden_view = view(buffers.hidden, dtype, vec![desc.rows, hidden]);
@@ -1829,13 +1832,77 @@ impl ModelInstance for Gemma4Instance {
             &hidden_view,
             &view_mut(buffers.tmp, dtype, vec![desc.rows, hidden]),
         )?;
-        ctx.ops().linear(
-            &view(buffers.tmp, dtype, vec![desc.rows, hidden]),
-            bindings.get(&self.lm_head_name)?,
-            &view_mut(buffers.logits, dtype, vec![desc.rows, vocab]),
-        )?;
+        self.apply_lm_head(&mut ctx, &buffers, plan, desc.rows)
+    }
+}
+
+impl Gemma4Instance {
+    /// Project the normed hidden states (`buffers.tmp`) to logits for emitting
+    /// rows only: only the last row of each emitting segment is ever sampled,
+    /// so a `[rows, vocab]` projection over a prefill chunk mostly computes
+    /// logits nobody reads. Returns `[emit_count, vocab]` f32 logits.
+    ///
+    /// # Errors
+    /// Propagates op failures (gather, projection).
+    fn apply_lm_head(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        buffers: &StepBuffers,
+        plan: &RankStepPlan,
+        rows: usize,
+    ) -> Result<DeviceTensor> {
+        let dtype = ACTIVATION_DTYPE;
+        let hidden = self.config.hidden_size;
+        let vocab = self.config.vocab_size;
+        let mut emit_rows: Vec<u32> = Vec::new();
+        {
+            let mut start = 0u32;
+            for seq in &plan.seqs {
+                let end = start + seq.token_ids.len() as u32;
+                if seq.emit_token && !seq.token_ids.is_empty() {
+                    emit_rows.push(end - 1);
+                }
+                start = end;
+            }
+        }
+        let emit_count = emit_rows.len();
+        let lm_head = ctx.weights().get(&self.lm_head_name)?;
+        if emit_count == rows {
+            // Identity gather (pure decode): norm output is already compact.
+            ctx.ops().linear(
+                &view(buffers.tmp, dtype, vec![rows, hidden]),
+                lm_head,
+                &view_mut(buffers.logits, dtype, vec![rows, vocab]),
+            )?;
+        } else if emit_count > 0 {
+            let row_bytes = hidden * ACTIVATION_DTYPE.byte_size();
+            for (i, &r) in emit_rows.iter().enumerate() {
+                let src = view(
+                    ScratchSlice {
+                        offset: buffers.tmp.offset + r as usize * row_bytes,
+                        len: row_bytes,
+                    },
+                    dtype,
+                    vec![1, hidden],
+                );
+                let dst = view_mut(
+                    ScratchSlice {
+                        offset: buffers.emit_hidden.offset + i * row_bytes,
+                        len: row_bytes,
+                    },
+                    dtype,
+                    vec![1, hidden],
+                );
+                ctx.ops().narrow_copy(&src, 0, 1.0, &dst)?;
+            }
+            ctx.ops().linear(
+                &view(buffers.emit_hidden, dtype, vec![emit_count, hidden]),
+                lm_head,
+                &view_mut(buffers.logits, dtype, vec![emit_count, vocab]),
+            )?;
+        }
         Ok(DeviceTensor {
-            view: view(buffers.logits, dtype, vec![desc.rows, vocab]),
+            view: view(buffers.logits, dtype, vec![emit_count, vocab]),
         })
     }
 }

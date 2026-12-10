@@ -57,12 +57,12 @@ fn kl_divergence(p: &[f32], q: &[f32]) -> f32 {
 }
 
 fn emitting_row_index(plan: &ribn_core::RankStepPlan) -> usize {
-    let mut offset = 0usize;
+    // Logits come back compacted to emitting rows (last row of each emitting
+    // segment, in plan order), so the emitting row is row 0 here.
     for seq in &plan.seqs {
-        if seq.emit_token {
-            return offset + seq.token_ids.len() - 1;
+        if seq.emit_token && !seq.token_ids.is_empty() {
+            return 0;
         }
-        offset += seq.token_ids.len();
     }
     panic!("plan has no emitting sequence");
 }
