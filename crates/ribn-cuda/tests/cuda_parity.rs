@@ -635,26 +635,41 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
         panic!("turn ended without an emitting step");
     }
 
-    let (chunked, did_chunk) = emit_logits(&value, &prompt, 32);
-    let (single, _) = emit_logits(&value, &prompt, 64);
-    assert!(
-        did_chunk,
-        "budget-32 run must actually chunk the 33-token prompt"
-    );
-    assert_eq!(chunked.len(), single.len(), "logit row widths differ");
-    let mut max_diff = 0.0f32;
-    let mut worst = 0usize;
-    for (i, (a, b)) in chunked.iter().zip(&single).enumerate() {
-        let d = (*a - *b).abs();
-        if d > max_diff {
-            max_diff = d;
-            worst = i;
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len(), "logit row widths differ");
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (*x - *y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    // Bisect: which layer shape loses state across the chunk boundary?
+    let mut variants: Vec<(&str, Value)> = vec![("base", value.clone())];
+    let mut window64 = value.clone();
+    window64["sliding_window"] = json!(64);
+    variants.push(("window64", window64));
+    let mut both_full = value.clone();
+    both_full["layer_types"] = json!(["full_attention", "full_attention"]);
+    variants.push(("both_full", both_full));
+    let mut sliding1 = value.clone();
+    sliding1["num_hidden_layers"] = json!(1);
+    sliding1["layer_types"] = json!(["sliding_attention"]);
+    variants.push(("sliding1", sliding1));
+    let mut full1 = value.clone();
+    full1["num_hidden_layers"] = json!(1);
+    full1["layer_types"] = json!(["full_attention"]);
+    variants.push(("full1", full1));
+
+    let mut base_diff = f32::NAN;
+    for (name, v) in &variants {
+        let (chunked, did_chunk) = emit_logits(v, &prompt, 32);
+        let (single, _) = emit_logits(v, &prompt, 64);
+        assert!(did_chunk, "{name}: budget-32 run must chunk");
+        let d = max_diff(&chunked, &single);
+        eprintln!("chunked-vs-single {name}: max|d|={d}");
+        if *name == "base" {
+            base_diff = d;
         }
     }
-    assert!(
-        max_diff == 0.0,
-        "chunked logits differ from single-step: max|d|={max_diff} at {worst} ({} vs {})",
-        chunked[worst],
-        single[worst]
-    );
+    assert_eq!(base_diff, 0.0, "base config must chunk identically");
 }
