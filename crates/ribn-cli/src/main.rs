@@ -778,6 +778,16 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         result.map_err(|err| CliError(err.to_string()))
     }
 
+    // Optional per-phase startup timings (`RIBN_STARTUP_TIMING=1`), stderr only.
+    let timing = std::env::var_os("RIBN_STARTUP_TIMING").is_some();
+    let mut last_mark = std::time::Instant::now();
+    let mut mark = |label: &str| {
+        if timing {
+            eprintln!("ribn: startup {label}: {:?}", last_mark.elapsed());
+        }
+        last_mark = std::time::Instant::now();
+    };
+
     /// Cap on the flat KV arena size in 64K pages (4 GiB of KV buffer).
     const MAX_KV_PAGES: u64 = 65_536;
 
@@ -798,16 +808,20 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let provider = cli(SafeTensorsProvider::open_files(&[
         model_dir.join("model.safetensors"),
     ]))?;
+    mark("provider open");
     let arch: Arc<dyn ModelArchitecture> =
         Arc::new(cli(Gemma4Architecture::new(16))?.with_kv_dtype(DType::Bf16));
     let plan = cli(arch.inspect(&cfg, &provider))?;
+    mark("inspect");
     let store = cli(WeightStore::load_from_provider(&provider, |_| {
         ResidencyClass::PinnedDevice
     }))?;
+    mark("weight load (host)");
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> =
         Arc::new(cli(tokenizer::HfTokenizerBridge::load(
             &model_dir.join("tokenizer.json"),
         ))?);
+    mark("tokenizer");
 
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
@@ -849,6 +863,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let runner: Box<dyn ModelRunner> = Box::new(cli(
         ribn_cuda::CudaModelRunner::new(&arch, &plan, store, scratch_bytes, kv_pages),
     )?);
+    mark("runner bind + H2D");
     let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir.file_name().map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
