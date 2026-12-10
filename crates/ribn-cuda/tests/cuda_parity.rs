@@ -604,11 +604,33 @@ fn dense_hybrid_chunked_prefill_cuda_matches_cpu_greedy() {
             .cuda
             .execute_step_with_logits(std::slice::from_ref(&plan))
             .expect("cuda step executes");
-        assert_eq!(
-            cpu_out.sampled_tokens, cuda_out.sampled_tokens,
-            "greedy tokens diverged at step {}",
-            plan.step_id
-        );
+        if cpu_out.sampled_tokens != cuda_out.sampled_tokens {
+            let cpu_all = pair
+                .cpu
+                .backend()
+                .read_tensor_f32(&cpu_tensor.view)
+                .expect("cpu logits");
+            let cuda_all = pair
+                .cuda
+                .backend()
+                .read_f32(&cuda_tensor.view)
+                .expect("cuda logits");
+            let top = |v: &[f32]| {
+                let mut idx: Vec<usize> = (0..v.len()).collect();
+                idx.sort_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap());
+                idx[..5].iter().map(|&i| (i, v[i])).collect::<Vec<_>>()
+            };
+            panic!(
+                "diverged step {} plan={:?} cpu={:?} cuda={:?}",
+                plan.step_id,
+                plan.seqs
+                    .iter()
+                    .map(|s| (s.token_ids.len(), s.position_offset, s.emit_token))
+                    .collect::<Vec<_>>(),
+                top(&cpu_all),
+                top(&cuda_all)
+            );
+        }
         if logits.is_none() && !cpu_out.sampled_tokens.is_empty() {
             let cpu_all = pair
                 .cpu
