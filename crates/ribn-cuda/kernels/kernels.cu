@@ -47,6 +47,7 @@ namespace {
 
 constexpr uint32_t DT_F32 = 0u;
 constexpr uint32_t DT_BF16 = 1u;
+constexpr uint32_t DT_FP16 = 2u;
 
 __device__ __forceinline__ uint32_t elem_size(uint32_t dtype) {
   return dtype == DT_F32 ? 4u : 2u;
@@ -56,12 +57,17 @@ __device__ __forceinline__ float load_elem(const unsigned char* p, uint32_t dtyp
   if (dtype == DT_F32) {
     return *reinterpret_cast<const float*>(p);
   }
+  if (dtype == DT_FP16) {
+    return __half2float(*reinterpret_cast<const __half*>(p));
+  }
   return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(p));
 }
 
 __device__ __forceinline__ void store_elem(unsigned char* p, float v, uint32_t dtype) {
   if (dtype == DT_BF16) {
     *reinterpret_cast<__nv_bfloat16*>(p) = __float2bfloat16_rn(v);
+  } else if (dtype == DT_FP16) {
+    *reinterpret_cast<__half*>(p) = __float2half_rn(v);
   } else {
     *reinterpret_cast<float*>(p) = v;
   }
@@ -557,6 +563,19 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
         acc += xv[2u * j] * f.x + xv[2u * j + 1u] * f.y;
       }
     }
+  } else if (m->w_dtype == DT_FP16 && aligned16 && K % 8u == 0u) {
+    const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+    const uint32_t blocks = K / 8u;
+    for (uint32_t b = lane; b < blocks; b += 32u) {
+      const uint4 packed = w4[b];
+      const float* xv = xr + static_cast<size_t>(b) * 8u;
+      const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+      for (uint32_t j = 0; j < 4u; ++j) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&comps[j]));
+        acc += xv[2u * j] * f.x + xv[2u * j + 1u] * f.y;
+      }
+    }
   } else if (m->w_dtype == DT_F32 && aligned16 && K % 4u == 0u) {
     const float4* w4 = reinterpret_cast<const float4*>(wr);
     const uint32_t blocks = K / 4u;
@@ -608,6 +627,41 @@ __device__ __forceinline__ __half weight_to_half(const unsigned char* p, uint32_
 __device__ __forceinline__ __half2 bf16x2_to_half2(uint32_t packed) {
   __nv_bfloat162 p = *reinterpret_cast<__nv_bfloat162*>(&packed);
   return __float22half2_rn(__bfloat1622float2(p));
+}
+
+struct Bf16ToFp16Meta {
+  uint32_t n;
+};
+
+// In-place bf16 -> fp16 conversion of a registered weight buffer at bind
+// time (exact for normal-range bf16 values, which covers trained weights).
+// Each thread owns whole chunks/elements, so load-convert-store in place
+// is safe; after conversion the buffer is tagged DT_FP16 and GEMM/GEMV
+// weight loads skip per-element conversion.
+extern "C" __global__ void bf16_to_fp16(unsigned char* data, const unsigned char* meta_ptr) {
+  const Bf16ToFp16Meta* m = reinterpret_cast<const Bf16ToFp16Meta*>(meta_ptr);
+  const uint32_t n = m->n;
+  const uint32_t tid = static_cast<uint32_t>(global_tid());
+  const uint32_t stride = gridDim.x * blockDim.x;
+  uint4* d4 = reinterpret_cast<uint4*>(data);
+  const uint32_t chunks = n / 8u;
+  for (uint32_t c = tid; c < chunks; c += stride) {
+    uint4 u = d4[c];
+    uint4 o;
+    const __half2 h0 = bf16x2_to_half2(u.x);
+    const __half2 h1 = bf16x2_to_half2(u.y);
+    const __half2 h2 = bf16x2_to_half2(u.z);
+    const __half2 h3 = bf16x2_to_half2(u.w);
+    o.x = *reinterpret_cast<const unsigned int*>(&h0);
+    o.y = *reinterpret_cast<const unsigned int*>(&h1);
+    o.z = *reinterpret_cast<const unsigned int*>(&h2);
+    o.w = *reinterpret_cast<const unsigned int*>(&h3);
+    d4[c] = o;
+  }
+  for (uint32_t i = chunks * 8u + tid; i < n; i += stride) {
+    const float f = load_elem(data + static_cast<size_t>(i) * 2u, DT_BF16);
+    *reinterpret_cast<__half*>(data + static_cast<size_t>(i) * 2u) = __float2half_rn(f);
+  }
 }
 
 extern "C" __global__ void linear_gemm(const unsigned char* x,
@@ -666,7 +720,7 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
         }
       }
     }
-    if (m->w_dtype == DT_BF16) {
+    if (m->w_dtype == DT_BF16 || m->w_dtype == DT_FP16) {
       for (uint32_t c = tid; c < BN * (BK / 8u); c += 256u) {
         uint32_t r = c / (BK / 8u);
         uint32_t k = (c - r * (BK / 8u)) * 8u;
@@ -675,10 +729,18 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
         if (w_aligned && gc < m->out_features && rk + 8u <= K && (((gc * K + rk) & 7u) == 0u)) {
           uint4 u = *reinterpret_cast<const uint4*>(
               w + static_cast<size_t>(gc) * K * 2u + static_cast<size_t>(rk) * 2u);
-          *reinterpret_cast<__half2*>(&ws[r][k]) = bf16x2_to_half2(u.x);
-          *reinterpret_cast<__half2*>(&ws[r][k + 2u]) = bf16x2_to_half2(u.y);
-          *reinterpret_cast<__half2*>(&ws[r][k + 4u]) = bf16x2_to_half2(u.z);
-          *reinterpret_cast<__half2*>(&ws[r][k + 6u]) = bf16x2_to_half2(u.w);
+          if (m->w_dtype == DT_FP16) {
+            // Weights pre-converted at bind: uint4 halves are already fp16x2.
+            *reinterpret_cast<__half2*>(&ws[r][k]) = *reinterpret_cast<__half2*>(&u.x);
+            *reinterpret_cast<__half2*>(&ws[r][k + 2u]) = *reinterpret_cast<__half2*>(&u.y);
+            *reinterpret_cast<__half2*>(&ws[r][k + 4u]) = *reinterpret_cast<__half2*>(&u.z);
+            *reinterpret_cast<__half2*>(&ws[r][k + 6u]) = *reinterpret_cast<__half2*>(&u.w);
+          } else {
+            *reinterpret_cast<__half2*>(&ws[r][k]) = bf16x2_to_half2(u.x);
+            *reinterpret_cast<__half2*>(&ws[r][k + 2u]) = bf16x2_to_half2(u.y);
+            *reinterpret_cast<__half2*>(&ws[r][k + 4u]) = bf16x2_to_half2(u.z);
+            *reinterpret_cast<__half2*>(&ws[r][k + 6u]) = bf16x2_to_half2(u.w);
+          }
         } else {
           #pragma unroll
           for (uint32_t j = 0; j < 8u; j++) {

@@ -40,7 +40,7 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 21] = [
+const KERNELS: [&str; 22] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -62,6 +62,7 @@ const KERNELS: [&str; 21] = [
     "rel_pos_bias",
     "sample_greedy",
     "argmax_reduce",
+    "bf16_to_fp16",
 ];
 
 // ---------------------------------------------------------------------------
@@ -109,6 +110,13 @@ struct NarrowCopyMeta {
     col_offset: u32,
     out_cols: u32,
     scale: f32,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Bf16ToFp16Meta {
+    n: u32,
 }
 
 #[repr(C)]
@@ -354,8 +362,9 @@ fn dtype_tag(dtype: DType) -> Result<u32> {
     match dtype {
         DType::Fp32 => Ok(0),
         DType::Bf16 => Ok(1),
+        DType::Fp16 => Ok(2),
         other => Err(RibnError::TensorFormat(format!(
-            "CUDA kernels support fp32/bf16 elements only, got {other:?}"
+            "CUDA kernels support fp32/bf16/fp16 elements only, got {other:?}"
         ))),
     }
 }
@@ -667,6 +676,38 @@ impl CudaGpuOps {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = bytes;
+            Err(unavailable())
+        }
+    }
+
+    /// Queue an in-place bf16->fp16 conversion of a registered weight buffer
+    /// (see the `bf16_to_fp16` kernel). The launch is deferred like compute
+    /// ops: it executes on the stream ahead of the first step that reads the
+    /// buffer. Callers must retag the view as Fp16.
+    ///
+    /// # Errors
+    /// Returns `NotFound` when `id` was not registered on this backend.
+    pub fn convert_weight_bf16_to_fp16(&mut self, id: u64, numel: usize) -> Result<()> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let slice = self.weights.get(&id).ok_or_else(|| {
+                RibnError::NotFound(format!("unknown weight id {id}"))
+            })?;
+            let base_ptr = device_ptr_of(slice, &self.stream);
+            let n = u32::try_from(numel).map_err(|_| {
+                RibnError::InvalidArgument(format!("bf16->fp16 numel {numel} exceeds u32"))
+            })?;
+            let base = self.stage_struct(&Bf16ToFp16Meta { n })?;
+            self.push(
+                "bf16_to_fp16",
+                grid1d(numel.div_ceil(8).max(1)),
+                (256, 1, 1),
+                vec![ptr_arg((base_ptr, 0)), self.meta_ptr_arg(base)],
+            )
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (id, numel);
             Err(unavailable())
         }
     }
