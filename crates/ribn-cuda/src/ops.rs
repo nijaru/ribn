@@ -1419,6 +1419,39 @@ impl CudaGpuOps {
         }
     }
 
+    /// Execute every pending launch directly on the stream (no graph
+    /// capture) and synchronize. Used once at bind time to run queued
+    /// one-shot weight conversions before the first `begin_step` (which
+    /// clears the pending queue and must never capture them into a graph).
+    ///
+    /// # Errors
+    /// Returns the first launch/bind/synchronize failure.
+    pub fn flush_pending_direct(&mut self) -> Result<()> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            use cudarc::driver::sys;
+            self.ctx.bind_to_thread().map_err(|err| {
+                RibnError::Execution(format!("failed to bind CUDA context: {err}"))
+            })?;
+            let pending = std::mem::take(&mut self.pending);
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let stream = self.stream.cu_stream();
+            self.launch_all(&pending)?;
+            // SAFETY: `stream` is owned by `self.stream` for this call; synchronizing
+            // it waits for every launch above.
+            let result = unsafe { sys::cuStreamSynchronize(stream) };
+            check_result(result, "stream synchronize after direct flush")?;
+            Ok(())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            self.pending.clear();
+            Err(unavailable())
+        }
+    }
+
     fn gated_activation(
         &mut self,
         kernel: &'static str,
