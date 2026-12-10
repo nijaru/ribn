@@ -90,12 +90,39 @@ CLI still serves without a grammar factory and refuses structured output
 explicitly); logprobs remain unimplemented and unparseable at the wire
 (unknown-field 400).
 
+**Gate 0 evidence at HEAD (`691c0b3`) vs pinned vLLM 0.34.0** (RTX 4090,
+frozen 128-case SQuAD trace, greedy, cap 64, AIPerf 0.13.0; artifacts
+`~/ribn-bench/gate0-head/{ribn,vllm}-c{1,4}` + `quality-c{1,4}` on desktop;
+vLLM run with `VLLM_USE_FLASHINFER_SAMPLER=0` because its FlashInfer JIT
+sampling build fails on this host):
+
+| engine | conc | window | req/s | out tok/s | TTFT p50/p95 | ITL p50/p95 |
+|--------|------|--------|-------|-----------|-------------|-------------|
+| ribn   | 1    | 20.3 s | 6.30  | 42.6      | 59.5/133.2 ms | 10.8/13.7 ms |
+| vLLM   | 1    | 17.5 s | 7.32  | 70.1      | 31.1/42.6 ms  | 9.4/10.6 ms |
+| ribn   | 4    | 15.1 s | 8.50  | 55.2      | 130.7/228.4 ms | 44.5/55.7 ms |
+| vLLM   | 4    | 5.5 s  | 23.20 | 224.3     | 47.5/78.1 ms  | 11.1/13.8 ms |
+
+All runs 128/128 successful. Quality (per-question EM/token-F1 vs the vLLM
+baseline, frozen corpus screen): Ribn has losses on 63/128 cases at c1 and
+58/128 at c4 (gains 16 each) — `quality_sample_pass = false`. Finish-reason
+mix is identical (stop-dominated), so the gap is generated-content
+divergence (answers are coherent but different; avg 25.7 vs 39.3 chars),
+not stopping config. This blocks any throughput ranking claim: investigate
+whether Ribn-CUDA diverges from the CPU oracle on near-tie argmaxes over
+long greedy rollouts (short-step parity passes at KL ≤ 1.3e-4) before
+further perf work. Ribn c4 ITL (44.5 ms p50 vs 10.8 ms at c1) also shows
+decode serialization under concurrency to fix. SGLang was not installed on
+the desktop host and is not yet compared.
+
 Next gates, in order:
-1. Competitive evidence (§8): rerun Gate 0 at HEAD on desktop and produce
-   matched, pinned vLLM/SGLang comparisons (quality equivalence first, then
-   TTFT/TPOT/P95/P99 and SLO goodput at concurrency 1/4/8/16/32/64) using
-   the existing `~/ribn-bench` harness; investigate recorded C1/C4 quality
-   differences before ranking throughput.
+1. Quality-divergence investigation: per-token ribn-CUDA vs CPU-oracle
+   agreement over full 64-token rollouts on losing SQuAD prompts; isolate
+   kernel numerics (WMMA operand conversion, split-K reduction order,
+   sampling argmax ties) from tokenization/prompt-config differences.
+2. Concurrency scaling: fix c4 decode serialization (ITL blow-up), then
+   extend matched evidence to 8/16/32/64 and arrival-rate SLO goodput;
+   install and pin SGLang for the three-way comparison.
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
