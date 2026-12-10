@@ -40,7 +40,7 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 20] = [
+const KERNELS: [&str; 21] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -61,6 +61,7 @@ const KERNELS: [&str; 20] = [
     "short_conv_step",
     "rel_pos_bias",
     "sample_greedy",
+    "argmax_reduce",
 ];
 
 // ---------------------------------------------------------------------------
@@ -178,6 +179,14 @@ const SDPA_PARTIALS_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum split-K factor for `sdpa_paged`.
 const SDPA_MAX_SPLITS: usize = 16;
 
+/// Fixed device capacity for `sample_greedy` split partials (`[row][split]` uint2).
+/// Allocated once at construction so capture-era launches never allocate.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+const ARGMAX_PARTIALS_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum vocab splits for `sample_greedy` (one warp in `argmax_reduce` covers 32).
+const ARGMAX_MAX_SPLITS: usize = 32;
+
 /// Choose the split-K factor for one `sdpa_paged` launch. One block per
 /// (token, qhead) starves the GPU at decode (8 blocks for a single token);
 /// when the longest attended length exceeds one 128-position chunk, split
@@ -293,6 +302,7 @@ struct SampleMeta {
     vocab: u32,
     softcap: f32,
     has_softcap: u32,
+    splits: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +490,9 @@ pub struct CudaGpuOps {
     /// accumulators followed by `[token][qhead][split]` (max, sum) pairs.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     sdpa_partials: CudaSlice<u8>,
+    /// Persistent split partials for `sample_greedy`: per-row `(value-bits, idx)` pairs.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    argmax_partials: CudaSlice<u8>,
     /// Host bump staging for meta structs and index arrays; copied to `meta_dev` per step.
     meta_host: Vec<u8>,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -595,6 +608,13 @@ impl CudaGpuOps {
                         "failed to allocate {SDPA_PARTIALS_BYTES} sdpa partial bytes: {err}"
                     ))
                 })?;
+            let argmax_partials: CudaSlice<u8> = stream
+                .alloc_zeros(ARGMAX_PARTIALS_BYTES)
+                .map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {ARGMAX_PARTIALS_BYTES} argmax partial bytes: {err}"
+                    ))
+                })?;
             Ok(Self {
                 ctx,
                 stream,
@@ -606,6 +626,7 @@ impl CudaGpuOps {
                 next_weight_id: 1,
                 kv_dev,
                 sdpa_partials,
+                argmax_partials,
                 meta_host: Vec::new(),
                 meta_dev,
                 pending: Vec::new(),
@@ -828,6 +849,12 @@ impl CudaGpuOps {
         LaunchArg::Ptr(
             device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra),
         )
+    }
+
+    /// Base device pointer of the persistent split-argmax partials buffer.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn argmax_partials_ptr_arg(&self) -> LaunchArg {
+        LaunchArg::Ptr(device_ptr_of(&self.argmax_partials, &self.stream))
     }
 
     /// Device pointer argument for the base of the unified KV/state arena.
@@ -2046,21 +2073,52 @@ impl GpuOps for CudaGpuOps {
             .ok_or_else(|| RibnError::InvalidArgument("logits must carry a row dim".into()))?;
         let logits_pair = self.resolve(&logits.buffer)?;
         let out_pair = self.resolve(&out_tokens.buffer)?;
+        // Split the vocab scan across blocks: one block per row needed ~300us of
+        // latency-bound scalar loads at vocab 262144. ~8192 elements per split,
+        // bounded by the persistent partials capacity; splits==1 writes directly.
+        #[cfg_attr(not(all(feature = "cuda", target_os = "linux")), allow(unused_mut))]
+        let mut splits = vocab.div_ceil(8192).clamp(1, ARGMAX_MAX_SPLITS);
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if splits > 1 {
+            let per_row = rows.saturating_mul(size_of::<u64>());
+            if let Some(cap) = ARGMAX_PARTIALS_BYTES.checked_div(per_row.max(1)) {
+                splits = splits.min(cap.max(1));
+            }
+        }
         let base = self.stage_struct(&SampleMeta {
             rows: rows as u32,
             vocab: vocab as u32,
             softcap: softcap.unwrap_or(0.0),
             has_softcap: u32::from(softcap.is_some()),
+            splits: splits as u32,
         })?;
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        let partials_arg = self.argmax_partials_ptr_arg();
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        let partials_arg = LaunchArg::Ptr(0);
         self.push(
             "sample_greedy",
-            (dim1(rows), 1, 1),
+            (dim1(rows), dim1(splits), 1),
             (256, 1, 1),
             vec![
                 ptr_arg(logits_pair),
                 ptr_arg(out_pair),
+                partials_arg,
                 self.meta_ptr_arg(base),
             ],
-        )
+        )?;
+        if splits > 1 {
+            self.push(
+                "argmax_reduce",
+                (dim1(rows), 1, 1),
+                (32, 1, 1),
+                vec![
+                    partials_arg,
+                    ptr_arg(out_pair),
+                    self.meta_ptr_arg(base),
+                ],
+            )?;
+        }
+        Ok(())
     }
 }
