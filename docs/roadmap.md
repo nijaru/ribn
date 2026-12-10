@@ -39,10 +39,29 @@ process) passes graphs-off and graphs-on; real E4B parity passes graphs-off;
 a cold `ribn serve` chat-first request is correct in both modes. Capture
 failure still fails closed (`d281409`); do not add automatic direct fallback.
 
+**Execution-ownership progress (`bf6e62b`, `992a420`):** completion receipts
+are validated in full before any logical state mutates (duplicate, missing,
+unexpected and empty rows, logprob rows, step-id mismatch all reject with the
+in-flight plan and committed progress untouched; rows for sequences cancelled
+after planning may be absent or present). Grammar-aborted all-cancelled plans
+settle via `Scheduler::abandon_in_flight_step` instead of wedging the
+scheduler, and partially cancelled plans execute only surviving sequences.
+Admission allocations are transactional: recurrent/KV allocation failure
+rolls back pages and prefix pins with the request still queued. The dead
+`ReloadWeights` engine command (swapped the runner under live scheduler
+state) is removed. Slow clients can no longer stall the execution owner:
+request mailboxes are bounded and delivery is nonblocking (`try_send`;
+a full/closed mailbox cancels that request and reclaims its pages).
+Remaining ownership work: prepared-state cancellation semantics beyond the
+current depth-1 synchronous execution, output-capacity reservation proof
+for the runner scratch path, and physical retirement/quarantine for
+uncertain device completion once overlap exists.
+
 Next gates, in order:
-1. Execution-ownership completion (below): transactional preparation,
-   completion validation before mutation, cancellation of prepared/submitted
-   work, and bounded nonblocking delivery. Keep capture failure fail-closed.
+1. Continuation-state accounting (§4 of the stabilization brief): sliding-
+   window capacity vs actual allocation, recurrent/sparse-indexer state in
+   prefix restore, snapshot-tied prefix identity. Disable unsupported cache
+   reuse explicitly until restoration parity is established.
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
