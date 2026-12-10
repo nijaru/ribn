@@ -580,7 +580,7 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 // ---------------------------------------------------------------------------
 // linear_gemm (prefill path): FP16 tensor-core WMMA (CUDA 13 wmma has no
 // TF32 fragments; FP16 has the same 10-bit mantissa).
-//   Block tile 64x64, K tiled by 32 through shared memory; 8 warps in a
+//   Block tile 64x64, K tiled by 64 through shared memory; 8 warps in a
 //   2x4 grid each own a 32x16 micro-tile (two m16n16k16 accumulator
 //   fragments). blockIdx.x tiles rows, blockIdx.y tiles cols.
 //   Activations (f32) round to FP16 on the shared-memory load (clamped
@@ -616,7 +616,7 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
                                        const unsigned char* meta_ptr) {
   constexpr uint32_t BM = 64u;
   constexpr uint32_t BN = 64u;
-  constexpr uint32_t BK = 32u;
+  constexpr uint32_t BK = 64u;
   const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
   uint32_t row0 = blockIdx.x * BM;
   uint32_t col0 = blockIdx.y * BN;
