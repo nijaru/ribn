@@ -74,12 +74,28 @@ fingerprint (CLI: canonical model dir + config/index bytes + shard listing)
 into the namespace id, so distinct checkpoints under one `--model-name`
 never share KV entries.
 
+**CUDA/sampling semantics (`dc8882a`, cleanups `1ccf245`/`7b187eb`):** the
+CUDA Graph cache is bounded (128 execs, LRU eviction with destroy; the
+signature already covered every kernel/grid/block/argument, so identity was
+sound — only growth was not). Desktop `cargo clippy --features cuda
+-D warnings` is now clean (two pre-existing `redundant_else` lints in the
+capture block and an unused import were only visible under the linux+cuda
+cfg). Sampling is honest: every runner samples greedily, so engine submit
+now rejects non-greedy requests (`temperature > 0`, `top_p < 1`, `top_k`,
+logprobs) and invalid ranges with `InvalidArgument`, and the HTTP layer maps
+admission `InvalidArgument` to 400 instead of 500 (this also fixed the
+grammar-factory-absent error, previously a 500). Remaining §5: implementing
+stochastic sampling and grammar-mask application in device sampling (the
+CLI still serves without a grammar factory and refuses structured output
+explicitly); logprobs remain unimplemented and unparseable at the wire
+(unknown-field 400).
+
 Next gates, in order:
-1. CUDA execution hardening (§5): bounded, structurally keyed CUDA Graph
-   cache; sampling/grammar/logprob semantics made honest (runners are greedy
-   today — implement sampling or reject unsupported options explicitly;
-   wire the CLI grammar factory or keep the explicit refusal); hot-path
-   allocation/transfer reduction only where measured.
+1. Competitive evidence (§8): rerun Gate 0 at HEAD on desktop and produce
+   matched, pinned vLLM/SGLang comparisons (quality equivalence first, then
+   TTFT/TPOT/P95/P99 and SLO goodput at concurrency 1/4/8/16/32/64) using
+   the existing `~/ribn-bench` harness; investigate recorded C1/C4 quality
+   differences before ranking throughput.
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
