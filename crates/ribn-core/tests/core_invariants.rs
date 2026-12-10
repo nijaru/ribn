@@ -990,3 +990,210 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
         )
         .unwrap();
 }
+
+#[test]
+fn complete_step_rejects_malformed_receipts_without_mutating() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 6,
+        max_concurrency: 4,
+        max_model_len: 32,
+        max_wait_steps: 3,
+        sync_step: false,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 14, 15, 16, 17])],
+            sampling: SamplingParams {
+                max_tokens: 2,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+
+    // Non-emitting chunk: a sampled row must be rejected, state untouched.
+    let p1 = sched.plan_step().unwrap().unwrap();
+    assert!(!p1.seqs[0].emit_token);
+    let err = sched
+        .complete_step(StepOutput {
+            step_id: p1.step_id,
+            fence_id: FenceId(9),
+            sampled_tokens: vec![(1, vec![50])],
+            top_logprobs: None,
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("non-emitting"), "{err}");
+    sched
+        .complete_step(StepOutput {
+            step_id: p1.step_id,
+            fence_id: FenceId(1),
+            sampled_tokens: vec![],
+            top_logprobs: None,
+        })
+        .unwrap();
+
+    // Emitting chunk: wrong step, missing, duplicate, unexpected and empty
+    // rows are all rejected before mutation; the correct receipt then commits.
+    let p2 = sched.plan_step().unwrap().unwrap();
+    assert!(p2.seqs[0].emit_token);
+    for (step_id, sampled, needle) in [
+        (p2.step_id + 99, vec![(1, vec![50])], "step_id mismatch"),
+        (p2.step_id, vec![], "missing completion row"),
+        (p2.step_id, vec![(1, vec![50]), (1, vec![51])], "duplicate"),
+        (p2.step_id, vec![(1, vec![50]), (77, vec![1])], "unexpected"),
+        (p2.step_id, vec![(1, vec![])], "empty token list"),
+    ] {
+        let err = sched
+            .complete_step(StepOutput {
+                step_id,
+                fence_id: FenceId(2),
+                sampled_tokens: sampled,
+                top_logprobs: None,
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains(needle), "{err}");
+    }
+    let events = sched
+        .complete_step(StepOutput {
+            step_id: p2.step_id,
+            fence_id: FenceId(2),
+            sampled_tokens: vec![(1, vec![50])],
+            top_logprobs: None,
+        })
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StepEvent::Token { token_id: 50, .. }))
+    );
+
+    // Rejected receipts did not advance computed progress twice: the next
+    // planned decode still feeds back exactly the committed token.
+    let p3 = sched.plan_step().unwrap().unwrap();
+    assert_eq!(p3.seqs[0].token_ids, vec![50]);
+}
+
+#[test]
+fn abandon_in_flight_step_settles_all_cancelled_plan() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 4,
+        max_model_len: 32,
+        max_wait_steps: 3,
+        sync_step: true,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13])],
+            sampling: SamplingParams {
+                max_tokens: 4,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+    let plan = sched.plan_step().unwrap().unwrap();
+
+    // A live step cannot be abandoned.
+    assert!(sched.abandon_in_flight_step().is_err());
+    // Planning another step while this one is in flight stays an error.
+    assert!(sched.plan_step().is_err());
+
+    // Cancel post-plan (the grammar-abort shape), then abandon settles it.
+    let event = sched.cancel_request(RequestId(1)).unwrap().unwrap();
+    assert!(matches!(
+        event,
+        StepEvent::Finished {
+            reason: FinishReason::Cancelled,
+            ..
+        }
+    ));
+    sched.abandon_in_flight_step().unwrap();
+    // The scheduler plans again instead of wedging on the settled step.
+    assert!(sched.plan_step().unwrap().is_none());
+    // And the abandoned step can no longer be completed.
+    assert!(
+        sched
+            .complete_step(StepOutput {
+                step_id: plan.step_id,
+                fence_id: FenceId(1),
+                sampled_tokens: vec![(1, vec![42])],
+                top_logprobs: None,
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn admission_alloc_failure_rolls_back_without_losing_request() {
+    // 2 pages per KV block (8 heads * 256 dim * 2 (K+V) * 2 B * 16 tok = 128 KiB)
+    // plus a 1-page recurrent slot.
+    let layout = StateLayout::new(
+        vec![
+            StateSlotSpec::KvCache {
+                num_kv_heads: 8,
+                head_dim: 256,
+                dtype: DType::Bf16,
+                unified_k_as_v: false,
+                window: None,
+                prefix_cacheable: true,
+            },
+            StateSlotSpec::Recurrent {
+                bytes_per_request: 1024,
+                supports_rollback: true,
+            },
+        ],
+        16,
+    )
+    .unwrap();
+    let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 6).unwrap();
+    // Fragment the arena: free pages {0, 2, 4} — enough in total for the
+    // admission (recurrent 1 + block 2) but with no contiguous run of 2.
+    let singles: Vec<PageId> = (0..6).map(|_| arena.alloc_pages(1).unwrap()[0]).collect();
+    arena
+        .free_immediate(vec![singles[0], singles[2], singles[4]])
+        .unwrap();
+    assert_eq!(arena.free_pages(), 3);
+
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 1,
+        max_model_len: 16,
+        max_wait_steps: 3,
+        sync_step: true,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13])],
+            sampling: SamplingParams {
+                max_tokens: 1,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+
+    // Admission fails on the fragmented block allocation and must roll back
+    // the recurrent page it already took, leaving the request queued.
+    let err = sched.plan_step().unwrap_err();
+    assert!(err.to_string().contains("contiguous"), "{err}");
+    assert_eq!(sched.arena().free_pages(), 3);
+    assert_eq!(sched.running_len(), 0);
+    assert_eq!(sched.waiting_len(), 1);
+}

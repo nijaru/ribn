@@ -533,12 +533,43 @@ impl Scheduler {
                 }
             }
 
-            let waiting_req = self.waiting.remove(best_wait_idx);
-            let recurrent_pages = self.recurrent_pool.alloc_request(&mut self.arena)?;
+            // Transactional allocation: the waiting request stays queued and
+            // the prefix stays pinned until every page is reserved, so a
+            // partial allocation failure (e.g. free pages exist in total but
+            // no contiguous run) rolls back cleanly instead of losing the
+            // request and leaking pages/pins.
+            let recurrent_pages = match self.recurrent_pool.alloc_request(&mut self.arena) {
+                Ok(pages) => pages,
+                Err(err) => {
+                    self.radix.unpin_nodes(&prefix.nodes)?;
+                    return Err(err);
+                }
+            };
             let mut owned_kv_blocks = Vec::with_capacity(new_blocks);
+            let mut alloc_err: Option<RibnError> = None;
             for _ in 0..new_blocks {
-                owned_kv_blocks.push(self.alloc_logical_kv_block_set()?);
+                match self.alloc_logical_kv_block_set() {
+                    Ok(block_set) => owned_kv_blocks.push(block_set),
+                    Err(err) => {
+                        alloc_err = Some(err);
+                        break;
+                    }
+                }
             }
+            if let Some(err) = alloc_err {
+                let fence = self.arena.retired_fence();
+                let _ = self
+                    .recurrent_pool
+                    .free_request(&mut self.arena, fence, recurrent_pages);
+                for block_set in owned_kv_blocks {
+                    for block in block_set {
+                        let _ = self.kv_pool.free_block(&mut self.arena, fence, block);
+                    }
+                }
+                self.radix.unpin_nodes(&prefix.nodes)?;
+                return Err(err);
+            }
+            let waiting_req = self.waiting.remove(best_wait_idx);
 
             let running_req = RunningRequest {
                 spec: waiting_req.spec,
@@ -573,18 +604,121 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Settle an in-flight step whose every planned sequence was cancelled after
+    /// planning (e.g. grammar abort in `validate_step_grammars`): the caller must
+    /// guarantee the step was not executed. Clears the in-flight plan without
+    /// advancing committed progress or the fence; the sequences' pages were already
+    /// reclaimed by the individual cancellations. Errors when any planned
+    /// sequence is still running, so a live step can never be silently dropped.
+    pub fn abandon_in_flight_step(&mut self) -> Result<()> {
+        let plan = self.in_flight_plan.as_ref().ok_or_else(|| {
+            RibnError::Execution("abandon_in_flight_step called with no in-flight step".into())
+        })?;
+        if plan
+            .seqs
+            .iter()
+            .any(|s| self.running.iter().any(|r| r.spec.req_id.0 == s.req_id))
+        {
+            return Err(RibnError::Execution(
+                "cannot abandon in-flight step with sequences still running".into(),
+            ));
+        }
+        self.in_flight_plan = None;
+        Ok(())
+    }
+
+    /// Validate a completion receipt against the in-flight plan without mutating
+    /// any state. A sequence cancelled after planning (no longer in `running`)
+    /// may legitimately be absent from the receipt, or present (the runner may
+    /// have executed the unfiltered plan); every other emitting sequence must
+    /// have exactly one non-empty row, and no other rows may appear.
+    fn validate_receipt(&self, plan: &RankStepPlan, output: &StepOutput) -> Result<()> {
+        let sampled = &output.sampled_tokens;
+        let logprobs = output.top_logprobs.as_deref();
+        let is_running = |req_id: u64| self.running.iter().any(|r| r.spec.req_id.0 == req_id);
+        let expect_row = |seq: &SeqStep| seq.emit_token && !seq.token_ids.is_empty();
+        let mut seen: Vec<u64> = Vec::with_capacity(sampled.len());
+        for (req_id, tokens) in sampled {
+            if seen.contains(req_id) {
+                return Err(RibnError::Execution(format!(
+                    "duplicate completion row for request {req_id}"
+                )));
+            }
+            seen.push(*req_id);
+            let Some(seq) = plan.seqs.iter().find(|s| s.req_id == *req_id) else {
+                return Err(RibnError::Execution(format!(
+                    "unexpected completion row for request {req_id} not in plan {}",
+                    plan.step_id
+                )));
+            };
+            if !expect_row(seq) && is_running(*req_id) {
+                return Err(RibnError::Execution(format!(
+                    "unexpected completion row for non-emitting request {req_id}"
+                )));
+            }
+            if tokens.is_empty() && expect_row(seq) && is_running(*req_id) {
+                return Err(RibnError::Execution(format!(
+                    "malformed completion row for request {req_id}: empty token list"
+                )));
+            }
+        }
+        for seq in &plan.seqs {
+            if expect_row(seq) && is_running(seq.req_id) && !seen.contains(&seq.req_id) {
+                return Err(RibnError::Execution(format!(
+                    "missing completion row for emitting request {}",
+                    seq.req_id
+                )));
+            }
+        }
+        if let Some(rows) = logprobs {
+            let mut seen_lp: Vec<u64> = Vec::with_capacity(rows.len());
+            for (req_id, _lps) in rows {
+                if seen_lp.contains(req_id) {
+                    return Err(RibnError::Execution(format!(
+                        "duplicate logprob row for request {req_id}"
+                    )));
+                }
+                seen_lp.push(*req_id);
+                let Some(seq) = plan.seqs.iter().find(|s| s.req_id == *req_id) else {
+                    return Err(RibnError::Execution(format!(
+                        "unexpected logprob row for request {req_id} not in plan {}",
+                        plan.step_id
+                    )));
+                };
+                if !expect_row(seq) && is_running(*req_id) {
+                    return Err(RibnError::Execution(format!(
+                        "unexpected logprob row for non-emitting request {req_id}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Commit hardware step results, retire `output.fence_id`, publish newly filled KV blocks
     /// into `RadixCache`, and reclaim pages for completed requests.
+    ///
+    /// The receipt is validated in full before any logical state mutates: a
+    /// rejected receipt leaves the in-flight plan, committed progress and the
+    /// fence untouched so the caller can fault the execution owner instead of
+    /// committing partial progress.
     pub fn complete_step(&mut self, output: StepOutput) -> Result<Vec<StepEvent>> {
-        let plan = self.in_flight_plan.take().ok_or_else(|| {
-            RibnError::Execution("complete_step called with no in-flight step".into())
-        })?;
-        if plan.step_id != output.step_id {
-            return Err(RibnError::Execution(format!(
-                "step_id mismatch: expected {}, got {}",
-                plan.step_id, output.step_id
-            )));
+        {
+            let plan = self.in_flight_plan.as_ref().ok_or_else(|| {
+                RibnError::Execution("complete_step called with no in-flight step".into())
+            })?;
+            if plan.step_id != output.step_id {
+                return Err(RibnError::Execution(format!(
+                    "step_id mismatch: expected {}, got {}",
+                    plan.step_id, output.step_id
+                )));
+            }
+            self.validate_receipt(plan, &output)?;
         }
+        let plan = self
+            .in_flight_plan
+            .take()
+            .expect("in-flight plan checked above");
 
         // Advance hardware completion frontier first (frees any previously deferred pages).
         self.last_fence = output.fence_id;
@@ -711,7 +845,19 @@ impl Scheduler {
         let group_ids: Vec<KvGroupId> = self.kv_pool.groups().iter().map(|g| g.group_id).collect();
         let mut blocks = Vec::with_capacity(group_ids.len());
         for gid in group_ids {
-            blocks.push(self.kv_pool.alloc_block(&mut self.arena, gid)?);
+            match self.kv_pool.alloc_block(&mut self.arena, gid) {
+                Ok(block) => blocks.push(block),
+                Err(err) => {
+                    // Roll back the partially allocated set: its pages are not
+                    // yet referenced by any plan or device work, so immediate
+                    // reclaim at the retired fence is safe.
+                    let fence = self.arena.retired_fence();
+                    for block in blocks {
+                        let _ = self.kv_pool.free_block(&mut self.arena, fence, block);
+                    }
+                    return Err(err);
+                }
+            }
         }
         Ok(blocks)
     }

@@ -208,7 +208,6 @@ struct SubmitMsg {
 enum EngineCommand {
     Submit(Box<SubmitMsg>),
     Cancel { req_id: RequestId },
-    ReloadWeights(Box<dyn ModelRunner>),
     Flush(oneshot::Sender<ArenaStats>),
     Drain(oneshot::Sender<DrainReport>),
 }
@@ -496,17 +495,6 @@ impl ServingEngine {
         ))
     }
 
-    /// Swap the model runner between steps (also evicts stale prefix-cache pages).
-    ///
-    /// # Errors
-    /// Returns an error if the worker has exited.
-    pub async fn reload_weights(&self, runner: Box<dyn ModelRunner>) -> Result<()> {
-        self.cmd_tx
-            .send(EngineCommand::ReloadWeights(runner))
-            .await
-            .map_err(|_| RibnError::Execution("serving engine worker is not running".into()))
-    }
-
     /// Graceful shutdown: stop admitting, let active requests finish, flush the prefix cache,
     /// and return the final arena accounting.
     ///
@@ -615,10 +603,6 @@ impl Worker {
             EngineCommand::Cancel { req_id } => {
                 self.finish_cancelled(req_id);
             }
-            EngineCommand::ReloadWeights(runner) => {
-                self.runner = runner;
-                let _ = self.scheduler.flush_unpinned_prefix_cache();
-            }
             EngineCommand::Flush(tx) => {
                 let _ = self.scheduler.flush_unpinned_prefix_cache();
                 let _ = tx.send(self.arena_stats());
@@ -705,12 +689,35 @@ impl Worker {
         };
 
         // Pre-step grammar validation: a cancelled matcher aborts the request immediately.
-        if self.validate_step_grammars(&plan) {
-            // Every sequence was cancelled pre-step; skip hardware execution.
+        let cancelled = self.validate_step_grammars(&plan);
+        if !cancelled.is_empty() && cancelled.len() == plan.seqs.len() {
+            // Every sequence was cancelled pre-step: settle the planned step
+            // without executing it, so the scheduler is not left wedged on an
+            // in-flight plan that will never complete.
+            if let Err(err) = self.scheduler.abandon_in_flight_step() {
+                self.fail_all(&err.to_string());
+                return None;
+            }
             return Some(true);
         }
+        // Partial cancellation: execute only the surviving sequences. The
+        // scheduler still holds the full plan; `complete_step` treats rows
+        // for post-plan-cancelled sequences as legitimately absent.
+        let exec_plan = if cancelled.is_empty() {
+            plan
+        } else {
+            ribn_core::RankStepPlan {
+                seqs: plan
+                    .seqs
+                    .iter()
+                    .filter(|s| !cancelled.contains(&RequestId(s.req_id)))
+                    .cloned()
+                    .collect(),
+                ..plan
+            }
+        };
 
-        let output = match self.runner.execute_step(&[plan]) {
+        let output = match self.runner.execute_step(&[exec_plan]) {
             Ok(output) => output,
             Err(err) => {
                 self.fail_all(&err.to_string());
@@ -731,8 +738,8 @@ impl Worker {
     }
 
     /// Validate grammar matchers for every planned sequence, cancelling aborted requests.
-    /// Returns true when every sequence was cancelled (skip hardware execution).
-    fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> bool {
+    /// Returns the cancelled request ids (their scheduler state is already reclaimed).
+    fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> Vec<RequestId> {
         let mut cancelled: Vec<RequestId> = Vec::new();
         for seq in &plan.seqs {
             if seq.grammar_mask.is_none() {
@@ -748,11 +755,10 @@ impl Worker {
                 cancelled.push(id);
             }
         }
-        let all_cancelled = !cancelled.is_empty() && cancelled.len() == plan.seqs.len();
-        for id in cancelled {
-            self.finish_cancelled(id);
+        for id in &cancelled {
+            self.finish_cancelled(*id);
         }
-        all_cancelled
+        cancelled
     }
 
     async fn dispatch_event(&mut self, event: StepEvent) {
