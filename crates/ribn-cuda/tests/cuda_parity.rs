@@ -607,15 +607,6 @@ fn dense_hybrid_chunked_prefill_cuda_matches_cpu_greedy() {
             .cuda
             .execute_step_with_logits(std::slice::from_ref(&plan))
             .expect("cuda step executes");
-        assert_eq!(
-            cpu_out.sampled_tokens, cuda_out.sampled_tokens,
-            "greedy tokens diverged at step {} plan={:?}",
-            plan.step_id,
-            plan.seqs
-                .iter()
-                .map(|s| (s.token_ids.len(), s.position_offset, s.emit_token))
-                .collect::<Vec<_>>()
-        );
         let emitted = !cpu_out.sampled_tokens.is_empty();
         if logits.is_none() && emitted {
             let cpu_all = pair
@@ -628,7 +619,26 @@ fn dense_hybrid_chunked_prefill_cuda_matches_cpu_greedy() {
                 .backend()
                 .read_f32(&cuda_tensor.view)
                 .expect("cuda logits read back");
-            logits = Some((cpu_all, cuda_all));
+            logits = Some((cpu_all.clone(), cuda_all.clone()));
+            assert_eq!(
+                cpu_out.sampled_tokens, cuda_out.sampled_tokens,
+                "greedy tokens diverged at step {} plan={:?} cpu_top={:?} cuda_top={:?}",
+                plan.step_id,
+                plan.seqs
+                    .iter()
+                    .map(|s| (s.token_ids.len(), s.position_offset, s.emit_token))
+                    .collect::<Vec<_>>(),
+                {
+                    let mut idx: Vec<usize> = (0..cpu_all.len()).collect();
+                    idx.sort_by(|&a, &b| cpu_all[b].partial_cmp(&cpu_all[a]).unwrap());
+                    idx[..5].iter().map(|&i| (i, cpu_all[i])).collect::<Vec<_>>()
+                },
+                {
+                    let mut idx: Vec<usize> = (0..cuda_all.len()).collect();
+                    idx.sort_by(|&a, &b| cuda_all[b].partial_cmp(&cuda_all[a]).unwrap());
+                    idx[..5].iter().map(|&i| (i, cuda_all[i])).collect::<Vec<_>>()
+                }
+            );
         }
         let events = scheduler.complete_step(cuda_out).expect("step commits");
         for event in events {
