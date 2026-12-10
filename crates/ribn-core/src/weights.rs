@@ -3,10 +3,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(unix))]
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +144,11 @@ impl PackageConfinement {
 
 enum SafeTensorsBacking {
     Bytes(Arc<[u8]>),
+    /// Shard file. Unix reads go through `read_at` (offset-independent, so the
+    /// parallel loader needs no lock); other platforms serialize on the mutex.
+    #[cfg(unix)]
+    File(File),
+    #[cfg(not(unix))]
     File(Mutex<File>),
 }
 
@@ -182,6 +191,9 @@ impl SafeTensorsProvider {
                 &mut metas,
                 &mut entries,
             )?;
+            #[cfg(unix)]
+            shards.push(SafeTensorsBacking::File(file));
+            #[cfg(not(unix))]
             shards.push(SafeTensorsBacking::File(Mutex::new(file)));
         }
 
@@ -241,6 +253,26 @@ impl TensorProvider for SafeTensorsProvider {
                 dst.copy_from_slice(&buf[entry.data_range.clone()]);
                 Ok(())
             }
+            #[cfg(unix)]
+            SafeTensorsBacking::File(file) => {
+                use std::os::unix::fs::FileExt;
+                let mut done = 0usize;
+                while done < dst.len() {
+                    match file.read_at(&mut dst[done..], entry.data_range.start as u64 + done as u64)
+                    {
+                        Ok(0) => {
+                            return Err(RibnError::Execution(
+                                "unexpected EOF reading safetensors shard".into(),
+                            ))
+                        }
+                        Ok(n) => done += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Ok(())
+            }
+            #[cfg(not(unix))]
             SafeTensorsBacking::File(file_mutex) => {
                 let mut file = file_mutex.lock().map_err(|_| {
                     RibnError::Execution("safetensors file lock poisoned".into())
@@ -420,11 +452,38 @@ impl WeightStore {
     /// Load all tensors from a [`TensorProvider`] using a caller-provided residency classifier.
     pub fn load_from_provider(
         provider: &dyn TensorProvider,
-        mut classify: impl FnMut(&TensorMeta) -> ResidencyClass,
+        classify: impl FnMut(&TensorMeta) -> ResidencyClass,
     ) -> Result<Self> {
-        let mut store = Self::new();
-        for meta in provider.list_tensors() {
-            let residency = classify(meta);
+        Self::load_impl(provider, classify, None)
+    }
+
+    /// Load only the named tensors. Checkpoint files routinely carry towers the
+    /// serving arch never binds (e.g. Gemma 4 vision/audio); skipping them at
+    /// load time avoids reading gigabytes that would only be dropped.
+    ///
+    /// # Errors
+    /// Propagates provider read failures and duplicate/invalid tensor entries.
+    pub fn load_from_provider_filtered(
+        provider: &dyn TensorProvider,
+        classify: impl FnMut(&TensorMeta) -> ResidencyClass,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<Self> {
+        Self::load_impl(provider, classify, Some(keep))
+    }
+
+    fn load_impl(
+        provider: &dyn TensorProvider,
+        mut classify: impl FnMut(&TensorMeta) -> ResidencyClass,
+        keep: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Self> {
+        let metas: Vec<&TensorMeta> = provider
+            .list_tensors()
+            .iter()
+            .filter(|meta| keep.is_none_or(|keep| keep.contains(&meta.name)))
+            .collect();
+        let residencies: Vec<ResidencyClass> =
+            metas.iter().map(|meta| classify(meta)).collect();
+        let fetch = |meta: &TensorMeta, residency: ResidencyClass| -> Result<StoredWeight> {
             let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
                 Arc::from(slice)
             } else {
@@ -432,14 +491,52 @@ impl WeightStore {
                 provider.read_tensor_into(&meta.name, &mut buf)?;
                 Arc::from(buf)
             };
-            store.insert(StoredWeight {
+            Ok(StoredWeight {
                 name: meta.name.clone(),
                 shape: meta.shape.clone(),
                 format: meta.format,
                 residency,
                 data,
                 scales: None,
-            })?;
+            })
+        };
+        // Shard reads dominate cold start; fan them out across cores. The Unix
+        // `read_at` path is offset-independent, so chunks proceed in parallel.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .min(8)
+            .min(metas.len());
+        let mut store = Self::new();
+        if workers <= 1 {
+            for (meta, residency) in metas.iter().zip(residencies) {
+                store.insert(fetch(meta, residency)?)?;
+            }
+            return Ok(store);
+        }
+        let chunk = metas.len().div_ceil(workers);
+        let mut loaded: Vec<Result<StoredWeight>> = Vec::with_capacity(metas.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for (chunk_idx, part) in metas.chunks(chunk).enumerate() {
+                let offset = chunk_idx * chunk;
+                let part_res = &residencies[offset..offset + part.len()];
+                let fetch_ref = &fetch;
+                handles.push(scope.spawn(move || {
+                    part.iter()
+                        .zip(part_res)
+                        .map(|(meta, residency)| fetch_ref(meta, *residency))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => loaded.extend(part),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+        for weight in loaded {
+            store.insert(weight?)?;
         }
         Ok(store)
     }

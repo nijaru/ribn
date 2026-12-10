@@ -851,9 +851,21 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let arch: Arc<dyn ModelArchitecture> =
         Arc::new(cli(Gemma4Architecture::new(16))?.with_kv_dtype(DType::Bf16));
     let plan = cli(arch.inspect(&cfg, &provider))?;
-    let store = cli(WeightStore::load_from_provider(&provider, |_| {
-        ResidencyClass::PinnedDevice
-    }))?;
+    // Load only the tensors this arch binds: checkpoint files carry towers
+    // (vision/audio) that serving never reads.
+    let keep: std::collections::HashSet<String> = {
+        let config = cli(ribn_models::Gemma4Config::from_value(&cfg))?;
+        let specs = cli(config.layer_specs())?;
+        ribn_models::expected_tensors(&config, &specs)
+            .into_iter()
+            .map(|(name, _shape)| name)
+            .collect()
+    };
+    let store = cli(WeightStore::load_from_provider_filtered(
+        &provider,
+        |_| ResidencyClass::PinnedDevice,
+        &keep,
+    ))?;
     timer.mark("weight load (host)");
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> =
         Arc::new(cli(tokenizer::HfTokenizerBridge::load(
