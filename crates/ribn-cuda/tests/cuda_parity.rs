@@ -215,6 +215,10 @@ struct Pair {
 }
 
 fn pair(value: &Value) -> Pair {
+    pair_with_dtype(value, DType::Fp32)
+}
+
+fn pair_with_dtype(value: &Value, dtype: DType) -> Pair {
     let config = Gemma4Config::from_value(value).expect("test config parses");
     let specs = config.layer_specs().expect("layer specs resolve");
     let provider = MetaProvider::new(&config, &specs);
@@ -229,14 +233,14 @@ fn pair(value: &Value) -> Pair {
     let cpu = CpuRefModelRunner::new(
         &arch,
         &plan,
-        checkpoint(&config, &specs, DType::Fp32),
+        checkpoint(&config, &specs, dtype),
         SCRATCH_BYTES,
     )
     .expect("cpu runner binds every weight");
     let cuda = CudaModelRunner::new(
         &arch,
         &plan,
-        checkpoint(&config, &specs, DType::Fp32),
+        checkpoint(&config, &specs, dtype),
         SCRATCH_BYTES,
         KV_PAGES,
     )
@@ -425,6 +429,30 @@ fn dense_hybrid_cuda_matches_cpu_greedy() {
         "turn one generates the requested tokens"
     );
     assert_logits_parity(&logits.expect("first-step logits recorded"), "dense hybrid");
+}
+
+/// BF16-stored weights (the real-checkpoint layout) over a short
+/// 4-token prefill: exercises the tensor-core GEMM's bf16 operand path
+/// at small row counts, in both graph and direct-launch modes.
+#[test]
+fn bf16_short_prefill_cuda_matches_cpu_greedy() {
+    let value = dense_hybrid_json();
+    let mut pair = pair_with_dtype(&value, DType::Bf16);
+    let mut scheduler = scheduler_for(pair.cpu.state_layout());
+    let mut logits = None;
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[3, 17, 5, 23],
+        8,
+        &mut logits,
+    );
+    assert_eq!(turn.tokens.len(), 8, "bf16 turn generates every token");
+    assert_logits_parity(
+        &logits.expect("first-step logits recorded"),
+        "bf16 short prefill",
+    );
 }
 
 /// The same gate over the 3-layer KV-shared routed-`MoE` configuration.
