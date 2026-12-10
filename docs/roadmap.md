@@ -14,10 +14,29 @@ workspace, CPU oracle, Metal and CUDA (`sm_89`) Gemma 4 E4B execution with synth
 and real-checkpoint parity (KL ≤ 1e-3 vs CPU), `ribn serve` on macOS/Metal and
 Linux/CUDA (`--features cuda`), host weight-store drop after device binding, and a
 Gate 0 pilot 8/8 on RTX 4090 (TTFT median 0.99 s; kernel performance is bring-up
-grade, not yet competitive). Next: adversarial review and profile-driven
-kernel/launch optimization and cold-start reduction, then Qwen4 integration once
-suitable hardware/artifacts are qualified — Qwen4-35B-A3B BF16/FP8 do not fit the
-24 GiB RTX 4090.
+grade, not yet competitive).
+
+**2026-12-10 review:** CUDA graph replay, device greedy sampling, split-K attention,
+compacted logits, vectorized WMMA prefill and streaming weight bind have substantial
+reported local gains; matched incumbent goodput and numerical equivalence remain
+unqualified. Prioritize runtime and numerical correctness over further GEMV/startup
+tuning. The source fixes at `25ded6c` and `d281409` preserve BF16 storage, prevent
+reuse of pending pages, protect planned rows and admission prefix pins, and reject
+unexpected graph capture failure rather than silently falling back. These fixes
+require local host/device requalification. The explicit graphs-off diagnostic
+still has a known first-request corruption; do not promote it.
+
+Next gates, in order:
+1. Reproduce and fix direct-launch cold-state corruption; requalify capture failure,
+   full/chunked prefill and cached/fresh numerical behavior.
+2. Complete the transactional preparation/submission/settlement, physical retirement,
+   hybrid state and bounded delivery contracts in the resource protocol. Do not enable
+   overlap or unsupported state reuse until these are established.
+3. Compare Gemma 4 E4B against pinned vLLM/SGLang on matched hardware and work, including
+   offered-arrival SLO goodput, tails, pressure and cancellation. Profile before further
+   kernel investment; qualify native BF16, vendor and Rust-CUDA candidates by operation.
+4. Integrate Qwen4 on suitable hardware/artifacts (BF16/FP8 do not fit the 24 GiB
+   RTX 4090). Retain Gemma as a regression control.
 
 **Top priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
 integration and serving workload. Ribn remains a general inference engine:

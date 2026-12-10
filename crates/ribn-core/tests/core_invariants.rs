@@ -105,6 +105,23 @@ fn page_arena_fence_gated_reclamation_and_conservation() {
     assert_eq!(arena.free_pages(), 8);
     assert_eq!(arena.in_use_pages(), 0);
     assert_eq!(arena.pending_free_pages(), 0);
+
+    // A nonempty free list must not allow the contiguous-run allocator to
+    // select a lower-numbered page that is still pending retirement.
+    let pending = arena.alloc_pages(2).unwrap();
+    arena.free_deferred(FenceId(20), pending.clone()).unwrap();
+    let live = arena.alloc_pages(2).unwrap();
+    assert!(live.iter().all(|page| !pending.contains(page)));
+    assert_eq!(arena.free_pages(), 4);
+    assert_eq!(arena.pending_free_pages(), 2);
+
+    // A rejected duplicate-containing batch must leave every page live.
+    assert!(arena.free_immediate(vec![live[0], live[0]]).is_err());
+    assert_eq!(arena.in_use_pages(), 2);
+    arena.free_immediate(live).unwrap();
+    assert_eq!(arena.retire_fence(FenceId(20)), 2);
+    assert_eq!(arena.free_pages(), 8);
+    assert!(PageArena::from_bytes(MemoryRegionId(0), 0, PAGE_SIZE_64K).is_err());
 }
 
 #[test]
