@@ -653,36 +653,21 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
             .fold(0.0f32, f32::max)
     }
 
-    // Bisect: which layer shape loses state across the chunk boundary?
-    let mut variants: Vec<(&str, Value)> = vec![("base", value.clone())];
-    let mut window64 = value.clone();
-    window64["sliding_window"] = json!(64);
-    variants.push(("window64", window64));
-    let mut both_full = value.clone();
-    both_full["layer_types"] = json!(["full_attention", "full_attention"]);
-    variants.push(("both_full", both_full));
-    let mut sliding1 = value.clone();
-    sliding1["num_hidden_layers"] = json!(1);
-    sliding1["layer_types"] = json!(["sliding_attention"]);
-    variants.push(("sliding1", sliding1));
-    let mut full1 = value.clone();
-    full1["num_hidden_layers"] = json!(1);
-    full1["layer_types"] = json!(["full_attention"]);
-    variants.push(("full1", full1));
-
+    // Scan continuation sizes: prompt = 32 + cont tokens at budget 32, so the
+    // emitting step is a continuation of `cont` rows after a 32-row chunk.
     let mut base_diff = f32::NAN;
-    for (name, v) in &variants {
-        let ((cpu_chunked, cuda_chunked), did_chunk) = emit_logits(v, &prompt, 32);
-        let ((cpu_single, cuda_single), _) = emit_logits(v, &prompt, 64);
-        assert!(did_chunk, "{name}: budget-32 run must chunk");
+    for cont in [1usize, 2, 4, 8, 16, 17, 32] {
+        let p: Vec<u32> = (0..(32 + cont) as u32).map(|i| (i * 7 + 3) % 96).collect();
+        let ((cpu_chunked, cuda_chunked), did_chunk) = emit_logits(&value, &p, 32);
+        let ((cpu_single, cuda_single), _) = emit_logits(&value, &p, 64);
+        assert!(did_chunk, "cont={cont}: budget-32 run must chunk");
         eprintln!(
-            "{name}: cpu chunk-vs-single={} cuda-vs-cpu(single)={} cuda-vs-cpu(chunked)={} cuda chunk-vs-single={}",
+            "cont={cont}: cpu chunk-vs-single={} cuda-vs-cpu(single)={} cuda-vs-cpu(chunked)={}",
             max_diff(&cpu_chunked, &cpu_single),
             max_diff(&cuda_single, &cpu_single),
             max_diff(&cuda_chunked, &cpu_chunked),
-            max_diff(&cuda_chunked, &cuda_single),
         );
-        if *name == "base" {
+        if cont == 1 {
             base_diff = max_diff(&cuda_chunked, &cuda_single);
         }
     }
