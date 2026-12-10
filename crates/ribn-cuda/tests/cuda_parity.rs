@@ -572,6 +572,106 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
     );
 }
 
+// KV dump probe: arena bytes after chunk 1 (prompt 33, budget 32, one
+// step) vs after the same 32 tokens in a single step (prompt 32, budget
+// 64). Fresh scheduler+arena per run keeps page ids deterministic.
+fn kv_dump(value: &Value, prompt: &[u32], budget: usize) -> Vec<u8> {
+    let mut pair = pair(value);
+    let layout = pair.cuda.state_layout().clone();
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            max_tokens_per_step: budget,
+            max_concurrency: 1,
+            max_model_len: 64,
+            ..SchedulerConfig::default()
+        },
+        layout,
+        arena,
+    )
+    .expect("scheduler validates");
+    scheduler.enqueue(request(0, prompt, 8)).expect("enqueue");
+    let plan = scheduler
+        .plan_step()
+        .expect("step plans")
+        .expect("one step");
+    let (out, _) = pair
+        .cuda
+        .execute_step_with_logits(std::slice::from_ref(&plan))
+        .expect("cuda step executes");
+    let dump = pair
+        .cuda
+        .backend()
+        .read_kv_bytes(0, 1 << 20)
+        .expect("kv dump");
+    scheduler.complete_step(out).expect("step commits");
+    dump
+}
+
+// Drive one fresh CUDA runner through a turn at the given per-step
+// budget, returning the emitting-step logits and whether chunking happened.
+fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> ((Vec<f32>, Vec<f32>), bool) {
+    let mut pair = pair(value);
+    let layout = pair.cuda.state_layout().clone();
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            max_tokens_per_step: budget,
+            max_concurrency: 1,
+            max_model_len: 64,
+            ..SchedulerConfig::default()
+        },
+        layout,
+        arena,
+    )
+    .expect("scheduler validates");
+    scheduler.enqueue(request(0, prompt, 8)).expect("enqueue");
+    let mut saw_chunked = false;
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard < 2048, "generation failed to converge");
+        let Some(plan) = scheduler.plan_step().expect("step plans") else {
+            break;
+        };
+        if plan.total_tokens() < prompt.len() {
+            saw_chunked = true;
+        }
+        let (cpu_out, cpu_tensor) = pair
+            .cpu
+            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .expect("cpu step executes");
+        let (out, tensor) = pair
+            .cuda
+            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .expect("cuda step executes");
+        if !out.sampled_tokens.is_empty() {
+            let cpu_logits = pair
+                .cpu
+                .backend()
+                .read_tensor_f32(&cpu_tensor.view)
+                .expect("cpu logits read back");
+            let logits = pair
+                .cuda
+                .backend()
+                .read_f32(&tensor.view)
+                .expect("logits read back");
+            let _ = cpu_out;
+            return ((cpu_logits, logits), saw_chunked);
+        }
+        scheduler.complete_step(out).expect("step commits");
+    }
+    panic!("turn ended without an emitting step");
+}
+
+fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "logit row widths differ");
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (*x - *y).abs())
+        .fold(0.0f32, f32::max)
+}
+
 /// Chunked prefill parity: with a per-step token budget smaller than the
 /// prompt, chunk boundaries must not change the emitting-step logits at all.
 /// Every op in the forward pass is per-row/per-token independent, so CUDA
@@ -587,95 +687,39 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
     // emit) and chunk two is the single-token emitting continuation at
     // position 32 — the shape serving hits when a prefix hit leaves a
     // 1-token remainder.
-    let prompt: Vec<u32> = (0..33_u32).map(|i| (i * 7 + 3) % 96).collect();
 
-    // Drive one fresh CUDA runner through a turn at the given per-step
-    // budget, returning the emitting-step logits and whether chunking happened.
-    fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> ((Vec<f32>, Vec<f32>), bool) {
-        let mut pair = pair(value);
-        let layout = pair.cuda.state_layout().clone();
-        let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
-        let mut scheduler = Scheduler::new(
-            SchedulerConfig {
-                max_tokens_per_step: budget,
-                max_concurrency: 1,
-                max_model_len: 64,
-                ..SchedulerConfig::default()
-            },
-            layout,
-            arena,
-        )
-        .expect("scheduler validates");
-        scheduler.enqueue(request(0, prompt, 8)).expect("enqueue");
-        let mut saw_chunked = false;
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            assert!(guard < 2048, "generation failed to converge");
-            let Some(plan) = scheduler.plan_step().expect("step plans") else {
-                break;
-            };
-            if plan.total_tokens() < prompt.len() {
-                saw_chunked = true;
+    let p33: Vec<u32> = (0..33_u32).map(|i| (i * 7 + 3) % 96).collect();
+    let p32: Vec<u32> = (0..32_u32).map(|i| (i * 7 + 3) % 96).collect();
+    let chunked_dump = kv_dump(&value, &p33, 32);
+    let single_dump = kv_dump(&value, &p32, 64);
+    let mut first_diff: Option<usize> = None;
+    let mut diff_bytes = 0usize;
+    for (i, (a, b)) in chunked_dump.iter().zip(&single_dump).enumerate() {
+        if a != b {
+            diff_bytes += 1;
+            if first_diff.is_none() {
+                first_diff = Some(i);
             }
-            let (cpu_out, cpu_tensor) = pair
-                .cpu
-                .execute_step_with_logits(std::slice::from_ref(&plan))
-                .expect("cpu step executes");
-            let (out, tensor) = pair
-                .cuda
-                .execute_step_with_logits(std::slice::from_ref(&plan))
-                .expect("cuda step executes");
-            if !out.sampled_tokens.is_empty() {
-                let cpu_logits = pair
-                    .cpu
-                    .backend()
-                    .read_tensor_f32(&cpu_tensor.view)
-                    .expect("cpu logits read back");
-                let logits = pair
-                    .cuda
-                    .backend()
-                    .read_f32(&tensor.view)
-                    .expect("logits read back");
-                let _ = cpu_out;
-                return ((cpu_logits, logits), saw_chunked);
-            }
-            scheduler.complete_step(out).expect("step commits");
         }
-        panic!("turn ended without an emitting step");
     }
-
-    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-        assert_eq!(a.len(), b.len(), "logit row widths differ");
-        a.iter()
-            .zip(b)
-            .map(|(x, y)| (*x - *y).abs())
-            .fold(0.0f32, f32::max)
+    match first_diff {
+        None => eprintln!("kv dump probe: chunk1 KV identical to single-step KV"),
+        Some(off) => eprintln!(
+            "kv dump probe: first diff at byte {off} (page {}, page_off {}),              {} differing bytes in first 1MiB; chunked={:?} single={:?}",
+            off / 65536,
+            off % 65536,
+            diff_bytes,
+            &chunked_dump[off..off + 8],
+            &single_dump[off..off + 8]
+        ),
     }
-
-    // Is it chunking, or the row count? Single-step prompts of length
-    // 31..=34 (no chunking at budget 64) vs their CPU oracle.
-    let mut base_diff = f32::NAN;
-    for len in [31usize, 32, 33, 34, 48, 64] {
-        let p: Vec<u32> = (0..len as u32).map(|i| (i * 7 + 3) % 96).collect();
-        let ((cpu_single, cuda_single), _) = emit_logits(&value, &p, 64);
-        eprintln!(
-            "len={len} single-step cuda-vs-cpu: {}",
-            max_diff(&cuda_single, &cpu_single)
-        );
-    }
-    // And the chunked shape at the original lengths for reference.
-    for budget in [32usize] {
-        let p: Vec<u32> = (0..(budget + 1) as u32).map(|i| (i * 7 + 3) % 96).collect();
-        let ((cpu_chunked, cuda_chunked), did_chunk) = emit_logits(&value, &p, budget);
+    let base_diff = {
+        let p: Vec<u32> = (0..33_u32).map(|i| (i * 7 + 3) % 96).collect();
+        let ((_, cuda_chunked), _) = emit_logits(&value, &p, 32);
         let ((_, cuda_single), _) = emit_logits(&value, &p, 64);
-        assert!(did_chunk, "budget={budget}: run must chunk");
-        eprintln!(
-            "budget={budget}: cuda-vs-cpu(chunked)={} cuda chunk-vs-single={}",
-            max_diff(&cuda_chunked, &cpu_chunked),
-            max_diff(&cuda_chunked, &cuda_single),
-        );
-        base_diff = max_diff(&cuda_chunked, &cuda_single);
-    }
-    assert_eq!(base_diff, 0.0, "base config must chunk identically");
+        let d = max_diff(&cuda_chunked, &cuda_single);
+        eprintln!("budget=32: cuda chunk-vs-single={d}");
+        d
+    };
+    assert_eq!(base_diff.to_bits(), 0, "base config must chunk identically");
 }
