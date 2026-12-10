@@ -557,3 +557,82 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
         "scratch high-water mark grew across steps: {marks:?}"
     );
 }
+
+/// Chunked prefill parity: with a per-step token budget smaller than the
+/// prompt, CUDA must reproduce the CPU oracle's stream across chunk
+/// boundaries — continuation steps (emit=false chunks followed by an emitting
+/// tail) must not change a single token.
+#[test]
+fn dense_hybrid_chunked_prefill_cuda_matches_cpu_greedy() {
+    let value = dense_hybrid_json();
+    let mut pair = pair(&value);
+    let layout = pair.cpu.state_layout().clone();
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            max_tokens_per_step: 16,
+            max_concurrency: 1,
+            max_model_len: 64,
+            ..SchedulerConfig::default()
+        },
+        layout,
+        arena,
+    )
+    .expect("scheduler validates");
+    let prompt: Vec<u32> = (0..40_u32).map(|i| (i * 7 + 3) % 96).collect();
+    scheduler
+        .enqueue(request(0, &prompt, 8))
+        .expect("request enqueues");
+    let mut logits: Option<(Vec<f32>, Vec<f32>)> = None;
+    let mut tokens = Vec::new();
+    let mut saw_chunked = false;
+    let mut guard = 0;
+    loop {
+        guard += 1;
+        assert!(guard < 2048, "generation failed to converge");
+        let Some(plan) = scheduler.plan_step().expect("step plans") else {
+            break;
+        };
+        if plan.total_tokens() < prompt.len() {
+            saw_chunked = true;
+        }
+        let (cpu_out, cpu_tensor) = pair
+            .cpu
+            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .expect("cpu step executes");
+        let (cuda_out, cuda_tensor) = pair
+            .cuda
+            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .expect("cuda step executes");
+        assert_eq!(
+            cpu_out.sampled_tokens, cuda_out.sampled_tokens,
+            "greedy tokens diverged at step {}",
+            plan.step_id
+        );
+        if logits.is_none() && !cpu_out.sampled_tokens.is_empty() {
+            let cpu_all = pair
+                .cpu
+                .backend()
+                .read_tensor_f32(&cpu_tensor.view)
+                .expect("cpu logits read back");
+            let cuda_all = pair
+                .cuda
+                .backend()
+                .read_f32(&cuda_tensor.view)
+                .expect("cuda logits read back");
+            logits = Some((cpu_all, cuda_all));
+        }
+        let events = scheduler.complete_step(cuda_out).expect("step commits");
+        for event in events {
+            if let StepEvent::Token { token_id, .. } = event {
+                tokens.push(token_id);
+            }
+        }
+    }
+    assert!(saw_chunked, "prompt must actually chunk across steps");
+    assert_eq!(tokens.len(), 8, "turn generates the requested tokens");
+    assert_logits_parity(
+        &logits.expect("emitting-step logits recorded"),
+        "chunked prefill",
+    );
+}
