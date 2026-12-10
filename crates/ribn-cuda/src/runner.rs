@@ -365,6 +365,9 @@ impl CudaModelRunner {
                 "model emitted {rows} logit rows for {emit_row} emitting seqs"
             )));
         }
+        if std::env::var_os("RIBN_DEBUG_HEAD").is_some() {
+            eprintln!("ribn-debug sampled: {sampled_tokens:?}");
+        }
 
         let fence = FenceId(self.next_fence);
         self.next_fence = self.next_fence.saturating_add(1);
