@@ -28,7 +28,7 @@
 //   blockIdx.y = row, blockDim.x = 32. Axes swapped vs Metal because
 //   gridDim.y is capped at 65535 while out_features can reach vocab size
 //   (262144 for Gemma 4); gridDim.x allows up to 2^31-1 blocks.
-// - linear_gemm: TF32 tensor-core WMMA (see kernel); blockDim(256, 1, 1),
+// - linear_gemm: FP16 tensor-core WMMA (see kernel); blockDim(256, 1, 1),
 //   blockIdx.x tiles rows by 64, blockIdx.y tiles cols by 64.
 // - sdpa_paged: one 128-thread block per (token, query head):
 //   blockIdx.x = token, blockIdx.y = qh, blockDim.x = 128.
@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <mma.h>
@@ -577,31 +578,27 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 }
 
 // ---------------------------------------------------------------------------
-// linear_gemm (prefill path): TF32 tensor-core WMMA.
+// linear_gemm (prefill path): FP16 tensor-core WMMA (CUDA 13 wmma has no
+// TF32 fragments; FP16 has the same 10-bit mantissa).
 //   Block tile 64x64, K tiled by 32 through shared memory; 8 warps in a
 //   2x4 grid each own a 32x16 micro-tile (two m16n16k16 accumulator
 //   fragments). blockIdx.x tiles rows, blockIdx.y tiles cols.
-//   Activations (f32) round to TF32 on the shared-memory load;
-//   bf16 weights widen to TF32 exactly, f32 weights round like the
-//   activations. Accumulation over k is ascending in 16-wide MMA steps
-//   within and across K tiles, so results are identical for a given
-//   output regardless of the step's row count (chunked == single-step).
+//   Activations (f32) round to FP16 on the shared-memory load (clamped
+//   to FP16 range first); bf16 weights convert to FP16 exactly for
+//   normal-range values, f32 weights round like the activations.
+//   Accumulation over k is ascending in 16-wide MMA steps within and
+//   across K tiles, so results are identical for a given output
+//   regardless of the step's row count (chunked == single-step).
 //   Out-of-range tile lanes are zero-filled and stores are staged
 //   through shared memory with per-element bounds checks.
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ float to_tf32(float v) {
-  uint32_t r;
-  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
-  return __uint_as_float(r);
+__device__ __forceinline__ __half act_to_half(float v) {
+  return __float2half_rn(fminf(fmaxf(v, -65504.0f), 65504.0f));
 }
 
-__device__ __forceinline__ float weight_to_tf32(const unsigned char* p, uint32_t dtype) {
-  if (dtype == DT_BF16) {
-    uint32_t bits = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(p)) << 16;
-    return __uint_as_float(bits);
-  }
-  return to_tf32(*reinterpret_cast<const float*>(p));
+__device__ __forceinline__ __half weight_to_half(const unsigned char* p, uint32_t dtype) {
+  return __float2half_rn(load_elem(p, dtype));
 }
 
 extern "C" __global__ void linear_gemm(const unsigned char* x,
@@ -616,8 +613,8 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
   uint32_t col0 = blockIdx.y * BN;
   uint32_t K = m->in_features;
   uint32_t esize = elem_size(m->w_dtype);
-  __shared__ float xs[BM][BK];
-  __shared__ float ws[BN][BK];
+  __shared__ __half xs[BM][BK];
+  __shared__ __half ws[BN][BK];
   __shared__ float os[BM][BN];
 
   uint32_t tid = threadIdx.x;
@@ -639,20 +636,20 @@ extern "C" __global__ void linear_gemm(const unsigned char* x,
       uint32_t gr = row0 + r;
       uint32_t gc = col0 + r;  // reuse r for the w side below
       xs[r][k] = (gr < m->rows && rk < K)
-                     ? to_tf32(reinterpret_cast<const float*>(
-                                   x + static_cast<size_t>(gr) * K * 4u)[rk])
-                     : 0.0f;
+                     ? act_to_half(reinterpret_cast<const float*>(
+                                       x + static_cast<size_t>(gr) * K * 4u)[rk])
+                     : __float2half_rn(0.0f);
       ws[r][k] = (gc < m->out_features && rk < K)
-                     ? weight_to_tf32(w + static_cast<size_t>(gc) * K * esize +
+                     ? weight_to_half(w + static_cast<size_t>(gc) * K * esize +
                                           static_cast<size_t>(rk) * esize,
                                       m->w_dtype)
-                     : 0.0f;
+                     : __float2half_rn(0.0f);
     }
     __syncthreads();
     #pragma unroll
     for (uint32_t kk = 0; kk < BK; kk += 16u) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, wmma::precision::tf32, wmma::row_major> a0, a1;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, wmma::precision::tf32, wmma::col_major> b0;
+      wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a0, a1;
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b0;
       wmma::load_matrix_sync(a0, &xs[warp_row][kk], BK);
       wmma::load_matrix_sync(a1, &xs[warp_row + 16u][kk], BK);
       wmma::load_matrix_sync(b0, &ws[warp_col][kk], BK);
