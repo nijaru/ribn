@@ -653,23 +653,29 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
             .fold(0.0f32, f32::max)
     }
 
-    // Scan chunk-one sizes around KV block boundaries (block = 4 tokens):
-    // prompt = budget + 1 forces a 1-token continuation after a full chunk.
+    // Is it chunking, or the row count? Single-step prompts of length
+    // 31..=34 (no chunking at budget 64) vs their CPU oracle.
     let mut base_diff = f32::NAN;
-    for budget in [28usize, 30, 31, 32, 33, 36, 40] {
+    for len in [31usize, 32, 33, 34, 48, 64] {
+        let p: Vec<u32> = (0..len as u32).map(|i| (i * 7 + 3) % 96).collect();
+        let ((cpu_single, cuda_single), _) = emit_logits(&value, &p, 64);
+        eprintln!(
+            "len={len} single-step cuda-vs-cpu: {}",
+            max_diff(&cuda_single, &cpu_single)
+        );
+    }
+    // And the chunked shape at the original lengths for reference.
+    for budget in [32usize] {
         let p: Vec<u32> = (0..(budget + 1) as u32).map(|i| (i * 7 + 3) % 96).collect();
         let ((cpu_chunked, cuda_chunked), did_chunk) = emit_logits(&value, &p, budget);
-        let ((cpu_single, cuda_single), _) = emit_logits(&value, &p, 64);
+        let ((_, cuda_single), _) = emit_logits(&value, &p, 64);
         assert!(did_chunk, "budget={budget}: run must chunk");
         eprintln!(
-            "budget={budget}: cpu chunk-vs-single={} cuda-vs-cpu(single)={} cuda-vs-cpu(chunked)={}",
-            max_diff(&cpu_chunked, &cpu_single),
-            max_diff(&cuda_single, &cpu_single),
+            "budget={budget}: cuda-vs-cpu(chunked)={} cuda chunk-vs-single={}",
             max_diff(&cuda_chunked, &cpu_chunked),
+            max_diff(&cuda_chunked, &cuda_single),
         );
-        if budget == 32 {
-            base_diff = max_diff(&cuda_chunked, &cuda_single);
-        }
+        base_diff = max_diff(&cuda_chunked, &cuda_single);
     }
     assert_eq!(base_diff, 0.0, "base config must chunk identically");
 }
