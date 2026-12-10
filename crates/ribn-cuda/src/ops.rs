@@ -1302,8 +1302,8 @@ impl CudaGpuOps {
                 }
                 // Cache miss: capture this sequence (recorded, not executed), instantiate
                 // it, and run this step through the graph. Any capture-stage failure
-                // disables graphing for this backend and falls through to ordinary
-                // launches below — nothing has executed yet at that point.
+                // faults the execution owner rather than silently using the
+                // unqualified direct-launch fallback.
                 // SAFETY: the stream/context are live for this call; RELAXED capture
                 // only restricts work on this stream during the window, and the
                 // window contains nothing but launches on it.
@@ -1352,6 +1352,9 @@ impl CudaGpuOps {
                                 let _ = unsafe { sys::cuGraphDestroy(stray) };
                             }
                         }
+                        return Err(RibnError::Execution(
+                            "CUDA graph capture or instantiation failed; direct fallback is not qualified".into(),
+                        ));
                     } else {
                         self.graphs.insert(signature, exec as usize);
                         let result = unsafe { sys::cuGraphLaunch(exec, stream) };
@@ -1361,7 +1364,9 @@ impl CudaGpuOps {
                         return Ok(());
                     }
                 } else {
-                    self.graphs_disabled = true;
+                    return Err(RibnError::Execution(format!(
+                        "CUDA graph capture could not begin: {begin:?}; direct fallback is not qualified"
+                    )));
                 }
             }
             self.launch_all(&pending)?;
