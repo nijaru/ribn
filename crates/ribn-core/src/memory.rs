@@ -120,6 +120,13 @@ impl DeviceBudget {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageState {
+    Free,
+    Live,
+    Pending,
+}
+
 /// Manages uniform `64 KiB` or `128 KiB` physical pages over a single contiguous registered region.
 ///
 /// Freed pages enter `pending_free` tagged with the step's [`FenceId`] and only return to
@@ -134,8 +141,8 @@ pub struct PageArena {
     pending_free: VecDeque<(FenceId, Vec<PageId>)>,
     pending_free_count: usize,
     retired_fence: FenceId,
-    /// Per-page ownership bitmap for debug/runtime double-free and bounds verification.
-    allocated: Vec<bool>,
+    /// Only Free pages may be allocated; Pending pages retain device ownership.
+    page_states: Vec<PageState>,
 }
 
 impl PageArena {
@@ -159,7 +166,7 @@ impl PageArena {
         }
         // Push in reverse order so PageId(0) pops first for deterministic allocation ordering.
         let free_list = (0..total_pages).rev().map(PageId).collect();
-        let allocated = vec![false; total_pages as usize];
+        let page_states = vec![PageState::Free; total_pages as usize];
         Ok(Self {
             region_id,
             page_size_bytes,
@@ -168,7 +175,7 @@ impl PageArena {
             pending_free: VecDeque::new(),
             pending_free_count: 0,
             retired_fence: FenceId(0),
-            allocated,
+            page_states,
         })
     }
 
@@ -179,6 +186,11 @@ impl PageArena {
         page_size_bytes: usize,
         total_bytes: usize,
     ) -> Result<Self> {
+        if page_size_bytes != PAGE_SIZE_64K && page_size_bytes != PAGE_SIZE_128K {
+            return Err(RibnError::InvalidConfig(format!(
+                "invalid PageArena page size {page_size_bytes}"
+            )));
+        }
         let pages = total_bytes / page_size_bytes;
         let total_pages = u32::try_from(pages).map_err(|_| {
             RibnError::InvalidConfig(format!("page count {pages} exceeds u32::MAX"))
@@ -247,7 +259,7 @@ impl PageArena {
         let mut run_start: Option<u32> = None;
         let mut run_len = 0usize;
         for id in 0..self.total_pages {
-            if self.allocated[id as usize] {
+            if self.page_states[id as usize] != PageState::Free {
                 run_len = 0;
             } else {
                 run_len += 1;
@@ -267,7 +279,7 @@ impl PageArena {
         let end = start + count as u32;
         let out: Vec<PageId> = (start..end).map(PageId).collect();
         for page in &out {
-            self.allocated[page.0 as usize] = true;
+            self.page_states[page.0 as usize] = PageState::Live;
         }
         self.free_list.retain(|p| p.0 < start || p.0 >= end);
         Ok(out)
@@ -277,43 +289,44 @@ impl PageArena {
     ///
     /// If `fence_id <= self.retired_fence`, the fence is already retired and the pages return
     /// immediately to `free_list`. Rejects out-of-range or double-freed page IDs.
-    pub fn free_deferred(&mut self, fence_id: FenceId, pages: Vec<PageId>) -> Result<()> {
+    pub fn free_deferred(&mut self, fence_id: FenceId, mut pages: Vec<PageId>) -> Result<()> {
         if pages.is_empty() {
             return Ok(());
         }
-        // Validate every page before mutating state so errors leave the arena consistent.
+        // Validate the whole batch, including duplicates, before mutating state.
+        pages.sort_unstable();
+        if let Some(pair) = pages.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(RibnError::InvalidArgument(format!(
+                "duplicate PageId({}) in free_deferred batch",
+                pair[0].0
+            )));
+        }
         for &page in &pages {
             let idx = page.0 as usize;
-            if idx >= self.allocated.len() {
+            if idx >= self.page_states.len() {
                 return Err(RibnError::InvalidArgument(format!(
                     "cannot free out-of-range PageId({}) (total_pages={})",
                     page.0, self.total_pages
                 )));
             }
-            if !self.allocated[idx] {
+            if self.page_states[idx] != PageState::Live {
                 return Err(RibnError::InvalidArgument(format!(
                     "double free or unallocated PageId({})",
                     page.0
                 )));
             }
         }
-        // Mark no longer live immediately to catch any duplicate free before fence retirement.
-        for &page in &pages {
-            let idx = page.0 as usize;
-            if !self.allocated[idx] {
-                return Err(RibnError::InvalidArgument(format!(
-                    "duplicate PageId({}) in free_deferred batch",
-                    page.0
-                )));
-            }
-            self.allocated[idx] = false;
-        }
-
         if fence_id <= self.retired_fence {
+            for &page in &pages {
+                self.page_states[page.0 as usize] = PageState::Free;
+            }
             self.free_list.extend(pages);
             return Ok(());
         }
 
+        for &page in &pages {
+            self.page_states[page.0 as usize] = PageState::Pending;
+        }
         self.pending_free_count += pages.len();
         self.pending_free.push_back((fence_id, pages));
         Ok(())
@@ -337,6 +350,9 @@ impl PageArena {
             if entry_fence <= self.retired_fence {
                 reclaimed += pages.len();
                 self.pending_free_count -= pages.len();
+                for &page in &pages {
+                    self.page_states[page.0 as usize] = PageState::Free;
+                }
                 self.free_list.extend(pages);
             } else {
                 remaining.push_back((entry_fence, pages));
