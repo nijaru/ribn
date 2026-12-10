@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use ribn_core::{
     DType, InputSpan, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId,
-    RequestSpec, ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler,
-    SchedulerConfig, WeightStore,
+    RequestSpec, ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
+    WeightStore,
 };
-use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
 use ribn_cuda::CudaModelRunner;
+use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
 
 const BLOCK_TOKENS: u32 = 16;
 const KV_PAGES: u32 = 512;
@@ -28,8 +28,8 @@ fn snapshot_dir() -> PathBuf {
         return PathBuf::from(path);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/nick".to_owned());
-    let base = PathBuf::from(home)
-        .join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
+    let base =
+        PathBuf::from(home).join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", base.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -97,7 +97,10 @@ fn e4b_cuda_matches_cpu_greedy() {
     let store = WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice)
         .expect("weight store");
     let vocab = plan.vocab_size;
-    println!("plan: vocab={vocab} hidden={} max_pos={}", plan.hidden_size, plan.max_position_embeddings);
+    println!(
+        "plan: vocab={vocab} hidden={} max_pos={}",
+        plan.hidden_size, plan.max_position_embeddings
+    );
 
     let mut cpu =
         CpuRefModelRunner::new(&arch, &plan, store.clone(), SCRATCH_BYTES).expect("cpu runner");
@@ -148,7 +151,10 @@ fn e4b_cuda_matches_cpu_greedy() {
         let (cuda_out, cuda_tensor) = cuda
             .execute_step_with_logits(std::slice::from_ref(&step_plan))
             .expect("cuda step");
-        let cpu_all = cpu.backend().read_tensor_f32(&cpu_tensor.view).expect("cpu logits");
+        let cpu_all = cpu
+            .backend()
+            .read_tensor_f32(&cpu_tensor.view)
+            .expect("cpu logits");
         let cuda_all = cuda
             .backend()
             .read_f32(&cuda_tensor.view)

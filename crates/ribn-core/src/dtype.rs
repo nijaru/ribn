@@ -55,9 +55,9 @@ impl WeightFormat {
     /// Compute the payload byte length (excluding separate scale tensors) for `elements`.
     pub fn payload_bytes(self, elements: usize) -> Result<usize> {
         match self {
-            Self::Dense(dt) => elements
-                .checked_mul(dt.byte_size())
-                .ok_or_else(|| RibnError::InvalidArgument("dense tensor byte size overflow".into())),
+            Self::Dense(dt) => elements.checked_mul(dt.byte_size()).ok_or_else(|| {
+                RibnError::InvalidArgument("dense tensor byte size overflow".into())
+            }),
             Self::Mxfp8 { block_size } => {
                 if block_size == 0 || !elements.is_multiple_of(usize::from(block_size)) {
                     return Err(RibnError::InvalidArgument(format!(
@@ -234,7 +234,11 @@ pub fn f32_to_fp16(value: f32) -> u16 {
 /// Decode FP8 E4M3 (FNUZ=false, OCP E4M3FN) to `f32`.
 #[must_use]
 pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
-    let sign = if (bits & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
+    let sign = if (bits & 0x80) != 0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
     let exp = (bits >> 3) & 0x0f;
     let mant = bits & 0x07;
     if exp == 0x0f && mant == 0x07 {
@@ -250,7 +254,11 @@ pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
 /// Decode FP8 E5M2 (IEEE-like) to `f32`.
 #[must_use]
 pub fn fp8_e5m2_to_f32(bits: u8) -> f32 {
-    let sign = if (bits & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
+    let sign = if (bits & 0x80) != 0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
     let exp = (bits >> 2) & 0x1f;
     let mant = bits & 0x03;
     if exp == 0x1f {

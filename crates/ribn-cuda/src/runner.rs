@@ -357,7 +357,7 @@ impl CudaModelRunner {
                         Err(_) => {
                             return Err(RibnError::NotFound(format!(
                                 "weight store is missing tensor: {name}"
-                            )))
+                            )));
                         }
                     }
                 }
@@ -415,7 +415,10 @@ impl CudaModelRunner {
         ranges
     }
 
-    fn fetch_stored_weight(provider: &dyn TensorProvider, meta: &TensorMeta) -> Result<StoredWeight> {
+    fn fetch_stored_weight(
+        provider: &dyn TensorProvider,
+        meta: &TensorMeta,
+    ) -> Result<StoredWeight> {
         let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
             Arc::from(slice)
         } else {

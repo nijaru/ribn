@@ -852,12 +852,8 @@ pub struct Gemma4Instance {
 
 /// Decode the single host scalar of a stored `[1]` tensor (bf16 or f32).
 fn stored_scalar(stored: &ribn_core::StoredWeight) -> Result<f32> {
-    let truncated = || {
-        RibnError::InvalidArgument(format!(
-            "scalar tensor {} is truncated",
-            stored.name
-        ))
-    };
+    let truncated =
+        || RibnError::InvalidArgument(format!("scalar tensor {} is truncated", stored.name));
     match stored.format {
         ribn_core::WeightFormat::Dense(ribn_core::DType::Fp32) => stored
             .data
@@ -944,10 +940,7 @@ impl Gemma4Instance {
             ple: (config.hidden_size_per_layer_input > 0).then(|| PleBlock {
                 gate: format!("{prefix}per_layer_input_gate.weight"),
                 projection: format!("{prefix}per_layer_projection.weight"),
-                post_norm: RmsNorm::new(
-                    format!("{prefix}post_per_layer_input_norm.weight"),
-                    eps,
-                ),
+                post_norm: RmsNorm::new(format!("{prefix}post_per_layer_input_norm.weight"), eps),
                 scalar_name: format!("{prefix}layer_scalar"),
             }),
             ffn,
@@ -1004,12 +997,8 @@ impl Gemma4Instance {
             group_of_slot,
             embed_name,
             ple_embed_name: format!("{TEXT_PREFIX}embed_tokens_per_layer.weight"),
-            ple_model_projection_name: format!(
-                "{TEXT_PREFIX}per_layer_model_projection.weight"
-            ),
-            ple_projection_norm_name: format!(
-                "{TEXT_PREFIX}per_layer_projection_norm.weight"
-            ),
+            ple_model_projection_name: format!("{TEXT_PREFIX}per_layer_model_projection.weight"),
+            ple_projection_norm_name: format!("{TEXT_PREFIX}per_layer_projection_norm.weight"),
             layer_scalars: vec![1.0; num_layers],
             final_norm,
             lm_head_name,
@@ -1650,20 +1639,18 @@ impl Gemma4Instance {
             bindings.get(&ple.projection)?,
             &ffn_mut,
         )?;
-        ple.post_norm
-            .apply(ctx, &ffn_view, &view_mut(buffers.tmp, dtype, vec![rows, hidden]))?;
+        ple.post_norm.apply(
+            ctx,
+            &ffn_view,
+            &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
+        )?;
         ctx.ops().residual_add(
             &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
             &view(buffers.tmp, dtype, vec![rows, hidden]),
             1.0,
         )?;
         let scalar = self.layer_scalars[index];
-        ctx.ops().narrow_copy(
-            &hidden_view,
-            0,
-            scalar,
-            &ffn_mut,
-        )?;
+        ctx.ops().narrow_copy(&hidden_view, 0, scalar, &ffn_mut)?;
         ctx.ops().narrow_copy(
             &ffn_view,
             0,

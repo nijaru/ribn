@@ -89,9 +89,10 @@ impl TokenizerBridge for HfTokenizerBridge {
         if self.silent_ids.contains(&token_id) {
             return Ok(Vec::new());
         }
-        let piece = self.inner.id_to_token(token_id).ok_or_else(|| {
-            RibnError::NotFound(format!("unknown token id {token_id}"))
-        })?;
+        let piece = self
+            .inner
+            .id_to_token(token_id)
+            .ok_or_else(|| RibnError::NotFound(format!("unknown token id {token_id}")))?;
         if let Some(byte) = byte_fallback_value(&piece) {
             return Ok(vec![byte]);
         }

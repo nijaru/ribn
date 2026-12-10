@@ -259,14 +259,14 @@ impl PageArena {
         let mut run_start: Option<u32> = None;
         let mut run_len = 0usize;
         for id in 0..self.total_pages {
-            if self.page_states[id as usize] != PageState::Free {
-                run_len = 0;
-            } else {
+            if self.page_states[id as usize] == PageState::Free {
                 run_len += 1;
                 if run_len == count {
                     run_start = Some(id + 1 - count as u32);
                     break;
                 }
+            } else {
+                run_len = 0;
             }
         }
         let Some(start) = run_start else {

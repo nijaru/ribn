@@ -321,11 +321,7 @@ impl RadixCache {
             if pnode.ref_count == 0 && pnode.children.is_empty() {
                 self.evictable_leaves.remove(&(pnode.last_used_tick, pid));
             }
-            pnode
-                .children
-                .entry(block_hash)
-                .or_default()
-                .push(node_id);
+            pnode.children.entry(block_hash).or_default().push(node_id);
         } else {
             self.roots
                 .entry(ns)

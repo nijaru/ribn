@@ -45,7 +45,10 @@ fn simple_kv_layout(block_tokens: u32, kv_heads: u32, head_dim: u32) -> StateLay
 fn dtype_conversions_and_quant_formats() {
     for &v in &[0.0_f32, -0.0, 1.0, -3.5, 128.25, 65504.0, 1e-4] {
         let bf = bf16_to_f32(f32_to_bf16(v));
-        assert!((bf - v).abs() <= v.abs() * 0.01 + 1e-4, "bf16 mismatch for {v}: {bf}");
+        assert!(
+            (bf - v).abs() <= v.abs() * 0.01 + 1e-4,
+            "bf16 mismatch for {v}: {bf}"
+        );
         let fp16 = fp16_to_f32(f32_to_fp16(v));
         assert!(
             (fp16 - v).abs() <= v.abs() * 0.002 + 1e-4,
@@ -57,12 +60,41 @@ fn dtype_conversions_and_quant_formats() {
     assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, mant=0
     assert!((fp8_e5m2_to_f32(0x3c) - 1.0).abs() < 1e-6); // exp=15, mant=0
 
-    assert_eq!(WeightFormat::Dense(DType::Bf16).payload_bytes(1024).unwrap(), 2048);
-    assert_eq!(WeightFormat::Mxfp8 { block_size: 32 }.payload_bytes(1024).unwrap(), 1024);
-    assert_eq!(WeightFormat::Mxfp8 { block_size: 32 }.scale_count(1024).unwrap(), 32);
-    assert_eq!(WeightFormat::Nvfp4 { block_size: 16 }.payload_bytes(1024).unwrap(), 512);
-    assert_eq!(WeightFormat::Nvfp4 { block_size: 16 }.scale_count(1024).unwrap(), 64);
-    assert!(WeightFormat::Nvfp4 { block_size: 16 }.payload_bytes(15).is_err());
+    assert_eq!(
+        WeightFormat::Dense(DType::Bf16)
+            .payload_bytes(1024)
+            .unwrap(),
+        2048
+    );
+    assert_eq!(
+        WeightFormat::Mxfp8 { block_size: 32 }
+            .payload_bytes(1024)
+            .unwrap(),
+        1024
+    );
+    assert_eq!(
+        WeightFormat::Mxfp8 { block_size: 32 }
+            .scale_count(1024)
+            .unwrap(),
+        32
+    );
+    assert_eq!(
+        WeightFormat::Nvfp4 { block_size: 16 }
+            .payload_bytes(1024)
+            .unwrap(),
+        512
+    );
+    assert_eq!(
+        WeightFormat::Nvfp4 { block_size: 16 }
+            .scale_count(1024)
+            .unwrap(),
+        64
+    );
+    assert!(
+        WeightFormat::Nvfp4 { block_size: 16 }
+            .payload_bytes(15)
+            .is_err()
+    );
 }
 
 #[test]
@@ -211,14 +243,20 @@ fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
     let idx_pool = IndexerPool::new(&qwen4_layout, PAGE_SIZE_128K);
     let rec_pool = RecurrentPool::new(&qwen4_layout, PAGE_SIZE_128K);
 
-    let kv_blk = kv_pool.alloc_block(&mut arena, kv_pool.groups()[0].group_id).unwrap();
+    let kv_blk = kv_pool
+        .alloc_block(&mut arena, kv_pool.groups()[0].group_id)
+        .unwrap();
     let idx_pages = idx_pool.alloc_block(&mut arena).unwrap();
     let rec_pages = rec_pool.alloc_request(&mut arena).unwrap();
     assert!(arena.in_use_pages() > 0);
 
     kv_pool.free_block(&mut arena, FenceId(1), kv_blk).unwrap();
-    idx_pool.free_block(&mut arena, FenceId(1), idx_pages).unwrap();
-    rec_pool.free_request(&mut arena, FenceId(1), rec_pages).unwrap();
+    idx_pool
+        .free_block(&mut arena, FenceId(1), idx_pages)
+        .unwrap();
+    rec_pool
+        .free_request(&mut arena, FenceId(1), rec_pages)
+        .unwrap();
     arena.retire_fence(FenceId(1));
     assert_eq!(arena.free_pages(), 16);
 }
@@ -311,8 +349,14 @@ fn scheduler_fail_fast_capacity_validation() {
         panic!("expected CapacityExceeded");
     };
     let msg = err.to_string();
-    assert!(msg.contains("max_feasible_concurrency=1"), "unexpected error: {msg}");
-    assert!(msg.contains("max_feasible_model_len=64"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("max_feasible_concurrency=1"),
+        "unexpected error: {msg}"
+    );
+    assert!(
+        msg.contains("max_feasible_model_len=64"),
+        "unexpected error: {msg}"
+    );
 }
 
 #[test]
@@ -386,7 +430,10 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         .unwrap();
 
     let p3 = sched.plan_step().unwrap().unwrap();
-    assert!(p3.sync_barrier, "llguidance-constrained step must force sync_barrier=true");
+    assert!(
+        p3.sync_barrier,
+        "llguidance-constrained step must force sync_barrier=true"
+    );
     // Request 1 gets decode priority (1 token) + Request 2 gets prefix hit of 4 tokens, so only 1 token computed!
     assert_eq!(p3.seqs.len(), 2);
     assert_eq!(p3.seqs[0].req_id, 1);
@@ -563,7 +610,11 @@ fn llguidance_cancellable_json_schema_and_cancellation() {
     // Step through valid JSON `{"ok":true}` byte-by-byte verifying mask allows each byte
     for &b in br#"{"ok":true}"# {
         let mask = grammar.compute_mask_or_eos().unwrap();
-        assert!(mask.is_allowed(u32::from(b)), "byte {:?} should be allowed", b as char);
+        assert!(
+            mask.is_allowed(u32::from(b)),
+            "byte {:?} should be allowed",
+            b as char
+        );
         let mut logits = vec![1.25_f32; 257];
         apply_mask_to_logits(&mask, &mut logits);
         assert!((logits[usize::from(b)] - 1.25_f32).abs() < 1e-6);
@@ -581,7 +632,10 @@ fn llguidance_cancellable_json_schema_and_cancellation() {
     let handle = g2.cancel_handle();
     handle.cancel();
     assert!(g2.is_cancelled());
-    assert!(matches!(g2.compute_mask_or_eos(), Err(RibnError::Cancelled)));
+    assert!(matches!(
+        g2.compute_mask_or_eos(),
+        Err(RibnError::Cancelled)
+    ));
 }
 
 #[test]
@@ -615,15 +669,12 @@ fn incremental_utf8_and_stop_matcher_and_safetensors_provider() {
     for v in raw_f32 {
         bytes_vec.extend_from_slice(&v.to_le_bytes());
     }
-    let tv = safetensors::tensor::TensorView::new(
-        safetensors::Dtype::F32,
-        vec![2, 2],
-        &bytes_vec,
-    )
-    .unwrap();
+    let tv = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 2], &bytes_vec)
+        .unwrap();
     let serialized = safetensors::serialize(BTreeMap::from([("w", tv)]), None).unwrap();
     let provider = SafeTensorsProvider::from_bytes(serialized).unwrap();
-    let store = WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice).unwrap();
+    let store =
+        WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice).unwrap();
     assert_eq!(store.len(), 1);
     assert_eq!(store.get("w").unwrap().shape, vec![2, 2]);
     assert_eq!(store.bytes_for_residency(ResidencyClass::PinnedDevice), 16);
@@ -688,33 +739,117 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
         let a_slice = backend.scratch().alloc_range(n * hidden * 4).unwrap();
         let logit_slice = backend.scratch().alloc_range(n * vocab * 4).unwrap();
 
-        let h_mut = TensorViewMut { buffer: BufferRef::Scratch(h_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let h_view = TensorView { buffer: BufferRef::Scratch(h_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let n_mut = TensorViewMut { buffer: BufferRef::Scratch(n_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let n_view = TensorView { buffer: BufferRef::Scratch(n_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let q_mut = TensorViewMut { buffer: BufferRef::Scratch(q_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let q_view = TensorView { buffer: BufferRef::Scratch(q_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let k_mut = TensorViewMut { buffer: BufferRef::Scratch(k_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let k_view = TensorView { buffer: BufferRef::Scratch(k_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let a_mut = TensorViewMut { buffer: BufferRef::Scratch(a_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let a_view = TensorView { buffer: BufferRef::Scratch(a_slice), dtype: DType::Fp32, shape: vec![n, hidden] };
-        let l_mut = TensorViewMut { buffer: BufferRef::Scratch(logit_slice), dtype: DType::Fp32, shape: vec![n, vocab] };
-        let l_view = TensorView { buffer: BufferRef::Scratch(logit_slice), dtype: DType::Fp32, shape: vec![n, vocab] };
+        let h_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(h_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let h_view = TensorView {
+            buffer: BufferRef::Scratch(h_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let n_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(n_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let n_view = TensorView {
+            buffer: BufferRef::Scratch(n_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let q_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(q_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let q_view = TensorView {
+            buffer: BufferRef::Scratch(q_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let k_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(k_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let k_view = TensorView {
+            buffer: BufferRef::Scratch(k_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let a_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(a_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let a_view = TensorView {
+            buffer: BufferRef::Scratch(a_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, hidden],
+        };
+        let l_mut = TensorViewMut {
+            buffer: BufferRef::Scratch(logit_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, vocab],
+        };
+        let l_view = TensorView {
+            buffer: BufferRef::Scratch(logit_slice),
+            dtype: DType::Fp32,
+            shape: vec![n, vocab],
+        };
 
-        let emb_w_view = WeightView { buffer: emb_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![vocab, hidden] };
-        let norm_view = TensorView { buffer: norm_buf, dtype: DType::Fp32, shape: vec![hidden] };
-        let query_weight = WeightView { buffer: qw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![hidden, hidden] };
-        let key_weight = WeightView { buffer: kw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![hidden, hidden] };
-        let lmw_view = WeightView { buffer: lmw_buf, scales: None, format: WeightFormat::Dense(DType::Fp32), shape: vec![vocab, hidden] };
+        let emb_w_view = WeightView {
+            buffer: emb_buf,
+            scales: None,
+            format: WeightFormat::Dense(DType::Fp32),
+            shape: vec![vocab, hidden],
+        };
+        let norm_view = TensorView {
+            buffer: norm_buf,
+            dtype: DType::Fp32,
+            shape: vec![hidden],
+        };
+        let query_weight = WeightView {
+            buffer: qw_buf,
+            scales: None,
+            format: WeightFormat::Dense(DType::Fp32),
+            shape: vec![hidden, hidden],
+        };
+        let key_weight = WeightView {
+            buffer: kw_buf,
+            scales: None,
+            format: WeightFormat::Dense(DType::Fp32),
+            shape: vec![hidden, hidden],
+        };
+        let lmw_view = WeightView {
+            buffer: lmw_buf,
+            scales: None,
+            format: WeightFormat::Dense(DType::Fp32),
+            shape: vec![vocab, hidden],
+        };
 
-        backend.embed(&emb_w_view, DeviceSlice::new(ids_buf, n), &h_mut).unwrap();
+        backend
+            .embed(&emb_w_view, DeviceSlice::new(ids_buf, n), &h_mut)
+            .unwrap();
         backend.rms_norm(&h_view, &norm_view, 1e-6, &n_mut).unwrap();
         backend.linear(&n_view, &query_weight, &q_mut).unwrap();
         backend.linear(&n_view, &key_weight, &k_mut).unwrap();
 
-        let rope = RopeSpec { head_dim: 4, rotary_dim: 4, theta: 10_000.0, proportional: false, interleaved: false };
-        backend.rope(&q_mut, DeviceSlice::new(pos_buf, n), rope).unwrap();
-        backend.rope(&k_mut, DeviceSlice::new(pos_buf, n), rope).unwrap();
+        let rope = RopeSpec {
+            head_dim: 4,
+            rotary_dim: 4,
+            theta: 10_000.0,
+            proportional: false,
+            interleaved: false,
+        };
+        backend
+            .rope(&q_mut, DeviceSlice::new(pos_buf, n), rope)
+            .unwrap();
+        backend
+            .rope(&k_mut, DeviceSlice::new(pos_buf, n), rope)
+            .unwrap();
 
         let meta = AttnMeta {
             num_q_heads: 2,
@@ -728,8 +863,12 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
             seq_page_tables: vec![pages],
             block_tokens: 4,
         };
-        backend.kv_scatter(&k_view, None, StateSlotId(0), &meta).unwrap();
-        backend.sdpa_paged(&q_view, StateSlotId(0), &meta, &a_mut).unwrap();
+        backend
+            .kv_scatter(&k_view, None, StateSlotId(0), &meta)
+            .unwrap();
+        backend
+            .sdpa_paged(&q_view, StateSlotId(0), &meta, &a_mut)
+            .unwrap();
         backend.residual_add(&h_mut, &a_view, 1.0).unwrap();
         backend.linear(&h_view, &lmw_view, &l_mut).unwrap();
 

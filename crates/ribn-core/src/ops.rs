@@ -78,9 +78,11 @@ impl ScratchArena {
     /// Reserve an aligned `(byte_offset, byte_len)` range inside the scratch arena.
     pub fn alloc_range(&mut self, bytes: usize) -> Result<ScratchSlice> {
         let mask = self.alignment - 1;
-        let aligned = (self.offset.checked_add(mask).ok_or_else(|| {
-            RibnError::OutOfMemory("ScratchArena offset overflow".into())
-        })?) & !mask;
+        let aligned = (self
+            .offset
+            .checked_add(mask)
+            .ok_or_else(|| RibnError::OutOfMemory("ScratchArena offset overflow".into()))?)
+            & !mask;
         let end = aligned.checked_add(bytes).ok_or_else(|| {
             RibnError::OutOfMemory("ScratchArena allocation size overflow".into())
         })?;
@@ -269,12 +271,7 @@ pub trait GpuOps {
         out: &TensorViewMut,
     ) -> Result<()>;
 
-    fn residual_add(
-        &mut self,
-        x: &TensorViewMut,
-        res: &TensorView,
-        scale: f32,
-    ) -> Result<()>;
+    fn residual_add(&mut self, x: &TensorViewMut, res: &TensorView, scale: f32) -> Result<()>;
 
     /// Copy a column slice of a row-major `[rows, src_cols]` tensor into a
     /// contiguous `[rows, out_cols]` output (`out_cols` from `out.shape[1]`),
@@ -291,12 +288,7 @@ pub trait GpuOps {
 
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()>;
 
-    fn rope(
-        &mut self,
-        qk: &TensorViewMut,
-        pos: DeviceSlice<u32>,
-        spec: RopeSpec,
-    ) -> Result<()>;
+    fn rope(&mut self, qk: &TensorViewMut, pos: DeviceSlice<u32>, spec: RopeSpec) -> Result<()>;
 
     fn kv_scatter(
         &mut self,

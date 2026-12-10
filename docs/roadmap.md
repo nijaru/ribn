@@ -7,9 +7,9 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-**`v2-clean-slate` status (2026-12-09):** the active implementation candidate; `main`
-intact until replacement gates pass (the numbered order below predates the branch and
-remains the reference for unfinished items). Delivered on this branch: 6-crate
+**Status (2026-12-09, merged to `main` 2026-12-10):** the six-crate v2 workspace
+replaced the v0 tree on `main` (the numbered order below predates it and
+remains the reference for unfinished items). Delivered: 6-crate
 workspace, CPU oracle, Metal and CUDA (`sm_89`) Gemma 4 E4B execution with synthetic
 and real-checkpoint parity (KL ≤ 1e-3 vs CPU), `ribn serve` on macOS/Metal and
 Linux/CUDA (`--features cuda`), host weight-store drop after device binding, and a

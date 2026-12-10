@@ -15,7 +15,7 @@ use ribn_core::{
 use ribn_server::api::AppState;
 use ribn_server::engine::{EngineOptions, ServingEngine};
 use ribn_server::router::build_router;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const EOS: u32 = 256;
@@ -238,19 +238,40 @@ async fn health_and_ready_and_metrics() {
     let state = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
     let app = build_router(state.clone());
 
-    let health = app.clone().oneshot(
-        Request::builder().uri("/healthz").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
 
-    let ready = app.clone().oneshot(
-        Request::builder().uri("/readyz").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
 
-    let metrics = app.clone().oneshot(
-        Request::builder().uri("/metrics").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(metrics.status(), StatusCode::OK);
     let text = String::from_utf8(body_bytes(metrics).await).unwrap();
     assert!(text.contains("ribn_requests_total"));
@@ -262,9 +283,15 @@ async fn health_and_ready_and_metrics() {
     // Drain flips readiness to 503 and the arena stays fully reclaimable.
     let report = state.engine.drain().await.expect("drain");
     assert_eq!(report.arena.pending_free_pages, 0);
-    let ready = app.oneshot(
-        Request::builder().uri("/readyz").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let ready = app
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -387,23 +414,41 @@ async fn unknown_fields_rejected_with_400() {
     let app = build_router(state);
 
     let cases = [
-        ("/v1/chat/completions", chat_body(false, json!({ "bogus_field": 1 }))),
-        ("/v1/responses", json!({ "model": MODEL, "input": "hi", "bogus_field": 1 })),
-        ("/v1/messages", json!({
-            "model": MODEL,
-            "max_tokens": 8,
-            "messages": [{ "role": "user", "content": "hi" }],
-            "bogus_field": 1,
-        })),
-        ("/v1/messages/count_tokens", json!({
-            "model": MODEL,
-            "messages": [{ "role": "user", "content": "hi" }],
-            "bogus_field": 1,
-        })),
+        (
+            "/v1/chat/completions",
+            chat_body(false, json!({ "bogus_field": 1 })),
+        ),
+        (
+            "/v1/responses",
+            json!({ "model": MODEL, "input": "hi", "bogus_field": 1 }),
+        ),
+        (
+            "/v1/messages",
+            json!({
+                "model": MODEL,
+                "max_tokens": 8,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "bogus_field": 1,
+            }),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            json!({
+                "model": MODEL,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "bogus_field": 1,
+            }),
+        ),
         // Nested unknown field inside response_format.
-        ("/v1/chat/completions", chat_body(false, json!({
-            "response_format": { "type": "text", "bogus": 1 },
-        }))),
+        (
+            "/v1/chat/completions",
+            chat_body(
+                false,
+                json!({
+                    "response_format": { "type": "text", "bogus": 1 },
+                }),
+            ),
+        ),
         // Malformed JSON is also a 400.
         ("/v1/chat/completions", json!({ "model": MODEL })),
     ];
@@ -478,16 +523,29 @@ async fn mid_stream_disconnect_stress_leaks_no_pages() {
     }
 
     let report = state.engine.drain().await.expect("drain");
-    let post_flush = state.engine.flush_and_arena_stats().await.expect("arena stats");
+    let post_flush = state
+        .engine
+        .flush_and_arena_stats()
+        .await
+        .expect("arena stats");
     assert_eq!(
         post_flush.free_pages, post_flush.total_pages,
         "arena must be fully reclaimed after drain"
     );
-    assert_eq!(post_flush.pending_free_pages, 0, "no pages may await fence retirement");
+    assert_eq!(
+        post_flush.pending_free_pages, 0,
+        "no pages may await fence retirement"
+    );
     assert_eq!(post_flush.in_use_pages, 0, "no pages may stay in use");
-    assert_eq!(post_flush.prefix_cache_pages, 0, "prefix cache must be flushed");
+    assert_eq!(
+        post_flush.prefix_cache_pages, 0,
+        "prefix cache must be flushed"
+    );
     assert_eq!(report.arena.free_pages, post_flush.total_pages);
-    assert!(report.cancelled_requests > 0, "dropped clients must be counted");
+    assert!(
+        report.cancelled_requests > 0,
+        "dropped clients must be counted"
+    );
 
     let snapshot = state.engine.metrics().snapshot();
     assert_eq!(snapshot.active_requests, 0);

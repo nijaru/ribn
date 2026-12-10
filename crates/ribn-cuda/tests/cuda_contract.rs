@@ -189,9 +189,7 @@ fn cutile_kernel_specs_cover_all_gpu_ops() {
     };
     assert_eq!(unique_len, names.len(), "kernel names are unique");
     assert!(CUTILE_KERNEL_SPECS.iter().all(|s| s.min_sm_arch == 80));
-    assert!(CUTILE_KERNEL_SPECS
-        .iter()
-        .all(|s| !s.dtypes.is_empty()));
+    assert!(CUTILE_KERNEL_SPECS.iter().all(|s| !s.dtypes.is_empty()));
 
     // Cache keys derive deterministically from spec + target components.
     let spec = CUTILE_KERNEL_SPECS
@@ -280,7 +278,11 @@ fn cuda_comm_single_rank_is_noop() {
     // The no-op collective must leave the buffer bit-identical.
     assert_eq!(
         buf.iter().copied().map(f32::to_bits).collect::<Vec<_>>(),
-        [1.0f32, 2.0, 3.0].iter().copied().map(f32::to_bits).collect::<Vec<_>>()
+        [1.0f32, 2.0, 3.0]
+            .iter()
+            .copied()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
     );
 
     // The core trait view matches.
@@ -379,12 +381,16 @@ fn vendor_fast_path_policy_is_disabled_by_default_and_gap_gated() {
 
     let mut policy = VendorFastPathPolicy::new_disabled();
     // Gaps at or below the 10% threshold cannot enable a fast path.
-    assert!(policy
-        .enable_if_profiled_gap(VendorFastPathKind::CuBlasLt, 10.0)
-        .is_err());
-    assert!(policy
-        .enable_if_profiled_gap(VendorFastPathKind::CuDnnFa4, 5.5)
-        .is_err());
+    assert!(
+        policy
+            .enable_if_profiled_gap(VendorFastPathKind::CuBlasLt, 10.0)
+            .is_err()
+    );
+    assert!(
+        policy
+            .enable_if_profiled_gap(VendorFastPathKind::CuDnnFa4, 5.5)
+            .is_err()
+    );
     assert!(!policy.is_enabled(VendorFastPathKind::CuDnnFa4));
 
     // A profiled gap above the threshold enables it; resolution still needs CUDA.
@@ -441,7 +447,10 @@ fn cuda_device_probe_and_cubin_on_linux() {
         "RIBN_CUDA_CUBIN is empty; build.rs found no nvcc"
     );
     let metadata = std::fs::metadata(cubin_path).expect("RIBN_CUDA_CUBIN file exists");
-    assert!(metadata.is_file(), "RIBN_CUDA_CUBIN is a file: {cubin_path}");
+    assert!(
+        metadata.is_file(),
+        "RIBN_CUDA_CUBIN is a file: {cubin_path}"
+    );
     assert!(
         metadata.len() > 0,
         "RIBN_CUDA_CUBIN is non-empty: {cubin_path}"

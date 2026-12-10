@@ -363,7 +363,8 @@ fn run_turn(
         for event in events {
             if let StepEvent::Token {
                 req_id: id,
-                token_id, ..
+                token_id,
+                ..
             } = event
                 && id.0 == req_id
             {
@@ -402,16 +403,20 @@ fn dense_hybrid_metal_matches_cpu_greedy() {
     let mut pair = pair(&value);
     let mut scheduler = scheduler_for(pair.cpu.state_layout());
     let mut logits = None;
-    let turn = run_turn(&mut pair, &mut scheduler, 0, &[3, 17, 5, 23, 11, 2], 8, &mut logits);
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[3, 17, 5, 23, 11, 2],
+        8,
+        &mut logits,
+    );
     assert_eq!(
         turn.tokens.len(),
         8,
         "turn one generates the requested tokens"
     );
-    assert_logits_parity(
-        &logits.expect("first-step logits recorded"),
-        "dense hybrid",
-    );
+    assert_logits_parity(&logits.expect("first-step logits recorded"), "dense hybrid");
 }
 
 /// The same gate over the 3-layer KV-shared routed-`MoE` configuration.
@@ -421,9 +426,19 @@ fn moe_kv_shared_metal_matches_cpu_greedy() {
     let mut pair = pair(&value);
     let mut scheduler = scheduler_for(pair.cpu.state_layout());
     let mut logits = None;
-    let turn = run_turn(&mut pair, &mut scheduler, 0, &[5, 2, 19, 8, 1, 27], 8, &mut logits);
+    let turn = run_turn(
+        &mut pair,
+        &mut scheduler,
+        0,
+        &[5, 2, 19, 8, 1, 27],
+        8,
+        &mut logits,
+    );
     assert_eq!(turn.tokens.len(), 8);
-    assert_logits_parity(&logits.expect("first-step logits recorded"), "moe kv-shared");
+    assert_logits_parity(
+        &logits.expect("first-step logits recorded"),
+        "moe kv-shared",
+    );
 }
 
 /// Prefix-hit vs cold-recompute parity on the Metal runner: a warm radix cache must not change
@@ -473,8 +488,8 @@ fn dense_hybrid_prefix_hit_matches_cold_recompute() {
     let warm_pair = warm_logits.expect("warm logits");
     let kl = kl_divergence(&cold_pair.1, &warm_pair.1).expect("KL computes");
     assert!(kl < KL_LIMIT, "prefix-hit KL {kl} exceeds {KL_LIMIT}");
-    let diff = max_top_k_logprob_diff(&cold_pair.1, &warm_pair.1, TOP_K)
-        .expect("logprob diff computes");
+    let diff =
+        max_top_k_logprob_diff(&cold_pair.1, &warm_pair.1, TOP_K).expect("logprob diff computes");
     assert!(
         diff < LOGPROB_LIMIT,
         "prefix-hit top-{TOP_K} logprob delta {diff} exceeds {LOGPROB_LIMIT}"
@@ -500,12 +515,7 @@ fn metal_scratch_high_water_mark_is_flat_after_warmup() {
             break;
         };
         let output = pair.metal.execute_step(&[plan]).expect("step executes");
-        marks.push(
-            pair.metal
-                .backend_mut()
-                .scratch()
-                .high_water_mark(),
-        );
+        marks.push(pair.metal.backend_mut().scratch().high_water_mark());
         scheduler.complete_step(output).expect("step commits");
     }
 

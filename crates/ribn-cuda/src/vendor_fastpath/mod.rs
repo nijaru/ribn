@@ -129,7 +129,10 @@ impl VendorFastPathPolicy {
     ///
     /// # Errors
     /// Returns `NotFound` for unknown kinds (none today; reserved for future paths).
-    pub fn descriptor(&self, kind: VendorFastPathKind) -> Result<&'static VendorFastPathDescriptor> {
+    pub fn descriptor(
+        &self,
+        kind: VendorFastPathKind,
+    ) -> Result<&'static VendorFastPathDescriptor> {
         VENDOR_FAST_PATH_DESCRIPTORS
             .iter()
             .find(|desc| desc.kind == kind)

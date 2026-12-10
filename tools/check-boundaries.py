@@ -7,42 +7,12 @@ import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ALLOWED = {
-    "ribn-foundation": set(),
-    "ribn-safetensors": {"ribn-foundation"},
-    "ribn-hf": {"ribn-safetensors"},
-    "ribn-batch": {"ribn-foundation"},
-    "engine-bert": {"engine-nvidia", "ribn-batch", "ribn-foundation", "ribn-hf"},
-    "engine-gemma4": {
-        "engine-metal",
-        "engine-nvidia",
-        "ribn",
-        "ribn-foundation",
-        "ribn-hf",
-        "ribn-safetensors",
-    },
-    "engine-inkling2": {"engine-gguf", "ribn"},
-    "engine-core": {"ribn-foundation"},
-    "ribn": {"ribn-foundation"},
-    "ribn-text": {
-        "engine-gemma4",
-        "engine-gguf",
-        "engine-qwen",
-        "ribn",
-        "ribn-foundation",
-        "ribn-hf",
-    },
-    "ribn-server": {"ribn-text"},
-    "engine-qwen": {
-        "engine-core",
-        "engine-gguf",
-        "engine-nvidia",
-        "ribn",
-        "ribn-foundation",
-    },
-    "engine-gguf": {"ribn-foundation"},
-    "engine-nvidia": {"engine-core", "ribn-foundation"},
-    "engine-metal": set(),
-    "ribn-cli": {"engine-gguf", "ribn-server", "ribn-text"},
+    "ribn-core": set(),
+    "ribn-models": {"ribn-core"},
+    "ribn-cuda": {"ribn-core", "ribn-models"},
+    "ribn-metal": {"ribn-core", "ribn-models"},
+    "ribn-server": {"ribn-core", "ribn-models"},
+    "ribn-cli": {"ribn-core", "ribn-cuda", "ribn-metal", "ribn-models", "ribn-server"},
 }
 
 
@@ -84,13 +54,17 @@ def main() -> int:
         "crates/gguf/src/qwen.rs",
         "crates/cli/src/local.rs",
         "crates/core/src/runtime.rs",
-        "crates/core/src/scheduler.rs",
         "crates/core/src/serving.rs",
         "crates/core/src/serving_runtime.rs",
         "crates/core/src/model.rs",
     ):
         if (ROOT / obsolete).exists():
             errors.append(f"{obsolete}: implementation is back in the wrong owner")
+    # The six-crate v2 workspace is the whole crate tree; a new crate must be
+    # added to members and to ALLOWED above, not appear unowned.
+    for path in sorted((ROOT / "crates").glob("*/Cargo.toml")):
+        if path.parent.name not in {m.rsplit("/", 1)[-1] for m in workspace["members"]}:
+            errors.append(f"{path.relative_to(ROOT)}: crate is not a workspace member")
     # The Qwen seam carries prepared batches, continuation state and device weight
     # bindings. A plan/description/capability layer between them was removed
     # because nothing read it; keep it from returning as bookkeeping.
@@ -104,7 +78,7 @@ def main() -> int:
         "struct BackendFeatures",
         "struct PolicyVersion",
     )
-    for path in sorted((ROOT / "crates" / "core" / "src").rglob("*.rs")):
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
         text = path.read_text()
         for symbol in removed_layer:
             if symbol in text:

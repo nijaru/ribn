@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
 use crate::radix::{InsertOutcome, PrefixNamespace, RadixCache, RadixNodeId};
-use crate::runner::{GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput};
+use crate::runner::{
+    GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput,
+};
 use crate::state::{KvBlock, KvBlockPool, KvGroupId, RecurrentPool, StateLayout};
 
 /// Unique request identifier managed by the scheduler.
@@ -171,9 +173,7 @@ impl Scheduler {
             ));
         }
         if config.max_model_len == 0 {
-            return Err(RibnError::InvalidConfig(
-                "max_model_len must be > 0".into(),
-            ));
+            return Err(RibnError::InvalidConfig("max_model_len must be > 0".into()));
         }
 
         let report = Self::capacity_report(&layout, &arena, config.max_model_len);
@@ -229,8 +229,9 @@ impl Scheduler {
         let total_pages = arena.total_pages as usize;
         let page_size = arena.page_size_bytes;
         let pages_per_max_seq = layout.pages_for_sequence(requested_max_model_len, page_size);
-        let max_feasible_concurrency_at_model_len =
-            total_pages.checked_div(pages_per_max_seq).unwrap_or(usize::MAX);
+        let max_feasible_concurrency_at_model_len = total_pages
+            .checked_div(pages_per_max_seq)
+            .unwrap_or(usize::MAX);
 
         // Binary-search exact maximum feasible model length at concurrency = 1.
         let mut lo = 0u32;
@@ -387,9 +388,8 @@ impl Scheduler {
         }
 
         let has_grammar = seqs.iter().any(|s| s.grammar_mask.is_some());
-        let sync_barrier = self.config.sync_step
-            || has_grammar
-            || self.layout.requires_recurrent_sync_barrier();
+        let sync_barrier =
+            self.config.sync_step || has_grammar || self.layout.requires_recurrent_sync_barrier();
 
         let plan = RankStepPlan {
             step_id: current_step,
@@ -506,9 +506,9 @@ impl Scheduler {
         {
             let best_wait_idx = self.pick_next_waiting(current_step);
             let candidate = &self.waiting[best_wait_idx];
-            let prefix = self
-                .radix
-                .match_prefix(candidate.spec.namespace, &candidate.all_tokens, true);
+            let prefix =
+                self.radix
+                    .match_prefix(candidate.spec.namespace, &candidate.all_tokens, true);
             let uncached_tokens = candidate.all_tokens.len() - prefix.matched_tokens;
             let chunk = uncached_tokens.min(*remaining_budget);
             let total_after_chunk = prefix.matched_tokens + chunk;
@@ -631,8 +631,7 @@ impl Scheduler {
                         duplicate_pages,
                     } => {
                         self.running[pos].pinned_nodes.push(node_id);
-                        self.arena
-                            .free_deferred(output.fence_id, duplicate_pages)?;
+                        self.arena.free_deferred(output.fence_id, duplicate_pages)?;
                     }
                 }
                 self.running[pos].cached_prefix_tokens += block_tokens;
@@ -754,8 +753,7 @@ impl Scheduler {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| {
-                    r.spec.req_id != protected_req_id
-                        && !scheduled_req_ids.contains(&r.spec.req_id)
+                    r.spec.req_id != protected_req_id && !scheduled_req_ids.contains(&r.spec.req_id)
                 })
                 .max_by_key(|(_, r)| r.admitted_step)
                 .map(|(i, _)| i);
