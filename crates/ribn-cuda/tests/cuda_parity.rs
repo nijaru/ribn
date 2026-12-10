@@ -591,7 +591,7 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
 
     // Drive one fresh CUDA runner through a turn at the given per-step
     // budget, returning the emitting-step logits and whether chunking happened.
-    fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> (Vec<f32>, bool) {
+    fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> ((Vec<f32>, Vec<f32>), bool) {
         let mut pair = pair(value);
         let layout = pair.cuda.state_layout().clone();
         let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
@@ -618,17 +618,27 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
             if plan.total_tokens() < prompt.len() {
                 saw_chunked = true;
             }
+            let (cpu_out, cpu_tensor) = pair
+                .cpu
+                .execute_step_with_logits(std::slice::from_ref(&plan))
+                .expect("cpu step executes");
             let (out, tensor) = pair
                 .cuda
                 .execute_step_with_logits(std::slice::from_ref(&plan))
                 .expect("cuda step executes");
             if !out.sampled_tokens.is_empty() {
+                let cpu_logits = pair
+                    .cpu
+                    .backend()
+                    .read_tensor_f32(&cpu_tensor.view)
+                    .expect("cpu logits read back");
                 let logits = pair
                     .cuda
                     .backend()
                     .read_f32(&tensor.view)
                     .expect("logits read back");
-                return (logits, saw_chunked);
+                let _ = cpu_out;
+                return ((cpu_logits, logits), saw_chunked);
             }
             scheduler.complete_step(out).expect("step commits");
         }
@@ -662,13 +672,18 @@ fn dense_hybrid_chunked_prefill_matches_single_step() {
 
     let mut base_diff = f32::NAN;
     for (name, v) in &variants {
-        let (chunked, did_chunk) = emit_logits(v, &prompt, 32);
-        let (single, _) = emit_logits(v, &prompt, 64);
+        let ((cpu_chunked, cuda_chunked), did_chunk) = emit_logits(v, &prompt, 32);
+        let ((cpu_single, cuda_single), _) = emit_logits(v, &prompt, 64);
         assert!(did_chunk, "{name}: budget-32 run must chunk");
-        let d = max_diff(&chunked, &single);
-        eprintln!("chunked-vs-single {name}: max|d|={d}");
+        eprintln!(
+            "{name}: cpu chunk-vs-single={} cuda-vs-cpu(single)={} cuda-vs-cpu(chunked)={} cuda chunk-vs-single={}",
+            max_diff(&cpu_chunked, &cpu_single),
+            max_diff(&cuda_single, &cpu_single),
+            max_diff(&cuda_chunked, &cpu_chunked),
+            max_diff(&cuda_chunked, &cuda_single),
+        );
         if *name == "base" {
-            base_diff = d;
+            base_diff = max_diff(&cuda_chunked, &cuda_single);
         }
     }
     assert_eq!(base_diff, 0.0, "base config must chunk identically");
