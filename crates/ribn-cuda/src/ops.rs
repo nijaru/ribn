@@ -43,8 +43,9 @@ const SCRATCH_ALIGN: usize = 256;
 /// Capacity of the shared per-step metadata region staged into the device meta buffer.
 const META_CAPACITY: usize = 8 * 1024 * 1024;
 /// Device staging for f32 activations cast to bf16 for the cuBLAS path
-/// (mixed bf16xf32 GemmEx is unsupported on sm_89). Sized for the largest
+/// (mixed bf16xf32 GEMM is unsupported on this arch). Sized for the largest
 /// decode-batch activation a `linear` can present (64 rows x 128K wide).
+#[allow(dead_code)]
 const BLAS_X_STAGING_BYTES: usize = 16 * 1024 * 1024;
 /// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
 const META_ALIGN: usize = 4;
@@ -139,6 +140,7 @@ struct LinearMeta {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 struct CastMeta {
     n: u32,
 }
@@ -1592,13 +1594,10 @@ impl CudaGpuOps {
             let n = rows as usize * in_features as usize;
             let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
             let meta = self.stage_struct(&CastMeta { n: n as u32 })?;
-            let meta_ptr = match self.meta_ptr_arg(meta) {
-                LaunchArg::Ptr(p) => p,
-                _ => {
-                    return Err(RibnError::Execution(
-                        "cast meta arg must be a pointer".into(),
-                    ));
-                }
+            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta) else {
+                return Err(RibnError::Execution(
+                    "cast meta arg must be a pointer".into(),
+                ));
             };
             let function = self
                 .functions
