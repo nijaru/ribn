@@ -43,6 +43,10 @@ struct ServeArgs {
     connection_deadline_secs: Option<u64>,
     max_model_len: Option<u32>,
     sync_step: bool,
+    /// Opt-in runtime FP8 weight quantization (CUDA backend only):
+    /// bf16 `linear` weights are quantized to FP8 e4m3 on first use and
+    /// served through the cuBLASLt scaled-matmul path. Accuracy-changing.
+    quantize_fp8: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -138,6 +142,7 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
         connection_deadline_secs: None,
         max_model_len: None,
         sync_step: false,
+        quantize_fp8: false,
     };
     let mut index = 0;
     while index < args.len() {
@@ -192,6 +197,10 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
             }
             "--sync-step" => {
                 parsed.sync_step = true;
+                index += 1;
+            }
+            "--quantize-fp8" => {
+                parsed.quantize_fp8 = true;
                 index += 1;
             }
             other if !other.starts_with('-') => {
@@ -908,8 +917,13 @@ fn build_runner(
     keep: &std::collections::HashSet<String>,
     scratch_bytes: usize,
     kv_pages: u32,
+    quantize_fp8: bool,
     timer: &mut PhaseTimer,
 ) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
+    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
+    if quantize_fp8 {
+        eprintln!("ribn: warning: --quantize-fp8 requires the CUDA backend; ignoring");
+    }
     #[cfg(all(target_os = "linux", feature = "cuda"))]
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
         result.map_err(|err| CliError(err.to_string()))
@@ -926,6 +940,7 @@ fn build_runner(
                 keep,
                 scratch_bytes,
                 kv_pages,
+                quantize_fp8,
             ))?);
         timer.mark("runner bind + H2D");
         Ok(runner)
@@ -1051,6 +1066,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         &keep,
         scratch_bytes,
         kv_pages,
+        args.quantize_fp8,
         &mut timer,
     )?;
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(tokenizer_thread
@@ -1184,6 +1200,7 @@ mod tests {
                 connection_deadline_secs: None,
                 max_model_len: Some(4096),
                 sync_step: true,
+                quantize_fp8: false,
             })
         );
         // Gate 0 harness spelling: positional artifact plus compatibility flags.

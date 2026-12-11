@@ -123,8 +123,8 @@ fn e4b_rollout_divergence() {
             CpuRefModelRunner::new(&arch, &plan, store.clone(), SCRATCH_BYTES).expect("cpu runner"),
         )
     };
-    let mut cuda =
-        CudaModelRunner::new(&arch, &plan, store, SCRATCH_BYTES, KV_PAGES).expect("cuda runner");
+    let mut cuda = CudaModelRunner::new(&arch, &plan, store, SCRATCH_BYTES, KV_PAGES, false)
+        .expect("cuda runner");
 
     for case in &cases {
         let cid = case["id"].as_str().unwrap_or("?");
