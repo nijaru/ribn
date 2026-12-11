@@ -218,7 +218,8 @@ ITL p50 11.7 ms (first run flipped case `57292220…` once; reruns
 259.4 / 85.2), quality PASS; c64 43.17 req/s TTFT 510.6 ms ITL
 68.3 ms (was 24.81 / 877.1 / 128.5), quality PASS; SLO16 good
 256/256 (was 25/256), TTFT p50 36.1 ms, ITL p50 18.6 ms. VLLM c32 sat
-at 45.59 req/s — Ribn is now within ~5% of it at c32.
+at 45.59 req/s under the original baseline runs — but see the
+opposite-order repeats below, which supersede that comparison.
 
 Scaling points re-run under the prefill-cuBLAS build (artifacts
 `ribn-c{8,16}-pfblas` + `quality-c{8,16}-pfblas`, `ribn-slo8-pfblas`;
@@ -228,6 +229,24 @@ ITL p50 20.2 ms, quality PASS (0 losses; vLLM c8 32.41 req/s); c16
 42.83 req/s); SLO8 good 256/256 (TTFT p50 34.8 ms, ITL p50 14.9 ms —
 matching the earlier budget-256 screen's 255/256 with no new
 violations). No near-tie flips in these runs.
+
+Opposite-order repeats (same-day paired reruns): Ribn repeats land
+within ~5% of the first prefill-cuBLAS runs (c32 41.69 req/s TTFT
+155.0 ms ITL 44.9 ms, quality PASS; c16 35.08 req/s, PASS), but fresh
+vLLM serves (`vllm-c{8,16,32}-pf2`) run ~30–40% faster than the
+original vLLM baselines (c8 38.51, c16 54.29, c32 59.90 req/s vs
+32.41/42.83/45.59 originally; quality vs the pf2 baselines still
+passes with 0 losses). The cause of the baseline drift is not
+identified (serve flags per the manifests match; machine state may
+have differed during the original runs), so same-day paired numbers
+are the current honest comparison: Ribn trails vLLM by ~30% at
+c8–c32 req/s (28.1 vs 38.5; 35–38 vs 54.3; 41.7–43.2 vs 59.9), with
+ITL p50 at c32 44–45 ms vs vLLM 30.1 ms. Decode step attribution at
+c32 (`RIBN_STEP_TIMING`, timing mode): kernel_events 17.4 ms/step —
+`linear_cublas` 231/step 9.47 ms (41%), `linear_gemv` 105.7/step
+3.41 ms, `rms_norm` 343/step 1.39 ms, `sdpa_paged` 1.23 ms; the
+single-row GEMV count at batch 32 is unexplained and is the next
+attribution target.
 
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
@@ -247,9 +266,10 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: opposite-arm-order repeats of the scaling runs, then
-decode step-cost attribution again (probe ITL 16.5 ms at c32:
-rms_norm and remaining GEMV shapes). The
+   Remaining: identify the single-row GEMV shapes in the c32 decode
+step (105.7/step, 3.41 ms) and reduce the 231/step cuBLAS call count
+(fused QKV/gate-up projections) and 343/step tiny `rms_norm` launches;
+c32/c64 vLLM pf2-quality pairings are complete. The
 decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
