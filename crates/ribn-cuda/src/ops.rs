@@ -578,7 +578,7 @@ impl Drop for CudaGpuOps {
         for &ev in &self.timing_events {
             // SAFETY: handles were created by this backend and are used nowhere else.
             unsafe {
-                cudarc::driver::sys::cuEventDestroy(ev as cudarc::driver::sys::CUevent);
+                cudarc::driver::sys::cuEventDestroy_v2(ev as cudarc::driver::sys::CUevent);
             }
         }
     }
@@ -1587,7 +1587,7 @@ impl CudaGpuOps {
                     let mut ms: f32 = 0.0;
                     // SAFETY: both events were recorded on this stream before the sync.
                     let r = unsafe {
-                        sys::cuEventElapsedTime(
+                        sys::cuEventElapsedTime_v2(
                             std::ptr::from_mut(&mut ms),
                             *start as sys::CUevent,
                             *end as sys::CUevent,
