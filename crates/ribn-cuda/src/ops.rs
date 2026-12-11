@@ -1715,10 +1715,10 @@ impl CudaGpuOps {
             rows.max(1)
         };
         let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
-        let mut row0: u32 = 0;
+        let mut tile_start: u32 = 0;
         let mut tile_idx = 0usize;
-        while row0 < rows {
-            let trows = tile_rows.min(rows - row0);
+        while tile_start < rows {
+            let trows = tile_rows.min(rows - tile_start);
             let (b_ptr, b_type) = if needs_cast {
                 use cudarc::driver::sys as drv;
                 let n = trows as usize * in_features as usize;
@@ -1736,7 +1736,7 @@ impl CudaGpuOps {
                 let x_ptr = x_pair
                     .0
                     .wrapping_add(x_pair.1)
-                    .wrapping_add(row0 as u64 * in_features as u64 * 4);
+                    .wrapping_add(tile_start as u64 * in_features as u64 * 4);
                 let mut argv: [*mut c_void; 3] = [
                     (&raw const x_ptr).cast_mut().cast(),
                     (&raw const staging).cast_mut().cast(),
@@ -1775,7 +1775,7 @@ impl CudaGpuOps {
             let c_ptr = out
                 .0
                 .wrapping_add(out.1)
-                .wrapping_add(row0 as u64 * out_features as u64 * 4);
+                .wrapping_add(tile_start as u64 * out_features as u64 * 4);
             // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
             // the buffers are owned by this backend and outlive the queued launch;
             // the handle is bound to this backend's stream, preserving launch order.
@@ -1810,7 +1810,7 @@ impl CudaGpuOps {
                     "cuBLAS GEMM failed: {st:?} (rows={rows} N={out_features} K={in_features} w={w_dtype:?} x={x_dtype:?} b_type={b_type:?})"
                 )));
             }
-            row0 += trows;
+            tile_start += trows;
             tile_idx += 1;
         }
         Ok(true)
@@ -1987,7 +1987,7 @@ impl CudaGpuOps {
             } else {
                 None
             };
-            match launch.kind {
+            match &launch.kind {
                 LaunchKind::Kernel => {
                     // Build the C argv on the stack (the common case; every
                     // kernel takes <= 12 args): one pointer per declared
@@ -2057,40 +2057,40 @@ impl CudaGpuOps {
                     fallback_metas,
                 } => {
                     let done = self.exec_blas_gemm(
-                        x,
-                        w,
-                        out,
-                        rows,
-                        out_features,
-                        in_features,
-                        w_dtype,
-                        x_dtype,
-                        &cast_metas,
+                        *x,
+                        *w,
+                        *out,
+                        *rows,
+                        *out_features,
+                        *in_features,
+                        *w_dtype,
+                        *x_dtype,
+                        cast_metas,
                     )?;
-                    if !done && prefill {
+                    if !done && *prefill {
                         // cuBLAS refused a prefill shape: recompute all rows
                         // with the WMMA kernel at this stream position (later
                         // tiles may have run already; beta=0 tiles overwrite).
                         self.launch_gemm_now(
-                            x,
-                            w,
-                            out,
-                            rows,
-                            out_features,
-                            in_features,
+                            *x,
+                            *w,
+                            *out,
+                            *rows,
+                            *out_features,
+                            *in_features,
                             fallback_metas.0,
                         )?;
                     } else if !done {
                         self.launch_batched_chunks_now(
-                            x,
-                            dtype_elem_bytes(x_dtype)?,
-                            w,
-                            out,
+                            *x,
+                            dtype_elem_bytes(*x_dtype)?,
+                            *w,
+                            *out,
                             4,
-                            rows as usize,
-                            out_features as usize,
-                            in_features as usize,
-                            fallback_metas,
+                            *rows as usize,
+                            *out_features as usize,
+                            *in_features as usize,
+                            *fallback_metas,
                         )?;
                     }
                 }
