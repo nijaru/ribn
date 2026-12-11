@@ -84,11 +84,17 @@ cfg). Sampling is honest: every runner samples greedily, so engine submit
 now rejects non-greedy requests (`temperature > 0`, `top_p < 1`, `top_k`,
 logprobs) and invalid ranges with `InvalidArgument`, and the HTTP layer maps
 admission `InvalidArgument` to 400 instead of 500 (this also fixed the
-grammar-factory-absent error, previously a 500). Remaining §5: implementing
-stochastic sampling and grammar-mask application in device sampling (the
-CLI still serves without a grammar factory and refuses structured output
-explicitly); logprobs remain unimplemented and unparseable at the wire
-(unknown-field 400).
+grammar-factory-absent error, previously a 500). Grammar-mask application
+landed (`40f73b7`): the CLI builds the llguidance factory from the HF
+tokenizer at startup (failure only disables structured output), the
+engine publishes each grammar sequence's current mask into a shared
+`GrammarMaskRegistry` before every step (removed on every terminal path),
+and the CUDA/Metal runners re-pick masked rows host-side with
+softcap-aware `masked_greedy_argmax`, failing closed when no mask was
+published. Verified on the 4090 with Gemma 4: schema requests return
+valid JSON even under an adversarial prose prompt; plain requests
+unaffected. Remaining §5: implementing stochastic sampling; logprobs
+remain unimplemented and unparseable at the wire (unknown-field 400).
 
 **Gate 0 evidence at HEAD (`691c0b3`) vs pinned vLLM 0.34.0** (RTX 4090,
 frozen 128-case SQuAD trace, greedy, cap 64, AIPerf 0.13.0; artifacts
