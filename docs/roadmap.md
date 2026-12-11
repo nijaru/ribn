@@ -242,11 +242,18 @@ have differed during the original runs), so same-day paired numbers
 are the current honest comparison: Ribn trails vLLM by ~30% at
 c8–c32 req/s (28.1 vs 38.5; 35–38 vs 54.3; 41.7–43.2 vs 59.9), with
 ITL p50 at c32 44–45 ms vs vLLM 30.1 ms. Decode step attribution at
-c32 (`RIBN_STEP_TIMING`, timing mode): kernel_events 17.4 ms/step —
-`linear_cublas` 231/step 9.47 ms (41%), `linear_gemv` 105.7/step
-3.41 ms, `rms_norm` 343/step 1.39 ms, `sdpa_paged` 1.23 ms; the
-single-row GEMV count at batch 32 is unexplained and is the next
-attribution target.
+c32 (`RIBN_STEP_TIMING`, clean c32-only run): kernel_events
+18.2 ms/step with `linear_cublas` 319.8/step at 13.0 ms (71% —
+bandwidth-bound on weight reads at ~850 GB/s, so projection fusion
+would save only launch overhead), `rms_norm` 343/step 1.41 ms,
+`sdpa_paged` 1.24 ms, `narrow_copy`+`residual_add` ~0.5 ms each. An
+earlier mixed run's high single-row `linear_gemv` count (105.7/step)
+was pollution from a c1 probe on the same timing server (clean run:
+16.1/step, 0.55 ms, from warmup/tail steps). Remaining decode levers:
+weight quantization (FP8 path, §6) and norm/residual fusion (~2 ms/step
+addressable); at this point mixed-load ITL is dominated by prefill
+steps sharing the step budget, where scheduling policy matters more
+than decode kernel cost.
 
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
@@ -266,10 +273,10 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: identify the single-row GEMV shapes in the c32 decode
-step (105.7/step, 3.41 ms) and reduce the 231/step cuBLAS call count
-(fused QKV/gate-up projections) and 343/step tiny `rms_norm` launches;
-c32/c64 vLLM pf2-quality pairings are complete. The
+   Remaining: weight-quantization (FP8) dispatch path qualification
+(§6) — decode is cuBLAS-weight-bandwidth-bound, so this is the
+remaining step-cost lever; norm/residual fusion (~2 ms/step) is
+secondary. The
 decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
