@@ -50,6 +50,13 @@ pub struct SchedulerConfig {
     pub max_wait_steps: u64,
     /// Force synchronous step barriers (`--sync-step`; default `true` in Milestone 1).
     pub sync_step: bool,
+    /// When > 0, cap total prefill tokens scheduled in a step that also
+    /// carries decode tokens (decode-protective chunking): prefill work
+    /// otherwise stretches the step every decode in it must wait out,
+    /// trading ITL for TTFT. Steps without decodes keep the full budget.
+    /// 0 disables the cap.
+    #[serde(default)]
+    pub prefill_cap_when_decoding: usize,
 }
 
 impl Default for SchedulerConfig {
@@ -60,6 +67,7 @@ impl Default for SchedulerConfig {
             max_model_len: 8192,
             max_wait_steps: 16,
             sync_step: true,
+            prefill_cap_when_decoding: 0,
         }
     }
 }
@@ -388,6 +396,9 @@ impl Scheduler {
         let mut scheduled_req_ids: Vec<RequestId> = Vec::new();
 
         self.schedule_running_decodes(&mut remaining_budget, &mut seqs, &mut scheduled_req_ids)?;
+        if !seqs.is_empty() && self.config.prefill_cap_when_decoding > 0 {
+            remaining_budget = remaining_budget.min(self.config.prefill_cap_when_decoding);
+        }
         self.schedule_running_prefills(&mut remaining_budget, &mut seqs, &mut scheduled_req_ids)?;
         self.admit_waiting_requests(current_step, &mut remaining_budget, &mut seqs)?;
 
