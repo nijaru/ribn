@@ -791,7 +791,12 @@ impl CudaGpuOps {
                     let st = unsafe { cbsys::cublasCreate_v2(std::ptr::from_mut(&mut handle)) };
                     if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && !handle.is_null() {
                         // SAFETY: fresh handle bound to this backend's stream for its life.
-                        let sst = unsafe { cbsys::cublasSetStream_v2(handle, stream.cu_stream()) };
+                        let sst = unsafe {
+                            cbsys::cublasSetStream_v2(
+                                handle,
+                                stream.cu_stream() as *mut cbsys::CUstream_st,
+                            )
+                        };
                         if sst == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                             Some(handle as usize)
                         } else {
