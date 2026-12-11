@@ -203,6 +203,23 @@ Gate0 c32 bench moves only 24.07→24.54 req/s, ITL p50 86.0→85.2 ms
 (quality PASS, artifact `ribn-c32-blas3`) — prefill steps (WMMA GEMM
 rows>64) now dominate mixed-load step time, which is the next lever.
 
+cuBLAS for prefill (rows > 64) followed (`49023eb`): a standalone
+bench showed cast+cuBLAS beating the WMMA `linear_gemm` by 2.3–4.4x
+at every Gemma 4 shape (rows 128–1024; e.g. K2560/N10240 rows=1024:
+0.34 ms vs 0.77 ms). Prefill now routes through the same cuBLAS
+pending-launch kind with row-tiled bf16 cast staging (tiles bound the
+16 MiB staging buffer; one pre-staged `CastMeta` per tile) and a WMMA
+`linear_gemm` fallback when cuBLAS refuses a shape. Desktop at HEAD
+(artifacts `ribn-c{1,32,64}-pfblas`, `ribn-slo16-pfblas`, matching
+quality dirs): synthetic parity 7/7; c1 6.88 req/s TTFT p50 22.4 ms
+ITL p50 11.7 ms (first run flipped case `57292220…` once; reruns
+`ribn-c1-pfblas{2,3}` PASS, 0 losses — same near-tie class as
+`5725d8a3…`); c32 43.20 req/s TTFT 130.9 ms ITL 44.4 ms (was 24.54 /
+259.4 / 85.2), quality PASS; c64 43.17 req/s TTFT 510.6 ms ITL
+68.3 ms (was 24.81 / 877.1 / 128.5), quality PASS; SLO16 good
+256/256 (was 25/256), TTFT p50 36.1 ms, ITL p50 18.6 ms. VLLM c32 sat
+at 45.59 req/s — Ribn is now within ~5% of it at c32.
+
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
 need a gcc-15 host shim on this box — nvcc rejects the default gcc-16):
@@ -221,9 +238,10 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: ITL at c32+ in mixed load is now prefill-step bound —
-evaluate cuBLAS for the prefill (rows>64) path next (row-tiled cast
-staging), then opposite-arm-order scaling repeats. The
+   Remaining: re-run the c8/c16 scaling points and SLO8 under the
+prefill-cuBLAS build, opposite-arm-order repeats, then decode
+step-cost attribution again (probe ITL 16.5 ms at c32: rms_norm and
+remaining GEMV shapes). The
 decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
