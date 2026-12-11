@@ -49,8 +49,11 @@ fn dense(name: &str, shape: &[usize], seed: u32, dtype: DType) -> StoredWeight {
     let elements: usize = shape.iter().product();
     let mut wave = Wave(seed);
     let mut values = Vec::with_capacity(elements);
+    // Layer scalars are O(1) multipliers in real checkpoints; tiny random
+    // values would crush logit margins and make rollouts tie-sensitive.
+    let fill = name.ends_with("layer_scalar");
     for _ in 0..elements {
-        values.push(wave.next() * 0.05);
+        values.push(if fill { 1.0 } else { wave.next() * 0.05 });
     }
     let data: Vec<u8> = match dtype {
         DType::Fp32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
