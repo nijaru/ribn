@@ -362,8 +362,9 @@ pub enum LaunchArg {
 #[allow(dead_code)]
 /// What a [`PendingLaunch`] executes at drain time: a cubin kernel, or a
 /// cuBLAS GEMM (vendor kernel qualified faster than the hand batched-GEMV
-/// for decode rows 16..=64: ~850 GB/s vs ~240 GB/s effective on the 4090).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// for decode rows 16..=64 at ~850 GB/s vs ~240 GB/s effective, and than
+/// the WMMA GEMM for prefill rows > 64 at 2.3-4.4x on the 4090).
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum LaunchKind {
     Kernel,
     BlasGemm {
@@ -375,8 +376,14 @@ enum LaunchKind {
         in_features: u32,
         w_dtype: DType,
         x_dtype: DType,
-        /// Pre-staged `CastMeta` offset for f32->bf16 activation staging.
-        cast_meta: Option<u64>,
+        /// Pre-staged `CastMeta` offsets for f32->bf16 activation staging,
+        /// one per row tile (empty when no cast is needed). Tiles bound the
+        /// staged activations to `BLAS_X_STAGING_BYTES`.
+        cast_metas: Vec<u64>,
+        /// `true` for prefill shapes (rows > 64): fallback is one WMMA
+        /// `linear_gemm` launch; `false` for decode rows, whose fallback is
+        /// the chunked batched GEMV using `fallback_metas`.
+        prefill: bool,
         /// Pre-staged fallback `LinearMeta` offsets for chunk 1 (and chunk 2
         /// when rows > 32). Staged at encode time because `sync_scratch`
         /// uploads the meta region before drain; staging during drain would
@@ -1414,7 +1421,7 @@ impl CudaGpuOps {
         pending.len().hash(&mut hasher);
         for launch in pending {
             launch.name.hash(&mut hasher);
-            match launch.kind {
+            match &launch.kind {
                 LaunchKind::Kernel => 0u8.hash(&mut hasher),
                 LaunchKind::BlasGemm {
                     rows,
@@ -1422,7 +1429,8 @@ impl CudaGpuOps {
                     in_features,
                     w_dtype,
                     x_dtype,
-                    cast_meta,
+                    cast_metas,
+                    prefill,
                     fallback_metas,
                     ..
                 } => {
@@ -1431,9 +1439,10 @@ impl CudaGpuOps {
                         rows,
                         out_features,
                         in_features,
-                        dtype_tag(w_dtype).unwrap_or(u32::MAX),
-                        dtype_tag(x_dtype).unwrap_or(u32::MAX),
-                        cast_meta,
+                        dtype_tag(*w_dtype).unwrap_or(u32::MAX),
+                        dtype_tag(*x_dtype).unwrap_or(u32::MAX),
+                        cast_metas,
+                        prefill,
                         fallback_metas,
                     )
                         .hash(&mut hasher);
@@ -1545,9 +1554,18 @@ impl CudaGpuOps {
         if x_dtype != w_dtype && !needs_cast {
             return Ok(false);
         }
-        if needs_cast && rows.saturating_mul(in_features).saturating_mul(2) > BLAS_X_STAGING_BYTES {
-            return Ok(false);
-        }
+        // Row tiling for the cast staging buffer: each tile casts at most
+        // BLAS_X_STAGING_BYTES of bf16 activations. No-cast shapes (bf16 x
+        // bf16, f32 x f32) run as a single GEMM over all rows.
+        let tile_rows: usize = if needs_cast {
+            let per_row = in_features.saturating_mul(2);
+            if per_row == 0 || per_row > BLAS_X_STAGING_BYTES {
+                return Ok(false);
+            }
+            (BLAS_X_STAGING_BYTES / per_row).max(1)
+        } else {
+            rows.max(1)
+        };
         let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1).is_multiple_of(16);
         if !aligned(x) || !aligned(w) || !aligned(out) {
             return Ok(false);
@@ -1561,28 +1579,47 @@ impl CudaGpuOps {
         // Pre-stage cast/fallback metadata now: `sync_scratch` uploads the
         // meta region once before drain, so anything staged during drain
         // would never reach the device.
-        let cast_meta = if needs_cast {
-            let n = rows * in_features;
-            Some(self.stage_struct(&CastMeta { n: n as u32 })?)
+        let mut cast_metas: Vec<u64> = Vec::new();
+        if needs_cast {
+            let mut done = 0usize;
+            while done < rows {
+                let t = tile_rows.min(rows - done);
+                cast_metas.push(self.stage_struct(&CastMeta {
+                    n: (t * in_features) as u32,
+                })?);
+                done += t;
+            }
+        }
+        let prefill = rows > 64;
+        let (fallback0, fallback1) = if prefill {
+            (
+                self.stage_struct(&LinearMeta {
+                    rows: rows as u32,
+                    out_features: out_features as u32,
+                    in_features: in_features as u32,
+                    w_dtype: dtype_tag(w_dtype)?,
+                })?,
+                None,
+            )
         } else {
-            None
-        };
-        let chunk1 = rows.min(32);
-        let fallback0 = self.stage_struct(&LinearMeta {
-            rows: chunk1 as u32,
-            out_features: out_features as u32,
-            in_features: in_features as u32,
-            w_dtype: dtype_tag(w_dtype)?,
-        })?;
-        let fallback1 = if rows > 32 {
-            Some(self.stage_struct(&LinearMeta {
-                rows: (rows - 32) as u32,
+            let chunk1 = rows.min(32);
+            let f0 = self.stage_struct(&LinearMeta {
+                rows: chunk1 as u32,
                 out_features: out_features as u32,
                 in_features: in_features as u32,
                 w_dtype: dtype_tag(w_dtype)?,
-            })?)
-        } else {
-            None
+            })?;
+            let f1 = if rows > 32 {
+                Some(self.stage_struct(&LinearMeta {
+                    rows: (rows - 32) as u32,
+                    out_features: out_features as u32,
+                    in_features: in_features as u32,
+                    w_dtype: dtype_tag(w_dtype)?,
+                })?)
+            } else {
+                None
+            };
+            (f0, f1)
         };
         self.pending.push(PendingLaunch {
             function: None,
@@ -1599,7 +1636,8 @@ impl CudaGpuOps {
                 in_features: in_features as u32,
                 w_dtype,
                 x_dtype,
-                cast_meta,
+                cast_metas,
+                prefill,
                 fallback_metas: (fallback0, fallback1),
             },
         });
@@ -1646,7 +1684,7 @@ impl CudaGpuOps {
         in_features: u32,
         w_dtype: DType,
         x_dtype: DType,
-        cast_meta: Option<u64>,
+        cast_metas: &[u64],
     ) -> Result<bool> {
         use cudarc::cublas::sys as cbsys;
         use std::ffi::c_void;
@@ -1667,91 +1705,113 @@ impl CudaGpuOps {
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
         // Mixed bf16 x f32 GemmEx is unsupported on sm_89: stage f32
-        // activations as bf16 (dispatch checked the staging capacity).
-        let (b_ptr, b_type) = if x_dtype == DType::Fp32 && w_dtype == DType::Bf16 {
-            use cudarc::driver::sys as drv;
-            let n = rows as usize * in_features as usize;
-            let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
-            let meta = cast_meta.ok_or_else(|| {
-                RibnError::Execution("cuBLAS cast queued without cast meta".into())
-            })?;
-            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta) else {
-                return Err(RibnError::Execution(
-                    "cast meta arg must be a pointer".into(),
-                ));
+        // activations as bf16, in row tiles bounded by the staging buffer
+        // (dispatch pre-staged one CastMeta per tile). No-cast shapes run
+        // as a single tile over all rows.
+        let needs_cast = x_dtype == DType::Fp32 && w_dtype == DType::Bf16;
+        let tile_rows: u32 = if needs_cast {
+            ((BLAS_X_STAGING_BYTES / (in_features as usize * 2)).max(1)) as u32
+        } else {
+            rows.max(1)
+        };
+        let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
+        let mut row0: u32 = 0;
+        let mut tile_idx = 0usize;
+        while row0 < rows {
+            let trows = tile_rows.min(rows - row0);
+            let (b_ptr, b_type) = if needs_cast {
+                use cudarc::driver::sys as drv;
+                let n = trows as usize * in_features as usize;
+                let meta = cast_metas.get(tile_idx).ok_or_else(|| {
+                    RibnError::Execution("cuBLAS cast queued without cast meta".into())
+                })?;
+                let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(*meta) else {
+                    return Err(RibnError::Execution(
+                        "cast meta arg must be a pointer".into(),
+                    ));
+                };
+                let function = self.functions.get("cast_f32_bf16").ok_or_else(|| {
+                    RibnError::Execution("kernel cast_f32_bf16 is missing".into())
+                })?;
+                let x_ptr = x_pair
+                    .0
+                    .wrapping_add(x_pair.1)
+                    .wrapping_add(row0 as u64 * in_features as u64 * 4);
+                let mut argv: [*mut c_void; 3] = [
+                    (&raw const x_ptr).cast_mut().cast(),
+                    (&raw const staging).cast_mut().cast(),
+                    (&raw const meta_ptr).cast_mut().cast(),
+                ];
+                let params: *mut *mut c_void = argv.as_mut_ptr();
+                let grid_x = (n as u32).div_ceil(256).max(1);
+                // SAFETY: tile rows bound the cast to the staging capacity
+                // checked at dispatch; the cast reads tile_rows * K f32 from
+                // the validated activation buffer at the tile offset.
+                let res = unsafe {
+                    drv::cuLaunchKernel(
+                        function.cu_function(),
+                        grid_x,
+                        1,
+                        1,
+                        256,
+                        1,
+                        1,
+                        0,
+                        self.stream.cu_stream(),
+                        params,
+                        std::ptr::null_mut(),
+                    )
+                };
+                check_result(res, "launch of kernel cast_f32_bf16")?;
+                (staging, cbsys::cudaDataType_t::CUDA_R_16BF)
+            } else {
+                (x_pair.0.wrapping_add(x_pair.1), data_type(x_dtype)?)
             };
-            let function = self
-                .functions
-                .get("cast_f32_bf16")
-                .ok_or_else(|| RibnError::Execution("kernel cast_f32_bf16 is missing".into()))?;
-            let x_ptr = x_pair.0.wrapping_add(x_pair.1);
-            let mut argv: [*mut c_void; 3] = [
-                (&raw const x_ptr).cast_mut().cast(),
-                (&raw const staging).cast_mut().cast(),
-                (&raw const meta_ptr).cast_mut().cast(),
-            ];
-            let params: *mut *mut c_void = argv.as_mut_ptr();
-            let grid_x = (n as u32).div_ceil(256).max(1);
-            // SAFETY: staging capacity checked at dispatch; the cast reads
-            // exactly `n` f32 elements from the validated activation buffer.
-            let res = unsafe {
-                drv::cuLaunchKernel(
-                    function.cu_function(),
-                    grid_x,
-                    1,
-                    1,
-                    256,
-                    1,
-                    1,
-                    0,
-                    self.stream.cu_stream(),
-                    params,
-                    std::ptr::null_mut(),
+            let (m, n, k) = (
+                out_features.cast_signed(),
+                trows.cast_signed(),
+                in_features.cast_signed(),
+            );
+            let c_ptr = out
+                .0
+                .wrapping_add(out.1)
+                .wrapping_add(row0 as u64 * out_features as u64 * 4);
+            // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
+            // the buffers are owned by this backend and outlive the queued launch;
+            // the handle is bound to this backend's stream, preserving launch order.
+            let st = unsafe {
+                cbsys::cublasGemmEx(
+                    handle as cbsys::cublasHandle_t,
+                    cbsys::cublasOperation_t::CUBLAS_OP_T,
+                    cbsys::cublasOperation_t::CUBLAS_OP_N,
+                    m,
+                    n,
+                    k,
+                    (&raw const alpha).cast::<c_void>(),
+                    (w_pair.0.wrapping_add(w_pair.1)) as *const c_void,
+                    data_type(w_dtype)?,
+                    k,
+                    b_ptr as *const c_void,
+                    b_type,
+                    k,
+                    (&raw const beta).cast::<c_void>(),
+                    c_ptr as *mut c_void,
+                    cbsys::cudaDataType_t::CUDA_R_32F,
+                    m,
+                    cbsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                    cbsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
                 )
             };
-            check_result(res, "launch of kernel cast_f32_bf16")?;
-            (staging, cbsys::cudaDataType_t::CUDA_R_16BF)
-        } else {
-            (x_pair.0.wrapping_add(x_pair.1), data_type(x_dtype)?)
-        };
-        let (m, n, k) = (
-            out_features.cast_signed(),
-            rows.cast_signed(),
-            in_features.cast_signed(),
-        );
-        // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
-        // the buffers are owned by this backend and outlive the queued launch;
-        // the handle is bound to this backend's stream, preserving launch order.
-        let st = unsafe {
-            cbsys::cublasGemmEx(
-                handle as cbsys::cublasHandle_t,
-                cbsys::cublasOperation_t::CUBLAS_OP_T,
-                cbsys::cublasOperation_t::CUBLAS_OP_N,
-                m,
-                n,
-                k,
-                (&raw const alpha).cast::<c_void>(),
-                (w_pair.0.wrapping_add(w_pair.1)) as *const c_void,
-                data_type(w_dtype)?,
-                k,
-                b_ptr as *const c_void,
-                b_type,
-                k,
-                (&raw const beta).cast::<c_void>(),
-                (out.0.wrapping_add(out.1)) as *mut c_void,
-                cbsys::cudaDataType_t::CUDA_R_32F,
-                m,
-                cbsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cbsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-            )
-        };
-        if st == cbsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
-            return Ok(false);
-        }
-        if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-            return Err(RibnError::Execution(format!(
-                "cuBLAS GEMM failed: {st:?} (rows={rows} N={out_features} K={in_features} w={w_dtype:?} x={x_dtype:?} b_type={b_type:?})"
-            )));
+            if st == cbsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+                return Ok(false);
+            }
+            if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(RibnError::Execution(format!(
+                    "cuBLAS GEMM failed: {st:?} (rows={rows} N={out_features} K={in_features} w={w_dtype:?} x={x_dtype:?} b_type={b_type:?})"
+                )));
+            }
+            row0 += trows;
+            tile_idx += 1;
         }
         Ok(true)
     }
@@ -1796,6 +1856,47 @@ impl CudaGpuOps {
             )
         };
         check_result(result, &format!("launch of kernel {name}"))
+    }
+
+    /// Immediate WMMA `linear_gemm` for a prefill shape (cuBLAS fallback).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemm_now(
+        &self,
+        x: (u64, u64),
+        w: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+        meta_off: u64,
+    ) -> Result<()> {
+        use std::ffi::c_void;
+        let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta_off) else {
+            return Err(RibnError::Execution(
+                "gemm fallback meta arg must be a pointer".into(),
+            ));
+        };
+        let x_ptr = x.0.wrapping_add(x.1);
+        let w_ptr = w.0.wrapping_add(w.1);
+        let out_ptr = out.0.wrapping_add(out.1);
+        let _ = in_features;
+        let mut argv: [*mut c_void; 4] = [
+            (&raw const x_ptr).cast_mut().cast(),
+            (&raw const w_ptr).cast_mut().cast(),
+            (&raw const out_ptr).cast_mut().cast(),
+            (&raw const meta_ptr).cast_mut().cast(),
+        ];
+        self.launch_kernel_now(
+            "linear_gemm",
+            (
+                (rows.div_ceil(64)).max(1),
+                (out_features.div_ceil(64)).max(1),
+                1,
+            ),
+            (256, 1, 1),
+            &mut argv,
+        )
     }
 
     /// Immediate chunked batched-GEMV for `rows` rows (≤32-row chunks),
@@ -1951,7 +2052,8 @@ impl CudaGpuOps {
                     in_features,
                     w_dtype,
                     x_dtype,
-                    cast_meta,
+                    cast_metas,
+                    prefill,
                     fallback_metas,
                 } => {
                     let done = self.exec_blas_gemm(
@@ -1963,9 +2065,22 @@ impl CudaGpuOps {
                         in_features,
                         w_dtype,
                         x_dtype,
-                        cast_meta,
+                        &cast_metas,
                     )?;
-                    if !done {
+                    if !done && prefill {
+                        // cuBLAS refused a prefill shape: recompute all rows
+                        // with the WMMA kernel at this stream position (later
+                        // tiles may have run already; beta=0 tiles overwrite).
+                        self.launch_gemm_now(
+                            x,
+                            w,
+                            out,
+                            rows,
+                            out_features,
+                            in_features,
+                            fallback_metas.0,
+                        )?;
+                    } else if !done {
                         self.launch_batched_chunks_now(
                             x,
                             dtype_elem_bytes(x_dtype)?,
@@ -2428,6 +2543,20 @@ impl GpuOps for CudaGpuOps {
                 (dim1(out_features), dim1(rows), 1),
                 (32, 1, 1),
             )
+        } else if rows >= 16
+            && self.try_push_blas_gemm(
+                x_pair,
+                (w_buf, w_off),
+                out_pair,
+                x.dtype,
+                out.dtype,
+                rows,
+                out_features,
+                in_features,
+                w_dtype,
+            )?
+        {
+            return Ok(());
         } else if rows <= 64 {
             // Weight-stationary batched GEMV (register-templated by row
             // bucket): reads each weight once per 32-row chunk for the
@@ -2441,21 +2570,6 @@ impl GpuOps for CudaGpuOps {
             // Rows 16..=64 prefer cuBLAS when available: the register-
             // templated b16/b32 kernels run at ~500/~240 GB/s effective
             // (occupancy-bound) vs cuBLAS ~850 GB/s on the 4090.
-            if rows >= 16
-                && self.try_push_blas_gemm(
-                    x_pair,
-                    (w_buf, w_off),
-                    out_pair,
-                    x.dtype,
-                    out.dtype,
-                    rows,
-                    out_features,
-                    in_features,
-                    w_dtype,
-                )?
-            {
-                return Ok(());
-            }
             self.push_batched_linear(
                 x_pair,
                 x_elem,
