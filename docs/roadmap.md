@@ -93,8 +93,21 @@ and the CUDA/Metal runners re-pick masked rows host-side with
 softcap-aware `masked_greedy_argmax`, failing closed when no mask was
 published. Verified on the 4090 with Gemma 4: schema requests return
 valid JSON even under an adversarial prose prompt; plain requests
-unaffected. Remaining §5: implementing stochastic sampling; logprobs
-remain unimplemented and unparseable at the wire (unknown-field 400).
+unaffected. Stochastic sampling landed (`2a4412c`): a shared core sampler
+(temperature/top-k/top-p over softcapped, mask-filtered candidates; seeded
+splitmix64 uniform at the absolute emission position, so results are
+batch-invariant and reproducible per seed) runs host-side in all three
+runners for non-greedy rows, forced onto sync-barrier steps by the
+scheduler; greedy rows keep the device argmax fast path. Logprob reporting
+landed (`76deb76`): sampled-token logprob plus top-k alternatives
+(temperature-free model distribution; EOS terminators excluded) flow
+runner → scheduler → engine → API as chat `logprobs.content` entries
+(streaming and non-streaming) and the legacy completions parallel-array
+object; `top_logprobs` is capped at 20 and requires `logprobs: true` on
+chat. Both verified on the 4090 with Gemma 4 (seed-identical repeats,
+`top_k=1` ≡ greedy, top-1 logprob ≡ greedy token). §5 is complete;
+per-row device masked/stochastic sampling remains a possible optimization
+(the host readback already reuses the qualified grammar contract).
 
 **Gate 0 evidence at HEAD (`691c0b3`) vs pinned vLLM 0.34.0** (RTX 4090,
 frozen 128-case SQuAD trace, greedy, cap 64, AIPerf 0.13.0; artifacts
