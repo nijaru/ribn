@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math.h>
 #include <mma.h>
@@ -180,6 +181,11 @@ struct ClearMeta {
 
 struct CastMeta {
   uint32_t n;
+};
+
+struct QuantMeta {
+  uint32_t rows;
+  uint32_t k;
 };
 
 struct MoeGemmMeta {
@@ -1496,6 +1502,88 @@ extern "C" __global__ void cast_f32_bf16(const float* x, unsigned char* out,
   size_t tid = global_tid();
   if (tid < m->n) {
     reinterpret_cast<__nv_bfloat16*>(out)[tid] = __float2bfloat16_rn(x[tid]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FP8 (e4m3) quantization for the cuBLASLt scaled-matmul path. One block
+// (256 threads) per row/channel: amax over the row, scale = amax / 448
+// (e4m3 finite max; zero rows use scale 1 with all-zero codes), then cast
+// x / scale with round-to-nearest-even. The companion GEMM multiplies the
+// codes back by the per-row/per-channel scales (OUTER_VEC_32F modes).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+__device__ __forceinline__ float block_amax_reduce(float v) {
+  __shared__ float red[256];
+  red[threadIdx.x] = v;
+  __syncthreads();
+  for (uint32_t s = 128; s > 0; s >>= 1) {
+    if (threadIdx.x < s) red[threadIdx.x] = fmaxf(red[threadIdx.x], red[threadIdx.x + s]);
+    __syncthreads();
+  }
+  return red[0];
+}
+
+__device__ __forceinline__ unsigned char quantize_e4m3(float v, float inv_scale) {
+  __nv_fp8_e4m3 code = __nv_fp8_e4m3(v * inv_scale);
+  return code.__x;
+}
+
+}  // namespace
+
+extern "C" __global__ void quantize_act_fp8(const float* x, unsigned char* out,
+                                            float* scales,
+                                            const unsigned char* meta_ptr) {
+  const QuantMeta* m = reinterpret_cast<const QuantMeta*>(meta_ptr);
+  const uint32_t row = blockIdx.x;
+  if (row >= m->rows) return;
+  const float* xr = x + static_cast<size_t>(row) * m->k;
+  float amax = 0.0f;
+  for (uint32_t k = threadIdx.x; k < m->k; k += blockDim.x) {
+    amax = fmaxf(amax, fabsf(xr[k]));
+  }
+  amax = block_amax_reduce(amax);
+  __shared__ float scale_s;
+  if (threadIdx.x == 0) {
+    const float scale = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+    scale_s = scale;
+    scales[row] = scale;
+  }
+  __syncthreads();
+  const float inv = 1.0f / scale_s;
+  unsigned char* orow = out + static_cast<size_t>(row) * m->k;
+  for (uint32_t k = threadIdx.x; k < m->k; k += blockDim.x) {
+    orow[k] = quantize_e4m3(xr[k], inv);
+  }
+}
+
+extern "C" __global__ void quantize_w_fp8(const unsigned char* w, unsigned char* out,
+                                          float* scales,
+                                          const unsigned char* meta_ptr) {
+  const QuantMeta* m = reinterpret_cast<const QuantMeta*>(meta_ptr);
+  const uint32_t ch = blockIdx.x;
+  if (ch >= m->rows) return;
+  const unsigned char* wr = w + static_cast<size_t>(ch) * m->k * 2u;
+  float amax = 0.0f;
+  for (uint32_t k = threadIdx.x; k < m->k; k += blockDim.x) {
+    const float v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(wr)[k]);
+    amax = fmaxf(amax, fabsf(v));
+  }
+  amax = block_amax_reduce(amax);
+  __shared__ float scale_s;
+  if (threadIdx.x == 0) {
+    const float scale = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+    scale_s = scale;
+    scales[ch] = scale;
+  }
+  __syncthreads();
+  const float inv = 1.0f / scale_s;
+  unsigned char* orow = out + static_cast<size_t>(ch) * m->k;
+  for (uint32_t k = threadIdx.x; k < m->k; k += blockDim.x) {
+    const float v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(wr)[k]);
+    orow[k] = quantize_e4m3(v, inv);
   }
 }
 

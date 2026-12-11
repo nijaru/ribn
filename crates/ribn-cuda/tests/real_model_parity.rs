@@ -104,8 +104,8 @@ fn e4b_cuda_matches_cpu_greedy() {
 
     let mut cpu =
         CpuRefModelRunner::new(&arch, &plan, store.clone(), SCRATCH_BYTES).expect("cpu runner");
-    let mut cuda =
-        CudaModelRunner::new(&arch, &plan, store, SCRATCH_BYTES, KV_PAGES).expect("cuda runner");
+    let mut cuda = CudaModelRunner::new(&arch, &plan, store, SCRATCH_BYTES, KV_PAGES, false)
+        .expect("cuda runner");
 
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
     let mut scheduler = Scheduler::new(

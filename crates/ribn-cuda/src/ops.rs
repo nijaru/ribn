@@ -50,12 +50,16 @@ const BLAS_X_STAGING_BYTES: usize = 16 * 1024 * 1024;
 /// cuBLAS workspace for split-K heuristic kernels.
 #[allow(dead_code)]
 const BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
+/// Row capacity of the FP8 activation-scale staging buffer (f32 per row).
+/// `linear` calls above this row count fall back to the bf16 vendor path.
+#[allow(dead_code)]
+const FP8_ACT_SCALES_ROWS: usize = 65_536;
 /// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
 const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 27] = [
+const KERNELS: [&str; 29] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -83,6 +87,8 @@ const KERNELS: [&str; 27] = [
     "sample_greedy",
     "argmax_reduce",
     "cast_f32_bf16",
+    "quantize_act_fp8",
+    "quantize_w_fp8",
 ];
 
 // ---------------------------------------------------------------------------
@@ -146,6 +152,16 @@ struct LinearMeta {
 #[allow(dead_code)]
 struct CastMeta {
     n: u32,
+}
+
+/// Mirrors `QuantMeta` in `kernels.cu` (rows = token rows for activations,
+/// output channels for weights; the `rows` field carries the channel count).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct QuantMeta {
+    rows: u32,
+    k: u32,
 }
 
 #[repr(C)]
@@ -390,6 +406,24 @@ enum LaunchKind {
         /// never reach the device.
         fallback_metas: (u64, Option<u64>),
     },
+    /// FP8 (e4m3) scaled matmul via cuBLASLt: the weight operand is the
+    /// lazily quantized FP8 copy keyed by `w_key` (original buffer pair);
+    /// activations were quantized into staging by a preceding pending
+    /// `quantize_act_fp8` launch. Per-output-channel weight scales and
+    /// per-token activation scales (`OUTER_VEC_32F`). `x`/`w`/`x_dtype`
+    /// carry the original bf16 operands for the hand-kernel fallback.
+    BlasLtFp8 {
+        x: (u64, u64),
+        w: (u64, u64),
+        x_dtype: DType,
+        w_key: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+        prefill: bool,
+        fallback_metas: (u64, Option<u64>),
+    },
 }
 
 #[derive(Debug)]
@@ -621,7 +655,38 @@ pub struct CudaGpuOps {
     /// `None` if allocation failed — the kernel fallback covers refusals.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     blas_workspace: Option<CudaSlice<u8>>,
+    /// cuBLASLt handle (raw `cublasLtHandle_t` as usize) for the FP8 scaled
+    /// matmul path; `None` when creation failed — FP8 dispatch then falls
+    /// back to the bf16 cuBLAS/hand paths.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    cublaslt: Option<usize>,
+    /// FP8 activation staging for the cuBLASLt path (same capacity budget
+    /// as `blas_x_bf16`; one byte per element).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    blas_x_fp8: CudaSlice<u8>,
+    /// Per-token activation scales for the FP8 path (`FP8_ACT_SCALES_ROWS`
+    /// f32 slots).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    blas_act_scales: CudaSlice<u8>,
+    /// Lazily quantized FP8 weight copies keyed by the original
+    /// `(device_ptr, offset)` pair; populated on first FP8 `linear` use.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fp8_weights: HashMap<(u64, u64), Fp8Weight>,
+    /// Opt-in runtime weight quantization for `linear` at rows >= 16:
+    /// bf16 weights are quantized to FP8 e4m3 on first use and the
+    /// cuBLASLt scaled path replaces bf16 cuBLAS (~1.9x weight-bandwidth
+    /// bound shapes on sm_89). Default off; accuracy-changing.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fp8_quantize: bool,
     layout: StateLayout,
+}
+
+/// FP8 e4m3 copy of one bf16 weight plus its per-output-channel f32 scales.
+/// Populated lazily by the quantize launch enqueued at first FP8 use.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+struct Fp8Weight {
+    data: CudaSlice<u8>,
+    scales: CudaSlice<u8>,
 }
 
 /// Destroy every captured CUDA graph exec. Runs before fields drop, while the
@@ -629,10 +694,22 @@ pub struct CudaGpuOps {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl Drop for CudaGpuOps {
     fn drop(&mut self) {
-        if self.graphs.is_empty() && self.timing_events.is_empty() && self.cublas.is_none() {
+        if self.graphs.is_empty()
+            && self.timing_events.is_empty()
+            && self.cublas.is_none()
+            && self.cublaslt.is_none()
+        {
             return;
         }
         let _ = self.ctx.bind_to_thread();
+        if let Some(handle) = self.cublaslt {
+            // SAFETY: handle created by this backend in `new` and used nowhere else.
+            unsafe {
+                cudarc::cublaslt::sys::cublasLtDestroy(
+                    handle as cudarc::cublaslt::sys::cublasLtHandle_t,
+                );
+            }
+        }
         if let Some(handle) = self.cublas {
             // SAFETY: handle created by this backend in `new` and used nowhere else.
             unsafe {
@@ -799,6 +876,18 @@ impl CudaGpuOps {
                         "failed to allocate {BLAS_X_STAGING_BYTES} cuBLAS staging bytes: {err}"
                     ))
                 })?;
+            let blas_x_fp8: CudaSlice<u8> =
+                stream.alloc_zeros(BLAS_X_STAGING_BYTES).map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {BLAS_X_STAGING_BYTES} FP8 staging bytes: {err}"
+                    ))
+                })?;
+            let blas_act_scales: CudaSlice<u8> =
+                stream.alloc_zeros(FP8_ACT_SCALES_ROWS * 4).map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate FP8 activation-scale bytes: {err}"
+                    ))
+                })?;
             let blas_workspace: Option<CudaSlice<u8>> =
                 stream.alloc_zeros(BLAS_WORKSPACE_BYTES).ok();
             let sdpa_partials: CudaSlice<u8> =
@@ -876,6 +965,23 @@ impl CudaGpuOps {
                     }
                 },
                 blas_workspace,
+                cublaslt: {
+                    use cudarc::cublaslt::sys as ltsys;
+                    let mut handle: ltsys::cublasLtHandle_t = std::ptr::null_mut();
+                    // SAFETY: out-param only; failure just disables the FP8 vendor path.
+                    let st = unsafe { ltsys::cublasLtCreate(std::ptr::from_mut(&mut handle)) };
+                    if st == cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+                        && !handle.is_null()
+                    {
+                        Some(handle as usize)
+                    } else {
+                        None
+                    }
+                },
+                blas_x_fp8,
+                blas_act_scales,
+                fp8_weights: HashMap::new(),
+                fp8_quantize: false,
                 layout,
             })
         }
@@ -908,6 +1014,19 @@ impl CudaGpuOps {
         {
             let _ = bytes;
             Err(unavailable())
+        }
+    }
+
+    /// Enable or disable opt-in runtime FP8 weight quantization for
+    /// `linear` (see `fp8_quantize`). Accuracy-changing; default off.
+    pub fn set_fp8_quantize(&mut self, enabled: bool) {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.fp8_quantize = enabled;
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = enabled;
         }
     }
 
@@ -1816,6 +1935,386 @@ impl CudaGpuOps {
         Ok(true)
     }
 
+    /// Queue the FP8 scaled-matmul path for one `linear` when it applies
+    /// (opt-in quantization enabled, bf16 weights × f32 activations,
+    /// activations fit the FP8 staging buffer): lazily enqueues the
+    /// one-time weight-quantize kernel on first use of a weight, then the
+    /// per-call activation-quantize kernel, then the matmul launch.
+    /// Returns false (leaving the bf16 paths) when any gate fails.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_push_blas_lt_fp8(
+        &mut self,
+        x: (u64, u64),
+        w: (u64, u64),
+        out: (u64, u64),
+        x_dtype: DType,
+        out_dtype: DType,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+        w_dtype: DType,
+    ) -> Result<bool> {
+        if !self.fp8_quantize || self.cublaslt.is_none() || out_dtype != DType::Fp32 {
+            return Ok(false);
+        }
+        // v1 scope: production bf16 weights with f32 activations. Other
+        // dtype pairs keep the bf16 vendor/hand paths unchanged.
+        if w_dtype != DType::Bf16 || x_dtype != DType::Fp32 {
+            return Ok(false);
+        }
+        if rows > FP8_ACT_SCALES_ROWS || rows.saturating_mul(in_features) > BLAS_X_STAGING_BYTES {
+            return Ok(false);
+        }
+        let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1).is_multiple_of(16);
+        if !aligned(x) || !aligned(w) || !aligned(out) {
+            return Ok(false);
+        }
+        if rows > i32::MAX as usize
+            || out_features > i32::MAX as usize
+            || in_features > i32::MAX as usize
+        {
+            return Ok(false);
+        }
+        // One-time lazy weight quantization, cached by buffer pair. The
+        // quantize launch precedes the matmul in the pending sequence, so
+        // stream order at drain completes it before first read.
+        let w_key = w;
+        if !self.fp8_weights.contains_key(&w_key) {
+            let n_elems = out_features.saturating_mul(in_features);
+            let data: CudaSlice<u8> = self.stream.alloc_zeros(n_elems.max(1)).map_err(|err| {
+                RibnError::Execution(format!(
+                    "failed to allocate FP8 weight copy ({n_elems} bytes): {err}"
+                ))
+            })?;
+            let scales: CudaSlice<u8> = self
+                .stream
+                .alloc_zeros(out_features.saturating_mul(4).max(4))
+                .map_err(|err| {
+                    RibnError::Execution(format!("failed to allocate FP8 weight scales: {err}"))
+                })?;
+            let data_pair = (device_ptr_of(&data, &self.stream), 0);
+            let scales_pair = (device_ptr_of(&scales, &self.stream), 0);
+            self.fp8_weights.insert(w_key, Fp8Weight { data, scales });
+            let meta = self.stage_struct(&QuantMeta {
+                rows: out_features as u32,
+                k: in_features as u32,
+            })?;
+            self.push(
+                "quantize_w_fp8",
+                (dim1(out_features), 1, 1),
+                (256, 1, 1),
+                vec![
+                    ptr_arg(w),
+                    ptr_arg(data_pair),
+                    ptr_arg(scales_pair),
+                    self.meta_ptr_arg(meta),
+                ],
+            );
+        }
+        // Per-call activation quantization into staging (single tile: the
+        // gates above bound rows*K to the staging capacity).
+        let act_meta = self.stage_struct(&QuantMeta {
+            rows: rows as u32,
+            k: in_features as u32,
+        })?;
+        let staging = (device_ptr_of(&self.blas_x_fp8, &self.stream), 0);
+        let act_scales = (device_ptr_of(&self.blas_act_scales, &self.stream), 0);
+        self.push(
+            "quantize_act_fp8",
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            vec![
+                ptr_arg(x),
+                ptr_arg(staging),
+                ptr_arg(act_scales),
+                self.meta_ptr_arg(act_meta),
+            ],
+        );
+        // Fallback metas staged now (same discipline as the bf16 path:
+        // drain-time staging would never reach the device).
+        let prefill = rows > 64;
+        let (fallback0, fallback1) = if prefill {
+            (
+                self.stage_struct(&LinearMeta {
+                    rows: rows as u32,
+                    out_features: out_features as u32,
+                    in_features: in_features as u32,
+                    w_dtype: dtype_tag(w_dtype)?,
+                })?,
+                None,
+            )
+        } else {
+            let chunk1 = rows.min(32);
+            let f0 = self.stage_struct(&LinearMeta {
+                rows: chunk1 as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                w_dtype: dtype_tag(w_dtype)?,
+            })?;
+            let f1 = if rows > 32 {
+                Some(self.stage_struct(&LinearMeta {
+                    rows: (rows - 32) as u32,
+                    out_features: out_features as u32,
+                    in_features: in_features as u32,
+                    w_dtype: dtype_tag(w_dtype)?,
+                })?)
+            } else {
+                None
+            };
+            (f0, f1)
+        };
+        self.pending.push(PendingLaunch {
+            function: None,
+            name: "linear_cublaslt_fp8",
+            grid: (1, 1, 1),
+            block: (1, 1, 1),
+            args: Vec::new(),
+            kind: LaunchKind::BlasLtFp8 {
+                x,
+                w,
+                x_dtype,
+                w_key,
+                out,
+                rows: rows as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                prefill,
+                fallback_metas: (fallback0, fallback1),
+            },
+        });
+        Ok(true)
+    }
+
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::unused_self,
+        clippy::unnecessary_wraps
+    )]
+    fn try_push_blas_lt_fp8(
+        &mut self,
+        _x: (u64, u64),
+        _w: (u64, u64),
+        _out: (u64, u64),
+        _x_dtype: DType,
+        _out_dtype: DType,
+        _rows: usize,
+        _out_features: usize,
+        _in_features: usize,
+        _w_dtype: DType,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Execute one queued FP8 scaled matmul: `out[rows, N]` (f32) =
+    /// dequant(x_fp8, act_scales) x dequant(w_fp8, w_scales)^T via
+    /// cuBLASLt with `OUTER_VEC_32F` scales (per-output-channel weights,
+    /// per-token activations). Returns `false` on
+    /// `CUBLAS_STATUS_NOT_SUPPORTED` so the caller falls back to the bf16
+    /// hand kernels at the same stream position.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_blas_lt_fp8(
+        &mut self,
+        w_key: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+    ) -> Result<bool> {
+        use cudarc::cublas::sys as cbsys;
+        use cudarc::cublaslt::sys as ltsys;
+        use std::ffi::c_void;
+        let Some(handle) = self.cublaslt else {
+            return Err(RibnError::Execution(
+                "cuBLASLt FP8 matmul queued without a handle".into(),
+            ));
+        };
+        let Some(fw) = self.fp8_weights.get(&w_key) else {
+            return Err(RibnError::Execution(
+                "FP8 weight copy missing at matmul exec".into(),
+            ));
+        };
+        let w_ptr = device_ptr_of(&fw.data, &self.stream);
+        let w_scales_ptr = device_ptr_of(&fw.scales, &self.stream);
+        let act_ptr = device_ptr_of(&self.blas_x_fp8, &self.stream);
+        let act_scales_ptr = device_ptr_of(&self.blas_act_scales, &self.stream);
+        let out_ptr = out.0.wrapping_add(out.1);
+        let (ws_ptr, ws_size): (*mut c_void, usize) = match &self.blas_workspace {
+            Some(ws) => (
+                device_ptr_of(ws, &self.stream) as *mut c_void,
+                BLAS_WORKSPACE_BYTES,
+            ),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let mut desc: ltsys::cublasLtMatmulDesc_t = std::ptr::null_mut();
+        // SAFETY: fresh desc owned locally; destroyed on every path below.
+        let st = unsafe {
+            ltsys::cublasLtMatmulDescCreate(
+                std::ptr::from_mut(&mut desc),
+                cbsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cbsys::cudaDataType_t::CUDA_R_32F,
+            )
+        };
+        if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return Err(RibnError::Execution(format!(
+                "cuBLASLt desc create failed: {st:?}"
+            )));
+        }
+        let mut lay_a: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
+        let mut lay_b: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
+        let mut lay_c: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
+        let result = (|| -> Result<bool> {
+            use ltsys::cublasLtMatmulDescAttributes_t as Attr;
+            let mut set_attr = |attr: Attr, buf: *const c_void, size: usize| -> Result<()> {
+                // SAFETY: attribute buffers point to callers' live locals for
+                // the synchronous set call; desc is locally owned.
+                let st = unsafe { ltsys::cublasLtMatmulDescSetAttribute(desc, attr, buf, size) };
+                if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(RibnError::Execution(format!(
+                        "cuBLASLt set attribute failed: {st:?}"
+                    )))
+                }
+            };
+            let op_t = cbsys::cublasOperation_t::CUBLAS_OP_T;
+            let op_n = cbsys::cublasOperation_t::CUBLAS_OP_N;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_TRANSA,
+                (&raw const op_t).cast::<c_void>(),
+                std::mem::size_of_val(&op_t),
+            )?;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_TRANSB,
+                (&raw const op_n).cast::<c_void>(),
+                std::mem::size_of_val(&op_n),
+            )?;
+            let scale_mode =
+                ltsys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                (&raw const scale_mode).cast::<c_void>(),
+                std::mem::size_of_val(&scale_mode),
+            )?;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                (&raw const scale_mode).cast::<c_void>(),
+                std::mem::size_of_val(&scale_mode),
+            )?;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                (&raw const w_scales_ptr).cast::<c_void>(),
+                std::mem::size_of_val(&w_scales_ptr),
+            )?;
+            set_attr(
+                Attr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                (&raw const act_scales_ptr).cast::<c_void>(),
+                std::mem::size_of_val(&act_scales_ptr),
+            )?;
+            // Operand A (weights, transposed): storage [K, N] column-major
+            // is our row-major [N, K] buffer. Operand B (activations):
+            // storage [K, rows] column-major is row-major [rows, K].
+            // Output [N, rows] column-major is row-major [rows, N].
+            let e4m3 = cbsys::cudaDataType_t::CUDA_R_8F_E4M3;
+            let f32t = cbsys::cudaDataType_t::CUDA_R_32F;
+            let mut make_layout = |slot: &mut ltsys::cublasLtMatrixLayout_t,
+                                   ty: cbsys::cudaDataType_t,
+                                   r: u64,
+                                   c: u64,
+                                   ld: i64|
+             -> Result<()> {
+                // SAFETY: out-param slot points to a live local; layout is
+                // destroyed below on every path (null slots tolerated).
+                let st = unsafe {
+                    ltsys::cublasLtMatrixLayoutCreate(std::ptr::from_mut(slot), ty, r, c, ld)
+                };
+                if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                    Ok(())
+                } else {
+                    Err(RibnError::Execution(format!(
+                        "cuBLASLt layout create failed: {st:?}"
+                    )))
+                }
+            };
+            make_layout(
+                &mut lay_a,
+                e4m3,
+                u64::from(in_features),
+                u64::from(out_features),
+                i64::from(in_features),
+            )?;
+            make_layout(
+                &mut lay_b,
+                e4m3,
+                u64::from(in_features),
+                u64::from(rows),
+                i64::from(in_features),
+            )?;
+            make_layout(
+                &mut lay_c,
+                f32t,
+                u64::from(out_features),
+                u64::from(rows),
+                i64::from(out_features),
+            )?;
+            // SAFETY: dispatch validated shapes/dtypes/alignment and the
+            // staging/cache buffers hold exactly the quantized operands;
+            // algo=nullptr selects the heuristic internally (the query API
+            // refuses these shapes on sm_89 while the matmul succeeds).
+            // The desc borrows scale pointers only for this synchronous
+            // launch enqueue; buffers outlive the stream-ordered work.
+            let st = unsafe {
+                ltsys::cublasLtMatmul(
+                    handle as ltsys::cublasLtHandle_t,
+                    desc,
+                    (&raw const alpha).cast::<c_void>(),
+                    w_ptr as *const c_void,
+                    lay_a,
+                    act_ptr as *const c_void,
+                    lay_b,
+                    (&raw const beta).cast::<c_void>(),
+                    out_ptr as *mut c_void,
+                    lay_c,
+                    out_ptr as *mut c_void,
+                    lay_c,
+                    std::ptr::null(),
+                    ws_ptr,
+                    ws_size,
+                    self.stream.cu_stream(),
+                )
+            };
+            if st == cbsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+                return Ok(false);
+            }
+            if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                return Err(RibnError::Execution(format!(
+                    "cuBLASLt FP8 matmul failed: {st:?} (rows={rows} N={out_features} K={in_features})"
+                )));
+            }
+            Ok(true)
+        })();
+        // SAFETY: layouts/desc were created locally above (or stayed null
+        // on early failure paths before creation); destroying null is a
+        // no-op error we deliberately ignore at teardown of the call.
+        unsafe {
+            if !lay_a.is_null() {
+                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_a);
+            }
+            if !lay_b.is_null() {
+                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_b);
+            }
+            if !lay_c.is_null() {
+                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_c);
+            }
+            let _ = ltsys::cublasLtMatmulDescDestroy(desc);
+        }
+        result
+    }
+
     /// Launch one cubin kernel immediately on this backend's stream (used by
     /// the cuBLAS fallback and activation cast inside `launch_all`, where
     /// enqueueing a `PendingLaunch` would run at the wrong stream position).
@@ -2094,6 +2593,44 @@ impl CudaGpuOps {
                         )?;
                     }
                 }
+                LaunchKind::BlasLtFp8 {
+                    x,
+                    w,
+                    x_dtype,
+                    w_key,
+                    out,
+                    rows,
+                    out_features,
+                    in_features,
+                    prefill,
+                    fallback_metas,
+                } => {
+                    let done =
+                        self.exec_blas_lt_fp8(*w_key, *out, *rows, *out_features, *in_features)?;
+                    if !done && *prefill {
+                        self.launch_gemm_now(
+                            *x,
+                            *w,
+                            *out,
+                            *rows,
+                            *out_features,
+                            *in_features,
+                            fallback_metas.0,
+                        )?;
+                    } else if !done {
+                        self.launch_batched_chunks_now(
+                            *x,
+                            dtype_elem_bytes(*x_dtype)?,
+                            *w,
+                            *out,
+                            4,
+                            *rows as usize,
+                            *out_features as usize,
+                            *in_features as usize,
+                            *fallback_metas,
+                        )?;
+                    }
+                }
             }
             if let Some((start, end)) = bracket {
                 // SAFETY: pooled timing events created by this backend on this stream.
@@ -2141,11 +2678,14 @@ impl CudaGpuOps {
             })?;
             let pending = std::mem::take(&mut self.pending);
             let stream = self.stream.cu_stream();
-            // cuBLAS launches always run direct: capturing vendor calls
-            // into graphs is not qualified (heuristic queries may sync).
-            let has_blas = pending
-                .iter()
-                .any(|l| matches!(l.kind, LaunchKind::BlasGemm { .. }));
+            // cuBLAS/cuBLASLt launches always run direct: capturing vendor
+            // calls into graphs is not qualified (heuristic queries may sync).
+            let has_blas = pending.iter().any(|l| {
+                matches!(
+                    l.kind,
+                    LaunchKind::BlasGemm { .. } | LaunchKind::BlasLtFp8 { .. }
+                )
+            });
             if !self.graphs_disabled && !self.step_timing && !has_blas && !pending.is_empty() {
                 let signature = Self::launch_signature(&pending);
                 if let Some(&exec) = self.graphs.get(&signature) {
@@ -2544,7 +3084,7 @@ impl GpuOps for CudaGpuOps {
                 (32, 1, 1),
             )
         } else if rows >= 16
-            && self.try_push_blas_gemm(
+            && (self.try_push_blas_lt_fp8(
                 x_pair,
                 (w_buf, w_off),
                 out_pair,
@@ -2554,7 +3094,17 @@ impl GpuOps for CudaGpuOps {
                 out_features,
                 in_features,
                 w_dtype,
-            )?
+            )? || self.try_push_blas_gemm(
+                x_pair,
+                (w_buf, w_off),
+                out_pair,
+                x.dtype,
+                out.dtype,
+                rows,
+                out_features,
+                in_features,
+                w_dtype,
+            )?)
         {
             return Ok(());
         } else if rows <= 64 {

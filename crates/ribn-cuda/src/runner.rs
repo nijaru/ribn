@@ -226,9 +226,11 @@ impl CudaModelRunner {
         mut store: WeightStore,
         scratch_bytes: usize,
         kv_pages: u32,
+        fp8_quantize: bool,
     ) -> Result<Self> {
         let layout = plan.state_layout.clone();
         let mut backend = CudaGpuOps::new(layout.clone(), scratch_bytes, kv_pages)?;
+        backend.set_fp8_quantize(fp8_quantize);
         let instance = arch.build(plan, Arc::new(store.clone()))?;
 
         let mut cache: HashMap<String, WeightView> = HashMap::new();
@@ -280,10 +282,12 @@ impl CudaModelRunner {
         keep: &HashSet<String>,
         scratch_bytes: usize,
         kv_pages: u32,
+        fp8_quantize: bool,
     ) -> Result<Self> {
         const SMALL_SYNC_BYTES: usize = 1 << 20;
         let layout = plan.state_layout.clone();
         let mut backend = CudaGpuOps::new(layout.clone(), scratch_bytes, kv_pages)?;
+        backend.set_fp8_quantize(fp8_quantize);
         let metas: Vec<&TensorMeta> = provider
             .list_tensors()
             .iter()

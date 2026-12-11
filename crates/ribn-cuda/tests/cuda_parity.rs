@@ -246,6 +246,7 @@ fn pair_with_dtype(value: &Value, dtype: DType) -> Pair {
         checkpoint(&config, &specs, dtype),
         SCRATCH_BYTES,
         KV_PAGES,
+        false,
     )
     .expect("cuda runner binds every weight");
     Pair {
