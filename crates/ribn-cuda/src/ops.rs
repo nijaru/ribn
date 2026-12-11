@@ -1736,7 +1736,7 @@ impl CudaGpuOps {
                 let x_ptr = x_pair
                     .0
                     .wrapping_add(x_pair.1)
-                    .wrapping_add(u64::from(tile_start) * in_features as u64 * 4);
+                    .wrapping_add(u64::from(tile_start) * u64::from(in_features) * 4);
                 let mut argv: [*mut c_void; 3] = [
                     (&raw const x_ptr).cast_mut().cast(),
                     (&raw const staging).cast_mut().cast(),
@@ -1775,7 +1775,7 @@ impl CudaGpuOps {
             let c_ptr = out
                 .0
                 .wrapping_add(out.1)
-                .wrapping_add(u64::from(tile_start) * out_features as u64 * 4);
+                .wrapping_add(u64::from(tile_start) * u64::from(out_features) * 4);
             // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
             // the buffers are owned by this backend and outlive the queued launch;
             // the handle is bound to this backend's stream, preserving launch order.
