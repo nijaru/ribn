@@ -124,17 +124,24 @@ Gate0 rerun after the fixes (artifacts `gate0-head/{ribn-c1,ribn-c4}-fixed`
 + `quality-c{1,4}-fixed`): **quality passes at c1 and c4** (0 losses,
 1 gain each; completion tokens 1218/1227 ≈ vLLM's). Ribn fixed perf:
 c1 5.07 req/s, 48.2 out tok/s, TTFT p50 59.3 ms, ITL p50 12.4 ms;
-c4 6.43 req/s, 61.7 out tok/s, TTFT p50 125.4 ms, ITL p50 45.8 ms (the
-c4 decode serialization below remains). SGLang was not installed on the
-desktop host and is not yet compared.
+c4 6.43 req/s, 61.7 out tok/s, TTFT p50 125.4 ms, ITL p50 45.8 ms.
+The c4 decode serialization was a kernel-dispatch cliff: rows≥2 used the
+64-row-tile WMMA GEMM (~49 ms/step flat). A weight-stationary batched
+GEMV for rows 2..=32 (`linear_gemv_b{2,4,8,16,32}`) fixes it; Gate0 c4
+rerun (`ribn-c4-batched` + `quality-c4-batched`, quality still 0 losses):
+10.18 req/s, 96.6 out tok/s, TTFT p50 92.8 ms, ITL p50 27.3 ms. SGLang was
+not installed on the desktop host and is not yet compared.
 
 Next gates, in order:
 1. (done) Quality-divergence investigation: HF-reference rollouts matched
    vLLM and isolated the three bugs above (layer scalar, proportional-rope
    pairing, split-K merge). Gate0 quality now passes at c1/c4.
-2. Concurrency scaling: fix c4 decode serialization (ITL blow-up), then
-   extend matched evidence to 8/16/32/64 and arrival-rate SLO goodput;
-   install and pin SGLang for the three-way comparison.
+2. Concurrency scaling: c4 decode serialization fixed via batched GEMV
+   (above); extend matched evidence to 8/16/32/64 and arrival-rate SLO
+   goodput; install and pin SGLang for the three-way comparison. Note
+   default KV sizing caps feasible concurrency at 9 at `--max-model-len
+   8192` on the 4090 (use a smaller model-len cap for higher-concurrency
+   local evidence).
 2. Complete the transactional preparation/submission/settlement, physical retirement,
    hybrid state and bounded delivery contracts in the resource protocol. Do not enable
    overlap or unsupported state reuse until these are established.
