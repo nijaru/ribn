@@ -541,7 +541,7 @@ pub struct CudaGpuOps {
     graphs_disabled: bool,
     /// Env-gated (`RIBN_STEP_TIMING`) per-kernel event timing for step-cost
     /// attribution. When on, drains bypass graph replay (direct launches,
-    /// proven ITL-neutral) and bracket every kernel with pooled CUevents;
+    /// proven ITL-neutral) and bracket every kernel with pooled CUDA events;
     /// aggregates print to stderr every 16 steps. Diagnostic only.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     step_timing: bool,
@@ -1370,7 +1370,7 @@ impl CudaGpuOps {
 
     /// Submit every launch on the stream without synchronizing. Used for ordinary
     /// drains and inside CUDA-graph capture (where kernels are recorded, not run).
-    /// When `timed`, brackets each launch with pooled CUevents and returns
+    /// When `timed`, brackets each launch with pooled CUDA events and returns
     /// `(kernel, start, end)` handles for post-sync elapsed queries.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     fn launch_all(
