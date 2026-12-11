@@ -1107,8 +1107,28 @@ and distributed training need separate qualification. Training is not an AR sche
   tokens, total work, latency and SLO goodput. This is a later candidate, not an immediate
   milestone or evidence of distribution-preserving sampling. Exact token-ID
   training traces require explicit content authority and snapshot/processor provenance.
-- **Lossy state and host tiers:** try FP8/other supported continuation encodings only
-  after exact-cache and physical accounting gates, with independently qualified
+- **FP8 inference path (CUDA):** feasibility established, integration
+  pending. Plain `cublasGemmEx` FP8 returns `NOT_SUPPORTED` on sm89;
+  cuBLASLt scaled FP8 matmul (`CUDA_R_8F_E4M3` × `CUDA_R_8F_E4M3` → f32,
+  per-tensor scales, internal heuristic selection — the CUDA 13.3
+  heuristic-query API returns `NOT_SUPPORTED` for these shapes even
+  where the matmul itself succeeds) runs ~1.9x the bf16 GemmEx path at
+  Gemma 4 shapes on the RTX 4090 (rows32 K2560 N10240: 0.013 vs
+  0.025 ms; rows32 vocab: 0.802 vs 1.557 ms; rows256: 0.048 vs 0.090 ms;
+  rows1024 K10240: 0.176 vs 0.324 ms; standalone `/tmp/fp8ltbench.cu`).
+  Core already carries FP8 dtypes and a CPU dequant reference
+  (`supports_fp8` on cpu_ref only; CUDA declares `false`). Planned
+  integration: opt-in runtime weight quantization (per-output-channel
+  FP8 + scales at bind), per-row activation quantization kernel,
+  cuBLASLt scaled MM via cudarc `cublaslt` sys bindings (0.19.10,
+  feature not yet enabled), bf16 hand/cuBLAS fallback on
+  `NOT_SUPPORTED`. Promotion requires synthetic parity vs the CPU
+  dequant reference within FP8 tolerance and Gate0 quality compare
+  (0 losses vs bf16 vLLM baseline) before any default change; decode
+  is weight-bandwidth-bound, so success criterion is ~1.5x+ decode
+  step time at c32.
+- **Lossy state and host tiers:** try FP8/other supported continuation
+  encodings only after exact-cache and physical accounting gates, with independently qualified
   full-model quality. CPU/remote cache tiers are optional, evaluated against
   recompute/retention for tail benefit under pressure including transfer/retirement
   overhead; no universal cache hierarchy is required.
