@@ -343,6 +343,7 @@ fn scheduler_fail_fast_capacity_validation() {
         max_concurrency: 2,
         max_model_len: 64, // needs 4 pages * 2 concurrency = 8 pages > 4!
         max_wait_steps: 4,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     };
     let Err(err) = Scheduler::new(cfg, layout, arena) else {
@@ -368,6 +369,7 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         max_concurrency: 4,
         max_model_len: 32,
         max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
         sync_step: false, // async overlap enabled when eligible
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -478,6 +480,7 @@ fn scheduler_stress_1000_requests_with_preemption_and_cancellations_leaks_zero_p
         max_concurrency: 4,
         max_model_len: 16,
         max_wait_steps: 4,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1000,6 +1003,7 @@ fn complete_step_rejects_malformed_receipts_without_mutating() {
         max_concurrency: 4,
         max_model_len: 32,
         max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
         sync_step: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1088,6 +1092,7 @@ fn abandon_in_flight_step_settles_all_cancelled_plan() {
         max_concurrency: 4,
         max_model_len: 32,
         max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1172,6 +1177,7 @@ fn admission_alloc_failure_rolls_back_without_losing_request() {
         max_concurrency: 1,
         max_model_len: 16,
         max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1224,6 +1230,7 @@ fn sliding_window_capacity_counts_full_history_allocation() {
         max_concurrency: 1,
         max_model_len: 64,
         max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     };
     let capped_arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 4).unwrap();
@@ -1269,6 +1276,7 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
             max_concurrency: 2,
             max_model_len: 64,
             max_wait_steps: 3,
+            prefill_cap_when_decoding: 0,
             sync_step: true,
         };
         let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1332,4 +1340,67 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
     )
     .unwrap();
     assert_eq!(second_admission(recurrent), (20, 0));
+}
+
+#[test]
+fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 4,
+        max_model_len: 32,
+        max_wait_steps: 3,
+        sync_step: true,
+        prefill_cap_when_decoding: 8,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![1, 2, 3, 4])],
+            sampling: SamplingParams {
+                max_tokens: 4,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+
+    // No decodes in flight: full budget applies, whole prompt is one chunk.
+    let p1 = sched.plan_step().unwrap().unwrap();
+    assert_eq!(p1.seqs[0].token_ids.len(), 4);
+    sched
+        .complete_step(StepOutput {
+            step_id: p1.step_id,
+            fence_id: FenceId(1),
+            sampled_tokens: vec![(1, vec![50])],
+            top_logprobs: None,
+        })
+        .unwrap();
+
+    // Request 1 is now decoding. Request 2's prefill must be capped at 8
+    // tokens this step even though the budget has 63 left after the decode.
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(2),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens((100..132).collect())],
+            sampling: SamplingParams {
+                max_tokens: 2,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+    let p2 = sched.plan_step().unwrap().unwrap();
+    assert_eq!(p2.seqs[0].req_id, 1);
+    assert_eq!(p2.seqs[0].token_ids, vec![50]);
+    let b = p2.seqs.iter().find(|s| s.req_id == 2).expect("B admitted");
+    assert_eq!(b.token_ids.len(), 8);
+    assert_eq!(p2.total_tokens(), 9);
 }

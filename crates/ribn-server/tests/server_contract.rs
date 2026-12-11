@@ -168,6 +168,7 @@ fn scheduler_config() -> ribn_core::SchedulerConfig {
         max_concurrency: 16,
         max_model_len: 1024,
         max_wait_steps: 16,
+        prefill_cap_when_decoding: 0,
         sync_step: true,
     }
 }

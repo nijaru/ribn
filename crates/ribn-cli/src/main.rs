@@ -35,6 +35,7 @@ struct ServeArgs {
     model: String,
     model_name: Option<String>,
     max_tokens_per_step: Option<usize>,
+    prefill_cap_when_decoding: Option<usize>,
     max_concurrency: Option<usize>,
     max_requests: Option<usize>,
     max_connections: Option<usize>,
@@ -122,12 +123,14 @@ fn next_value<'a>(
         .ok_or_else(|| CliError(format!("{flag} expects a value")))
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     let mut parsed = ServeArgs {
         bind: "127.0.0.1:8080".into(),
         model: String::new(),
         model_name: None,
         max_tokens_per_step: None,
+        prefill_cap_when_decoding: None,
         max_concurrency: None,
         max_requests: None,
         max_connections: None,
@@ -171,6 +174,11 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
             }
             "--max-tokens-per-step" => {
                 parsed.max_tokens_per_step =
+                    Some(parse_usize(flag, next_value(args, index, flag)?)?);
+                index += 2;
+            }
+            "--prefill-cap-when-decoding" => {
+                parsed.prefill_cap_when_decoding =
                     Some(parse_usize(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
@@ -315,6 +323,7 @@ fn synthetic_scheduler(pages: u32) -> Result<Scheduler> {
             max_concurrency: 8,
             max_model_len: 1024,
             max_wait_steps: 16,
+            prefill_cap_when_decoding: 0,
             sync_step: true,
         },
         synthetic_layout(),
@@ -1020,6 +1029,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         // 1313->266 ms and throughput 16.2->22.8 req/s with quality intact;
         // 2048 showed no further gain). Scratch is sized from this value.
         max_tokens_per_step: args.max_tokens_per_step.unwrap_or(1024),
+        prefill_cap_when_decoding: args.prefill_cap_when_decoding.unwrap_or(0),
         // `--max-requests` (Gate 0 harness spelling) aliases `--max-concurrency`.
         max_concurrency: args.max_requests.or(args.max_concurrency).unwrap_or(4),
         max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
@@ -1166,6 +1176,7 @@ mod tests {
                 model: "/tmp/model".into(),
                 model_name: None,
                 max_tokens_per_step: Some(1024),
+                prefill_cap_when_decoding: None,
                 max_concurrency: Some(32),
                 max_requests: None,
                 max_connections: None,
