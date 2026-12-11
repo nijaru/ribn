@@ -794,7 +794,7 @@ impl CudaGpuOps {
                         let sst = unsafe {
                             cbsys::cublasSetStream_v2(
                                 handle,
-                                stream.cu_stream() as *mut cbsys::CUstream_st,
+                                stream.clone().cu_stream() as *mut cbsys::CUstream_st,
                             )
                         };
                         if sst == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
@@ -1527,8 +1527,8 @@ impl CudaGpuOps {
     #[allow(clippy::too_many_arguments)]
     fn exec_blas_gemm(
         &self,
-        x: (u64, u64),
-        w: (u64, u64),
+        x_pair: (u64, u64),
+        w_pair: (u64, u64),
         out: (u64, u64),
         rows: u32,
         out_features: u32,
@@ -1567,10 +1567,10 @@ impl CudaGpuOps {
                 n,
                 k,
                 (&raw const alpha).cast::<c_void>(),
-                (w.0.wrapping_add(w.1)) as *const c_void,
+                (w_pair.0.wrapping_add(w_pair.1)) as *const c_void,
                 data_type(w_dtype)?,
                 k,
-                (x.0.wrapping_add(x.1)) as *const c_void,
+                (x_pair.0.wrapping_add(x_pair.1)) as *const c_void,
                 data_type(x_dtype)?,
                 k,
                 (&raw const beta).cast::<c_void>(),
