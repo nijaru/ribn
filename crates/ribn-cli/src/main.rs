@@ -1016,7 +1016,10 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
-        max_tokens_per_step: args.max_tokens_per_step.unwrap_or(256),
+        // Default step budget 1024 (Gate 0 evidence: vs 256, c32 TTFT p50
+        // 1313->266 ms and throughput 16.2->22.8 req/s with quality intact;
+        // 2048 showed no further gain). Scratch is sized from this value.
+        max_tokens_per_step: args.max_tokens_per_step.unwrap_or(1024),
         // `--max-requests` (Gate 0 harness spelling) aliases `--max-concurrency`.
         max_concurrency: args.max_requests.or(args.max_concurrency).unwrap_or(4),
         max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
