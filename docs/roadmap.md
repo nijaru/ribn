@@ -129,16 +129,40 @@ The c4 decode serialization was a kernel-dispatch cliff: rows≥2 used the
 64-row-tile WMMA GEMM (~49 ms/step flat). A weight-stationary batched
 GEMV for rows 2..=32 (`linear_gemv_b{2,4,8,16,32}`) fixes it; Gate0 c4
 rerun (`ribn-c4-batched` + `quality-c4-batched`, quality still 0 losses):
-10.18 req/s, 96.6 out tok/s, TTFT p50 92.8 ms, ITL p50 27.3 ms. SGLang was
-not installed on the desktop host and is not yet compared.
+10.18 req/s, 96.6 out tok/s, TTFT p50 92.8 ms, ITL p50 27.3 ms.
+
+Concurrency scaling at `7227fa4` (same frozen trace, `--max-model-len
+1024` both engines; artifacts `gate0-head/{ribn,vllm}-c{8,16,32,64}` +
+`quality-c{8,16,32,64}`): Ribn req/s 13.13/15.99/16.15/16.09 with TTFT
+p50 147/315/1313/3182 ms and ITL p50 40.4/63.2/66.0/66.3 ms — throughput
+plateaus at c16 and TTFT degrades sharply past c16 (256-token step budget:
+prefill chunking dominates). vLLM req/s 32.41/42.83/45.59/45.80, TTFT p50
+57.4/76.5/134.4/555.8 ms, ITL p50 13.5/18.2/29.9/53.9 ms. Quality passes
+vs same-concurrency vLLM at c8/c32/c64 (0 losses); the first c16 run had
+one batch-composition-sensitive greedy flip (case `5725d8a3…`,
+"Gemini and Apollo programs" vs "Mercury astronaut"), and an immediate
+rerun (`ribn-c16b`) reproduced the baseline answer with 0 losses —
+timing-dependent batching on a near-tie token, not a stable divergence.
+Arrival-rate SLO screen (synthetic ISL 206±81 / OSL 16, constant
+arrivals, 256 requests + 16 warmup, SLO TTFT≤500 ms ∧ ITL≤50 ms ∧
+last-content≤1000 ms; artifacts `gate0-head/{ribn,vllm}-slo{8,16}`): at
+8 req/s both engines meet SLO on 255/256 (Ribn 1 violated; vLLM 1
+transport failure); at 16 req/s vLLM still meets 255/256 while Ribn
+meets 0/256 (TTFT p50 1408 ms, ITL p50 80.9 ms) — Ribn's sustainable
+offered rate under this SLO is between 8 and 16 req/s for this shape.
+SGLang was not installed on the desktop host and is not yet compared;
+scaling runs are single runs per point (no opposite-arm-order repeat).
 
 Next gates, in order:
 1. (done) Quality-divergence investigation: HF-reference rollouts matched
    vLLM and isolated the three bugs above (layer scalar, proportional-rope
    pairing, split-K merge). Gate0 quality now passes at c1/c4.
-2. Concurrency scaling: c4 decode serialization fixed via batched GEMV
-   (above); extend matched evidence to 8/16/32/64 and arrival-rate SLO
-   goodput; install and pin SGLang for the three-way comparison. Note
+2. Concurrency scaling: (done) c4 decode serialization fixed via batched
+   GEMV and matched evidence extended to c8/16/32/64 plus an arrival-rate
+   SLO screen (above). Ribn throughput plateaus ~16 req/s and TTFT
+   collapses past c16 under the 256-token step budget — prefill scheduling
+   is the next lever. Remaining: install and pin SGLang for the
+   three-way comparison; repeat scaling runs in opposite arm order. Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
    local evidence).
