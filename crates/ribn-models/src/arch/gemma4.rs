@@ -682,6 +682,7 @@ pub fn expected_tensors(
         if ple > 0 {
             push_ple_layer_tensors(&mut out, &prefix, ple, hidden);
         }
+        out.push((format!("{prefix}layer_scalar"), vec![1]));
         out.push((
             format!("{prefix}self_attn.q_proj.weight"),
             vec![q_dim, hidden],
@@ -785,7 +786,6 @@ fn push_ple_layer_tensors(
         format!("{prefix}post_per_layer_input_norm.weight"),
         vec![hidden],
     ));
-    out.push((format!("{prefix}layer_scalar"), vec![1]));
 }
 
 /// Per-layer runtime descriptors with checkpoint tensor names pre-resolved so `forward_step`
@@ -806,6 +806,7 @@ struct LayerRuntime {
     o_proj: String,
     ffn: FfnRuntime,
     ple: Option<PleBlock>,
+    scalar_name: String,
 }
 
 /// Per-layer-embedding block: gate/projection weights, post-norm, layer scalar.
@@ -814,7 +815,6 @@ struct PleBlock {
     gate: String,
     projection: String,
     post_norm: RmsNorm,
-    scalar_name: String,
 }
 
 /// Feed-forward choice for one layer.
@@ -941,8 +941,8 @@ impl Gemma4Instance {
                 gate: format!("{prefix}per_layer_input_gate.weight"),
                 projection: format!("{prefix}per_layer_projection.weight"),
                 post_norm: RmsNorm::new(format!("{prefix}post_per_layer_input_norm.weight"), eps),
-                scalar_name: format!("{prefix}layer_scalar"),
             }),
+            scalar_name: format!("{prefix}layer_scalar"),
             ffn,
         })
     }
@@ -1054,7 +1054,7 @@ impl Gemma4Instance {
                 names.push(ple.gate.clone());
                 names.push(ple.projection.clone());
                 names.push(ple.post_norm.weight_name().to_owned());
-                names.push(ple.scalar_name.clone());
+                names.push(layer.scalar_name.clone());
             }
             match &layer.ffn {
                 FfnRuntime::DenseGeGlu(f) => {
@@ -1205,18 +1205,12 @@ impl ModelArchitecture for Gemma4Architecture {
         let specs = config.layer_specs()?;
         let expected = expected_tensors(&config, &specs);
         check_inventory(&expected, |name| store.get(name).map(|w| w.shape.clone()))?;
-        let ple_enabled = config.hidden_size_per_layer_input > 0;
         let mut instance = Gemma4Instance::new(config, plan.state_layout.clone())?;
-        if ple_enabled {
-            for (slot, layer) in instance.layers.iter().enumerate() {
-                let ple = layer.ple.as_ref().ok_or_else(|| {
-                    RibnError::Execution("PLE enabled but a layer lacks its PLE block".into())
-                })?;
-                let stored = store.get(&ple.scalar_name).ok_or_else(|| {
-                    RibnError::NotFound(format!("missing layer scalar: {}", ple.scalar_name))
-                })?;
-                instance.layer_scalars[slot] = stored_scalar(stored)?;
-            }
+        for (index, layer) in instance.layers.iter().enumerate() {
+            let stored = store.get(&layer.scalar_name).ok_or_else(|| {
+                RibnError::NotFound(format!("missing layer scalar: {}", layer.scalar_name))
+            })?;
+            instance.layer_scalars[index] = stored_scalar(stored)?;
         }
         Ok(Box::new(instance))
     }
@@ -1455,6 +1449,24 @@ impl Gemma4Instance {
         Ok(metas)
     }
 
+    /// Diagnostic readback: when `RIBN_DUMP_HIDDEN_PREFIX` is set, dump the
+    /// last row of `view` as little-endian f32 to `{prefix}-{stage}.bin`.
+    fn dump_row(ctx: &mut LayerCtx<'_>, view: &TensorView, stage: &str) -> Result<()> {
+        let Some(prefix) = std::env::var_os("RIBN_DUMP_HIDDEN_PREFIX") else {
+            return Ok(());
+        };
+        let cols = *view.shape.last().unwrap_or(&0);
+        if cols == 0 {
+            return Ok(());
+        }
+        let all = ctx.ops().read_tensor_f32(view)?;
+        let start = all.len().saturating_sub(cols);
+        let bytes: Vec<u8> = all[start..].iter().flat_map(|x| x.to_le_bytes()).collect();
+        let path = format!("{}-{stage}.bin", prefix.to_string_lossy());
+        std::fs::write(path, bytes)
+            .map_err(|e| RibnError::Execution(format!("hidden dump write failed: {e}")))
+    }
+
     /// Run one decoder layer over the residual stream in `buffers.hidden`.
     ///
     /// # Errors
@@ -1488,22 +1500,42 @@ impl Gemma4Instance {
             &hidden_view,
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
         )?;
+        Self::dump_row(ctx, &tmp_view, &format!("L{index}-inputnorm"))?;
         ctx.ops()
             .linear(&tmp_view, bindings.get(&layer.q_proj)?, &q_mut)?;
         layer.q_norm.apply(ctx, &q_view, &q_mut)?;
+        Self::dump_row(ctx, &q_view, &format!("L{index}-qnorm"))?;
         layer.rope.apply(ctx, &q_mut, positions)?;
+        Self::dump_row(ctx, &q_view, &format!("L{index}-q"))?;
 
         if spec.is_kv_owner {
             self.write_kv(ctx, index, buffers, positions, meta)?;
+            let kv_w = spec.num_kv_heads as usize * spec.head_dim as usize;
+            Self::dump_row(
+                ctx,
+                &view(buffers.k, dtype, vec![rows, kv_w]),
+                &format!("L{index}-k"),
+            )?;
+            Self::dump_row(
+                ctx,
+                &view(buffers.v, dtype, vec![rows, kv_w]),
+                &format!("L{index}-v"),
+            )?;
         }
 
         let attn_out = view_mut(buffers.attn, dtype, vec![rows, q_width]);
         layer.attention.attend(ctx, &q_view, meta, &attn_out)?;
+        Self::dump_row(
+            ctx,
+            &view(buffers.attn, dtype, vec![rows, q_width]),
+            &format!("L{index}-attncat"),
+        )?;
         ctx.ops().linear(
             &view(buffers.attn, dtype, vec![rows, q_width]),
             bindings.get(&layer.o_proj)?,
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
         )?;
+        Self::dump_row(ctx, &tmp_view, &format!("L{index}-attnout"))?;
         layer.post_attn_norm.apply(
             ctx,
             &tmp_view,
@@ -1538,6 +1570,7 @@ impl Gemma4Instance {
             }
             FfnRuntime::Moe(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
         }
+        Self::dump_row(ctx, &ffn_view, &format!("L{index}-ffn"))?;
         layer.post_ffn_norm.apply(ctx, &ffn_view, &ffn_out)?;
         ctx.ops().residual_add(
             &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
@@ -1547,7 +1580,37 @@ impl Gemma4Instance {
         if let Some(ple) = &layer.ple {
             self.ple_tail(ctx, buffers, ple, index, rows)?;
         }
-        Ok(())
+        self.apply_layer_scalar(ctx, buffers, index, rows)?;
+        Self::dump_row(ctx, &hidden_view, &format!("L{index}-hidden"))
+    }
+
+    /// Multiply the residual stream by this layer's checkpoint scalar.
+    ///
+    /// HF applies it at the end of every decoder layer, PLE or not; the
+    /// checkpoint scalars are far from 1.0 and shape how later layers mix
+    /// the stream (a per-row `RMSNorm` cannot absorb it once residuals sum).
+    fn apply_layer_scalar(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        buffers: &StepBuffers,
+        index: usize,
+        rows: usize,
+    ) -> Result<()> {
+        let dtype = ACTIVATION_DTYPE;
+        let hidden = self.config.hidden_size;
+        let scalar = self.layer_scalars[index];
+        ctx.ops().narrow_copy(
+            &view(buffers.hidden, dtype, vec![rows, hidden]),
+            0,
+            scalar,
+            &view_mut(buffers.ffn, dtype, vec![rows, hidden]),
+        )?;
+        ctx.ops().narrow_copy(
+            &view(buffers.ffn, dtype, vec![rows, hidden]),
+            0,
+            1.0,
+            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
+        )
     }
 
     /// Materialize one layer's per-layer embedding input into `ple_a`: the
@@ -1611,7 +1674,7 @@ impl Gemma4Instance {
         ctx: &mut LayerCtx<'_>,
         buffers: &StepBuffers,
         ple: &PleBlock,
-        index: usize,
+        _index: usize,
         rows: usize,
     ) -> Result<()> {
         let dtype = ACTIVATION_DTYPE;
@@ -1649,14 +1712,7 @@ impl Gemma4Instance {
             &view(buffers.tmp, dtype, vec![rows, hidden]),
             1.0,
         )?;
-        let scalar = self.layer_scalars[index];
-        ctx.ops().narrow_copy(&hidden_view, 0, scalar, &ffn_mut)?;
-        ctx.ops().narrow_copy(
-            &ffn_view,
-            0,
-            1.0,
-            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
-        )
+        Ok(())
     }
 
     /// Project keys/values for a KV-owner layer and scatter them into its slot pages.
