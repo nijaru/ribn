@@ -164,7 +164,14 @@ Ribn at c32: 22.80 req/s, TTFT p50 267 ms, ITL p50 91.7 ms; c64:
 24.05 req/s, TTFT p50 919 ms, ITL p50 133.3 ms (artifacts
 `ribn-c{32,64}-v3`, quality PASS both; `slo16` good improves 0→20/256).
 ITL at high concurrency remains the weak axis (prefill chunks share
-steps with decodes); vLLM c32/c64 ITL is 29.9/53.9 ms.
+steps with decodes); vLLM c32/c64 ITL is 29.9/53.9 ms. A decode-
+protective prefill cap (`prefill_cap_when_decoding`, scheduler option
+off by default) was A/B'd at 256: ITL p50 improves (c32 91.7→64.4 ms,
+c64 133.3→65.2 ms) but TTFT collapses (267→1182 ms, 919→2824 ms),
+throughput drops (22.8→17.3, 24.1→17.1 req/s) and SLO goodput worsens
+(20→7/256) — ITL at load is bound by decode step cost, not prefill
+sharing, so the cap stays opt-in (artifacts `ribn-c{32,64}-cap256`,
+`ribn-slo16-cap256`, quality PASS).
 
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
@@ -184,8 +191,9 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: prefill/decode step sharing is Ribn's ITL weakness at
-   c32+ (decode-protective chunk caps are the next lever), and scaling
+   Remaining: ITL at c32+ is bound by decode step cost (kernel/launch
+overhead), not prefill sharing — the decode-protective cap was A/B'd
+   and rejected as default (above); scaling
    runs should repeat in opposite arm order. Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
