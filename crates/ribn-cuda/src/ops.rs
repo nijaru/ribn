@@ -1881,7 +1881,7 @@ impl CudaGpuOps {
         let w_ptr = w.0.wrapping_add(w.1);
         let out_ptr = out.0.wrapping_add(out.1);
         let _ = in_features;
-        let mut argv: [*mut c_void; 4] = [
+        let argv: [*mut c_void; 4] = [
             (&raw const x_ptr).cast_mut().cast(),
             (&raw const w_ptr).cast_mut().cast(),
             (&raw const out_ptr).cast_mut().cast(),
@@ -1895,7 +1895,7 @@ impl CudaGpuOps {
                 1,
             ),
             (256, 1, 1),
-            &mut argv,
+            &argv,
         )
     }
 
