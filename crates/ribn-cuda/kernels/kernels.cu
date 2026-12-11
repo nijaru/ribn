@@ -1164,9 +1164,13 @@ extern "C" __global__ void sdpa_reduce(const float2* maxsums,
     }
     float denom = 0.0f;
     for (uint32_t s = 0; s < splits; s++) {
-      float w = __expf(maxsums[base + s].x - gmax) * maxsums[base + s].y;
+      // Partials are unnormalized sums already scaled by exp(score - max_s),
+      // so the merge weight is only the max shift; the local sums belong
+      // solely in the denominator. (Weighting by exp(shift) * local_sum
+      // would square each split's contribution.)
+      float w = __expf(maxsums[base + s].x - gmax);
       wgt[s] = w;
-      denom += w;
+      denom += w * maxsums[base + s].y;
     }
     inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;
   }
