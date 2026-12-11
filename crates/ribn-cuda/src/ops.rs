@@ -422,7 +422,7 @@ enum LaunchKind {
     /// `quantize_act_fp8` launch. The matmul runs with scalar unit scales;
     /// per-output-channel weight scales and per-token activation scales
     /// are applied by the `fp8_post_scale` epilogue kernel (scalar mode
-    /// measured far faster than `OUTER_VEC_32F` on sm_89). `x`/`w` carry
+    /// measured far faster than `OUTER_VEC_32F` on `sm_89`). `x`/`w` carry
     /// the original bf16 operands for the hand-kernel fallback;
     /// `post_meta` is the pre-staged `PostScaleMeta` offset.
     BlasLtFp8 {

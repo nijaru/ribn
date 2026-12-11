@@ -1084,6 +1084,19 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     // Harness-compat flags accepted but not yet enforced (listener limits pending).
     let _ = (args.max_connections, args.connection_deadline_secs);
 
+    // Structured output: build the llguidance factory from the loaded
+    // tokenizer. Failure only disables JSON-schema requests (explicit
+    // 400 at submit), never plain generation.
+    let grammar_factory = match ribn_core::GrammarFactory::from_bridge(Arc::clone(&tokenizer)) {
+        Ok(factory) => {
+            eprintln!("ribn: structured-output grammars enabled");
+            Some(Arc::new(factory))
+        }
+        Err(err) => {
+            eprintln!("ribn: structured-output grammars unavailable: {err}");
+            None
+        }
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1094,7 +1107,8 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
                 scheduler_config,
                 arena,
                 tokenizer: Arc::clone(&tokenizer),
-                grammar_factory: None,
+                grammar_factory,
+                grammar_masks: None,
                 model_name: model_name.clone(),
                 model_fingerprint: model_snapshot_fingerprint(&model_dir),
             },

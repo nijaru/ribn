@@ -4,10 +4,14 @@
 //! block the single-worker scheduler or leak pages.
 
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{SimpleVob, TokEnv, TokenId};
+use llguidance::toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{CancellationHandle, Matcher, ParserFactory};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Result, RibnError};
+use crate::runner::GrammarMaskHandle;
+use crate::text::TokenizerBridge;
 
 /// Shared per-model grammar compiler wrapping `llguidance::ParserFactory`.
 pub struct GrammarFactory {
@@ -21,6 +25,32 @@ impl GrammarFactory {
             .map_err(|e| RibnError::Grammar(format!("failed to create llguidance factory: {e}")))?;
         inner.quiet();
         Ok(Self { inner })
+    }
+
+    /// Build a factory over any [`TokenizerBridge`] (the serving path): the
+    /// `TokTrie` words are each token's decoded bytes (special/silent
+    /// tokens contribute empty words), and literal tokenization delegates
+    /// to the bridge encoder without special tokens.
+    ///
+    /// # Errors
+    /// Fails when the bridge reports an empty vocabulary or no EOS token.
+    pub fn from_bridge(bridge: Arc<dyn TokenizerBridge>) -> Result<Self> {
+        let vocab_size = bridge.vocab_size();
+        if vocab_size == 0 {
+            return Err(RibnError::Grammar(
+                "cannot build grammar TokEnv: empty vocabulary".into(),
+            ));
+        }
+        let eos = bridge.eos_token_ids().first().copied().ok_or_else(|| {
+            RibnError::Grammar("cannot build grammar TokEnv: bridge has no EOS token".into())
+        })?;
+        let words: Vec<Vec<u8>> = (0..vocab_size as u32)
+            .map(|id| bridge.token_bytes(id).unwrap_or_default())
+            .collect();
+        let info = TokRxInfo::new(vocab_size as u32, eos);
+        let trie = TokTrie::from(&info, &words);
+        let env: TokEnv = Arc::new(BridgeTokEnv { bridge, trie });
+        Self::new(&env)
     }
 
     /// Compile a JSON Schema grammar into a cancellable [`CancellableGrammar`] matcher.
@@ -138,5 +168,95 @@ pub fn apply_mask_to_logits(mask: &SimpleVob, logits: &mut [f32]) {
         if !mask.is_allowed(tok_id as TokenId) {
             *logit = f32::NEG_INFINITY;
         }
+    }
+}
+
+/// Greedy argmax over one logit row restricted to mask-allowed tokens:
+/// optional softcap first (monotonic, matching the device `sample_greedy`
+/// kernels), then lowest-id tie-breaking among allowed tokens. Returns
+/// `None` when no allowed token has a finite logit.
+#[must_use]
+pub fn masked_greedy_argmax(logits: &[f32], softcap: Option<f32>, mask: &SimpleVob) -> Option<u32> {
+    let mut best: Option<(u32, f32)> = None;
+    for (i, &raw) in logits.iter().enumerate() {
+        if !mask.is_allowed(i as TokenId) {
+            continue;
+        }
+        let v = match softcap {
+            Some(cap) => cap * (raw / cap).tanh(),
+            None => raw,
+        };
+        if !v.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, bv)| v > bv) {
+            best = Some((i as u32, v));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+/// Shared per-step mask store keyed by [`GrammarMaskHandle`]: the serving
+/// engine publishes each grammar sequence's current allowed-token mask
+/// before execution; runners consume (and the engine removes) it around
+/// the step. Handles are unique per request, so removal on every terminal
+/// path keeps the store bounded by live grammar requests.
+#[derive(Clone, Default)]
+pub struct GrammarMaskRegistry {
+    masks: Arc<Mutex<HashMap<u64, Arc<SimpleVob>>>>,
+}
+
+impl GrammarMaskRegistry {
+    /// Publish (or replace) the mask for one handle.
+    pub fn set(&self, handle: GrammarMaskHandle, mask: SimpleVob) {
+        if let Ok(mut guard) = self.masks.lock() {
+            guard.insert(handle.0, Arc::new(mask));
+        }
+    }
+
+    /// Current mask for a handle, if one was published for the live step.
+    #[must_use]
+    pub fn get(&self, handle: GrammarMaskHandle) -> Option<Arc<SimpleVob>> {
+        self.masks
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&handle.0).cloned())
+    }
+
+    /// Drop the mask for a handle (terminal request cleanup).
+    pub fn remove(&self, handle: GrammarMaskHandle) {
+        if let Ok(mut guard) = self.masks.lock() {
+            guard.remove(&handle.0);
+        }
+    }
+
+    /// Number of live masks currently published.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.masks.lock().map_or(0, |g| g.len())
+    }
+
+    /// Whether no masks are published.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// `llguidance` tokenizer environment backed by a serving [`TokenizerBridge`].
+struct BridgeTokEnv {
+    bridge: Arc<dyn TokenizerBridge>,
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for BridgeTokEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        self.bridge
+            .encode(&String::from_utf8_lossy(s), false)
+            .unwrap_or_default()
     }
 }

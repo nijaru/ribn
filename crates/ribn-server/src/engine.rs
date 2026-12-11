@@ -17,9 +17,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use ribn_core::{
     CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
-    InputSpan, ModelRunner, PageArena, PrefixNamespace, RequestId, RequestSpec, Result, RibnError,
-    SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent, StopMatcher,
-    TokenizerBridge, Utf8StreamDecoder,
+    GrammarMaskRegistry, InputSpan, ModelRunner, PageArena, PrefixNamespace, RequestId,
+    RequestSpec, Result, RibnError, SamplingParams, Scheduler, SchedulerConfig, StateLayout,
+    StepEvent, StopMatcher, TokenizerBridge, Utf8StreamDecoder,
 };
 
 /// Capacity of each per-request event channel.
@@ -330,6 +330,10 @@ pub struct EngineOptions {
     pub arena: PageArena,
     pub tokenizer: Arc<dyn TokenizerBridge>,
     pub grammar_factory: Option<Arc<GrammarFactory>>,
+    /// Shared grammar-mask store handed to the runner; `None` creates a
+    /// fresh one. The engine publishes each grammar sequence's mask here
+    /// before every step and removes it on every terminal path.
+    pub grammar_masks: Option<Arc<GrammarMaskRegistry>>,
     /// Human-readable model name used to derive the prefix-cache namespace id.
     pub model_name: String,
     /// Snapshot identity of the loaded weights (0 when the caller cannot
@@ -377,7 +381,7 @@ impl ServingEngine {
     /// Returns an error if the scheduler fails capacity validation against the arena.
     pub fn with_metrics(
         options: EngineOptions,
-        runner: Box<dyn ModelRunner>,
+        mut runner: Box<dyn ModelRunner>,
         metrics: Arc<ServerMetrics>,
     ) -> Result<Self> {
         let EngineOptions {
@@ -385,11 +389,16 @@ impl ServingEngine {
             arena,
             tokenizer,
             grammar_factory,
+            grammar_masks,
             model_name,
             model_fingerprint,
         } = options;
         let layout: StateLayout = runner.state_layout().clone();
         let scheduler = Scheduler::new(scheduler_config, layout, arena)?;
+        let grammar_masks = grammar_masks.unwrap_or_default();
+        if grammar_factory.is_some() {
+            runner.set_grammar_masks(Arc::clone(&grammar_masks));
+        }
         let model_id = model_id_of(&model_name, model_fingerprint);
         let worker_tokenizer = Arc::clone(&tokenizer);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -413,6 +422,7 @@ impl ServingEngine {
             worker_tokenizer,
             cmd_rx,
             worker_metrics,
+            grammar_masks,
         ));
         Ok(engine)
     }
@@ -568,6 +578,7 @@ struct Worker {
     cmd_rx: mpsc::Receiver<EngineCommand>,
     tokenizer: Arc<dyn TokenizerBridge>,
     metrics: Arc<ServerMetrics>,
+    grammar_masks: Arc<GrammarMaskRegistry>,
     active: HashMap<RequestId, ActiveRequest>,
     draining: bool,
     drain_tx: Option<oneshot::Sender<DrainReport>>,
@@ -582,6 +593,7 @@ impl Worker {
         tokenizer: Arc<dyn TokenizerBridge>,
         cmd_rx: mpsc::Receiver<EngineCommand>,
         metrics: Arc<ServerMetrics>,
+        grammar_masks: Arc<GrammarMaskRegistry>,
     ) -> Self {
         Self {
             scheduler,
@@ -589,6 +601,7 @@ impl Worker {
             cmd_rx,
             tokenizer,
             metrics,
+            grammar_masks,
             active: HashMap::new(),
             draining: false,
             drain_tx: None,
@@ -660,9 +673,17 @@ impl Worker {
         }
     }
 
+    /// Remove a finished request's published grammar mask (terminal cleanup).
+    fn drop_grammar_mask(ar: &ActiveRequest, registry: &GrammarMaskRegistry) {
+        if let Some(g) = &ar.grammar {
+            registry.remove(g.handle);
+        }
+    }
+
     /// Cancel a request (its grammar was already cancelled by the guard) and reclaim pages.
     fn finish_cancelled(&mut self, req_id: RequestId) {
         if let Some(ar) = self.active.remove(&req_id) {
+            Self::drop_grammar_mask(&ar, &self.grammar_masks);
             let _ = self.scheduler.cancel_request(req_id);
             let _ = ar.tx.try_send(StreamEvent::Finished {
                 reason: FinishReason::Cancelled,
@@ -772,22 +793,25 @@ impl Worker {
         Some(true)
     }
 
-    /// Validate grammar matchers for every planned sequence, cancelling aborted requests.
+    /// Validate grammar matchers for every planned sequence, publishing each
+    /// sequence's current mask for the runner and cancelling aborted requests.
     /// Returns the cancelled request ids (their scheduler state is already reclaimed).
     fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> Vec<RequestId> {
         let mut cancelled: Vec<RequestId> = Vec::new();
         for seq in &plan.seqs {
-            if seq.grammar_mask.is_none() {
+            let Some(handle) = seq.grammar_mask else {
                 continue;
-            }
+            };
             let id = RequestId(seq.req_id);
-            let abort = self
+            let mask = self
                 .active
                 .get_mut(&id)
                 .and_then(|ar| ar.grammar.as_mut())
-                .is_some_and(|g| g.grammar.compute_mask_or_eos().is_err());
-            if abort {
-                cancelled.push(id);
+                .map(|g| g.grammar.compute_mask_or_eos());
+            match mask {
+                Some(Ok(mask)) => self.grammar_masks.set(handle, mask),
+                Some(Err(_)) => cancelled.push(id),
+                None => {}
             }
         }
         for id in &cancelled {
@@ -812,6 +836,7 @@ impl Worker {
                 let Some(mut ar) = self.active.remove(req_id) else {
                     return;
                 };
+                Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 let tail = ar.decoder.finish();
                 let tail = match ar.stop.as_mut() {
                     Some(stop) => format!("{}{}", stop.finish(), tail),
@@ -879,6 +904,7 @@ impl Worker {
                 let _ = ar.tx.try_send(StreamEvent::Token { token_id, text });
             }
             if let Some(ar) = self.active.remove(&req_id) {
+                Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 let _ = self.scheduler.cancel_request(req_id);
                 let _ = ar.tx.try_send(StreamEvent::Finished {
                     reason: FinishReason::Stop,
@@ -931,6 +957,7 @@ impl Worker {
 
     fn fail_all(&mut self, message: &str) {
         for (_, ar) in self.active.drain() {
+            Self::drop_grammar_mask(&ar, &self.grammar_masks);
             let _ = ar.tx.try_send(StreamEvent::Failed {
                 message: message.to_owned(),
             });
@@ -945,8 +972,9 @@ async fn run_worker(
     tokenizer: Arc<dyn TokenizerBridge>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     metrics: Arc<ServerMetrics>,
+    grammar_masks: Arc<GrammarMaskRegistry>,
 ) {
-    let mut worker = Worker::new(scheduler, runner, tokenizer, cmd_rx, metrics);
+    let mut worker = Worker::new(scheduler, runner, tokenizer, cmd_rx, metrics, grammar_masks);
     let mut drained = false;
     loop {
         // Pump every queued command first: cancels must never wait behind a step.
