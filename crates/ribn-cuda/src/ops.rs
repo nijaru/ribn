@@ -1598,7 +1598,11 @@ impl CudaGpuOps {
     }
 
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    #[allow(clippy::too_many_arguments, clippy::unused_self, clippy::unnecessary_wraps)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::unused_self,
+        clippy::unnecessary_wraps
+    )]
     fn try_push_blas_gemm(
         &mut self,
         _x: (u64, u64),
