@@ -193,6 +193,16 @@ are modest (+3–6% throughput): `RIBN_STEP_TIMING` attribution shows
 host launch (~11 ms/step at c1, ~28 ms/step at c32 under
 instrumentation) and non-linear kernels now dominate the step.
 
+Host-overhead fix followed (`6dfb2fb`): cudarc event tracking is
+disabled for the backend's context (single-stream, depth-1
+synchronous — every `device_ptr` call previously waited on the slice
+write event and recorded a read event, ~9.4k driver calls/step under
+nsys), and launch argv building moved to a stack array. Decode-only
+ITL probe at c32 drops 46.5→16.5 ms (wall 3.03→1.13 s); the mixed
+Gate0 c32 bench moves only 24.07→24.54 req/s, ITL p50 86.0→85.2 ms
+(quality PASS, artifact `ribn-c32-blas3`) — prefill steps (WMMA GEMM
+rows>64) now dominate mixed-load step time, which is the next lever.
+
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
 need a gcc-15 host shim on this box — nvcc rejects the default gcc-16):
@@ -211,12 +221,10 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: ITL at c32+ is bound by decode step cost — host launch
-overhead next (per-launch argv allocation and ~9.4k SyncOnDrop
-buffer-event pairs per step), then evaluating cuBLAS for the prefill
-WMMA GEMM path; the decode-protective cap was A/B'd and rejected as
-   default (above); scaling
-   runs should repeat in opposite arm order. Note
+   Remaining: ITL at c32+ in mixed load is now prefill-step bound —
+evaluate cuBLAS for the prefill (rows>64) path next (row-tiled cast
+staging), then opposite-arm-order scaling repeats. The
+decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
    local evidence).
