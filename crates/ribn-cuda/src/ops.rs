@@ -1798,7 +1798,7 @@ impl CudaGpuOps {
                 (&raw const out_ptr).cast_mut().cast(),
                 (&raw const meta_ptr).cast_mut().cast(),
             ];
-            self.launch_kernel_now(kernel, (dim1(out_features), 1, 1), (32, 1, 1), &mut argv)?;
+            self.launch_kernel_now(kernel, (dim1(out_features), 1, 1), (32, 1, 1), &argv)?;
             start += chunk;
         }
         Ok(())
