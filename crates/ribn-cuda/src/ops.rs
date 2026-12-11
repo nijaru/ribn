@@ -47,6 +47,9 @@ const META_CAPACITY: usize = 8 * 1024 * 1024;
 /// decode-batch activation a `linear` can present (64 rows x 128K wide).
 #[allow(dead_code)]
 const BLAS_X_STAGING_BYTES: usize = 16 * 1024 * 1024;
+/// cuBLAS workspace for split-K heuristic kernels.
+#[allow(dead_code)]
+const BLAS_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 /// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
 const META_ALIGN: usize = 4;
 
@@ -600,6 +603,10 @@ pub struct CudaGpuOps {
     /// bf16 activation staging for the cuBLAS path (see `BLAS_X_STAGING_BYTES`).
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     blas_x_bf16: CudaSlice<u8>,
+    /// cuBLAS workspace (split-K heuristics refuse shapes without it);
+    /// `None` if allocation failed — the kernel fallback covers refusals.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    blas_workspace: Option<CudaSlice<u8>>,
     layout: StateLayout,
 }
 
@@ -769,6 +776,8 @@ impl CudaGpuOps {
                         "failed to allocate {BLAS_X_STAGING_BYTES} cuBLAS staging bytes: {err}"
                     ))
                 })?;
+            let blas_workspace: Option<CudaSlice<u8>> =
+                stream.alloc_zeros(BLAS_WORKSPACE_BYTES).ok();
             let sdpa_partials: CudaSlice<u8> =
                 stream.alloc_zeros(SDPA_PARTIALS_BYTES).map_err(|err| {
                     RibnError::Execution(format!(
@@ -796,6 +805,7 @@ impl CudaGpuOps {
                 meta_host: Vec::new(),
                 meta_dev,
                 blas_x_bf16,
+                blas_workspace,
                 pending: Vec::new(),
                 graphs: HashMap::new(),
                 graph_order: VecDeque::new(),
@@ -821,6 +831,19 @@ impl CudaGpuOps {
                             )
                         };
                         if sst == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                            if let Some(ws) = &blas_workspace {
+                                let ptr = device_ptr_of(ws, &stream.clone());
+                                // SAFETY: workspace buffer owned by this backend,
+                                // sized BLAS_WORKSPACE_BYTES; failure is tolerated
+                                // (the hand-kernel fallback covers refusals).
+                                unsafe {
+                                    cbsys::cublasSetWorkspace_v2(
+                                        handle,
+                                        ptr as *mut std::ffi::c_void,
+                                        BLAS_WORKSPACE_BYTES,
+                                    );
+                                }
+                            }
                             Some(handle as usize)
                         } else {
                             unsafe { cbsys::cublasDestroy_v2(handle) };
@@ -1556,6 +1579,9 @@ impl CudaGpuOps {
     /// with f32 accumulation and output. The row-major buffers viewed as
     /// column-major make the weight the transposed operand (`OP_T` on its
     /// [K, N] view); leading dimensions are the contiguous strides.
+    /// Returns `false` when cuBLAS refuses the shape
+    /// (`CUBLAS_STATUS_NOT_SUPPORTED`, nothing enqueued) so the caller can
+    /// fall back to the hand batched-GEMV kernels at the same stream point.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     fn exec_blas_gemm(
@@ -1568,7 +1594,7 @@ impl CudaGpuOps {
         in_features: u32,
         w_dtype: DType,
         x_dtype: DType,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use cudarc::cublas::sys as cbsys;
         use std::ffi::c_void;
         let Some(handle) = self.cublas else {
@@ -1664,10 +1690,116 @@ impl CudaGpuOps {
                 cbsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
             )
         };
+        if st == cbsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+            return Ok(false);
+        }
         if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             return Err(RibnError::Execution(format!(
                 "cuBLAS GEMM failed: {st:?} (rows={rows} N={out_features} K={in_features} w={w_dtype:?} x={x_dtype:?} b_type={b_type:?})"
             )));
+        }
+        Ok(true)
+    }
+
+    /// Launch one cubin kernel immediately on this backend's stream (used by
+    /// the cuBLAS fallback and activation cast inside `launch_all`, where
+    /// enqueueing a `PendingLaunch` would run at the wrong stream position).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn launch_kernel_now(
+        &self,
+        name: &'static str,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        args: &[*mut std::ffi::c_void],
+    ) -> Result<()> {
+        use cudarc::driver::sys;
+        let function = self
+            .functions
+            .get(name)
+            .ok_or_else(|| RibnError::Execution(format!("kernel {name} is missing")))?;
+        let mut argv: Vec<*mut std::ffi::c_void> = args.to_vec();
+        let params: *mut *mut std::ffi::c_void = if argv.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            argv.as_mut_ptr()
+        };
+        // SAFETY: caller guarantees arg pointers/sizes for this kernel; the
+        // context is bound by the drain caller and this is the backend stream.
+        let result = unsafe {
+            sys::cuLaunchKernel(
+                function.cu_function(),
+                grid.0,
+                grid.1,
+                grid.2,
+                block.0,
+                block.1,
+                block.2,
+                0,
+                self.stream.cu_stream(),
+                params,
+                std::ptr::null_mut(),
+            )
+        };
+        check_result(result, &format!("launch of kernel {name}"))
+    }
+
+    /// Immediate chunked batched-GEMV for `rows` rows (≤32-row chunks),
+    /// the fallback when cuBLAS refuses a shape mid-drain.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn launch_batched_chunks_now(
+        &mut self,
+        x_pair: (u64, u64),
+        x_elem: u64,
+        w_pair: (u64, u64),
+        out_pair: (u64, u64),
+        out_elem: u64,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+        w_dtype: DType,
+    ) -> Result<()> {
+        use std::ffi::c_void;
+        let mut start = 0;
+        while start < rows {
+            let chunk = (rows - start).min(32);
+            let kernel = if chunk <= 2 {
+                "linear_gemv_b2"
+            } else if chunk <= 4 {
+                "linear_gemv_b4"
+            } else if chunk <= 8 {
+                "linear_gemv_b8"
+            } else if chunk <= 16 {
+                "linear_gemv_b16"
+            } else {
+                "linear_gemv_b32"
+            };
+            let base = self.stage_struct(&LinearMeta {
+                rows: chunk as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                w_dtype: dtype_tag(w_dtype)?,
+            })?;
+            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(base) else {
+                return Err(RibnError::Execution(
+                    "linear meta arg must be a pointer".into(),
+                ));
+            };
+            let x_ptr = x_pair
+                .0
+                .wrapping_add(x_pair.1 + start as u64 * in_features as u64 * x_elem);
+            let w_ptr = w_pair.0.wrapping_add(w_pair.1);
+            let out_ptr = out_pair
+                .0
+                .wrapping_add(out_pair.1 + start as u64 * out_features as u64 * out_elem);
+            let mut argv: [*mut c_void; 4] = [
+                (&raw const x_ptr).cast_mut().cast(),
+                (&raw const w_ptr).cast_mut().cast(),
+                (&raw const out_ptr).cast_mut().cast(),
+                (&raw const meta_ptr).cast_mut().cast(),
+            ];
+            self.launch_kernel_now(kernel, (dim1(out_features), 1, 1), (32, 1, 1), &mut argv)?;
+            start += chunk;
         }
         Ok(())
     }
@@ -1757,7 +1889,7 @@ impl CudaGpuOps {
                     w_dtype,
                     x_dtype,
                 } => {
-                    self.exec_blas_gemm(
+                    let done = self.exec_blas_gemm(
                         x,
                         w,
                         out,
@@ -1767,6 +1899,19 @@ impl CudaGpuOps {
                         w_dtype,
                         x_dtype,
                     )?;
+                    if !done {
+                        self.launch_batched_chunks_now(
+                            x,
+                            dtype_elem_bytes(x_dtype)?,
+                            w,
+                            out,
+                            4,
+                            rows as usize,
+                            out_features as usize,
+                            in_features as usize,
+                            w_dtype,
+                        )?;
+                    }
                 }
             }
             if let Some((start, end)) = bracket {
