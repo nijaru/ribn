@@ -776,8 +776,11 @@ extern "C" __global__ void rope(unsigned char* qk,
     i0 = base + 2u * j;
     i1 = base + 2u * j + 1u;
   } else {
+    // rotate_half over the full head: proportional rope pairs j with
+    // j + head_dim/2; standard partial rope pairs within the rotated prefix.
+    uint32_t partner = (m->proportional != 0u) ? (m->head_dim / 2u) : n_half;
     i0 = base + j;
-    i1 = base + j + n_half;
+    i1 = base + j + partner;
   }
   float* qp = reinterpret_cast<float*>(qk);
   float a = qp[i0];
