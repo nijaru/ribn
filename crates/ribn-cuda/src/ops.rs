@@ -794,7 +794,7 @@ impl CudaGpuOps {
                         let sst = unsafe {
                             cbsys::cublasSetStream_v2(
                                 handle,
-                                stream.clone().cu_stream() as *mut cbsys::CUstream_st,
+                                stream.clone().cu_stream().cast::<cbsys::CUstream_st>(),
                             )
                         };
                         if sst == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
@@ -1472,7 +1472,7 @@ impl CudaGpuOps {
         if !supported(w_dtype) || !supported(x_dtype) {
             return false;
         }
-        let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1) % 16 == 0;
+        let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1).is_multiple_of(16);
         if !aligned(x) || !aligned(w) || !aligned(out) {
             return false;
         }
@@ -1554,7 +1554,11 @@ impl CudaGpuOps {
         };
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
-        let (m, n, k) = (out_features as i32, rows as i32, in_features as i32);
+        let (m, n, k) = (
+            out_features.cast_signed(),
+            rows.cast_signed(),
+            in_features.cast_signed(),
+        );
         // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
         // the buffers are owned by this backend and outlive the queued launch;
         // the handle is bound to this backend's stream, preserving launch order.
