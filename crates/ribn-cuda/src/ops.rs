@@ -375,6 +375,13 @@ enum LaunchKind {
         in_features: u32,
         w_dtype: DType,
         x_dtype: DType,
+        /// Pre-staged `CastMeta` offset for f32->bf16 activation staging.
+        cast_meta: Option<u64>,
+        /// Pre-staged fallback `LinearMeta` offsets for chunk 1 (and chunk 2
+        /// when rows > 32). Staged at encode time because `sync_scratch`
+        /// uploads the meta region before drain; staging during drain would
+        /// never reach the device.
+        fallback_metas: (u64, Option<u64>),
     },
 }
 
@@ -1406,6 +1413,8 @@ impl CudaGpuOps {
                     in_features,
                     w_dtype,
                     x_dtype,
+                    cast_meta,
+                    fallback_metas,
                     ..
                 } => {
                     4u8.hash(&mut hasher);
@@ -1415,6 +1424,8 @@ impl CudaGpuOps {
                         in_features,
                         dtype_tag(w_dtype).unwrap_or(u32::MAX),
                         dtype_tag(x_dtype).unwrap_or(u32::MAX),
+                        cast_meta,
+                        fallback_metas,
                     )
                         .hash(&mut hasher);
                 }
@@ -1510,34 +1521,60 @@ impl CudaGpuOps {
         out_features: usize,
         in_features: usize,
         w_dtype: DType,
-    ) -> bool {
+    ) -> Result<bool> {
         if self.cublas.is_none() || out_dtype != DType::Fp32 {
-            return false;
+            return Ok(false);
         }
         let supported = |d: DType| matches!(d, DType::Bf16 | DType::Fp32);
         if !supported(w_dtype) || !supported(x_dtype) {
-            return false;
+            return Ok(false);
         }
         // GemmEx rejects mixed bf16xf32 inputs on sm_89. The supported mixes
         // are same-type pairs, plus f32 activations cast to bf16 into staging
         // when weights are bf16 (the production case).
         let needs_cast = x_dtype == DType::Fp32 && w_dtype == DType::Bf16;
         if x_dtype != w_dtype && !needs_cast {
-            return false;
+            return Ok(false);
         }
         if needs_cast && rows.saturating_mul(in_features).saturating_mul(2) > BLAS_X_STAGING_BYTES {
-            return false;
+            return Ok(false);
         }
         let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1).is_multiple_of(16);
         if !aligned(x) || !aligned(w) || !aligned(out) {
-            return false;
+            return Ok(false);
         }
         if rows > i32::MAX as usize
             || out_features > i32::MAX as usize
             || in_features > i32::MAX as usize
         {
-            return false;
+            return Ok(false);
         }
+        // Pre-stage cast/fallback metadata now: `sync_scratch` uploads the
+        // meta region once before drain, so anything staged during drain
+        // would never reach the device.
+        let cast_meta = if needs_cast {
+            let n = rows * in_features;
+            Some(self.stage_struct(&CastMeta { n: n as u32 })?)
+        } else {
+            None
+        };
+        let chunk1 = rows.min(32);
+        let fallback0 = self.stage_struct(&LinearMeta {
+            rows: chunk1 as u32,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            w_dtype: dtype_tag(w_dtype)?,
+        })?;
+        let fallback1 = if rows > 32 {
+            Some(self.stage_struct(&LinearMeta {
+                rows: (rows - 32) as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                w_dtype: dtype_tag(w_dtype)?,
+            })?)
+        } else {
+            None
+        };
         self.pending.push(PendingLaunch {
             function: None,
             name: "linear_cublas",
@@ -1553,13 +1590,15 @@ impl CudaGpuOps {
                 in_features: in_features as u32,
                 w_dtype,
                 x_dtype,
+                cast_meta,
+                fallback_metas: (fallback0, fallback1),
             },
         });
-        true
+        Ok(true)
     }
 
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-    #[allow(clippy::too_many_arguments, clippy::unused_self)]
+    #[allow(clippy::too_many_arguments, clippy::unused_self, clippy::unnecessary_wraps)]
     fn try_push_blas_gemm(
         &mut self,
         _x: (u64, u64),
@@ -1571,8 +1610,8 @@ impl CudaGpuOps {
         _out_features: usize,
         _in_features: usize,
         _w_dtype: DType,
-    ) -> bool {
-        false
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     /// Execute one queued cuBLAS GEMM: `out[rows, N] = x[rows, K] * w[N, K]^T`
@@ -1594,6 +1633,7 @@ impl CudaGpuOps {
         in_features: u32,
         w_dtype: DType,
         x_dtype: DType,
+        cast_meta: Option<u64>,
     ) -> Result<bool> {
         use cudarc::cublas::sys as cbsys;
         use std::ffi::c_void;
@@ -1619,7 +1659,9 @@ impl CudaGpuOps {
             use cudarc::driver::sys as drv;
             let n = rows as usize * in_features as usize;
             let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
-            let meta = self.stage_struct(&CastMeta { n: n as u32 })?;
+            let meta = cast_meta.ok_or_else(|| {
+                RibnError::Execution("cuBLAS cast queued without cast meta".into())
+            })?;
             let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta) else {
                 return Err(RibnError::Execution(
                     "cast meta arg must be a pointer".into(),
@@ -1757,7 +1799,7 @@ impl CudaGpuOps {
         rows: usize,
         out_features: usize,
         in_features: usize,
-        w_dtype: DType,
+        fallback_metas: (u64, Option<u64>),
     ) -> Result<()> {
         use std::ffi::c_void;
         let mut start = 0;
@@ -1774,13 +1816,14 @@ impl CudaGpuOps {
             } else {
                 "linear_gemv_b32"
             };
-            let base = self.stage_struct(&LinearMeta {
-                rows: chunk as u32,
-                out_features: out_features as u32,
-                in_features: in_features as u32,
-                w_dtype: dtype_tag(w_dtype)?,
-            })?;
-            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(base) else {
+            let meta = if start == 0 {
+                fallback_metas.0
+            } else {
+                fallback_metas.1.ok_or_else(|| {
+                    RibnError::Execution("cuBLAS fallback queued without chunk-2 meta".into())
+                })?
+            };
+            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta) else {
                 return Err(RibnError::Execution(
                     "linear meta arg must be a pointer".into(),
                 ));
@@ -1888,6 +1931,8 @@ impl CudaGpuOps {
                     in_features,
                     w_dtype,
                     x_dtype,
+                    cast_meta,
+                    fallback_metas,
                 } => {
                     let done = self.exec_blas_gemm(
                         x,
@@ -1898,6 +1943,7 @@ impl CudaGpuOps {
                         in_features,
                         w_dtype,
                         x_dtype,
+                        cast_meta,
                     )?;
                     if !done {
                         self.launch_batched_chunks_now(
@@ -1909,7 +1955,7 @@ impl CudaGpuOps {
                             rows as usize,
                             out_features as usize,
                             in_features as usize,
-                            w_dtype,
+                            fallback_metas,
                         )?;
                     }
                 }
@@ -2386,7 +2432,7 @@ impl GpuOps for CudaGpuOps {
                     out_features,
                     in_features,
                     w_dtype,
-                )
+                )?
             {
                 return Ok(());
             }
