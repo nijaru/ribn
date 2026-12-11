@@ -578,6 +578,147 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 }
 
 // ---------------------------------------------------------------------------
+// linear_gemv_b<N>: weight-stationary batched GEMV for small row counts
+// (decode batches, 2..=32 rows). One 32-thread block per output column;
+// each weight element is loaded once and applied to all rows held in
+// registers (template arity = row-bucket bound; rows below the bound run
+// guarded lanes). Weights are thus read once per step regardless of row
+// count, unlike linear_gemv (weight re-read per row) and linear_gemm
+// (full 64-row tiles even for 4 rows). Accumulation is f32 (bf16 weights
+// widen exactly), matching linear_gemv numerics. Activations are read per
+// (row, chunk) slice directly from global memory: [rows, K] is small and
+// L2-resident, and slices are coalesced across lanes.
+// ---------------------------------------------------------------------------
+
+template <uint32_t R>
+__device__ __forceinline__ void linear_gemv_b_impl(const unsigned char* x,
+                                                   const unsigned char* w,
+                                                   unsigned char* out,
+                                                   const unsigned char* meta_ptr) {
+  const LinearMeta* m = reinterpret_cast<const LinearMeta*>(meta_ptr);
+  __shared__ float red[32];
+  uint32_t col = blockIdx.x;
+  uint32_t lane = threadIdx.x;
+  uint32_t rows = m->rows;
+  if (col >= m->out_features) {
+    return;
+  }
+  const uint32_t K = m->in_features;
+  uint32_t esize = elem_size(m->w_dtype);
+  const unsigned char* wr = w + static_cast<size_t>(col) * K * esize;
+  const float* xbase = reinterpret_cast<const float*>(x);
+
+  float acc[R];
+#pragma unroll
+  for (uint32_t r = 0; r < R; r++) {
+    acc[r] = 0.0f;
+  }
+
+  const bool w_aligned16 = (reinterpret_cast<size_t>(wr) & 15u) == 0u;
+  const bool bf16_fast = m->w_dtype == DT_BF16 && w_aligned16 && (K % 8u) == 0u;
+  const bool f32_fast = m->w_dtype == DT_F32 && w_aligned16 && (K % 4u) == 0u;
+  // Activation slices are 8-wide (bf16 path) at offsets multiple of 32B when
+  // K % 8 == 0, so float4 loads are safe whenever the base is 16B aligned.
+  const bool xvec = ((reinterpret_cast<size_t>(xbase) & 15u) == 0u) && (K % 4u) == 0u;
+
+  if (bf16_fast) {
+    const uint4* w4 = reinterpret_cast<const uint4*>(wr);
+    const uint32_t blocks8 = K / 8u;
+    for (uint32_t b = lane; b < blocks8; b += 32u) {
+      uint4 packed = w4[b];
+      const uint32_t comps[4] = {packed.x, packed.y, packed.z, packed.w};
+      float wf[8];
+#pragma unroll
+      for (uint32_t j = 0; j < 4u; j++) {
+        const float2 f =
+            __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&comps[j]));
+        wf[2u * j] = f.x;
+        wf[2u * j + 1u] = f.y;
+      }
+      const float* xv = xbase + static_cast<size_t>(b) * 8u;
+#pragma unroll
+      for (uint32_t r = 0; r < R; r++) {
+        if (r < rows) {
+          const float* xr = xv + static_cast<size_t>(r) * K;
+          float s = 0.0f;
+          if (xvec) {
+            const float4* xr4 = reinterpret_cast<const float4*>(xr);
+            float4 xa = xr4[0];
+            float4 xb = xr4[1];
+            s = xa.x * wf[0] + xa.y * wf[1] + xa.z * wf[2] + xa.w * wf[3] + xb.x * wf[4] +
+                xb.y * wf[5] + xb.z * wf[6] + xb.w * wf[7];
+          } else {
+#pragma unroll
+            for (uint32_t j = 0; j < 8u; j++) {
+              s += xr[j] * wf[j];
+            }
+          }
+          acc[r] += s;
+        }
+      }
+    }
+  } else if (f32_fast) {
+    const float4* w4 = reinterpret_cast<const float4*>(wr);
+    const uint32_t blocks4 = K / 4u;
+    for (uint32_t b = lane; b < blocks4; b += 32u) {
+      float4 wv = w4[b];
+      const float wf[4] = {wv.x, wv.y, wv.z, wv.w};
+      const float* xv = xbase + static_cast<size_t>(b) * 4u;
+#pragma unroll
+      for (uint32_t r = 0; r < R; r++) {
+        if (r < rows) {
+          const float* xr = xv + static_cast<size_t>(r) * K;
+          float s = 0.0f;
+          if (xvec) {
+            float4 xa = reinterpret_cast<const float4*>(xr)[0];
+            s = xa.x * wf[0] + xa.y * wf[1] + xa.z * wf[2] + xa.w * wf[3];
+          } else {
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; j++) {
+              s += xr[j] * wf[j];
+            }
+          }
+          acc[r] += s;
+        }
+      }
+    }
+  } else {
+    for (uint32_t k = lane; k < K; k += 32u) {
+      float wv = load_elem(wr + static_cast<size_t>(k) * esize, m->w_dtype);
+#pragma unroll
+      for (uint32_t r = 0; r < R; r++) {
+        if (r < rows) {
+          acc[r] += xbase[static_cast<size_t>(r) * K + k] * wv;
+        }
+      }
+    }
+  }
+
+#pragma unroll
+  for (uint32_t r = 0; r < R; r++) {
+    if (r < rows) {
+      float total = block_sum(acc[r], red, lane, 32u);
+      if (lane == 0) {
+        reinterpret_cast<float*>(
+            out + (static_cast<size_t>(r) * m->out_features + col) * 4u)[0] = total;
+      }
+    }
+  }
+}
+
+#define LINEAR_GEMV_B(NAME, R)                                                     \
+  extern "C" __global__ void NAME(const unsigned char* x, const unsigned char* w, \
+                                  unsigned char* out, const unsigned char* meta_ptr) { \
+    linear_gemv_b_impl<R>(x, w, out, meta_ptr);                                    \
+  }
+
+LINEAR_GEMV_B(linear_gemv_b2, 2u)
+LINEAR_GEMV_B(linear_gemv_b4, 4u)
+LINEAR_GEMV_B(linear_gemv_b8, 8u)
+LINEAR_GEMV_B(linear_gemv_b16, 16u)
+LINEAR_GEMV_B(linear_gemv_b32, 32u)
+
+// ---------------------------------------------------------------------------
 // linear_gemm (prefill path): FP16 tensor-core WMMA (CUDA 13 wmma has no
 // TF32 fragments; FP16 has the same 10-bit mantissa).
 //   Block tile 64x64, K tiled by 32 through shared memory; 8 warps in a

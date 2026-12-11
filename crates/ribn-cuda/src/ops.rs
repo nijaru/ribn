@@ -47,13 +47,18 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 21] = [
+const KERNELS: [&str; 26] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
     "residual_add",
     "narrow_copy",
     "linear_gemv",
+    "linear_gemv_b2",
+    "linear_gemv_b4",
+    "linear_gemv_b8",
+    "linear_gemv_b16",
+    "linear_gemv_b32",
     "linear_gemm",
     "rope",
     "kv_scatter",
@@ -1672,6 +1677,26 @@ impl GpuOps for CudaGpuOps {
                 (dim1(out_features), dim1(rows), 1),
                 (32, 1, 1),
             )
+        } else if rows <= 32 {
+            // Weight-stationary batched GEMV (register-templated by row
+            // bucket): reads each weight once for the whole decode batch.
+            // The 64-row-tile GEMM costs ~49 ms/step flat for rows 2..=64
+            // (full tiles regardless of valid rows) and per-row GEMV
+            // re-reads weights per row (~28 ms at rows=4, ~87 ms at
+            // rows=16 on the 4090), so small decode batches need the
+            // batched kernel to scale sub-linearly with concurrency.
+            let kernel = if rows <= 2 {
+                "linear_gemv_b2"
+            } else if rows <= 4 {
+                "linear_gemv_b4"
+            } else if rows <= 8 {
+                "linear_gemv_b8"
+            } else if rows <= 16 {
+                "linear_gemv_b16"
+            } else {
+                "linear_gemv_b32"
+            };
+            (kernel, (dim1(out_features), 1, 1), (32, 1, 1))
         } else {
             (
                 "linear_gemm",
