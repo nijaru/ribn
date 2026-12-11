@@ -21,7 +21,8 @@ use std::sync::Arc;
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
     ParallelConfig, RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput,
-    StoredWeight, TensorMeta, TensorProvider, WeightStore, WeightView, masked_greedy_argmax,
+    StoredWeight, TensorMeta, TensorProvider, WeightStore, WeightView, sample_from_logits,
+    sampling_uniform,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -526,16 +527,17 @@ impl CudaModelRunner {
             }
             tokens
         };
-        // Grammar-constrained emitting rows are re-picked host-side from
-        // the engine-published mask (grammar steps always carry a sync
-        // barrier). Fail closed when no mask was published rather than
-        // letting the device argmax sample unconstrained.
-        let has_grammar = plan
+        // Rows that need host-side picking (grammar masks, stochastic
+        // sampling) are re-sampled from a full logits readback (these
+        // steps always carry a sync barrier). Fail closed on a grammar
+        // row with no published mask rather than letting the device
+        // argmax sample unconstrained.
+        let has_host_rows = plan
             .seqs
             .iter()
-            .any(|s| s.emit_token && s.grammar_mask.is_some());
-        if has_grammar {
-            self.apply_grammar_masks(plan, &logits.view, &mut tokens, rows, vocab)?;
+            .any(|s| s.emit_token && (s.grammar_mask.is_some() || !s.sampling.is_greedy()));
+        if has_host_rows {
+            self.apply_host_sampling(plan, &logits.view, &mut tokens, rows, vocab)?;
         }
         // The instance returns logits compacted to emitting rows only (last
         // row of each emitting segment, in plan order); consume them in order.
@@ -576,11 +578,13 @@ impl CudaModelRunner {
             logits,
         ))
     }
-    /// Re-pick grammar-constrained emitting rows host-side: read the full
-    /// logits tensor back, then for each masked sequence apply its
-    /// engine-published mask (softcap-aware greedy argmax). Fails closed
-    /// when the registry or a sequence's mask is missing.
-    fn apply_grammar_masks(
+    /// Re-sample host-processed emitting rows (grammar-masked or
+    /// stochastic): read the full logits tensor back, then pick each such
+    /// row with `sample_from_logits` (engine-published mask when the
+    /// sequence is grammar-constrained, seeded uniform at the sequence's
+    /// absolute emission position). Fails closed when a grammar row has
+    /// no published mask rather than sampling unconstrained.
+    fn apply_host_sampling(
         &mut self,
         plan: &RankStepPlan,
         logits_view: &ribn_core::TensorView,
@@ -588,11 +592,6 @@ impl CudaModelRunner {
         rows: usize,
         vocab: usize,
     ) -> Result<()> {
-        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
-            RibnError::Execution(
-                "grammar-constrained sequences require an installed GrammarMaskRegistry".into(),
-            )
-        })?;
         let all_logits = self.backend.read_tensor_f32(logits_view)?;
         if all_logits.len() != rows * vocab {
             return Err(RibnError::Execution(format!(
@@ -604,17 +603,32 @@ impl CudaModelRunner {
         let mut emit_row = 0usize;
         for seq in &plan.seqs {
             if seq.emit_token && !seq.token_ids.is_empty() {
-                if let Some(handle) = seq.grammar_mask {
-                    let mask = registry.get(handle).ok_or_else(|| {
-                        RibnError::Execution(format!(
-                            "no grammar mask published for handle {}",
-                            handle.0
-                        ))
-                    })?;
+                let needs_host = seq.grammar_mask.is_some() || !seq.sampling.is_greedy();
+                if needs_host {
+                    let mask = match seq.grammar_mask {
+                        Some(handle) => {
+                            let registry = self.grammar_masks.as_ref().ok_or_else(|| {
+                                RibnError::Execution(
+                                    "grammar-constrained sequences require an installed GrammarMaskRegistry"
+                                        .into(),
+                                )
+                            })?;
+                            Some(registry.get(handle).ok_or_else(|| {
+                                RibnError::Execution(format!(
+                                    "no grammar mask published for handle {}",
+                                    handle.0
+                                ))
+                            })?)
+                        }
+                        None => None,
+                    };
                     let row = &all_logits[emit_row * vocab..emit_row * vocab + vocab];
+                    let position = seq.position_offset + seq.token_ids.len() as u32;
+                    let uniform = sampling_uniform(seq.sampling.seed, position);
                     tokens[emit_row] =
-                        masked_greedy_argmax(row, softcap, &mask).ok_or_else(|| {
-                            RibnError::Execution("grammar mask allows no finite logit".into())
+                        sample_from_logits(row, softcap, mask.as_deref(), &seq.sampling, uniform)
+                            .ok_or_else(|| {
+                            RibnError::Execution("no finite logit available to sample".into())
                         })?;
                 }
                 emit_row += 1;

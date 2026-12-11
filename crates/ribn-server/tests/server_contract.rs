@@ -442,6 +442,37 @@ async fn anthropic_messages_and_count_tokens() {
 }
 
 #[tokio::test]
+async fn chat_completions_stochastic_sampling_admitted_and_validated() {
+    let (state, _, _) = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let app = build_router(state);
+
+    // Non-greedy sampling parameters are admitted (temperature/top-p/top-k/seed).
+    let body = chat_body(
+        false,
+        json!({ "temperature": 0.7, "top_p": 0.9, "top_k": 5, "seed": 42, "max_tokens": 4 }),
+    );
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["choices"][0]["message"]["content"], "hi");
+
+    // Out-of-range sampling parameters are still rejected with 400.
+    for extra in [
+        json!({ "temperature": -1.0 }),
+        json!({ "top_p": 0.0 }),
+        json!({ "top_p": 1.5 }),
+    ] {
+        let body = chat_body(false, extra.clone());
+        let response = post(&app, "/v1/chat/completions", body).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {extra}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unknown_fields_rejected_with_400() {
     let (state, _, _) = setup(vec![u32::from(b'h')], false);
     let app = build_router(state);
@@ -619,36 +650,4 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
     assert_eq!(report.arena.free_pages, report.arena.total_pages);
     assert_eq!(report.arena.pending_free_pages, 0);
     drop(slow);
-}
-
-#[tokio::test]
-async fn non_greedy_sampling_is_rejected_with_400_not_served_greedily() {
-    let (state, _, _) = setup(vec![u32::from(b'a')], false);
-    let app = build_router(state);
-    // All runners sample greedily; the API must refuse stochastic decoding
-    // explicitly instead of silently returning deterministic tokens.
-    for extra in [
-        json!({ "temperature": 0.7 }),
-        json!({ "top_p": 0.9 }),
-        json!({ "temperature": -1.0 }),
-    ] {
-        let response = post(
-            &app,
-            "/v1/chat/completions",
-            chat_body(false, extra.clone()),
-        )
-        .await;
-        assert_eq!(
-            response.status(),
-            StatusCode::BAD_REQUEST,
-            "extra={extra} must be rejected"
-        );
-    }
-    let response = post(
-        &app,
-        "/v1/chat/completions",
-        chat_body(false, json!({ "temperature": 0.0, "top_p": 1.0 })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
 }

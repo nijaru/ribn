@@ -25,7 +25,7 @@ use ribn_core::{
     ModelRunner, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig,
     RankStepPlan, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice,
     StateLayout, StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, WeightFormat,
-    WeightStore, WeightView, masked_greedy_argmax,
+    WeightStore, WeightView, sample_from_logits, sampling_uniform,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -1404,29 +1404,6 @@ impl MetalGpuOps {
 // MetalModelRunner
 // ---------------------------------------------------------------------------
 
-/// Greedy argmax over one logit row, optionally softcapped (ties resolve to the lowest id).
-fn greedy_argmax(logits: &[f32], softcap: Option<f32>) -> Result<u32> {
-    if logits.is_empty() {
-        return Err(RibnError::InvalidArgument(
-            "cannot sample from an empty logit row".into(),
-        ));
-    }
-    let cap = |v: f32| match softcap {
-        Some(cap) if cap > 0.0 => cap * (v / cap).tanh(),
-        _ => v,
-    };
-    let mut best_id = 0u32;
-    let mut best = f32::NEG_INFINITY;
-    for (id, &raw) in logits.iter().enumerate() {
-        let value = cap(raw);
-        if value > best {
-            best = value;
-            best_id = id as u32;
-        }
-    }
-    Ok(best_id)
-}
-
 /// Synchronous single-device [`ModelRunner`] over [`MetalGpuOps`].
 ///
 /// Mirrors [`CpuRefModelRunner`](ribn_models::CpuRefModelRunner): one [`ModelInstance`], one
@@ -1554,7 +1531,7 @@ impl MetalModelRunner {
                     ));
                 }
                 let row = &all[emit_row * vocab..emit_row * vocab + vocab];
-                let token = match seq.grammar_mask {
+                let mask = match seq.grammar_mask {
                     Some(handle) => {
                         let registry = self.grammar_masks.as_ref().ok_or_else(|| {
                             RibnError::Execution(
@@ -1562,18 +1539,22 @@ impl MetalModelRunner {
                                     .into(),
                             )
                         })?;
-                        let mask = registry.get(handle).ok_or_else(|| {
+                        Some(registry.get(handle).ok_or_else(|| {
                             RibnError::Execution(format!(
                                 "no grammar mask published for handle {}",
                                 handle.0
                             ))
-                        })?;
-                        masked_greedy_argmax(row, softcap, &mask).ok_or_else(|| {
-                            RibnError::Execution("grammar mask allows no finite logit".into())
-                        })?
+                        })?)
                     }
-                    None => greedy_argmax(row, softcap)?,
+                    None => None,
                 };
+                let position = seq.position_offset + seq.token_ids.len() as u32;
+                let uniform = sampling_uniform(seq.sampling.seed, position);
+                let token =
+                    sample_from_logits(row, softcap, mask.as_deref(), &seq.sampling, uniform)
+                        .ok_or_else(|| {
+                            RibnError::Execution("no finite logit available to sample".into())
+                        })?;
                 sampled_tokens.push((seq.req_id, vec![token]));
                 emit_row += 1;
             }

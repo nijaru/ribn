@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use llguidance::toktrie::SimpleVob;
+
 use crate::error::Result;
 use crate::memory::{FenceId, PageId};
 use crate::state::StateLayout;
@@ -64,6 +66,173 @@ impl Default for SamplingParams {
             top_logprobs: None,
         }
     }
+}
+
+impl SamplingParams {
+    /// True for pure greedy decoding (`temperature == 0`, `top_p == 1`,
+    /// `top_k == 0`): eligible for the device argmax fast path.
+    #[must_use]
+    pub fn is_greedy(&self) -> bool {
+        self.temperature == 0.0 && self.top_p >= 1.0 && self.top_k == 0
+    }
+
+    /// True when the runner must process logits host-side: stochastic
+    /// sampling or requested logprobs. Grammar-constrained rows also need
+    /// host processing, but that is signalled by `SeqStep::grammar_mask`.
+    #[must_use]
+    pub fn needs_host_sampling(&self) -> bool {
+        !self.is_greedy() || self.top_logprobs.is_some()
+    }
+}
+
+/// Deterministic uniform draw in `[0, 1)` for one (`seed`, absolute token
+/// position): a splitmix64 finalizer over `seed + position * PHI`. The same
+/// seed and position always draw the same value regardless of batch
+/// composition or chunking (position is absolute), while neighbouring
+/// positions decorrelate. Only the top 24 bits are used, so the result is
+/// exactly representable in `f32`.
+#[must_use]
+pub fn sampling_uniform(seed: u64, position: u32) -> f32 {
+    let mut z = seed.wrapping_add(u64::from(position).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    ((z >> 40) as f32) / (1u64 << 24) as f32
+}
+
+fn softcap_value(v: f32, softcap: Option<f32>) -> f32 {
+    match softcap {
+        Some(cap) if cap > 0.0 => cap * (v / cap).tanh(),
+        _ => v,
+    }
+}
+
+/// Candidate `(token_id, softcapped_logit)` pairs for one row: mask filter
+/// applied, non-finite logits excluded (matching `masked_greedy_argmax`).
+fn sampling_candidates(
+    logits: &[f32],
+    softcap: Option<f32>,
+    mask: Option<&SimpleVob>,
+) -> Vec<(u32, f32)> {
+    logits
+        .iter()
+        .enumerate()
+        .filter(|(id, _)| mask.is_none_or(|m| m.is_allowed(*id as u32)))
+        .map(|(id, &raw)| (id as u32, softcap_value(raw, softcap)))
+        .filter(|(_, v)| v.is_finite())
+        .collect()
+}
+
+/// Sample one token from a logit row.
+///
+/// Pipeline: softcap (matching the device greedy kernels) → mask filter →
+/// greedy argmax when `temperature == 0` (lowest-id ties), otherwise
+/// temperature scaling, softmax, top-k truncation, top-p (nucleus)
+/// truncation keeping the token that crosses the cumulative threshold,
+/// renormalisation, and a CDF walk at `uniform` (see [`sampling_uniform`]).
+/// Returns `None` when no candidate token has a finite logit.
+#[must_use]
+pub fn sample_from_logits(
+    logits: &[f32],
+    softcap: Option<f32>,
+    mask: Option<&SimpleVob>,
+    params: &SamplingParams,
+    uniform: f32,
+) -> Option<u32> {
+    let mut candidates = sampling_candidates(logits, softcap, mask);
+    if candidates.is_empty() {
+        return None;
+    }
+    if params.temperature <= 0.0 {
+        // Greedy: highest softcapped logit, lowest id on ties (scan order
+        // is ascending id, strictly-greater comparison keeps the first).
+        let mut best = candidates[0];
+        for cand in &candidates[1..] {
+            if cand.1 > best.1 {
+                best = *cand;
+            }
+        }
+        return Some(best.0);
+    }
+    // Stochastic: softmax over temperature-scaled logits in f64 (tiny
+    // positive temperatures must not overflow), sorted by (-prob, id).
+    let temperature = f64::from(params.temperature);
+    let scaled: Vec<(u32, f64)> = candidates
+        .drain(..)
+        .map(|(id, v)| (id, f64::from(v) / temperature))
+        .collect();
+    let max = scaled
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut probs: Vec<(u32, f64)> = scaled
+        .into_iter()
+        .map(|(id, v)| (id, (v - max).exp()))
+        .collect();
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    if params.top_k > 0 && usize::try_from(params.top_k).unwrap_or(usize::MAX) < probs.len() {
+        probs.truncate(params.top_k as usize);
+    }
+    if params.top_p < 1.0 {
+        // Nucleus filter on normalised probabilities: keep the smallest
+        // descending prefix whose cumulative mass reaches `top_p`
+        // (always at least one token).
+        let total: f64 = probs.iter().map(|(_, p)| p).sum();
+        let mut acc = 0.0;
+        let mut keep = probs.len();
+        for (i, (_, p)) in probs.iter().enumerate() {
+            acc += p / total;
+            if acc >= f64::from(params.top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+        probs.truncate(keep);
+    }
+    let total: f64 = probs.iter().map(|(_, p)| p).sum();
+    let target = f64::from(uniform.clamp(0.0, 1.0)) * total;
+    let mut acc = 0.0;
+    for (id, p) in &probs {
+        acc += p;
+        if target < acc {
+            return Some(*id);
+        }
+    }
+    probs.last().map(|(id, _)| *id)
+}
+
+/// Top-k `(token_id, logprob)` entries for one row: log-softmax over the
+/// softcapped candidate set (mask-filtered when a mask is given),
+/// descending probability with lowest-id ties. Empty when `k == 0` or no
+/// candidate has a finite logit. Temperature is deliberately not applied:
+/// logprobs describe the model distribution, not the sampling proposal.
+#[must_use]
+pub fn top_logprobs_for_row(
+    logits: &[f32],
+    softcap: Option<f32>,
+    mask: Option<&SimpleVob>,
+    k: usize,
+) -> Vec<(u32, f32)> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let candidates = sampling_candidates(logits, softcap, mask);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let max = candidates
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let sum: f32 = candidates.iter().map(|(_, v)| (v - max).exp()).sum();
+    let log_denom = max + sum.ln();
+    let mut entries: Vec<(u32, f32)> = candidates
+        .into_iter()
+        .map(|(id, v)| (id, v - log_denom))
+        .collect();
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(k);
+    entries
 }
 
 /// Per-sequence ragged execution descriptor within a [`RankStepPlan`].

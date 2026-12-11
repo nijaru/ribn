@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+llguidance.workspace = true
 ribn-core = { path = "../ribn-core" }
 serde.workspace = true
 serde_json.workspace = true

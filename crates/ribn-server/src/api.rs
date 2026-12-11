@@ -29,13 +29,14 @@ impl AppState {
     fn sampling_from(
         temperature: Option<f32>,
         top_p: Option<f32>,
+        top_k: Option<u32>,
         seed: Option<u64>,
         max_tokens: u32,
     ) -> SamplingParams {
         SamplingParams {
             temperature: temperature.unwrap_or(0.0),
             top_p: top_p.unwrap_or(1.0),
-            top_k: 0,
+            top_k: top_k.unwrap_or(0),
             seed: seed.unwrap_or(0),
             max_tokens,
             top_logprobs: None,
@@ -169,6 +170,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
     pub stop: Option<StopField>,
@@ -198,6 +201,7 @@ pub async fn chat_completions(
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
+        request.top_k,
         request.seed,
         request.max_tokens.unwrap_or(state.default_max_tokens),
     );
@@ -394,6 +398,8 @@ pub struct CompletionRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
     pub stop: Option<StopField>,
@@ -424,6 +430,7 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
+        request.top_k,
         request.seed,
         request
             .max_tokens
@@ -613,6 +620,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
+        None,
         None,
         request
             .max_output_tokens
@@ -812,8 +820,13 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
     if request.messages.is_empty() {
         return bad_request("'messages' must contain at least one message");
     }
-    let sampling =
-        AppState::sampling_from(request.temperature, request.top_p, None, request.max_tokens);
+    let sampling = AppState::sampling_from(
+        request.temperature,
+        request.top_p,
+        None,
+        None,
+        request.max_tokens,
+    );
     let engine_request = EngineRequest {
         prompt: request.prompt(),
         prompt_tokens: None,
