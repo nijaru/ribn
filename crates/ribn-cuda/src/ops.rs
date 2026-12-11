@@ -372,6 +372,16 @@ fn dtype_tag(dtype: DType) -> Result<u32> {
     }
 }
 
+fn dtype_elem_bytes(dtype: DType) -> Result<u64> {
+    match dtype {
+        DType::Fp32 => Ok(4),
+        DType::Bf16 => Ok(2),
+        other => Err(RibnError::TensorFormat(format!(
+            "CUDA kernels support fp32/bf16 elements only, got {other:?}"
+        ))),
+    }
+}
+
 fn numel(shape: &[usize]) -> usize {
     shape.iter().product()
 }
@@ -551,6 +561,63 @@ impl Drop for CudaGpuOps {
 }
 
 impl CudaGpuOps {
+    /// Push one `linear_gemv_b<bucket>` launch per ≤32-row chunk covering
+    /// `rows` decode rows (see the dispatch note in [`linear`](Self::linear)).
+    #[allow(clippy::too_many_arguments)]
+    fn push_batched_linear(
+        &mut self,
+        x_pair: (u64, u64),
+        x_elem: u64,
+        w_pair: (u64, u64),
+        out_pair: (u64, u64),
+        out_elem: u64,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+        w_dtype: DType,
+    ) -> Result<()> {
+        let mut start = 0;
+        while start < rows {
+            let chunk = (rows - start).min(32);
+            let kernel = if chunk <= 2 {
+                "linear_gemv_b2"
+            } else if chunk <= 4 {
+                "linear_gemv_b4"
+            } else if chunk <= 8 {
+                "linear_gemv_b8"
+            } else if chunk <= 16 {
+                "linear_gemv_b16"
+            } else {
+                "linear_gemv_b32"
+            };
+            let base = self.stage_struct(&LinearMeta {
+                rows: chunk as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                w_dtype: dtype_tag(w_dtype)?,
+            })?;
+            self.push(
+                kernel,
+                (dim1(out_features), 1, 1),
+                (32, 1, 1),
+                vec![
+                    ptr_arg((
+                        x_pair.0,
+                        x_pair.1 + start as u64 * in_features as u64 * x_elem,
+                    )),
+                    ptr_arg(w_pair),
+                    ptr_arg((
+                        out_pair.0,
+                        out_pair.1 + start as u64 * out_features as u64 * out_elem,
+                    )),
+                    self.meta_ptr_arg(base),
+                ],
+            )?;
+            start += chunk;
+        }
+        Ok(())
+    }
+
     /// Create the backend over a `scratch_bytes` host arena and `kv_pages` 64 KiB device pages.
     ///
     /// # Errors
@@ -1663,12 +1730,8 @@ impl GpuOps for CudaGpuOps {
         let (w_buf, w_off, w_dtype) = self.weight_parts(w)?;
         let x_pair = self.resolve(&x.buffer)?;
         let out_pair = self.resolve(&out.buffer)?;
-        let base = self.stage_struct(&LinearMeta {
-            rows: rows as u32,
-            out_features: out_features as u32,
-            in_features: in_features as u32,
-            w_dtype: dtype_tag(w_dtype)?,
-        })?;
+        let x_elem = dtype_elem_bytes(x.dtype)?;
+        let out_elem = dtype_elem_bytes(out.dtype)?;
         let (kernel, grid, block) = if rows == 1 {
             // Axes swapped vs Metal: gridDim.y caps at 65535 but out_features
             // reaches vocab size (262144); the kernel reads col from blockIdx.x.
@@ -1677,26 +1740,28 @@ impl GpuOps for CudaGpuOps {
                 (dim1(out_features), dim1(rows), 1),
                 (32, 1, 1),
             )
-        } else if rows <= 32 {
+        } else if rows <= 64 {
             // Weight-stationary batched GEMV (register-templated by row
-            // bucket): reads each weight once for the whole decode batch.
-            // The 64-row-tile GEMM costs ~49 ms/step flat for rows 2..=64
-            // (full tiles regardless of valid rows) and per-row GEMV
-            // re-reads weights per row (~28 ms at rows=4, ~87 ms at
-            // rows=16 on the 4090), so small decode batches need the
-            // batched kernel to scale sub-linearly with concurrency.
-            let kernel = if rows <= 2 {
-                "linear_gemv_b2"
-            } else if rows <= 4 {
-                "linear_gemv_b4"
-            } else if rows <= 8 {
-                "linear_gemv_b8"
-            } else if rows <= 16 {
-                "linear_gemv_b16"
-            } else {
-                "linear_gemv_b32"
-            };
-            (kernel, (dim1(out_features), 1, 1), (32, 1, 1))
+            // bucket): reads each weight once per 32-row chunk for the
+            // whole decode batch. The 64-row-tile GEMM costs ~49 ms/step
+            // flat for rows 2..=64 (full tiles regardless of valid rows)
+            // and per-row GEMV re-reads weights per row (~28 ms at
+            // rows=4, ~87 ms at rows=16 on the 4090), so small-to-mid
+            // decode batches need the batched kernel to scale
+            // sub-linearly with concurrency. Rows 33..=64 run as two
+            // chunks instead of falling off the batched cliff into GEMM.
+            self.push_batched_linear(
+                x_pair,
+                x_elem,
+                (w_buf, w_off),
+                out_pair,
+                out_elem,
+                rows,
+                out_features,
+                in_features,
+                w_dtype,
+            )?;
+            return Ok(());
         } else {
             (
                 "linear_gemm",
@@ -1704,6 +1769,12 @@ impl GpuOps for CudaGpuOps {
                 (256, 1, 1),
             )
         };
+        let base = self.stage_struct(&LinearMeta {
+            rows: rows as u32,
+            out_features: out_features as u32,
+            in_features: in_features as u32,
+            w_dtype: dtype_tag(w_dtype)?,
+        })?;
         self.push(
             kernel,
             grid,
