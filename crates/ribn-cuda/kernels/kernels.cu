@@ -188,6 +188,11 @@ struct QuantMeta {
   uint32_t k;
 };
 
+struct PostScaleMeta {
+  uint32_t rows;
+  uint32_t n;
+};
+
 struct MoeGemmMeta {
   uint32_t num_tokens;
   uint32_t out_features;
@@ -1585,6 +1590,25 @@ extern "C" __global__ void quantize_w_fp8(const unsigned char* w, unsigned char*
     const float v = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(wr)[k]);
     orow[k] = quantize_e4m3(v, inv);
   }
+}
+
+// ---------------------------------------------------------------------------
+// fp8_post_scale: out[r][c] *= w_scales[c] * act_scales[r]. Epilogue for
+// the scalar-scaled cuBLASLt FP8 matmul, which proved ~8x faster than
+// OUTER_VEC_32F scale modes on sm_89 (and the vec modes return
+// INVALID_VALUE for these layouts in the standalone bench).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void fp8_post_scale(float* out, const float* w_scales,
+                                          const float* act_scales,
+                                          const unsigned char* meta_ptr) {
+  const PostScaleMeta* m = reinterpret_cast<const PostScaleMeta*>(meta_ptr);
+  const size_t total = static_cast<size_t>(m->rows) * m->n;
+  const size_t tid = global_tid();
+  if (tid >= total) return;
+  const uint32_t col = static_cast<uint32_t>(tid % m->n);
+  const uint32_t row = static_cast<uint32_t>(tid / m->n);
+  out[tid] *= w_scales[col] * act_scales[row];
 }
 
 // ---------------------------------------------------------------------------
