@@ -805,7 +805,6 @@ impl CudaGpuOps {
                 meta_host: Vec::new(),
                 meta_dev,
                 blas_x_bf16,
-                blas_workspace,
                 pending: Vec::new(),
                 graphs: HashMap::new(),
                 graph_order: VecDeque::new(),
@@ -853,6 +852,7 @@ impl CudaGpuOps {
                         None
                     }
                 },
+                blas_workspace,
                 layout,
             })
         }
@@ -1717,11 +1717,11 @@ impl CudaGpuOps {
             .functions
             .get(name)
             .ok_or_else(|| RibnError::Execution(format!("kernel {name} is missing")))?;
-        let mut argv: Vec<*mut std::ffi::c_void> = args.to_vec();
-        let params: *mut *mut std::ffi::c_void = if argv.is_empty() {
+        let mut param_ptrs: Vec<*mut std::ffi::c_void> = args.to_vec();
+        let params: *mut *mut std::ffi::c_void = if param_ptrs.is_empty() {
             std::ptr::null_mut()
         } else {
-            argv.as_mut_ptr()
+            param_ptrs.as_mut_ptr()
         };
         // SAFETY: caller guarantees arg pointers/sizes for this kernel; the
         // context is bound by the drain caller and this is the backend stream.
