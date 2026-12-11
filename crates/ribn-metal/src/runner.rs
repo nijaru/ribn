@@ -672,6 +672,10 @@ impl MetalGpuOps {
 }
 
 impl GpuOps for MetalGpuOps {
+    fn read_tensor_f32(&mut self, view: &TensorView) -> Result<Vec<f32>> {
+        self.read_f32(view)
+    }
+
     fn capabilities(&self) -> OpCapabilities {
         OpCapabilities {
             supports_fp8: false,

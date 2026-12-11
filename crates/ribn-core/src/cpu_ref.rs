@@ -261,6 +261,10 @@ fn gelu_pytorch_tanh(x: f32) -> f32 {
 }
 
 impl GpuOps for CpuRefBackend {
+    fn read_tensor_f32(&mut self, view: &TensorView) -> Result<Vec<f32>> {
+        CpuRefBackend::read_tensor_f32(self, view)
+    }
+
     fn capabilities(&self) -> OpCapabilities {
         OpCapabilities {
             supports_fp8: true,
