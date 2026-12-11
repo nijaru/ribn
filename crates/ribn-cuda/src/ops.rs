@@ -1901,7 +1901,7 @@ impl CudaGpuOps {
                         }
                     };
                     let mut argv_buf: [*mut c_void; 12] = [std::ptr::null_mut(); 12];
-                    let argv_vec: Vec<*mut c_void>;
+                    let mut argv_vec: Vec<*mut c_void>;
                     let params: *mut *mut c_void = if launch.args.len() <= argv_buf.len() {
                         for (slot, arg) in argv_buf.iter_mut().zip(&launch.args) {
                             *slot = raw_of(arg);
