@@ -150,19 +150,43 @@ last-content≤1000 ms; artifacts `gate0-head/{ribn,vllm}-slo{8,16}`): at
 transport failure); at 16 req/s vLLM still meets 255/256 while Ribn
 meets 0/256 (TTFT p50 1408 ms, ITL p50 80.9 ms) — Ribn's sustainable
 offered rate under this SLO is between 8 and 16 req/s for this shape.
-SGLang was not installed on the desktop host and is not yet compared;
-scaling runs are single runs per point (no opposite-arm-order repeat).
+Scaling runs are single runs per point (no opposite-arm-order repeat).
+
+Step-budget and decode-dispatch follow-ups at `979f25a`: the serve
+default step budget rose 256→1024 tokens (evidence: c32 TTFT p50
+1313→266 ms, throughput 16.2→22.8 req/s; 512 trades TTFT back for ITL
+with no SLO gain, 2048 showed no further gain), decode rows 33..=64 now
+dispatch as two ≤32-row batched-GEMV chunks instead of the 64-tile GEMM,
+and the CUDA meta staging region grew 1→8 MiB (a full-budget c64 run
+exhausted it: "meta region exhausted: 1052824 bytes needed, capacity
+1048576" — the doubled per-chunk meta allocations tipped it over).
+Ribn at c32: 22.80 req/s, TTFT p50 267 ms, ITL p50 91.7 ms; c64:
+24.05 req/s, TTFT p50 919 ms, ITL p50 133.3 ms (artifacts
+`ribn-c{32,64}-v3`, quality PASS both; `slo16` good improves 0→20/256).
+ITL at high concurrency remains the weak axis (prefill chunks share
+steps with decodes); vLLM c32/c64 ITL is 29.9/53.9 ms.
+
+Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
+`gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
+need a gcc-15 host shim on this box — nvcc rejects the default gcc-16):
+SGLang c1 7.57 req/s, TTFT p50 31.6 ms, ITL p50 9.4 ms; c4 14.73 req/s,
+TTFT p50 52.3 ms, ITL p50 14.2 ms. Quality vs same-concurrency vLLM:
+SGLang loses 3/128 at c1 and 2/128 at c4 (gains 3/4) — it prepends a
+BOS the frozen ids already contain (usage prompt_tokens = frozen+1),
+shifting a few near-tie answers; Ribn and vLLM match the frozen token
+ids exactly and hold 0 losses. Ordering at c1/c4: vLLM ≈ SGLang > Ribn
+on latency/throughput; Ribn = vLLM > SGLang on answer identity.
 
 Next gates, in order:
 1. (done) Quality-divergence investigation: HF-reference rollouts matched
    vLLM and isolated the three bugs above (layer scalar, proportional-rope
    pairing, split-K merge). Gate0 quality now passes at c1/c4.
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
-   GEMV and matched evidence extended to c8/16/32/64 plus an arrival-rate
-   SLO screen (above). Ribn throughput plateaus ~16 req/s and TTFT
-   collapses past c16 under the 256-token step budget — prefill scheduling
-   is the next lever. Remaining: install and pin SGLang for the
-   three-way comparison; repeat scaling runs in opposite arm order. Note
+   GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
+   SLO screen, and the SGLang three-way c1/c4 comparison (above).
+   Remaining: prefill/decode step sharing is Ribn's ITL weakness at
+   c32+ (decode-protective chunk caps are the next lever), and scaling
+   runs should repeat in opposite arm order. Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
    local evidence).
