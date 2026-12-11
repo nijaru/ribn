@@ -761,7 +761,7 @@ impl CudaGpuOps {
                 })?;
             Ok(Self {
                 ctx,
-                stream,
+                stream: stream.clone(),
                 module,
                 functions,
                 scratch,
