@@ -344,14 +344,36 @@ pub enum LaunchArg {
 /// order. The function handle is only present on Linux + `cuda` builds (where launches can
 /// actually be constructed); elsewhere [`CudaGpuOps::new`] fails before any launch is pushed.
 #[allow(dead_code)]
+/// What a [`PendingLaunch`] executes at drain time: a cubin kernel, or a
+/// cuBLAS GEMM (vendor kernel qualified faster than the hand batched-GEMV
+/// for decode rows 16..=64: ~850 GB/s vs ~240 GB/s effective on the 4090).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchKind {
+    Kernel,
+    BlasGemm {
+        x: (u64, u64),
+        w: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+        w_dtype: DType,
+        x_dtype: DType,
+    },
+}
+
 #[derive(Debug)]
+// Fields are read by the linux/cuda launch path (`launch_all`,
+// `launch_signature`); off-target builds only construct pendings.
+#[allow(dead_code)]
 pub struct PendingLaunch {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    function: CudaFunction,
+    function: Option<CudaFunction>,
     name: &'static str,
     grid: (u32, u32, u32),
     block: (u32, u32, u32),
     args: Vec<LaunchArg>,
+    kind: LaunchKind,
 }
 
 /// Per-sequence recurrent staging arrays (pages, per-seq token offsets, token indices).
@@ -557,6 +579,11 @@ pub struct CudaGpuOps {
     timing_sync_ns: u128,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     timing_kernels: HashMap<&'static str, (u64, f32)>,
+    /// cuBLAS handle (raw `cublasHandle_t` as usize) for vendor GEMM on
+    /// mid-size decode batches; `None` when creation failed (e.g. no
+    /// libcublas on the host), falling back to the hand batched GEMV.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    cublas: Option<usize>,
     layout: StateLayout,
 }
 
@@ -565,10 +592,18 @@ pub struct CudaGpuOps {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl Drop for CudaGpuOps {
     fn drop(&mut self) {
-        if self.graphs.is_empty() && self.timing_events.is_empty() {
+        if self.graphs.is_empty() && self.timing_events.is_empty() && self.cublas.is_none() {
             return;
         }
         let _ = self.ctx.bind_to_thread();
+        if let Some(handle) = self.cublas {
+            // SAFETY: handle created by this backend in `new` and used nowhere else.
+            unsafe {
+                cudarc::cublas::sys::cublasDestroy_v2(
+                    handle as cudarc::cublas::sys::cublasHandle_t,
+                );
+            }
+        }
         for &exec in self.graphs.values() {
             // SAFETY: handles were instantiated by this backend and are used nowhere else.
             unsafe {
@@ -749,6 +784,24 @@ impl CudaGpuOps {
                 timing_host_ns: 0,
                 timing_sync_ns: 0,
                 timing_kernels: HashMap::new(),
+                cublas: {
+                    use cudarc::cublas::sys as cbsys;
+                    let mut handle: cbsys::cublasHandle_t = std::ptr::null_mut();
+                    // SAFETY: out-param only; failure just disables the vendor path.
+                    let st = unsafe { cbsys::cublasCreate_v2(std::ptr::from_mut(&mut handle)) };
+                    if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && !handle.is_null() {
+                        // SAFETY: fresh handle bound to this backend's stream for its life.
+                        let sst = unsafe { cbsys::cublasSetStream_v2(handle, stream.cu_stream()) };
+                        if sst == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                            Some(handle as usize)
+                        } else {
+                            unsafe { cbsys::cublasDestroy_v2(handle) };
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                },
                 layout,
             })
         }
@@ -1183,11 +1236,12 @@ impl CudaGpuOps {
             .ok_or_else(|| RibnError::Execution(format!("kernel {name} is missing")))?;
         self.pending.push(PendingLaunch {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
-            function,
+            function: Some(function),
             name,
             grid,
             block,
             args,
+            kind: LaunchKind::Kernel,
         });
         Ok(())
     }
@@ -1293,6 +1347,27 @@ impl CudaGpuOps {
         pending.len().hash(&mut hasher);
         for launch in pending {
             launch.name.hash(&mut hasher);
+            match launch.kind {
+                LaunchKind::Kernel => 0u8.hash(&mut hasher),
+                LaunchKind::BlasGemm {
+                    rows,
+                    out_features,
+                    in_features,
+                    w_dtype,
+                    x_dtype,
+                    ..
+                } => {
+                    4u8.hash(&mut hasher);
+                    (
+                        rows,
+                        out_features,
+                        in_features,
+                        dtype_tag(w_dtype).unwrap_or(u32::MAX),
+                        dtype_tag(x_dtype).unwrap_or(u32::MAX),
+                    )
+                        .hash(&mut hasher);
+                }
+            }
             launch.grid.hash(&mut hasher);
             launch.block.hash(&mut hasher);
             for arg in &launch.args {
@@ -1368,6 +1443,145 @@ impl CudaGpuOps {
         }
     }
 
+    /// Queue a cuBLAS GEMM for one `linear` when the vendor path applies;
+    /// returns false (leaving the hand kernel path) when it does not: no
+    /// handle, unsupported dtypes, unaligned pointers, or i32 overflow.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_push_blas_gemm(
+        &mut self,
+        x: (u64, u64),
+        w: (u64, u64),
+        out: (u64, u64),
+        x_dtype: DType,
+        out_dtype: DType,
+        rows: usize,
+        out_features: usize,
+        in_features: usize,
+        w_dtype: DType,
+    ) -> bool {
+        if self.cublas.is_none() || out_dtype != DType::Fp32 {
+            return false;
+        }
+        let supported = |d: DType| matches!(d, DType::Bf16 | DType::Fp32);
+        if !supported(w_dtype) || !supported(x_dtype) {
+            return false;
+        }
+        let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1) % 16 == 0;
+        if !aligned(x) || !aligned(w) || !aligned(out) {
+            return false;
+        }
+        if rows > i32::MAX as usize
+            || out_features > i32::MAX as usize
+            || in_features > i32::MAX as usize
+        {
+            return false;
+        }
+        self.pending.push(PendingLaunch {
+            function: None,
+            name: "linear_cublas",
+            grid: (1, 1, 1),
+            block: (1, 1, 1),
+            args: Vec::new(),
+            kind: LaunchKind::BlasGemm {
+                x,
+                w,
+                out,
+                rows: rows as u32,
+                out_features: out_features as u32,
+                in_features: in_features as u32,
+                w_dtype,
+                x_dtype,
+            },
+        });
+        true
+    }
+
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    #[allow(clippy::too_many_arguments, clippy::unused_self)]
+    fn try_push_blas_gemm(
+        &mut self,
+        _x: (u64, u64),
+        _w: (u64, u64),
+        _out: (u64, u64),
+        _x_dtype: DType,
+        _out_dtype: DType,
+        _rows: usize,
+        _out_features: usize,
+        _in_features: usize,
+        _w_dtype: DType,
+    ) -> bool {
+        false
+    }
+
+    /// Execute one queued cuBLAS GEMM: `out[rows, N] = x[rows, K] * w[N, K]^T`
+    /// with f32 accumulation and output. The row-major buffers viewed as
+    /// column-major make the weight the transposed operand (`OP_T` on its
+    /// [K, N] view); leading dimensions are the contiguous strides.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_blas_gemm(
+        &self,
+        x: (u64, u64),
+        w: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        out_features: u32,
+        in_features: u32,
+        w_dtype: DType,
+        x_dtype: DType,
+    ) -> Result<()> {
+        use cudarc::cublas::sys as cbsys;
+        use std::ffi::c_void;
+        let Some(handle) = self.cublas else {
+            return Err(RibnError::Execution(
+                "cuBLAS GEMM queued without a handle".into(),
+            ));
+        };
+        let data_type = |dtype: DType| -> Result<cbsys::cudaDataType_t> {
+            match dtype {
+                DType::Bf16 => Ok(cbsys::cudaDataType_t::CUDA_R_16BF),
+                DType::Fp32 => Ok(cbsys::cudaDataType_t::CUDA_R_32F),
+                other => Err(RibnError::TensorFormat(format!(
+                    "cuBLAS GEMM: unsupported dtype {other:?}"
+                ))),
+            }
+        };
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let (m, n, k) = (out_features as i32, rows as i32, in_features as i32);
+        // SAFETY: dispatch validated dtypes, 16B alignment, and i32 ranges;
+        // the buffers are owned by this backend and outlive the queued launch;
+        // the handle is bound to this backend's stream, preserving launch order.
+        let st = unsafe {
+            cbsys::cublasGemmEx(
+                handle as cbsys::cublasHandle_t,
+                cbsys::cublasOperation_t::CUBLAS_OP_T,
+                cbsys::cublasOperation_t::CUBLAS_OP_N,
+                m,
+                n,
+                k,
+                (&raw const alpha).cast::<c_void>(),
+                (w.0.wrapping_add(w.1)) as *const c_void,
+                data_type(w_dtype)?,
+                k,
+                (x.0.wrapping_add(x.1)) as *const c_void,
+                data_type(x_dtype)?,
+                k,
+                (&raw const beta).cast::<c_void>(),
+                (out.0.wrapping_add(out.1)) as *mut c_void,
+                cbsys::cudaDataType_t::CUDA_R_32F,
+                m,
+                cbsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cbsys::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            )
+        };
+        if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return Err(RibnError::Execution(format!("cuBLAS GEMM failed: {st:?}")));
+        }
+        Ok(())
+    }
+
     /// Submit every launch on the stream without synchronizing. Used for ordinary
     /// drains and inside CUDA-graph capture (where kernels are recorded, not run).
     /// When `timed`, brackets each launch with pooled CUDA events and returns
@@ -1382,33 +1596,6 @@ impl CudaGpuOps {
         use std::ffi::c_void;
         let mut events = Vec::new();
         for launch in pending {
-            // Build the C argv: one pointer per declared kernel parameter, each pointing
-            // at the owned `LaunchArg` payload inside this launch.
-            let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
-            for arg in &launch.args {
-                let raw: *mut c_void = match arg {
-                    LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                    LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                    LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                    LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                };
-                argv.push(raw);
-            }
-            let params: *mut *mut c_void = if argv.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                argv.as_mut_ptr()
-            };
-            // SAFETY:
-            // - `launch.function` was loaded from the cubin in `new` and owns its module,
-            //   so the handle is valid for the launch; grid/block come from the `push`
-            //   helpers (nonzero, and each kernel guards threads past its logical range).
-            // - `argv` points into `launch.args`, owned by `pending`, which outlives this
-            //   call and is not mutated while the launch is being submitted. During graph
-            //   capture the driver copies the argument values into the graph.
-            // - No dynamic shared memory (0) and no extra args (null), matching every
-            //   kernel in `kernels.cu`; the context is bound by the caller and the stream
-            //   is the one all buffers were allocated/copied on.
             let bracket = if timed {
                 let (start, end) = self.next_timing_event_pair()?;
                 // SAFETY: pooled timing events created by this backend on this stream.
@@ -1420,22 +1607,78 @@ impl CudaGpuOps {
             } else {
                 None
             };
-            let result = unsafe {
-                sys::cuLaunchKernel(
-                    launch.function.cu_function(),
-                    launch.grid.0,
-                    launch.grid.1,
-                    launch.grid.2,
-                    launch.block.0,
-                    launch.block.1,
-                    launch.block.2,
-                    0,
-                    self.stream.cu_stream(),
-                    params,
-                    std::ptr::null_mut(),
-                )
-            };
-            check_result(result, &format!("launch of kernel {}", launch.name))?;
+            match launch.kind {
+                LaunchKind::Kernel => {
+                    // Build the C argv: one pointer per declared kernel parameter, each pointing
+                    // at the owned `LaunchArg` payload inside this launch.
+                    let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
+                    for arg in &launch.args {
+                        let raw: *mut c_void = match arg {
+                            LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                            LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                            LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                            LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
+                        };
+                        argv.push(raw);
+                    }
+                    let params: *mut *mut c_void = if argv.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        argv.as_mut_ptr()
+                    };
+                    // SAFETY:
+                    // - `launch.function` was loaded from the cubin in `new` and owns its module,
+                    //   so the handle is valid for the launch; grid/block come from the `push`
+                    //   helpers (nonzero, and each kernel guards threads past its logical range).
+                    // - `argv` points into `launch.args`, owned by `pending`, which outlives this
+                    //   call and is not mutated while the launch is being submitted. During graph
+                    //   capture the driver copies the argument values into the graph.
+                    // - No dynamic shared memory (0) and no extra args (null), matching every
+                    //   kernel in `kernels.cu`; the context is bound by the caller and the stream
+                    //   is the one all buffers were allocated/copied on.
+                    let function = launch
+                        .function
+                        .as_ref()
+                        .expect("kernel launch carries its cubin function");
+                    let result = unsafe {
+                        sys::cuLaunchKernel(
+                            function.cu_function(),
+                            launch.grid.0,
+                            launch.grid.1,
+                            launch.grid.2,
+                            launch.block.0,
+                            launch.block.1,
+                            launch.block.2,
+                            0,
+                            self.stream.cu_stream(),
+                            params,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    check_result(result, &format!("launch of kernel {}", launch.name))?;
+                }
+                LaunchKind::BlasGemm {
+                    x,
+                    w,
+                    out,
+                    rows,
+                    out_features,
+                    in_features,
+                    w_dtype,
+                    x_dtype,
+                } => {
+                    self.exec_blas_gemm(
+                        x,
+                        w,
+                        out,
+                        rows,
+                        out_features,
+                        in_features,
+                        w_dtype,
+                        x_dtype,
+                    )?;
+                }
+            }
             if let Some((start, end)) = bracket {
                 // SAFETY: pooled timing events created by this backend on this stream.
                 check_result(
@@ -1482,7 +1725,12 @@ impl CudaGpuOps {
             })?;
             let pending = std::mem::take(&mut self.pending);
             let stream = self.stream.cu_stream();
-            if !self.graphs_disabled && !self.step_timing && !pending.is_empty() {
+            // cuBLAS launches always run direct: capturing vendor calls
+            // into graphs is not qualified (heuristic queries may sync).
+            let has_blas = pending
+                .iter()
+                .any(|l| matches!(l.kind, LaunchKind::BlasGemm { .. }));
+            if !self.graphs_disabled && !self.step_timing && !has_blas && !pending.is_empty() {
                 let signature = Self::launch_signature(&pending);
                 if let Some(&exec) = self.graphs.get(&signature) {
                     if let Some(pos) = self.graph_order.iter().position(|s| *s == signature) {
@@ -1889,6 +2137,24 @@ impl GpuOps for CudaGpuOps {
             // decode batches need the batched kernel to scale
             // sub-linearly with concurrency. Rows 33..=64 run as two
             // chunks instead of falling off the batched cliff into GEMM.
+            // Rows 16..=64 prefer cuBLAS when available: the register-
+            // templated b16/b32 kernels run at ~500/~240 GB/s effective
+            // (occupancy-bound) vs cuBLAS ~850 GB/s on the 4090.
+            if rows >= 16
+                && self.try_push_blas_gemm(
+                    x_pair,
+                    (w_buf, w_off),
+                    out_pair,
+                    x.dtype,
+                    out.dtype,
+                    rows,
+                    out_features,
+                    in_features,
+                    w_dtype,
+                )
+            {
+                return Ok(());
+            }
             self.push_batched_linear(
                 x_pair,
                 x_elem,

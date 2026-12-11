@@ -20,7 +20,7 @@ ribn-core = { path = "../ribn-core" }
 ribn-models = { path = "../ribn-models" }
 # `driver` is required in addition to the v1 baseline features: cudarc gates
 # `cudarc::driver` behind that feature directly (see cuda-rust-probe/interop on main).
-cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cuda-13020", "dynamic-loading", "nvrtc"], optional = true }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "cuda-13020", "dynamic-loading", "nvrtc"], optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
