@@ -466,8 +466,9 @@ kernel void rope(
         i0 = base + 2u * j;
         i1 = base + 2u * j + 1u;
     } else {
+        uint partner = m->proportional != 0u ? m->head_dim / 2u : n_half;
         i0 = base + j;
-        i1 = base + j + n_half;
+        i1 = base + j + partner;
     }
     device float* qp = (device float*)qk;
     float a = qp[i0];

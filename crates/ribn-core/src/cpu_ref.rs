@@ -448,10 +448,20 @@ impl GpuOps for CpuRefBackend {
                     let inv_freq = 1.0 / spec.theta.powf((2 * j) as f32 / freq_denom);
                     let angle = pf * inv_freq;
                     let (s, c) = angle.sin_cos();
+                    // Non-interleaved pairing follows HF `rotate_half` over the
+                    // full head: proportional (partial) rope pairs channel j
+                    // with j + head_dim/2 (its frequency repeats in the second
+                    // half), while standard partial rope pairs within the
+                    // rotated prefix at j + rotary_dim/2.
+                    let partner = if spec.proportional {
+                        head_dim / 2
+                    } else {
+                        half
+                    };
                     let (i0, i1) = if spec.interleaved {
                         (base + 2 * j, base + 2 * j + 1)
                     } else {
-                        (base + j, base + j + half)
+                        (base + j, base + j + partner)
                     };
                     let a = vals[i0];
                     let b = vals[i1];
