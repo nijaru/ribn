@@ -1600,7 +1600,7 @@ impl CudaGpuOps {
                     }
                 }
                 self.timing_steps += 1;
-                if self.timing_steps % 16 == 0 {
+                if self.timing_steps.is_multiple_of(16) {
                     self.report_step_timing();
                 }
             }
