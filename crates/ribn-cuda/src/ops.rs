@@ -1665,7 +1665,9 @@ impl CudaGpuOps {
             )
         };
         if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-            return Err(RibnError::Execution(format!("cuBLAS GEMM failed: {st:?}")));
+            return Err(RibnError::Execution(format!(
+                "cuBLAS GEMM failed: {st:?} (rows={rows} N={out_features} K={in_features} w={w_dtype:?} x={x_dtype:?} b_type={b_type:?})"
+            )));
         }
         Ok(())
     }
