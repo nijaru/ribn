@@ -407,8 +407,16 @@ impl Scheduler {
         }
 
         let has_grammar = seqs.iter().any(|s| s.grammar_mask.is_some());
-        let sync_barrier =
-            self.config.sync_step || has_grammar || self.layout.requires_recurrent_sync_barrier();
+        // Stochastic sampling and logprob reporting force host-side logit
+        // processing in the runners, so the step synchronizes like a
+        // grammar step.
+        let has_host_sampling = seqs
+            .iter()
+            .any(|s| s.emit_token && s.sampling.needs_host_sampling());
+        let sync_barrier = self.config.sync_step
+            || has_grammar
+            || has_host_sampling
+            || self.layout.requires_recurrent_sync_barrier();
 
         let plan = RankStepPlan {
             step_id: current_step,

@@ -16,6 +16,7 @@ use ribn_core::{
     SchedulerConfig, StateLayout, StateSlotId, StateSlotSpec, StepEvent, StepOutput, StopMatcher,
     TensorView, TensorViewMut, Utf8StreamDecoder, WeightFormat, WeightStore, WeightView,
     apply_mask_to_logits, kl_divergence, masked_greedy_argmax, max_top_k_logprob_diff,
+    sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 
 fn ns(tenant_salt: u64) -> PrefixNamespace {
@@ -722,6 +723,199 @@ fn grammar_factory_from_bridge_compiles_and_masks() {
     assert!(mask.is_allowed(u32::from(b'{')));
     assert!(!mask.is_allowed(u32::from(b'x')));
     grammar.consume_token(u32::from(b'{')).unwrap();
+}
+
+#[test]
+fn sampling_uniform_is_deterministic_and_position_sensitive() {
+    for position in [0, 1, 63, 10_000] {
+        let u = sampling_uniform(42, position);
+        assert_eq!(u.to_bits(), sampling_uniform(42, position).to_bits());
+        assert!((0.0..1.0).contains(&u), "uniform {u} out of [0,1)");
+    }
+    assert_ne!(
+        sampling_uniform(42, 7).to_bits(),
+        sampling_uniform(42, 8).to_bits()
+    );
+    assert_ne!(
+        sampling_uniform(42, 7).to_bits(),
+        sampling_uniform(43, 7).to_bits()
+    );
+}
+
+#[test]
+fn sample_from_logits_greedy_softcap_and_temperature() {
+    let greedy = SamplingParams::default();
+    // Ties resolve to the lowest id; non-finite logits are excluded.
+    assert_eq!(
+        sample_from_logits(
+            &[1.0, 5.0, 5.0, f32::NEG_INFINITY],
+            None,
+            None,
+            &greedy,
+            0.0
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        sample_from_logits(&[f32::NAN, -1.0, -2.0], None, None, &greedy, 0.0),
+        Some(1)
+    );
+    assert_eq!(
+        sample_from_logits(&[f32::NEG_INFINITY, f32::NAN], None, None, &greedy, 0.0),
+        None
+    );
+    // Softcap is monotonic: the capped argmax matches the raw argmax.
+    assert_eq!(
+        sample_from_logits(&[100.0, 99.0], Some(30.0), None, &greedy, 0.0),
+        Some(0)
+    );
+
+    // Temperature flattens the distribution: same draw, different pick.
+    let warm = SamplingParams {
+        temperature: 1.0,
+        ..SamplingParams::default()
+    };
+    let hot = SamplingParams {
+        temperature: 10.0,
+        ..SamplingParams::default()
+    };
+    assert_eq!(
+        sample_from_logits(&[2.0, 0.0], None, None, &warm, 0.7),
+        Some(0)
+    );
+    assert_eq!(
+        sample_from_logits(&[2.0, 0.0], None, None, &hot, 0.7),
+        Some(1)
+    );
+    // Top-k = 1 at any temperature is exactly the argmax.
+    let top1 = SamplingParams {
+        temperature: 2.0,
+        top_k: 1,
+        ..SamplingParams::default()
+    };
+    assert_eq!(
+        sample_from_logits(&[0.0, 3.0], None, None, &top1, 0.99),
+        Some(1)
+    );
+}
+
+#[test]
+fn sample_from_logits_top_p_and_top_k_truncation() {
+    // Probabilities 0.6 / 0.3 / 0.1 at temperature 1.
+    let logits = [0.6f32.ln(), 0.3f32.ln(), 0.1f32.ln()];
+    let nucleus = SamplingParams {
+        temperature: 1.0,
+        top_p: 0.5,
+        ..SamplingParams::default()
+    };
+    // Nucleus is {token 0} alone: every draw lands there.
+    assert_eq!(
+        sample_from_logits(&logits, None, None, &nucleus, 0.99),
+        Some(0)
+    );
+    let wide = SamplingParams {
+        temperature: 1.0,
+        top_p: 0.95,
+        ..SamplingParams::default()
+    };
+    assert_eq!(
+        sample_from_logits(&logits, None, None, &wide, 0.99),
+        Some(2)
+    );
+    // Top-k = 2 excludes token 2 even for extreme draws.
+    let top2 = SamplingParams {
+        temperature: 1.0,
+        top_k: 2,
+        ..SamplingParams::default()
+    };
+    assert_eq!(
+        sample_from_logits(&logits, None, None, &top2, 0.999),
+        Some(1)
+    );
+    assert_eq!(sample_from_logits(&logits, None, None, &top2, 0.0), Some(0));
+}
+
+#[test]
+fn sample_from_logits_mask_restricts_stochastic_pick() {
+    let factory = byte_factory_for_mask_tests();
+    let mut grammar = factory
+        .compile_json_schema(serde_json::json!({"type": "string"}))
+        .unwrap();
+    let mask = grammar.compute_mask_or_eos().unwrap();
+    // The disallowed byte dominates the raw logits; sampling must never
+    // pick it, at any temperature.
+    let mut logits = vec![0.0_f32; 257];
+    logits[u32::from(b'x') as usize] = 10.0;
+    logits[u32::from(b'"') as usize] = 1.0;
+    let params = SamplingParams {
+        temperature: 1.0,
+        ..SamplingParams::default()
+    };
+    for step in 0..32 {
+        let u = sampling_uniform(7, step);
+        let pick = sample_from_logits(&logits, None, Some(&mask), &params, u).unwrap();
+        assert_ne!(pick, u32::from(b'x'));
+    }
+}
+
+#[test]
+fn top_logprobs_for_row_matches_reference_log_softmax() {
+    let logits = [1.0_f32, 2.0, -0.5, 0.25];
+    let reference = ribn_core::log_softmax(&logits);
+    let top = top_logprobs_for_row(&logits, None, None, 4);
+    assert_eq!(top.len(), 4);
+    // Descending order, lowest id on ties.
+    assert_eq!(
+        top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 0, 3, 2]
+    );
+    for (id, lp) in &top {
+        assert!(
+            (lp - reference[*id as usize]).abs() < 1e-6,
+            "token {id}: {lp} vs reference {}",
+            reference[*id as usize]
+        );
+    }
+    assert!(top_logprobs_for_row(&logits, None, None, 0).is_empty());
+    // Softcapped logprobs stay normalised (probabilities sum to 1).
+    let capped = top_logprobs_for_row(&logits, Some(30.0), None, 4);
+    let total: f32 = capped.iter().map(|(_, lp)| lp.exp()).sum();
+    assert!((total - 1.0).abs() < 1e-5, "probability mass {total}");
+}
+
+#[test]
+fn scheduler_stochastic_sampling_forces_sync_barrier() {
+    let layout = simple_kv_layout(4, 2, 64);
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
+    let cfg = SchedulerConfig {
+        max_tokens_per_step: 64,
+        max_concurrency: 4,
+        max_model_len: 32,
+        max_wait_steps: 3,
+        prefill_cap_when_decoding: 0,
+        sync_step: false,
+    };
+    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
+    sched
+        .enqueue(RequestSpec {
+            req_id: RequestId(1),
+            namespace: ns(1),
+            inputs: vec![InputSpan::Tokens(vec![10, 11])],
+            sampling: SamplingParams {
+                temperature: 0.7,
+                max_tokens: 1,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![999],
+            grammar_mask: None,
+        })
+        .unwrap();
+    let plan = sched.plan_step().unwrap().unwrap();
+    assert!(plan.seqs[0].emit_token);
+    assert!(
+        plan.sync_barrier,
+        "stochastic sampling forces a sync barrier"
+    );
 }
 
 #[test]

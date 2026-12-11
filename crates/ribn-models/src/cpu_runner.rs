@@ -2,16 +2,16 @@
 //!
 //! It owns exactly the three pieces the oracle needs — a [`ModelInstance`], a [`CpuRefBackend`],
 //! and the [`WeightStore`] they execute over — registers every weight once at construction, resets
-//! the scratch arena at the start of each step, and applies greedy (plus optional top-logprobs)
-//! sampling on the host side.
+//! the scratch arena at the start of each step, and applies the shared core sampling (greedy / stochastic /
+//! grammar-masked, plus optional top-logprobs) on the host side.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use ribn_core::{
-    CpuRefBackend, DeviceTensor, FenceId, GpuOps, ModelRunner, ParallelConfig, RankStepPlan,
-    Result, RibnError, SamplingParams, StateLayout, StepOutput, WeightStore, WeightView,
-    log_softmax,
+    CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, ParallelConfig,
+    RankStepPlan, Result, RibnError, SamplingParams, StateLayout, StepOutput, WeightStore,
+    WeightView, sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan};
@@ -25,6 +25,7 @@ pub struct CpuRefModelRunner {
     backend: CpuRefBackend,
     layout: StateLayout,
     next_fence: u64,
+    grammar_masks: Option<Arc<GrammarMaskRegistry>>,
 }
 
 impl CpuRefModelRunner {
@@ -70,6 +71,7 @@ impl CpuRefModelRunner {
             backend,
             layout,
             next_fence: 1,
+            grammar_masks: None,
         })
     }
 
@@ -136,10 +138,29 @@ impl CpuRefModelRunner {
                         "model emitted fewer logit rows than the step planned".into(),
                     ));
                 }
+                let mask = match seq.grammar_mask {
+                    Some(handle) => {
+                        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
+                            RibnError::Execution(
+                                "grammar-constrained sequences require an installed GrammarMaskRegistry"
+                                    .into(),
+                            )
+                        })?;
+                        Some(registry.get(handle).ok_or_else(|| {
+                            RibnError::Execution(format!(
+                                "no grammar mask published for handle {}",
+                                handle.0
+                            ))
+                        })?)
+                    }
+                    None => None,
+                };
                 let (token, top) = sample_row(
                     &all[emit_row * vocab..emit_row * vocab + vocab],
                     softcap,
+                    mask.as_deref(),
                     &seq.sampling,
+                    seq.position_offset + seq.token_ids.len() as u32,
                 )?;
                 sampled_tokens.push((seq.req_id, vec![token]));
                 if let Some(top) = top {
@@ -168,46 +189,33 @@ impl CpuRefModelRunner {
     }
 }
 
-/// Greedy token plus optional `(token, logprob)` ranking.
+/// Sampled token plus optional top-k logprob ranking for one row.
 type SampledRow = (u32, Option<Vec<(u32, f32)>>);
 
-/// Greedy argmax over softcapped logits with optional top-k logprobs.
-fn sample_row(logits: &[f32], softcap: Option<f32>, params: &SamplingParams) -> Result<SampledRow> {
+/// Sample one row via the shared core sampling (softcap, mask, temperature/
+/// top-k/top-p, seeded uniform at the absolute emission position) and
+/// attach top-k logprobs when the request asked for them.
+fn sample_row(
+    logits: &[f32],
+    softcap: Option<f32>,
+    mask: Option<&llguidance::toktrie::SimpleVob>,
+    params: &SamplingParams,
+    position: u32,
+) -> Result<SampledRow> {
     if logits.is_empty() {
         return Err(RibnError::InvalidArgument(
             "cannot sample from an empty logit row".into(),
         ));
     }
-    let cap = |v: f32| match softcap {
-        Some(cap) if cap > 0.0 => cap * (v / cap).tanh(),
-        _ => v,
-    };
-    let mut best_id = 0u32;
-    let mut best = f32::NEG_INFINITY;
-    for (id, &raw) in logits.iter().enumerate() {
-        let value = cap(raw);
-        if value > best {
-            best = value;
-            best_id = id as u32;
-        }
-    }
-    let requested = params.top_logprobs.unwrap_or(0);
-    if requested == 0 {
-        return Ok((best_id, None));
-    }
-
-    let capped: Vec<f32> = logits.iter().copied().map(cap).collect();
-    let logprobs = log_softmax(&capped);
-    let mut order: Vec<usize> = (0..logprobs.len()).collect();
-    order.sort_by(|&a, &b| logprobs[b].total_cmp(&logprobs[a]).then_with(|| a.cmp(&b)));
-    let top = order
-        .into_iter()
-        .take(usize::from(requested))
-        .map(|id| (id as u32, logprobs[id]))
-        .collect();
-    Ok((best_id, Some(top)))
+    let uniform = sampling_uniform(params.seed, position);
+    let token = sample_from_logits(logits, softcap, mask, params, uniform)
+        .ok_or_else(|| RibnError::Execution("no finite logit available to sample".into()))?;
+    let top = params
+        .top_logprobs
+        .filter(|&k| k > 0)
+        .map(|k| top_logprobs_for_row(logits, softcap, mask, usize::from(k)));
+    Ok((token, top))
 }
-
 impl ModelRunner for CpuRefModelRunner {
     fn state_layout(&self) -> &StateLayout {
         &self.layout
