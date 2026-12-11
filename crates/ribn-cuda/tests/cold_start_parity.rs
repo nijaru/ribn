@@ -82,9 +82,16 @@ fn cold_first_step_matches_oracle() {
             .collect()
     };
     // Serve construction path and sizes; execute immediately after it.
-    let mut cuda =
-        CudaModelRunner::new_streaming(&arch, &plan, &provider, &keep, SCRATCH_BYTES, KV_PAGES)
-            .expect("cuda runner");
+    let mut cuda = CudaModelRunner::new_streaming(
+        &arch,
+        &plan,
+        &provider,
+        &keep,
+        SCRATCH_BYTES,
+        KV_PAGES,
+        false,
+    )
+    .expect("cuda runner");
 
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
     let mut scheduler = Scheduler::new(

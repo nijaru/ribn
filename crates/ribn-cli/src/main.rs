@@ -910,6 +910,7 @@ fn sized_kv_pages(
 /// Serve a Gemma 4 checkpoint directory on the host GPU backend
 /// (Metal on macOS, CUDA on Linux with the `cuda` feature).
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_runner(
     arch: &std::sync::Arc<dyn ribn_models::ModelArchitecture>,
     plan: &ribn_models::ModelPlan,
@@ -988,6 +989,7 @@ fn build_runner_fallback(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 

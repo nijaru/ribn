@@ -59,7 +59,7 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 29] = [
+const KERNELS: [&str; 30] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -89,6 +89,7 @@ const KERNELS: [&str; 29] = [
     "cast_f32_bf16",
     "quantize_act_fp8",
     "quantize_w_fp8",
+    "fp8_post_scale",
 ];
 
 // ---------------------------------------------------------------------------
@@ -162,6 +163,15 @@ struct CastMeta {
 struct QuantMeta {
     rows: u32,
     k: u32,
+}
+
+/// Mirrors `PostScaleMeta` in `kernels.cu`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct PostScaleMeta {
+    rows: u32,
+    n: u32,
 }
 
 #[repr(C)]
@@ -409,9 +419,12 @@ enum LaunchKind {
     /// FP8 (e4m3) scaled matmul via cuBLASLt: the weight operand is the
     /// lazily quantized FP8 copy keyed by `w_key` (original buffer pair);
     /// activations were quantized into staging by a preceding pending
-    /// `quantize_act_fp8` launch. Per-output-channel weight scales and
-    /// per-token activation scales (`OUTER_VEC_32F`). `x`/`w`/`x_dtype`
-    /// carry the original bf16 operands for the hand-kernel fallback.
+    /// `quantize_act_fp8` launch. The matmul runs with scalar unit scales;
+    /// per-output-channel weight scales and per-token activation scales
+    /// are applied by the `fp8_post_scale` epilogue kernel (scalar mode
+    /// measured far faster than `OUTER_VEC_32F` on sm_89). `x`/`w` carry
+    /// the original bf16 operands for the hand-kernel fallback;
+    /// `post_meta` is the pre-staged `PostScaleMeta` offset.
     BlasLtFp8 {
         x: (u64, u64),
         w: (u64, u64),
@@ -422,6 +435,7 @@ enum LaunchKind {
         out_features: u32,
         in_features: u32,
         prefill: bool,
+        post_meta: u64,
         fallback_metas: (u64, Option<u64>),
     },
 }
@@ -668,17 +682,38 @@ pub struct CudaGpuOps {
     /// f32 slots).
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     blas_act_scales: CudaSlice<u8>,
+    /// Device `1.0f32` used as both scalar scales of the FP8 matmul
+    /// (per-channel/per-row scales are applied by the post-scale kernel;
+    /// scalar mode measured far faster than `OUTER_VEC_32F` on sm_89).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    blas_fp8_one: CudaSlice<u8>,
     /// Lazily quantized FP8 weight copies keyed by the original
     /// `(device_ptr, offset)` pair; populated on first FP8 `linear` use.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     fp8_weights: HashMap<(u64, u64), Fp8Weight>,
+    /// cuBLASLt desc/layout cache keyed by `(rows, out_features,
+    /// in_features)`; destroyed in `Drop` before the handle.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    lt_cache: HashMap<(u32, u32, u32), LtCached>,
     /// Opt-in runtime weight quantization for `linear` at rows >= 16:
     /// bf16 weights are quantized to FP8 e4m3 on first use and the
-    /// cuBLASLt scaled path replaces bf16 cuBLAS (~1.9x weight-bandwidth
-    /// bound shapes on sm_89). Default off; accuracy-changing.
+    /// `cuBLASLt` scaled path replaces bf16 cuBLAS (~1.9x weight-bandwidth
+    /// bound shapes on `sm_89`). Default off; accuracy-changing.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     fp8_quantize: bool,
     layout: StateLayout,
+}
+
+/// Cached cuBLASLt desc + layouts for one `(rows, N, K)` FP8 shape.
+/// Creating these per GEMM costs ~100 us of host time each (measured:
+/// 301/step at 37.6 ms/step); only the scale-pointer attributes change
+/// per call, so they are re-set on the cached desc at exec.
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+struct LtCached {
+    desc: usize,
+    lay_a: usize,
+    lay_b: usize,
+    lay_c: usize,
 }
 
 /// FP8 e4m3 copy of one bf16 weight plus its per-output-channel f32 scales.
@@ -702,6 +737,29 @@ impl Drop for CudaGpuOps {
             return;
         }
         let _ = self.ctx.bind_to_thread();
+        {
+            use cudarc::cublaslt::sys as ltsys;
+            for cached in self.lt_cache.values() {
+                let _ = unsafe {
+                    ltsys::cublasLtMatrixLayoutDestroy(
+                        cached.lay_a as ltsys::cublasLtMatrixLayout_t,
+                    )
+                };
+                let _ = unsafe {
+                    ltsys::cublasLtMatrixLayoutDestroy(
+                        cached.lay_b as ltsys::cublasLtMatrixLayout_t,
+                    )
+                };
+                let _ = unsafe {
+                    ltsys::cublasLtMatrixLayoutDestroy(
+                        cached.lay_c as ltsys::cublasLtMatrixLayout_t,
+                    )
+                };
+                let _ = unsafe {
+                    ltsys::cublasLtMatmulDescDestroy(cached.desc as ltsys::cublasLtMatmulDesc_t)
+                };
+            }
+        }
         if let Some(handle) = self.cublaslt {
             // SAFETY: handle created by this backend in `new` and used nowhere else.
             unsafe {
@@ -888,6 +946,10 @@ impl CudaGpuOps {
                         "failed to allocate FP8 activation-scale bytes: {err}"
                     ))
                 })?;
+            let blas_fp8_one: CudaSlice<u8> =
+                stream.clone_htod(&1.0f32.to_le_bytes()).map_err(|err| {
+                    RibnError::Execution(format!("failed to allocate FP8 unit scale: {err}"))
+                })?;
             let blas_workspace: Option<CudaSlice<u8>> =
                 stream.alloc_zeros(BLAS_WORKSPACE_BYTES).ok();
             let sdpa_partials: CudaSlice<u8> =
@@ -970,9 +1032,7 @@ impl CudaGpuOps {
                     let mut handle: ltsys::cublasLtHandle_t = std::ptr::null_mut();
                     // SAFETY: out-param only; failure just disables the FP8 vendor path.
                     let st = unsafe { ltsys::cublasLtCreate(std::ptr::from_mut(&mut handle)) };
-                    if st == cudarc::cublas::sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS
-                        && !handle.is_null()
-                    {
+                    if st == ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS && !handle.is_null() {
                         Some(handle as usize)
                     } else {
                         None
@@ -980,7 +1040,9 @@ impl CudaGpuOps {
                 },
                 blas_x_fp8,
                 blas_act_scales,
+                blas_fp8_one,
                 fp8_weights: HashMap::new(),
+                lt_cache: HashMap::new(),
                 fp8_quantize: false,
                 layout,
             })
@@ -1566,6 +1628,30 @@ impl CudaGpuOps {
                     )
                         .hash(&mut hasher);
                 }
+                LaunchKind::BlasLtFp8 {
+                    w_key,
+                    out,
+                    rows,
+                    out_features,
+                    in_features,
+                    prefill,
+                    post_meta,
+                    fallback_metas,
+                    ..
+                } => {
+                    5u8.hash(&mut hasher);
+                    (
+                        w_key,
+                        out,
+                        rows,
+                        out_features,
+                        in_features,
+                        prefill,
+                        post_meta,
+                        fallback_metas,
+                    )
+                        .hash(&mut hasher);
+                }
             }
             launch.grid.hash(&mut hasher);
             launch.block.hash(&mut hasher);
@@ -1942,7 +2028,7 @@ impl CudaGpuOps {
     /// per-call activation-quantize kernel, then the matmul launch.
     /// Returns false (leaving the bf16 paths) when any gate fails.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn try_push_blas_lt_fp8(
         &mut self,
         x: (u64, u64),
@@ -2010,7 +2096,7 @@ impl CudaGpuOps {
                     ptr_arg(scales_pair),
                     self.meta_ptr_arg(meta),
                 ],
-            );
+            )?;
         }
         // Per-call activation quantization into staging (single tile: the
         // gates above bound rows*K to the staging capacity).
@@ -2030,7 +2116,11 @@ impl CudaGpuOps {
                 ptr_arg(act_scales),
                 self.meta_ptr_arg(act_meta),
             ],
-        );
+        )?;
+        let post_meta = self.stage_struct(&PostScaleMeta {
+            rows: rows as u32,
+            n: out_features as u32,
+        })?;
         // Fallback metas staged now (same discipline as the bf16 path:
         // drain-time staging would never reach the device).
         let prefill = rows > 64;
@@ -2080,6 +2170,7 @@ impl CudaGpuOps {
                 out_features: out_features as u32,
                 in_features: in_features as u32,
                 prefill,
+                post_meta,
                 fallback_metas: (fallback0, fallback1),
             },
         });
@@ -2107,14 +2198,17 @@ impl CudaGpuOps {
         Ok(false)
     }
 
-    /// Execute one queued FP8 scaled matmul: `out[rows, N]` (f32) =
-    /// dequant(x_fp8, act_scales) x dequant(w_fp8, w_scales)^T via
-    /// cuBLASLt with `OUTER_VEC_32F` scales (per-output-channel weights,
-    /// per-token activations). Returns `false` on
-    /// `CUBLAS_STATUS_NOT_SUPPORTED` so the caller falls back to the bf16
-    /// hand kernels at the same stream position.
+    /// Execute one queued FP8 scaled matmul: `out[rows, N]` (`f32`) =
+    /// dequant(`x_fp8`, `act_scales`) x dequant(`w_fp8`, `w_scales`)^T.
+    /// The cuBLASLt call runs with scalar unit scales (measured far
+    /// faster than `OUTER_VEC_32F` modes on sm_89, which also return
+    /// `INVALID_VALUE` for these layouts in the standalone bench); the
+    /// per-channel/per-row scales are applied by the `fp8_post_scale`
+    /// epilogue kernel launched immediately after on the same stream.
+    /// Returns `false` on `CUBLAS_STATUS_NOT_SUPPORTED` so the caller
+    /// falls back to the bf16 hand kernels at the same stream position.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn exec_blas_lt_fp8(
         &mut self,
         w_key: (u64, u64),
@@ -2122,8 +2216,8 @@ impl CudaGpuOps {
         rows: u32,
         out_features: u32,
         in_features: u32,
+        post_meta: u64,
     ) -> Result<bool> {
-        use cudarc::cublas::sys as cbsys;
         use cudarc::cublaslt::sys as ltsys;
         use std::ffi::c_void;
         let Some(handle) = self.cublaslt else {
@@ -2141,25 +2235,117 @@ impl CudaGpuOps {
         let act_ptr = device_ptr_of(&self.blas_x_fp8, &self.stream);
         let act_scales_ptr = device_ptr_of(&self.blas_act_scales, &self.stream);
         let out_ptr = out.0.wrapping_add(out.1);
-        let (ws_ptr, ws_size): (*mut c_void, usize) = match &self.blas_workspace {
-            Some(ws) => (
-                device_ptr_of(ws, &self.stream) as *mut c_void,
+        let (workspace_ptr, workspace_size): (*mut c_void, usize) = match &self.blas_workspace {
+            Some(workspace) => (
+                device_ptr_of(workspace, &self.stream) as *mut c_void,
                 BLAS_WORKSPACE_BYTES,
             ),
             None => (std::ptr::null_mut(), 0),
         };
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
+        // Desc + layouts cached per shape (creation measured ~100 us host
+        // each); scalar unit scales are set once at creation.
+        let key = (rows, out_features, in_features);
+        if !self.lt_cache.contains_key(&key) {
+            let created = self.create_lt_shape(rows, out_features, in_features)?;
+            self.lt_cache.insert(key, created);
+        }
+        let cached = self.lt_cache.get(&key).expect("cache entry created");
+        let desc = cached.desc as ltsys::cublasLtMatmulDesc_t;
+        let lay_a = cached.lay_a as ltsys::cublasLtMatrixLayout_t;
+        let lay_b = cached.lay_b as ltsys::cublasLtMatrixLayout_t;
+        let lay_c = cached.lay_c as ltsys::cublasLtMatrixLayout_t;
+        // SAFETY: dispatch validated shapes/dtypes/alignment and the
+        // staging/cache buffers hold exactly the quantized operands;
+        // algo=nullptr selects the heuristic internally (the query API
+        // refuses these shapes on sm_89 while the matmul succeeds).
+        let st = unsafe {
+            ltsys::cublasLtMatmul(
+                handle as ltsys::cublasLtHandle_t,
+                desc,
+                (&raw const alpha).cast::<c_void>(),
+                w_ptr as *const c_void,
+                lay_a,
+                act_ptr as *const c_void,
+                lay_b,
+                (&raw const beta).cast::<c_void>(),
+                out_ptr as *mut c_void,
+                lay_c,
+                out_ptr as *mut c_void,
+                lay_c,
+                std::ptr::null(),
+                workspace_ptr,
+                workspace_size,
+                self.stream.cu_stream() as ltsys::cudaStream_t,
+            )
+        };
+        if st == ltsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
+            return Ok(false);
+        }
+        if st != ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            return Err(RibnError::Execution(format!(
+                "cuBLASLt FP8 matmul failed: {st:?} (rows={rows} N={out_features} K={in_features})"
+            )));
+        }
+        // Post-scale epilogue at the same stream position (pre-staged meta).
+        let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(post_meta) else {
+            return Err(RibnError::Execution(
+                "FP8 post-scale meta arg must be a pointer".into(),
+            ));
+        };
+        let total = u64::from(rows) * u64::from(out_features);
+        let grid_x = total.div_ceil(256).max(1);
+        let mut argv: [*mut c_void; 4] = [
+            (&raw const out_ptr).cast_mut().cast(),
+            (&raw const w_scales_ptr).cast_mut().cast(),
+            (&raw const act_scales_ptr).cast_mut().cast(),
+            (&raw const meta_ptr).cast_mut().cast(),
+        ];
+        let params: *mut *mut c_void = argv.as_mut_ptr();
+        let function = self
+            .functions
+            .get("fp8_post_scale")
+            .ok_or_else(|| RibnError::Execution("kernel fp8_post_scale is missing".into()))?;
+        // SAFETY: pointers/sizes match the kernel signature; tile bounds
+        // were validated at dispatch (rows*K <= staging capacity).
+        let res = unsafe {
+            cudarc::driver::sys::cuLaunchKernel(
+                function.cu_function(),
+                u32::try_from(grid_x).unwrap_or(u32::MAX),
+                1,
+                1,
+                256,
+                1,
+                1,
+                0,
+                self.stream.cu_stream(),
+                params,
+                std::ptr::null_mut(),
+            )
+        };
+        check_result(res, "launch of kernel fp8_post_scale")?;
+        Ok(true)
+    }
+
+    /// Create one cuBLASLt desc + operand layouts for an FP8 shape with
+    /// scalar unit scales on both operands (per-channel/per-row scales
+    /// are applied by the post-scale epilogue kernel, not the GEMM).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn create_lt_shape(&self, rows: u32, out_features: u32, in_features: u32) -> Result<LtCached> {
+        use cudarc::cublaslt::sys as ltsys;
+        use std::ffi::c_void;
+        let one_ptr = device_ptr_of(&self.blas_fp8_one, &self.stream);
         let mut desc: ltsys::cublasLtMatmulDesc_t = std::ptr::null_mut();
-        // SAFETY: fresh desc owned locally; destroyed on every path below.
+        // SAFETY: fresh desc; ownership moves into the cache on success.
         let st = unsafe {
             ltsys::cublasLtMatmulDescCreate(
                 std::ptr::from_mut(&mut desc),
-                cbsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                cbsys::cudaDataType_t::CUDA_R_32F,
+                ltsys::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                ltsys::cudaDataType_t::CUDA_R_32F,
             )
         };
-        if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        if st != ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
             return Err(RibnError::Execution(format!(
                 "cuBLASLt desc create failed: {st:?}"
             )));
@@ -2167,13 +2353,13 @@ impl CudaGpuOps {
         let mut lay_a: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
         let mut lay_b: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
         let mut lay_c: ltsys::cublasLtMatrixLayout_t = std::ptr::null_mut();
-        let result = (|| -> Result<bool> {
+        let result = (|| -> Result<LtCached> {
             use ltsys::cublasLtMatmulDescAttributes_t as Attr;
-            let mut set_attr = |attr: Attr, buf: *const c_void, size: usize| -> Result<()> {
+            let set_attr = |attr: Attr, buf: *const c_void, size: usize| -> Result<()> {
                 // SAFETY: attribute buffers point to callers' live locals for
-                // the synchronous set call; desc is locally owned.
+                // the synchronous set call; desc is locally owned here.
                 let st = unsafe { ltsys::cublasLtMatmulDescSetAttribute(desc, attr, buf, size) };
-                if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                if st == ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                     Ok(())
                 } else {
                     Err(RibnError::Execution(format!(
@@ -2181,8 +2367,8 @@ impl CudaGpuOps {
                     )))
                 }
             };
-            let op_t = cbsys::cublasOperation_t::CUBLAS_OP_T;
-            let op_n = cbsys::cublasOperation_t::CUBLAS_OP_N;
+            let op_t = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_T;
+            let op_n = cudarc::cublas::sys::cublasOperation_t::CUBLAS_OP_N;
             set_attr(
                 Attr::CUBLASLT_MATMUL_DESC_TRANSA,
                 (&raw const op_t).cast::<c_void>(),
@@ -2193,46 +2379,34 @@ impl CudaGpuOps {
                 (&raw const op_n).cast::<c_void>(),
                 std::mem::size_of_val(&op_n),
             )?;
-            let scale_mode =
-                ltsys::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F;
-            set_attr(
-                Attr::CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
-                (&raw const scale_mode).cast::<c_void>(),
-                std::mem::size_of_val(&scale_mode),
-            )?;
-            set_attr(
-                Attr::CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
-                (&raw const scale_mode).cast::<c_void>(),
-                std::mem::size_of_val(&scale_mode),
-            )?;
             set_attr(
                 Attr::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
-                (&raw const w_scales_ptr).cast::<c_void>(),
-                std::mem::size_of_val(&w_scales_ptr),
+                (&raw const one_ptr).cast::<c_void>(),
+                std::mem::size_of_val(&one_ptr),
             )?;
             set_attr(
                 Attr::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
-                (&raw const act_scales_ptr).cast::<c_void>(),
-                std::mem::size_of_val(&act_scales_ptr),
+                (&raw const one_ptr).cast::<c_void>(),
+                std::mem::size_of_val(&one_ptr),
             )?;
             // Operand A (weights, transposed): storage [K, N] column-major
             // is our row-major [N, K] buffer. Operand B (activations):
             // storage [K, rows] column-major is row-major [rows, K].
             // Output [N, rows] column-major is row-major [rows, N].
-            let e4m3 = cbsys::cudaDataType_t::CUDA_R_8F_E4M3;
-            let f32t = cbsys::cudaDataType_t::CUDA_R_32F;
-            let mut make_layout = |slot: &mut ltsys::cublasLtMatrixLayout_t,
-                                   ty: cbsys::cudaDataType_t,
-                                   r: u64,
-                                   c: u64,
-                                   ld: i64|
+            let e4m3 = ltsys::cudaDataType_t::CUDA_R_8F_E4M3;
+            let f32t = ltsys::cudaDataType_t::CUDA_R_32F;
+            let make_layout = |slot: &mut ltsys::cublasLtMatrixLayout_t,
+                               ty: ltsys::cudaDataType_t,
+                               r: u64,
+                               c: u64,
+                               ld: i64|
              -> Result<()> {
-                // SAFETY: out-param slot points to a live local; layout is
-                // destroyed below on every path (null slots tolerated).
+                // SAFETY: out-param slot points to a live local; layouts are
+                // destroyed below on the error path (null slots tolerated).
                 let st = unsafe {
                     ltsys::cublasLtMatrixLayoutCreate(std::ptr::from_mut(slot), ty, r, c, ld)
                 };
-                if st == cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                if st == ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
                     Ok(())
                 } else {
                     Err(RibnError::Execution(format!(
@@ -2261,56 +2435,27 @@ impl CudaGpuOps {
                 u64::from(rows),
                 i64::from(out_features),
             )?;
-            // SAFETY: dispatch validated shapes/dtypes/alignment and the
-            // staging/cache buffers hold exactly the quantized operands;
-            // algo=nullptr selects the heuristic internally (the query API
-            // refuses these shapes on sm_89 while the matmul succeeds).
-            // The desc borrows scale pointers only for this synchronous
-            // launch enqueue; buffers outlive the stream-ordered work.
-            let st = unsafe {
-                ltsys::cublasLtMatmul(
-                    handle as ltsys::cublasLtHandle_t,
-                    desc,
-                    (&raw const alpha).cast::<c_void>(),
-                    w_ptr as *const c_void,
-                    lay_a,
-                    act_ptr as *const c_void,
-                    lay_b,
-                    (&raw const beta).cast::<c_void>(),
-                    out_ptr as *mut c_void,
-                    lay_c,
-                    out_ptr as *mut c_void,
-                    lay_c,
-                    std::ptr::null(),
-                    ws_ptr,
-                    ws_size,
-                    self.stream.cu_stream(),
-                )
-            };
-            if st == cbsys::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED {
-                return Ok(false);
-            }
-            if st != cbsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                return Err(RibnError::Execution(format!(
-                    "cuBLASLt FP8 matmul failed: {st:?} (rows={rows} N={out_features} K={in_features})"
-                )));
-            }
-            Ok(true)
+            Ok(LtCached {
+                desc: desc as usize,
+                lay_a: lay_a as usize,
+                lay_b: lay_b as usize,
+                lay_c: lay_c as usize,
+            })
         })();
-        // SAFETY: layouts/desc were created locally above (or stayed null
-        // on early failure paths before creation); destroying null is a
-        // no-op error we deliberately ignore at teardown of the call.
-        unsafe {
-            if !lay_a.is_null() {
-                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_a);
+        if result.is_err() {
+            // SAFETY: partial creations tracked in locals; nulls tolerated.
+            unsafe {
+                if !lay_a.is_null() {
+                    let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_a);
+                }
+                if !lay_b.is_null() {
+                    let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_b);
+                }
+                if !lay_c.is_null() {
+                    let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_c);
+                }
+                let _ = ltsys::cublasLtMatmulDescDestroy(desc);
             }
-            if !lay_b.is_null() {
-                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_b);
-            }
-            if !lay_c.is_null() {
-                let _ = ltsys::cublasLtMatrixLayoutDestroy(lay_c);
-            }
-            let _ = ltsys::cublasLtMatmulDescDestroy(desc);
         }
         result
     }
@@ -2603,10 +2748,17 @@ impl CudaGpuOps {
                     out_features,
                     in_features,
                     prefill,
+                    post_meta,
                     fallback_metas,
                 } => {
-                    let done =
-                        self.exec_blas_lt_fp8(*w_key, *out, *rows, *out_features, *in_features)?;
+                    let done = self.exec_blas_lt_fp8(
+                        *w_key,
+                        *out,
+                        *rows,
+                        *out_features,
+                        *in_features,
+                        *post_meta,
+                    )?;
                     if !done && *prefill {
                         self.launch_gemm_now(
                             *x,
