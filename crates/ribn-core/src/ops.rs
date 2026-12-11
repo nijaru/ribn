@@ -245,6 +245,14 @@ pub struct DeviceTensor {
 /// synchronize to host. All intermediates live in `ScratchArena`.
 pub trait GpuOps {
     fn capabilities(&self) -> OpCapabilities;
+
+    /// Read back a tensor as host `f32` values (diagnostics and qualification
+    /// probes). Backends without a readback path return an execution error.
+    fn read_tensor_f32(&mut self, _view: &TensorView) -> Result<Vec<f32>> {
+        Err(RibnError::Execution(
+            "read_tensor_f32 unsupported by this backend".into(),
+        ))
+    }
     fn scratch(&mut self) -> &mut ScratchArena;
 
     fn embed(
