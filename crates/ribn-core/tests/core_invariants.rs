@@ -884,6 +884,31 @@ fn top_logprobs_for_row_matches_reference_log_softmax() {
 }
 
 #[test]
+fn logprob_of_token_matches_reference_log_softmax() {
+    let logits = [1.0_f32, 2.0, -0.5, 0.25];
+    let reference = ribn_core::log_softmax(&logits);
+    for id in 0..4u32 {
+        let lp = ribn_core::logprob_of_token(&logits, None, None, id).expect("finite candidate");
+        assert!(
+            (lp - reference[id as usize]).abs() < 1e-6,
+            "token {id}: {lp} vs reference {}",
+            reference[id as usize]
+        );
+    }
+    // Out-of-range token has no logprob.
+    assert!(ribn_core::logprob_of_token(&logits, None, None, 99).is_none());
+    // Masked-out token has no logprob (grammar mask from a string schema).
+    let factory = byte_factory_for_mask_tests();
+    let mut grammar = factory
+        .compile_json_schema(serde_json::json!({"type": "string"}))
+        .unwrap();
+    let mask = grammar.compute_mask_or_eos().unwrap();
+    let wide = vec![0.0_f32; 257];
+    assert!(ribn_core::logprob_of_token(&wide, None, Some(&mask), u32::from(b'x')).is_none());
+    assert!(ribn_core::logprob_of_token(&wide, None, Some(&mask), u32::from(b'"')).is_some());
+}
+
+#[test]
 fn scheduler_stochastic_sampling_forces_sync_barrier() {
     let layout = simple_kv_layout(4, 2, 64);
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
