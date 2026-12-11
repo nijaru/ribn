@@ -1792,7 +1792,7 @@ impl CudaGpuOps {
             let out_ptr = out_pair
                 .0
                 .wrapping_add(out_pair.1 + start as u64 * out_features as u64 * out_elem);
-            let mut argv: [*mut c_void; 4] = [
+            let argv: [*mut c_void; 4] = [
                 (&raw const x_ptr).cast_mut().cast(),
                 (&raw const w_ptr).cast_mut().cast(),
                 (&raw const out_ptr).cast_mut().cast(),
