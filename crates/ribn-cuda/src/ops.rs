@@ -41,7 +41,7 @@ use ribn_core::{
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 const SCRATCH_ALIGN: usize = 256;
 /// Capacity of the shared per-step metadata region staged into the device meta buffer.
-const META_CAPACITY: usize = 1024 * 1024;
+const META_CAPACITY: usize = 8 * 1024 * 1024;
 /// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
 const META_ALIGN: usize = 4;
 
