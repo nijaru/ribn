@@ -178,6 +178,10 @@ struct ClearMeta {
   uint32_t n;
 };
 
+struct CastMeta {
+  uint32_t n;
+};
+
 struct MoeGemmMeta {
   uint32_t num_tokens;
   uint32_t out_features;
@@ -1477,6 +1481,21 @@ extern "C" __global__ void clear_u32(unsigned int* dst, const unsigned char* met
   size_t tid = global_tid();
   if (tid < m->n) {
     dst[tid] = 0u;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// cast_f32_bf16: elementwise f32 -> bf16 (round-to-nearest-even), used to
+// stage f32 activations for the cuBLAS bf16 GEMM path (mixed bf16 x f32
+// GemmEx is unsupported on sm_89).
+// ---------------------------------------------------------------------------
+
+extern "C" __global__ void cast_f32_bf16(const float* x, unsigned char* out,
+                                         const unsigned char* meta_ptr) {
+  const CastMeta* m = reinterpret_cast<const CastMeta*>(meta_ptr);
+  size_t tid = global_tid();
+  if (tid < m->n) {
+    reinterpret_cast<__nv_bfloat16*>(out)[tid] = __float2bfloat16_rn(x[tid]);
   }
 }
 
