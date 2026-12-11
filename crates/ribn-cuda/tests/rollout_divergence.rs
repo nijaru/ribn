@@ -204,7 +204,7 @@ fn e4b_rollout_divergence() {
             };
             write("cuda-step0", &cuda_step0);
         }
-        eprintln!("[diag] cuda tokens: {:?}", cuda_tokens);
+        eprintln!("[diag] cuda tokens: {cuda_tokens:?}");
         if mode == "cuda_only" {
             continue;
         }
