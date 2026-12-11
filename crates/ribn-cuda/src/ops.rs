@@ -42,12 +42,16 @@ use ribn_core::{
 const SCRATCH_ALIGN: usize = 256;
 /// Capacity of the shared per-step metadata region staged into the device meta buffer.
 const META_CAPACITY: usize = 8 * 1024 * 1024;
+/// Device staging for f32 activations cast to bf16 for the cuBLAS path
+/// (mixed bf16xf32 GemmEx is unsupported on sm_89). Sized for the largest
+/// decode-batch activation a `linear` can present (64 rows x 128K wide).
+const BLAS_X_STAGING_BYTES: usize = 16 * 1024 * 1024;
 /// Alignment for staged metadata; every meta struct and array is `u32`/`f32`-only.
 const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 26] = [
+const KERNELS: [&str; 27] = [
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -74,6 +78,7 @@ const KERNELS: [&str; 26] = [
     "rel_pos_bias",
     "sample_greedy",
     "argmax_reduce",
+    "cast_f32_bf16",
 ];
 
 // ---------------------------------------------------------------------------
@@ -130,6 +135,12 @@ struct LinearMeta {
     out_features: u32,
     in_features: u32,
     w_dtype: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CastMeta {
+    n: u32,
 }
 
 #[repr(C)]
@@ -584,6 +595,9 @@ pub struct CudaGpuOps {
     /// libcublas on the host), falling back to the hand batched GEMV.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     cublas: Option<usize>,
+    /// bf16 activation staging for the cuBLAS path (see `BLAS_X_STAGING_BYTES`).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    blas_x_bf16: CudaSlice<u8>,
     layout: StateLayout,
 }
 
@@ -747,6 +761,12 @@ impl CudaGpuOps {
                     "failed to allocate {META_CAPACITY} meta bytes: {err}"
                 ))
             })?;
+            let blas_x_bf16: CudaSlice<u8> =
+                stream.alloc_zeros(BLAS_X_STAGING_BYTES).map_err(|err| {
+                    RibnError::Execution(format!(
+                        "failed to allocate {BLAS_X_STAGING_BYTES} cuBLAS staging bytes: {err}"
+                    ))
+                })?;
             let sdpa_partials: CudaSlice<u8> =
                 stream.alloc_zeros(SDPA_PARTIALS_BYTES).map_err(|err| {
                     RibnError::Execution(format!(
@@ -773,6 +793,7 @@ impl CudaGpuOps {
                 argmax_partials,
                 meta_host: Vec::new(),
                 meta_dev,
+                blas_x_bf16,
                 pending: Vec::new(),
                 graphs: HashMap::new(),
                 graph_order: VecDeque::new(),
@@ -1472,6 +1493,16 @@ impl CudaGpuOps {
         if !supported(w_dtype) || !supported(x_dtype) {
             return false;
         }
+        // GemmEx rejects mixed bf16xf32 inputs on sm_89. The supported mixes
+        // are same-type pairs, plus f32 activations cast to bf16 into staging
+        // when weights are bf16 (the production case).
+        let needs_cast = x_dtype == DType::Fp32 && w_dtype == DType::Bf16;
+        if x_dtype != w_dtype && !needs_cast {
+            return false;
+        }
+        if needs_cast && rows.saturating_mul(in_features).saturating_mul(2) > BLAS_X_STAGING_BYTES {
+            return false;
+        }
         let aligned = |p: (u64, u64)| p.0.wrapping_add(p.1).is_multiple_of(16);
         if !aligned(x) || !aligned(w) || !aligned(out) {
             return false;
@@ -1526,7 +1557,7 @@ impl CudaGpuOps {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(clippy::too_many_arguments)]
     fn exec_blas_gemm(
-        &self,
+        &mut self,
         x_pair: (u64, u64),
         w_pair: (u64, u64),
         out: (u64, u64),
@@ -1554,6 +1585,55 @@ impl CudaGpuOps {
         };
         let alpha: f32 = 1.0;
         let beta: f32 = 0.0;
+        // Mixed bf16 x f32 GemmEx is unsupported on sm_89: stage f32
+        // activations as bf16 (dispatch checked the staging capacity).
+        let (b_ptr, b_type) = if x_dtype == DType::Fp32 && w_dtype == DType::Bf16 {
+            use cudarc::driver::sys as drv;
+            let n = rows as usize * in_features as usize;
+            let staging = device_ptr_of(&self.blas_x_bf16, &self.stream);
+            let meta = self.stage_struct(&CastMeta { n: n as u32 })?;
+            let meta_ptr = match self.meta_ptr_arg(meta) {
+                LaunchArg::Ptr(p) => p,
+                _ => {
+                    return Err(RibnError::Execution(
+                        "cast meta arg must be a pointer".into(),
+                    ));
+                }
+            };
+            let function = self
+                .functions
+                .get("cast_f32_bf16")
+                .ok_or_else(|| RibnError::Execution("kernel cast_f32_bf16 is missing".into()))?;
+            let x_ptr = x_pair.0.wrapping_add(x_pair.1);
+            let mut argv: [*mut c_void; 3] = [
+                (&raw const x_ptr).cast_mut().cast(),
+                (&raw const staging).cast_mut().cast(),
+                (&raw const meta_ptr).cast_mut().cast(),
+            ];
+            let params: *mut *mut c_void = argv.as_mut_ptr();
+            let grid_x = (n as u32).div_ceil(256).max(1);
+            // SAFETY: staging capacity checked at dispatch; the cast reads
+            // exactly `n` f32 elements from the validated activation buffer.
+            let res = unsafe {
+                drv::cuLaunchKernel(
+                    function.cu_function(),
+                    grid_x,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    self.stream.cu_stream(),
+                    params,
+                    std::ptr::null_mut(),
+                )
+            };
+            check_result(res, "launch of kernel cast_f32_bf16")?;
+            (staging, cbsys::cudaDataType_t::CUDA_R_16BF)
+        } else {
+            (x_pair.0.wrapping_add(x_pair.1), data_type(x_dtype)?)
+        };
         let (m, n, k) = (
             out_features.cast_signed(),
             rows.cast_signed(),
@@ -1574,8 +1654,8 @@ impl CudaGpuOps {
                 (w_pair.0.wrapping_add(w_pair.1)) as *const c_void,
                 data_type(w_dtype)?,
                 k,
-                (x_pair.0.wrapping_add(x_pair.1)) as *const c_void,
-                data_type(x_dtype)?,
+                b_ptr as *const c_void,
+                b_type,
                 k,
                 (&raw const beta).cast::<c_void>(),
                 (out.0.wrapping_add(out.1)) as *mut c_void,
