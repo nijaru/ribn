@@ -273,10 +273,10 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: weight-quantization (FP8) dispatch path qualification
-(§6) — decode is cuBLAS-weight-bandwidth-bound, so this is the
-remaining step-cost lever; norm/residual fusion (~2 ms/step) is
-secondary. The
+   Remaining: FP8 dispatch path integrated opt-in but failed the
+0-loss Gate0 quality gate (see Conditional work) — decode step cost
+is now quantization-quality-bound, not bandwidth-bound, at the
+current scheme; norm/residual fusion (~2 ms/step) is secondary. The
 decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
@@ -1107,26 +1107,36 @@ and distributed training need separate qualification. Training is not an AR sche
   tokens, total work, latency and SLO goodput. This is a later candidate, not an immediate
   milestone or evidence of distribution-preserving sampling. Exact token-ID
   training traces require explicit content authority and snapshot/processor provenance.
-- **FP8 inference path (CUDA):** feasibility established, integration
-  pending. Plain `cublasGemmEx` FP8 returns `NOT_SUPPORTED` on sm89;
-  cuBLASLt scaled FP8 matmul (`CUDA_R_8F_E4M3` × `CUDA_R_8F_E4M3` → f32,
-  per-tensor scales, internal heuristic selection — the CUDA 13.3
-  heuristic-query API returns `NOT_SUPPORTED` for these shapes even
-  where the matmul itself succeeds) runs ~1.9x the bf16 GemmEx path at
-  Gemma 4 shapes on the RTX 4090 (rows32 K2560 N10240: 0.013 vs
-  0.025 ms; rows32 vocab: 0.802 vs 1.557 ms; rows256: 0.048 vs 0.090 ms;
-  rows1024 K10240: 0.176 vs 0.324 ms; standalone `/tmp/fp8ltbench.cu`).
-  Core already carries FP8 dtypes and a CPU dequant reference
-  (`supports_fp8` on cpu_ref only; CUDA declares `false`). Planned
-  integration: opt-in runtime weight quantization (per-output-channel
-  FP8 + scales at bind), per-row activation quantization kernel,
-  cuBLASLt scaled MM via cudarc `cublaslt` sys bindings (0.19.10,
-  feature not yet enabled), bf16 hand/cuBLAS fallback on
-  `NOT_SUPPORTED`. Promotion requires synthetic parity vs the CPU
-  dequant reference within FP8 tolerance and Gate0 quality compare
-  (0 losses vs bf16 vLLM baseline) before any default change; decode
-  is weight-bandwidth-bound, so success criterion is ~1.5x+ decode
-  step time at c32.
+- **FP8 inference path (CUDA):** integrated opt-in, NOT default —
+  quality gate failed. Plain `cublasGemmEx` FP8 returns
+  `NOT_SUPPORTED` on sm89; cuBLASLt scaled FP8 matmul
+  (`CUDA_R_8F_E4M3` × `CUDA_R_8F_E4M3` → f32, internal heuristic
+  selection — the CUDA 13.3 heuristic-query API returns
+  `NOT_SUPPORTED` for these shapes even where the matmul itself
+  succeeds) runs ~1.9x the bf16 GemmEx path at Gemma 4 shapes on the
+  RTX 4090 (rows32 K2560 N10240: 0.013 vs 0.025 ms; rows32 vocab:
+  0.802 vs 1.557 ms; rows256: 0.048 vs 0.090 ms; rows1024 K10240:
+  0.176 vs 0.324 ms; standalone `/tmp/fp8ltbench.cu`). Implementation
+  (`--quantize-fp8`, default off): bf16 weights are lazily quantized
+  to FP8 e4m3 per output channel on first `linear` use (device-side,
+  cached per buffer, bf16 originals retained for embedding/fallback);
+  activations are quantized per token row by `quantize_act_fp8`;
+  the matmul runs scalar-unit-scale cuBLASLt (cached desc/layouts per
+  shape via cudarc `cublaslt` sys bindings) with per-channel/per-row
+  scales applied by an `fp8_post_scale` epilogue kernel — `OUTER_VEC_32F`
+  scale modes measured ~8x slower in-server (36.2 vs 7.0 ms/step for
+  the matmul bracket) and return `INVALID_VALUE` for these layouts in
+  the standalone bench (`/tmp/fp8vecbench.cu`); bf16 hand/cuBLAS
+  fallback on `NOT_SUPPORTED`. Measured on the 4090 at `0a1e54a`:
+  decode-only probe c32 ITL 12.6 ms (bf16 16.5); mixed-load c32
+  100.77 req/s TTFT 38.3 ms ITL 15.3 ms (bf16 43.20 / 130.9 / 44.4);
+  c1 6.75 req/s TTFT 20.1 ITL 11.8 (bf16 6.88 / 22.4 / 11.7). Gate0
+  quality vs bf16 vLLM baseline FAILS the predeclared 0-loss
+  criterion: 8 losses @c1, 5 @c32 (8 vs bf16 ribn @c32; coherent
+  near-tie flips, no garbage) — artifacts `ribn-c{1,32}-fp8`,
+  `quality-c{1,32}-fp8{,-vs-bf16}`. FP8 stays opt-in; revisit only
+  with a finer quantization scheme (e.g. group scales) requalified
+  against the same gate.
 - **Lossy state and host tiers:** try FP8/other supported continuation
   encodings only after exact-cache and physical accounting gates, with independently qualified
   full-model quality. CPU/remote cache tiers are optional, evaluated against
