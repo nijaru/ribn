@@ -220,6 +220,15 @@ ITL p50 11.7 ms (first run flipped case `57292220…` once; reruns
 256/256 (was 25/256), TTFT p50 36.1 ms, ITL p50 18.6 ms. VLLM c32 sat
 at 45.59 req/s — Ribn is now within ~5% of it at c32.
 
+Scaling points re-run under the prefill-cuBLAS build (artifacts
+`ribn-c{8,16}-pfblas` + `quality-c{8,16}-pfblas`, `ribn-slo8-pfblas`;
+same frozen trace and vLLM baselines): c8 28.13 req/s TTFT p50 56.2 ms
+ITL p50 20.2 ms, quality PASS (0 losses; vLLM c8 32.41 req/s); c16
+37.82 req/s TTFT p50 84.1 ms ITL p50 29.7 ms, quality PASS (vLLM c16
+42.83 req/s); SLO8 good 256/256 (TTFT p50 34.8 ms, ITL p50 14.9 ms —
+matching the earlier budget-256 screen's 255/256 with no new
+violations). No near-tie flips in these runs.
+
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
 need a gcc-15 host shim on this box — nvcc rejects the default gcc-16):
@@ -238,10 +247,9 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: re-run the c8/c16 scaling points and SLO8 under the
-prefill-cuBLAS build, opposite-arm-order repeats, then decode
-step-cost attribution again (probe ITL 16.5 ms at c32: rms_norm and
-remaining GEMV shapes). The
+   Remaining: opposite-arm-order repeats of the scaling runs, then
+decode step-cost attribution again (probe ITL 16.5 ms at c32:
+rms_norm and remaining GEMV shapes). The
 decode-protective cap was A/B'd and rejected as default (above). Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
