@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::engine::{EngineRequest, ServingEngine, StreamEvent};
-use ribn_core::{FinishReason, RibnError, SamplingParams, TokenizerBridge};
+use ribn_core::{FinishReason, RibnError, SamplingParams, TokenLogprobs, TokenizerBridge};
 
 /// Shared HTTP state: the serving engine, tokenizer, and model identity.
 pub struct AppState {
@@ -32,6 +32,7 @@ impl AppState {
         top_k: Option<u32>,
         seed: Option<u64>,
         max_tokens: u32,
+        top_logprobs: Option<u8>,
     ) -> SamplingParams {
         SamplingParams {
             temperature: temperature.unwrap_or(0.0),
@@ -39,7 +40,7 @@ impl AppState {
             top_k: top_k.unwrap_or(0),
             seed: seed.unwrap_or(0),
             max_tokens,
-            top_logprobs: None,
+            top_logprobs,
         }
     }
 }
@@ -69,6 +70,65 @@ fn submit_error(err: RibnError) -> Response {
         RibnError::InvalidArgument(_) => bad_request(err),
         _ => internal_error(err),
     }
+}
+
+/// Decoded text for an arbitrary token id (top-logprob alternatives);
+/// lossy UTF-8, empty when the tokenizer cannot map the id.
+fn decoded_token_text(tokenizer: &dyn TokenizerBridge, token_id: u32) -> String {
+    tokenizer
+        .token_bytes(token_id)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+/// One `OpenAI` chat-completions logprobs content entry for a sampled token.
+fn chat_logprob_entry(
+    tokenizer: &dyn TokenizerBridge,
+    token_id: u32,
+    text: &str,
+    logprobs: &TokenLogprobs,
+) -> Value {
+    json!({
+        "token": text,
+        "logprob": logprobs.sampled_logprob,
+        "bytes": tokenizer.token_bytes(token_id).unwrap_or_default(),
+        "top_logprobs": logprobs
+            .top
+            .iter()
+            .map(|(id, lp)| json!({
+                "token": decoded_token_text(tokenizer, *id),
+                "logprob": lp,
+                "bytes": tokenizer.token_bytes(*id).unwrap_or_default(),
+            }))
+            .collect::<Vec<Value>>(),
+    })
+}
+
+/// Legacy completions logprobs object (parallel arrays) from collected
+/// `(token_text, TokenLogprobs, text_offset)` triples.
+fn legacy_logprobs_object(
+    tokenizer: &dyn TokenizerBridge,
+    entries: &[(String, TokenLogprobs, usize)],
+) -> Value {
+    json!({
+        "tokens": entries.iter().map(|(text, _, _)| text).collect::<Vec<_>>(),
+        "token_logprobs": entries
+            .iter()
+            .map(|(_, lps, _)| lps.sampled_logprob)
+            .collect::<Vec<_>>(),
+        "text_offset": entries.iter().map(|(_, _, off)| *off).collect::<Vec<_>>(),
+        "top_logprobs": entries
+            .iter()
+            .map(|(_, lps, _)| Value::Object(
+                lps.top
+                    .iter()
+                    .map(|(id, lp)| {
+                        (decoded_token_text(tokenizer, *id), json!(lp))
+                    })
+                    .collect::<serde_json::Map<String, Value>>(),
+            ))
+            .collect::<Vec<Value>>(),
+    })
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
@@ -156,6 +216,30 @@ impl ResponseFormat {
     }
 }
 
+/// Chat logprobs wire mapping: `logprobs: true` with optional
+/// `top_logprobs` (default sampled-only); `top_logprobs` without
+/// `logprobs: true` is a client error.
+fn resolve_chat_logprobs(
+    logprobs: Option<bool>,
+    top_logprobs: Option<u8>,
+) -> Result<Option<u8>, Response> {
+    match (logprobs, top_logprobs) {
+        (Some(true), top) => Ok(Some(top.unwrap_or(0))),
+        (_, Some(_)) => Err(bad_request("'top_logprobs' requires 'logprobs': true")),
+        _ => Ok(None),
+    }
+}
+
+/// Legacy completions mapping: integer `logprobs` is the top-k width
+/// (0 = sampled only), capped at the engine limit of 20.
+fn resolve_legacy_logprobs(logprobs: Option<u32>) -> Result<Option<u8>, Response> {
+    match logprobs {
+        None => Ok(None),
+        Some(k) if k <= 20 => Ok(Some(k as u8)),
+        Some(_) => Err(bad_request("'logprobs' must be at most 20")),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatCompletionRequest {
@@ -177,6 +261,10 @@ pub struct ChatCompletionRequest {
     pub stop: Option<StopField>,
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
+    #[serde(default)]
+    pub logprobs: Option<bool>,
+    #[serde(default)]
+    pub top_logprobs: Option<u8>,
 }
 
 /// `POST /v1/chat/completions` (streaming SSE and non-streaming).
@@ -198,12 +286,18 @@ pub async fn chat_completions(
         },
         None => None,
     };
+    let top_logprobs = match resolve_chat_logprobs(request.logprobs, request.top_logprobs) {
+        Ok(top) => top,
+        Err(resp) => return resp,
+    };
+    let want_logprobs = top_logprobs.is_some();
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
         request.top_k,
         request.seed,
         request.max_tokens.unwrap_or(state.default_max_tokens),
+        top_logprobs,
     );
     let engine_request = EngineRequest {
         prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
@@ -220,15 +314,60 @@ pub async fn chat_completions(
     let model = state.model_name.clone();
 
     if request.stream {
-        let sse = stream
-            .flat_map(move |event| {
+        axum::response::Sse::new(chat_sse_stream(
+            stream,
+            id,
+            model,
+            Arc::clone(&state.tokenizer),
+        ))
+        .into_response()
+    } else {
+        collect_chat(
+            stream,
+            id,
+            model,
+            Arc::clone(&state.tokenizer),
+            want_logprobs,
+        )
+        .await
+    }
+}
+
+/// Streaming chat-completions SSE chunks (delta content + optional logprobs).
+fn chat_sse_stream(
+    stream: crate::engine::RequestStream,
+    id: String,
+    model: String,
+    tokenizer: Arc<dyn TokenizerBridge>,
+) -> futures_util::stream::BoxStream<
+    'static,
+    Result<axum::response::sse::Event, std::convert::Infallible>,
+> {
+    stream.flat_map(move |event| {
                 let chunk = match &event {
-                    StreamEvent::Token { text, .. } => json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }],
-                    }),
+                    StreamEvent::Token {
+                        token_id,
+                        text,
+                        logprobs,
+                    } => {
+                        let mut chunk = json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }],
+                        });
+                        if let Some(lps) = logprobs {
+                            chunk["choices"][0]["delta"]["logprobs"] = json!({
+                                "content": [chat_logprob_entry(
+                                    tokenizer.as_ref(),
+                                    *token_id,
+                                    text,
+                                    lps,
+                                )],
+                            });
+                        }
+                        chunk
+                    }
                     StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => json!({
                         "id": id,
                         "object": "chat.completion.chunk",
@@ -251,21 +390,38 @@ pub async fn chat_completions(
                 }
                 futures_util::stream::iter(events)
             })
-            .boxed();
-        axum::response::Sse::new(sse).into_response()
-    } else {
-        collect_chat(stream, id, model).await
-    }
+            .boxed()
 }
 
-async fn collect_chat(stream: crate::engine::RequestStream, id: String, model: String) -> Response {
+async fn collect_chat(
+    stream: crate::engine::RequestStream,
+    id: String,
+    model: String,
+    tokenizer: Arc<dyn TokenizerBridge>,
+    want_logprobs: bool,
+) -> Response {
     let mut text = String::new();
     let mut finish = None;
     let mut usage = None;
+    let mut lp_entries: Vec<Value> = Vec::new();
     let mut stream = stream;
     while let Some(event) = stream.next().await {
         match event {
-            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+            StreamEvent::Token {
+                token_id,
+                text: delta,
+                logprobs,
+            } => {
+                if want_logprobs && let Some(lps) = &logprobs {
+                    lp_entries.push(chat_logprob_entry(
+                        tokenizer.as_ref(),
+                        token_id,
+                        &delta,
+                        lps,
+                    ));
+                }
+                text.push_str(&delta);
+            }
             StreamEvent::Finished {
                 reason,
                 prompt_tokens,
@@ -285,7 +441,7 @@ async fn collect_chat(stream: crate::engine::RequestStream, id: String, model: S
     let Some(finish) = finish else {
         return internal_error("stream ended without a finish event");
     };
-    Json(json!({
+    let mut value = json!({
         "id": id,
         "object": "chat.completion",
         "model": model,
@@ -299,8 +455,11 @@ async fn collect_chat(stream: crate::engine::RequestStream, id: String, model: S
             "completion_tokens": 0,
             "total_tokens": 0,
         })),
-    }))
-    .into_response()
+    });
+    if want_logprobs {
+        value["choices"][0]["logprobs"] = json!({ "content": lp_entries });
+    }
+    Json(value).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +568,8 @@ pub struct CompletionRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub n: Option<u32>,
+    #[serde(default)]
+    pub logprobs: Option<u32>,
 }
 
 /// `POST /v1/completions` (streaming SSE and non-streaming).
@@ -427,6 +588,11 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
     if prompt.is_empty() && prompt_tokens.as_deref().is_none_or(<[u32]>::is_empty) {
         return bad_request("'prompt' must not be empty");
     }
+    let top_logprobs = match resolve_legacy_logprobs(request.logprobs) {
+        Ok(top) => top,
+        Err(resp) => return resp,
+    };
+    let want_logprobs = top_logprobs.is_some();
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
@@ -436,6 +602,7 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
             .max_tokens
             .or(request.max_completion_tokens)
             .unwrap_or(state.default_max_tokens),
+        top_logprobs,
     );
     let engine_request = EngineRequest {
         prompt,
@@ -455,72 +622,121 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
         .is_some_and(|opts| opts.include_usage);
 
     if request.stream {
-        let sse = stream
-            .flat_map(move |event| {
-                let chunk = match &event {
-                    StreamEvent::Token { text, .. } => json!({
+        axum::response::Sse::new(completions_sse_stream(
+            stream,
+            id,
+            model,
+            Arc::clone(&state.tokenizer),
+            include_usage,
+        ))
+        .into_response()
+    } else {
+        collect_completions(
+            stream,
+            id,
+            model,
+            Arc::clone(&state.tokenizer),
+            want_logprobs,
+        )
+        .await
+    }
+}
+
+/// Streaming legacy-completions SSE chunks (text + optional logprobs).
+fn completions_sse_stream(
+    stream: crate::engine::RequestStream,
+    id: String,
+    model: String,
+    tokenizer: Arc<dyn TokenizerBridge>,
+    include_usage: bool,
+) -> futures_util::stream::BoxStream<
+    'static,
+    Result<axum::response::sse::Event, std::convert::Infallible>,
+> {
+    let mut lp_offset = 0usize;
+    stream
+        .flat_map(move |event| {
+            let chunk = match &event {
+                StreamEvent::Token { text, logprobs, .. } => {
+                    let mut chunk = json!({
                         "id": id,
                         "object": "text_completion",
                         "model": model,
                         "choices": [{ "index": 0, "text": text, "finish_reason": null }],
-                    }),
-                    StreamEvent::Finished {
-                        reason,
-                        prompt_tokens,
-                        completion_tokens,
-                    } => {
-                        let mut frame = json!({
-                            "id": id,
-                            "object": "text_completion",
-                            "model": model,
-                            "choices": [{
-                                "index": 0,
-                                "text": "",
-                                "finish_reason": completion_finish_reason(*reason),
-                            }],
-                        });
-                        if include_usage {
-                            frame["usage"] = json!({
-                                "prompt_tokens": prompt_tokens,
-                                "completion_tokens": completion_tokens,
-                                "total_tokens": prompt_tokens + completion_tokens,
-                            });
-                        }
-                        frame
+                    });
+                    if let Some(lps) = logprobs {
+                        let entries = vec![(text.clone(), lps.clone(), lp_offset)];
+                        chunk["choices"][0]["logprobs"] =
+                            legacy_logprobs_object(tokenizer.as_ref(), &entries);
                     }
-                    StreamEvent::Failed { message } => json!({
-                        "error": { "message": message, "type": "server_error" },
-                    }),
-                };
-                let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
-                    vec![Ok(sse_event(&chunk))];
-                if matches!(
-                    event,
-                    StreamEvent::Finished { .. } | StreamEvent::Failed { .. }
-                ) {
-                    events.push(Ok(sse_done()));
+                    lp_offset += text.len();
+                    chunk
                 }
-                futures_util::stream::iter(events)
-            })
-            .boxed();
-        axum::response::Sse::new(sse).into_response()
-    } else {
-        collect_completions(stream, id, model).await
-    }
+                StreamEvent::Finished {
+                    reason,
+                    prompt_tokens,
+                    completion_tokens,
+                } => {
+                    let mut frame = json!({
+                        "id": id,
+                        "object": "text_completion",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "text": "",
+                            "finish_reason": completion_finish_reason(*reason),
+                        }],
+                    });
+                    if include_usage {
+                        frame["usage"] = json!({
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                        });
+                    }
+                    frame
+                }
+                StreamEvent::Failed { message } => json!({
+                    "error": { "message": message, "type": "server_error" },
+                }),
+            };
+            let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
+                vec![Ok(sse_event(&chunk))];
+            if matches!(
+                event,
+                StreamEvent::Finished { .. } | StreamEvent::Failed { .. }
+            ) {
+                events.push(Ok(sse_done()));
+            }
+            futures_util::stream::iter(events)
+        })
+        .boxed()
 }
 
 async fn collect_completions(
     stream: crate::engine::RequestStream,
     id: String,
     model: String,
+    tokenizer: Arc<dyn TokenizerBridge>,
+    want_logprobs: bool,
 ) -> Response {
     let mut text = String::new();
     let mut finish = None;
     let mut usage = None;
+    let mut lp_entries: Vec<(String, TokenLogprobs, usize)> = Vec::new();
     let mut stream = stream;
     while let Some(event) = stream.next().await {
         match event {
-            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
+            StreamEvent::Token {
+                text: delta,
+                logprobs,
+                ..
+            } => {
+                if want_logprobs && let Some(lps) = logprobs {
+                    lp_entries.push((delta.clone(), lps, text.len()));
+                }
+                text.push_str(&delta);
+            }
             StreamEvent::Finished {
                 reason,
                 prompt_tokens,
@@ -540,7 +756,7 @@ async fn collect_completions(
     let Some(finish) = finish else {
         return internal_error("stream ended without a finish event");
     };
-    Json(json!({
+    let mut value = json!({
         "id": id,
         "object": "text_completion",
         "model": model,
@@ -550,8 +766,11 @@ async fn collect_completions(
             "completion_tokens": 0,
             "total_tokens": 0,
         })),
-    }))
-    .into_response()
+    });
+    if want_logprobs {
+        value["choices"][0]["logprobs"] = legacy_logprobs_object(tokenizer.as_ref(), &lp_entries);
+    }
+    Json(value).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +844,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
         request
             .max_output_tokens
             .unwrap_or(state.default_max_tokens),
+        None,
     );
     let engine_request = EngineRequest {
         prompt,
@@ -826,6 +1046,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
         None,
         None,
         request.max_tokens,
+        None,
     );
     let engine_request = EngineRequest {
         prompt: request.prompt(),

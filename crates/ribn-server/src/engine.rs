@@ -19,7 +19,7 @@ use ribn_core::{
     CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
     GrammarMaskRegistry, InputSpan, ModelRunner, PageArena, PrefixNamespace, RequestId,
     RequestSpec, Result, RibnError, SamplingParams, Scheduler, SchedulerConfig, StateLayout,
-    StepEvent, StopMatcher, TokenizerBridge, Utf8StreamDecoder,
+    StepEvent, StopMatcher, TokenLogprobs, TokenizerBridge, Utf8StreamDecoder,
 };
 
 /// Capacity of each per-request event channel.
@@ -179,6 +179,8 @@ pub enum StreamEvent {
         token_id: u32,
         /// Incrementally decoded, stop-trimmed UTF-8 delta.
         text: String,
+        /// Sampled-token logprob report when the request asked for logprobs.
+        logprobs: Option<TokenLogprobs>,
     },
     Finished {
         reason: FinishReason,
@@ -451,9 +453,8 @@ impl ServingEngine {
             ));
         }
         // Sampling ranges are validated here; runners implement greedy
-        // (device argmax), stochastic (host-side temperature/top-k/top-p),
-        // and grammar-masked decoding. Logprob reporting is not wired
-        // through the serving stack yet and is rejected explicitly.
+        // (device argmax), stochastic (host-side temperature/top-k/top-p,
+        // logprobs), and grammar-masked decoding.
         let sampling = &request.sampling;
         if !sampling.temperature.is_finite() || sampling.temperature < 0.0 {
             return Err(RibnError::InvalidArgument(format!(
@@ -467,9 +468,9 @@ impl ServingEngine {
                 sampling.top_p
             )));
         }
-        if sampling.top_logprobs.is_some() {
+        if sampling.top_logprobs.is_some_and(|k| k > 20) {
             return Err(RibnError::InvalidArgument(
-                "logprob reporting is not implemented yet".into(),
+                "top_logprobs must be at most 20".into(),
             ));
         }
         let tokens = match request.prompt_tokens.as_deref() {
@@ -817,9 +818,11 @@ impl Worker {
     fn dispatch_event(&mut self, event: &StepEvent) {
         match event {
             StepEvent::Token {
-                req_id, token_id, ..
+                req_id,
+                token_id,
+                logprobs,
             } => {
-                self.dispatch_token(*req_id, *token_id);
+                self.dispatch_token(*req_id, *token_id, logprobs.clone());
             }
             StepEvent::Finished {
                 req_id,
@@ -844,6 +847,7 @@ impl Worker {
                     let _ = ar.tx.try_send(StreamEvent::Token {
                         token_id: u32::MAX,
                         text: tail,
+                        logprobs: None,
                     });
                 }
                 let _ = ar.tx.try_send(StreamEvent::Finished {
@@ -858,7 +862,12 @@ impl Worker {
 
     /// Deliver one sampled token: grammar advance, decoding, stop matching, timings, and
     /// disconnect detection.
-    fn dispatch_token(&mut self, req_id: RequestId, token_id: u32) {
+    fn dispatch_token(
+        &mut self,
+        req_id: RequestId,
+        token_id: u32,
+        logprobs: Option<TokenLogprobs>,
+    ) {
         if !self.active.contains_key(&req_id) {
             return;
         }
@@ -875,6 +884,9 @@ impl Worker {
             self.finish_cancelled(req_id);
             return;
         }
+        // The EOS terminator is not content: never attach a logprobs entry
+        // to it (clients see logprobs for generated content tokens only).
+        let logprobs = if is_eos { None } else { logprobs };
 
         let bytes = self.tokenizer.token_bytes(token_id).unwrap_or_default();
         let mut stop_hit = false;
@@ -895,7 +907,11 @@ impl Worker {
             // Publish only the safe prefix, then finish with a `Stop` reason.
             if !text.is_empty() {
                 let ar = self.active.get_mut(&req_id).expect("presence checked");
-                let _ = ar.tx.try_send(StreamEvent::Token { token_id, text });
+                let _ = ar.tx.try_send(StreamEvent::Token {
+                    token_id,
+                    text,
+                    logprobs,
+                });
             }
             if let Some(ar) = self.active.remove(&req_id) {
                 Self::drop_grammar_mask(&ar, &self.grammar_masks);
@@ -941,7 +957,11 @@ impl Worker {
         let send_failed = {
             let ar = self.active.get_mut(&req_id).expect("presence checked");
             ar.tx
-                .try_send(StreamEvent::Token { token_id, text })
+                .try_send(StreamEvent::Token {
+                    token_id,
+                    text,
+                    logprobs,
+                })
                 .is_err()
         };
         if send_failed {

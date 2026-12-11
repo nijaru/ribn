@@ -235,6 +235,33 @@ pub fn top_logprobs_for_row(
     entries
 }
 
+/// Log-softmax logprob of one specific token within the softcapped,
+/// mask-filtered candidate set (the same distribution
+/// [`top_logprobs_for_row`] ranks). Returns `None` when the token is not a
+/// finite-logit candidate (masked out, non-finite, or out of range).
+#[must_use]
+pub fn logprob_of_token(
+    logits: &[f32],
+    softcap: Option<f32>,
+    mask: Option<&SimpleVob>,
+    token_id: u32,
+) -> Option<f32> {
+    let candidates = sampling_candidates(logits, softcap, mask);
+    let max = candidates
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return None;
+    }
+    let sum: f32 = candidates.iter().map(|(_, v)| (v - max).exp()).sum();
+    let log_denom = max + sum.ln();
+    candidates
+        .iter()
+        .find(|(id, _)| *id == token_id)
+        .map(|(_, v)| v - log_denom)
+}
+
 /// Per-sequence ragged execution descriptor within a [`RankStepPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeqStep {
@@ -275,8 +302,17 @@ impl RankStepPlan {
     }
 }
 
-/// Per-request top-k logprobs `(req_id, Vec<(token_id, logprob)>)`.
-pub type RequestTopLogprobs = (u64, Vec<(u32, f32)>);
+/// Logprob report for one emitted token: the sampled token's logprob plus
+/// the top-k alternatives `(token_id, logprob)` in descending probability
+/// order (possibly empty when only the sampled logprob was requested).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TokenLogprobs {
+    pub sampled_logprob: f32,
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Per-request logprobs `(req_id, report)` for one emitted token.
+pub type RequestTopLogprobs = (u64, TokenLogprobs);
 
 /// Whole-step output returned by [`ModelRunner::execute_step`].
 #[derive(Clone, Debug, PartialEq)]

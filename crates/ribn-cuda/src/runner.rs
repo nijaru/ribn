@@ -21,8 +21,8 @@ use std::sync::Arc;
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
     ParallelConfig, RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput,
-    StoredWeight, TensorMeta, TensorProvider, WeightStore, WeightView, sample_from_logits,
-    sampling_uniform,
+    StoredWeight, TensorMeta, TensorProvider, TokenLogprobs, WeightStore, WeightView,
+    logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -532,12 +532,15 @@ impl CudaModelRunner {
         // steps always carry a sync barrier). Fail closed on a grammar
         // row with no published mask rather than letting the device
         // argmax sample unconstrained.
-        let has_host_rows = plan
-            .seqs
-            .iter()
-            .any(|s| s.emit_token && (s.grammar_mask.is_some() || !s.sampling.is_greedy()));
+        let has_host_rows = plan.seqs.iter().any(|s| {
+            s.emit_token && (s.grammar_mask.is_some() || s.sampling.needs_host_sampling())
+        });
+        let mut top_logprobs = None;
         if has_host_rows {
-            self.apply_host_sampling(plan, &logits.view, &mut tokens, rows, vocab)?;
+            let reports = self.apply_host_sampling(plan, &logits.view, &mut tokens, rows, vocab)?;
+            if !reports.is_empty() {
+                top_logprobs = Some(reports);
+            }
         }
         // The instance returns logits compacted to emitting rows only (last
         // row of each emitting segment, in plan order); consume them in order.
@@ -573,7 +576,7 @@ impl CudaModelRunner {
                 step_id: plan.step_id,
                 fence_id: fence,
                 sampled_tokens,
-                top_logprobs: None,
+                top_logprobs,
             },
             logits,
         ))
@@ -591,7 +594,7 @@ impl CudaModelRunner {
         tokens: &mut [u32],
         rows: usize,
         vocab: usize,
-    ) -> Result<()> {
+    ) -> Result<Vec<ribn_core::RequestTopLogprobs>> {
         let all_logits = self.backend.read_tensor_f32(logits_view)?;
         if all_logits.len() != rows * vocab {
             return Err(RibnError::Execution(format!(
@@ -600,10 +603,11 @@ impl CudaModelRunner {
             )));
         }
         let softcap = self.instance.logit_softcap();
+        let mut reports: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
         let mut emit_row = 0usize;
         for seq in &plan.seqs {
             if seq.emit_token && !seq.token_ids.is_empty() {
-                let needs_host = seq.grammar_mask.is_some() || !seq.sampling.is_greedy();
+                let needs_host = seq.grammar_mask.is_some() || seq.sampling.needs_host_sampling();
                 if needs_host {
                     let mask = match seq.grammar_mask {
                         Some(handle) => {
@@ -630,11 +634,30 @@ impl CudaModelRunner {
                             .ok_or_else(|| {
                             RibnError::Execution("no finite logit available to sample".into())
                         })?;
+                    if let Some(k) = seq.sampling.top_logprobs {
+                        let sampled_logprob =
+                            logprob_of_token(row, softcap, mask.as_deref(), tokens[emit_row])
+                                .ok_or_else(|| {
+                                    RibnError::Execution("sampled token has no logprob".into())
+                                })?;
+                        reports.push((
+                            seq.req_id,
+                            TokenLogprobs {
+                                sampled_logprob,
+                                top: top_logprobs_for_row(
+                                    row,
+                                    softcap,
+                                    mask.as_deref(),
+                                    usize::from(k),
+                                ),
+                            },
+                        ));
+                    }
                 }
                 emit_row += 1;
             }
         }
-        Ok(())
+        Ok(reports)
     }
 }
 

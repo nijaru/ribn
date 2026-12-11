@@ -9,7 +9,7 @@ use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
 use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 use crate::runner::{
-    GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput,
+    GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput, TokenLogprobs,
 };
 use crate::state::{KvBlock, KvBlockPool, KvGroupId, RecurrentPool, StateLayout};
 
@@ -87,7 +87,7 @@ pub enum StepEvent {
     Token {
         req_id: RequestId,
         token_id: u32,
-        logprobs: Option<Vec<(u32, f32)>>,
+        logprobs: Option<TokenLogprobs>,
     },
     Finished {
         req_id: RequestId,
@@ -766,7 +766,7 @@ impl Scheduler {
         self.arena.retire_fence(output.fence_id);
 
         let mut sampled_map: HashMap<u64, Vec<u32>> = output.sampled_tokens.into_iter().collect();
-        let mut logprob_map: HashMap<u64, Vec<(u32, f32)>> = output
+        let mut logprob_map: HashMap<u64, TokenLogprobs> = output
             .top_logprobs
             .unwrap_or_default()
             .into_iter()

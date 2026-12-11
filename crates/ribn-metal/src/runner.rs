@@ -24,8 +24,9 @@ use ribn_core::{
     AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
     ModelRunner, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig,
     RankStepPlan, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice,
-    StateLayout, StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, WeightFormat,
-    WeightStore, WeightView, sample_from_logits, sampling_uniform,
+    StateLayout, StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, TokenLogprobs,
+    WeightFormat, WeightStore, WeightView, logprob_of_token, sample_from_logits, sampling_uniform,
+    top_logprobs_for_row,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -1522,6 +1523,7 @@ impl MetalModelRunner {
         // The instance returns logits compacted to emitting rows only (last
         // row of each emitting segment, in plan order); consume them in order.
         let mut sampled_tokens = Vec::new();
+        let mut top_logprobs: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
         let mut emit_row = 0usize;
         for seq in &plan.seqs {
             if seq.emit_token && !seq.token_ids.is_empty() {
@@ -1555,6 +1557,24 @@ impl MetalModelRunner {
                         .ok_or_else(|| {
                             RibnError::Execution("no finite logit available to sample".into())
                         })?;
+                if let Some(k) = seq.sampling.top_logprobs {
+                    let sampled_logprob = logprob_of_token(row, softcap, mask.as_deref(), token)
+                        .ok_or_else(|| {
+                            RibnError::Execution("sampled token has no logprob".into())
+                        })?;
+                    top_logprobs.push((
+                        seq.req_id,
+                        TokenLogprobs {
+                            sampled_logprob,
+                            top: top_logprobs_for_row(
+                                row,
+                                softcap,
+                                mask.as_deref(),
+                                usize::from(k),
+                            ),
+                        },
+                    ));
+                }
                 sampled_tokens.push((seq.req_id, vec![token]));
                 emit_row += 1;
             }
@@ -1572,7 +1592,7 @@ impl MetalModelRunner {
                 step_id: plan.step_id,
                 fence_id: fence,
                 sampled_tokens,
-                top_logprobs: None,
+                top_logprobs: (!top_logprobs.is_empty()).then_some(top_logprobs),
             },
             logits,
         ))

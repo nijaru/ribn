@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode};
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use ribn_core::{
     DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, ParallelConfig,
-    RankStepPlan, Result, StateLayout, StateSlotSpec, StepOutput, TokenizerBridge,
+    RankStepPlan, Result, StateLayout, StateSlotSpec, StepOutput, TokenLogprobs, TokenizerBridge,
 };
 use ribn_server::api::AppState;
 use ribn_server::engine::{EngineOptions, ServingEngine};
@@ -61,6 +61,7 @@ impl ModelRunner for MockRunner {
     fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
         self.fence += 1;
         let mut sampled = Vec::new();
+        let mut logprob_rows: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
         for plan in plans {
             for seq in &plan.seqs {
                 if !seq.emit_token {
@@ -83,13 +84,24 @@ impl ModelRunner for MockRunner {
                     EOS
                 };
                 sampled.push((seq.req_id, vec![token]));
+                if let Some(k) = seq.sampling.top_logprobs {
+                    let mut top = vec![(token, -0.5), (0, -1.25)];
+                    top.truncate(usize::from(k));
+                    logprob_rows.push((
+                        seq.req_id,
+                        TokenLogprobs {
+                            sampled_logprob: -0.5,
+                            top,
+                        },
+                    ));
+                }
             }
         }
         Ok(StepOutput {
             step_id: plans.first().map_or(0, |p| p.step_id),
             fence_id: ribn_core::FenceId(self.fence),
             sampled_tokens: sampled,
-            top_logprobs: None,
+            top_logprobs: (!logprob_rows.is_empty()).then_some(logprob_rows),
         })
     }
 
@@ -650,4 +662,118 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
     assert_eq!(report.arena.free_pages, report.arena.total_pages);
     assert_eq!(report.arena.pending_free_pages, 0);
     drop(slow);
+}
+
+#[tokio::test]
+async fn chat_completions_logprobs_shape() {
+    let (state, _, _) = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let app = build_router(state);
+
+    // logprobs:true + top_logprobs:2 → per-token content entries.
+    let body = chat_body(false, json!({ "logprobs": true, "top_logprobs": 2 }));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let content = value["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("logprobs content array");
+    assert_eq!(content.len(), 2, "one entry per emitted token: {content:?}");
+    assert_eq!(content[0]["token"], "h");
+    assert_eq!(content[0]["logprob"], -0.5);
+    assert_eq!(content[0]["bytes"], json!([104]));
+    let top = content[0]["top_logprobs"].as_array().expect("top array");
+    assert_eq!(top.len(), 2);
+    assert_eq!(top[0]["token"], "h");
+    assert_eq!(top[0]["logprob"], -0.5);
+    assert_eq!(top[1]["logprob"], -1.25);
+
+    // logprobs:true without top_logprobs → sampled logprob only.
+    let body = chat_body(false, json!({ "logprobs": true }));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let content = value["choices"][0]["logprobs"]["content"]
+        .as_array()
+        .expect("logprobs content array");
+    assert_eq!(content[0]["logprob"], -0.5);
+    assert_eq!(
+        content[0]["top_logprobs"]
+            .as_array()
+            .expect("top array")
+            .len(),
+        0
+    );
+
+    // Streaming chunks carry delta logprobs.
+    let body = chat_body(true, json!({ "logprobs": true, "top_logprobs": 1 }));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(text.contains("\"logprobs\""), "streamed logprobs: {text}");
+    assert!(text.contains("\"content\":[{\"token\":\"h\""), "{text}");
+
+    // top_logprobs without logprobs:true → 400.
+    let body = chat_body(false, json!({ "top_logprobs": 2 }));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // top_logprobs above the engine cap → 400.
+    let body = chat_body(false, json!({ "logprobs": true, "top_logprobs": 21 }));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // No logprobs requested → field omitted entirely.
+    let body = chat_body(false, json!({}));
+    let response = post(&app, "/v1/chat/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert!(value["choices"][0].get("logprobs").is_none());
+}
+
+#[tokio::test]
+async fn completions_logprobs_legacy_shape() {
+    let (state, _, _) = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let app = build_router(state);
+
+    let body = json!({
+        "model": MODEL,
+        "prompt": "hi",
+        "max_tokens": 8,
+        "logprobs": 2,
+    });
+    let response = post(&app, "/v1/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    let lp = &value["choices"][0]["logprobs"];
+    assert_eq!(lp["tokens"], json!(["h", "i"]));
+    assert_eq!(lp["token_logprobs"], json!([-0.5, -0.5]));
+    assert_eq!(lp["text_offset"], json!([0, 1]));
+    assert_eq!(lp["top_logprobs"][0]["h"], -0.5);
+    assert_eq!(lp["top_logprobs"][0]["\u{0}"], -1.25);
+
+    // Streaming legacy chunks carry single-element logprobs arrays.
+    let body = json!({
+        "model": MODEL,
+        "prompt": "hi",
+        "max_tokens": 8,
+        "logprobs": 1,
+        "stream": true,
+    });
+    let response = post(&app, "/v1/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = String::from_utf8(body_bytes(response).await).unwrap();
+    assert!(text.contains("\"token_logprobs\":[-0.5]"), "{text}");
+    assert!(text.contains("\"text_offset\":[0]"), "{text}");
+    assert!(text.contains("\"text_offset\":[1]"), "{text}");
+
+    // Above the cap → 400. Absent → field omitted.
+    let body = json!({ "model": MODEL, "prompt": "hi", "max_tokens": 8, "logprobs": 21 });
+    let response = post(&app, "/v1/completions", body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let body = json!({ "model": MODEL, "prompt": "hi", "max_tokens": 8 });
+    let response = post(&app, "/v1/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert!(value["choices"][0].get("logprobs").is_none());
 }

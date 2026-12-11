@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use ribn_core::{
     CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, ParallelConfig,
-    RankStepPlan, Result, RibnError, SamplingParams, StateLayout, StepOutput, WeightStore,
-    WeightView, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    RankStepPlan, Result, RibnError, SamplingParams, StateLayout, StepOutput, TokenLogprobs,
+    WeightStore, WeightView, logprob_of_token, sample_from_logits, sampling_uniform,
+    top_logprobs_for_row,
 };
 
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan};
@@ -189,8 +190,8 @@ impl CpuRefModelRunner {
     }
 }
 
-/// Sampled token plus optional top-k logprob ranking for one row.
-type SampledRow = (u32, Option<Vec<(u32, f32)>>);
+/// Sampled token plus optional logprob report for one row.
+type SampledRow = (u32, Option<TokenLogprobs>);
 
 /// Sample one row via the shared core sampling (softcap, mask, temperature/
 /// top-k/top-p, seeded uniform at the absolute emission position) and
@@ -210,11 +211,18 @@ fn sample_row(
     let uniform = sampling_uniform(params.seed, position);
     let token = sample_from_logits(logits, softcap, mask, params, uniform)
         .ok_or_else(|| RibnError::Execution("no finite logit available to sample".into()))?;
-    let top = params
-        .top_logprobs
-        .filter(|&k| k > 0)
-        .map(|k| top_logprobs_for_row(logits, softcap, mask, usize::from(k)));
-    Ok((token, top))
+    let report = match params.top_logprobs {
+        Some(k) => {
+            let sampled_logprob = logprob_of_token(logits, softcap, mask, token)
+                .ok_or_else(|| RibnError::Execution("sampled token has no logprob".into()))?;
+            Some(TokenLogprobs {
+                sampled_logprob,
+                top: top_logprobs_for_row(logits, softcap, mask, usize::from(k)),
+            })
+        }
+        None => None,
+    };
+    Ok((token, report))
 }
 impl ModelRunner for CpuRefModelRunner {
     fn state_layout(&self) -> &StateLayout {
