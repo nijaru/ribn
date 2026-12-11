@@ -21,11 +21,11 @@ use metal::{
 };
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
-    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner,
-    MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig, RankStepPlan,
-    RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout,
-    StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, WeightFormat, WeightStore,
-    WeightView,
+    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
+    ModelRunner, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig,
+    RankStepPlan, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice,
+    StateLayout, StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, WeightFormat,
+    WeightStore, WeightView, masked_greedy_argmax,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -1437,6 +1437,7 @@ pub struct MetalModelRunner {
     backend: MetalGpuOps,
     layout: StateLayout,
     next_fence: u64,
+    grammar_masks: Option<Arc<GrammarMaskRegistry>>,
 }
 
 impl MetalModelRunner {
@@ -1484,6 +1485,7 @@ impl MetalModelRunner {
             backend,
             layout,
             next_fence: 1,
+            grammar_masks: None,
         })
     }
 
@@ -1551,8 +1553,27 @@ impl MetalModelRunner {
                         "model emitted fewer logit rows than the step planned".into(),
                     ));
                 }
-                let token =
-                    greedy_argmax(&all[emit_row * vocab..emit_row * vocab + vocab], softcap)?;
+                let row = &all[emit_row * vocab..emit_row * vocab + vocab];
+                let token = match seq.grammar_mask {
+                    Some(handle) => {
+                        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
+                            RibnError::Execution(
+                                "grammar-constrained sequences require an installed GrammarMaskRegistry"
+                                    .into(),
+                            )
+                        })?;
+                        let mask = registry.get(handle).ok_or_else(|| {
+                            RibnError::Execution(format!(
+                                "no grammar mask published for handle {}",
+                                handle.0
+                            ))
+                        })?;
+                        masked_greedy_argmax(row, softcap, &mask).ok_or_else(|| {
+                            RibnError::Execution("grammar mask allows no finite logit".into())
+                        })?
+                    }
+                    None => greedy_argmax(row, softcap)?,
+                };
                 sampled_tokens.push((seq.req_id, vec![token]));
                 emit_row += 1;
             }
@@ -1594,5 +1615,9 @@ impl ModelRunner for MetalModelRunner {
     fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
         // `execute_step` waits for command-buffer completion before returning.
         Ok(())
+    }
+
+    fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
+        self.grammar_masks = Some(masks);
     }
 }

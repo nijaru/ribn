@@ -16,7 +16,10 @@ pub mod weights;
 pub use cpu_ref::{CpuRefBackend, kl_divergence, log_softmax, max_top_k_logprob_diff};
 pub use dtype::{DType, KvDtype, WeightFormat};
 pub use error::{Result, RibnError};
-pub use grammar::{CancellableGrammar, GrammarCancelHandle, GrammarFactory, apply_mask_to_logits};
+pub use grammar::{
+    CancellableGrammar, GrammarCancelHandle, GrammarFactory, GrammarMaskRegistry,
+    apply_mask_to_logits, masked_greedy_argmax,
+};
 pub use memory::{
     BudgetGuard, DeviceBudget, FenceId, MemoryRegionId, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena,
     PageId,

@@ -190,4 +190,10 @@ pub trait ModelRunner: Send + Sync {
     /// Length 1 for single-GPU or pure TP; length `dp_attn_size` for DP-Attn + EP.
     fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput>;
     fn wait_fence(&self, fence_id: FenceId) -> Result<()>;
+    /// Install the shared grammar-mask registry consulted for sequences
+    /// carrying a `grammar_mask`. Runners that support constrained
+    /// sampling consume masks here; a runner faced with a masked sequence
+    /// but no installed registry (or no published mask for its handle)
+    /// must fail the step closed rather than sample unconstrained.
+    fn set_grammar_masks(&mut self, _masks: std::sync::Arc<crate::grammar::GrammarMaskRegistry>) {}
 }

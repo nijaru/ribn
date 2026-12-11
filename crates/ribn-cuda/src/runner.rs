@@ -19,9 +19,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ribn_core::{
-    BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, ModelRunner, ParallelConfig,
-    RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput, StoredWeight,
-    TensorMeta, TensorProvider, WeightStore, WeightView,
+    BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
+    ParallelConfig, RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput,
+    StoredWeight, TensorMeta, TensorProvider, WeightStore, WeightView, masked_greedy_argmax,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -213,6 +213,7 @@ pub struct CudaModelRunner {
     backend: CudaGpuOps,
     layout: StateLayout,
     next_fence: u64,
+    grammar_masks: Option<Arc<GrammarMaskRegistry>>,
 }
 
 impl CudaModelRunner {
@@ -262,6 +263,7 @@ impl CudaModelRunner {
             backend,
             layout,
             next_fence: 1,
+            grammar_masks: None,
         })
     }
 
@@ -379,6 +381,7 @@ impl CudaModelRunner {
             backend,
             layout,
             next_fence: 1,
+            grammar_masks: None,
         })
     }
 
@@ -495,7 +498,7 @@ impl CudaModelRunner {
         // rows == 0 is a pure-prefill step (no emitting seqs): nothing to
         // sample, but the forward launches must still drain — otherwise the
         // whole chunk (KV writes included) is silently dropped.
-        let tokens = if rows == 0 {
+        let mut tokens = if rows == 0 {
             self.backend.sync_scratch()?;
             self.backend.drain_pending()?;
             Vec::new()
@@ -523,6 +526,17 @@ impl CudaModelRunner {
             }
             tokens
         };
+        // Grammar-constrained emitting rows are re-picked host-side from
+        // the engine-published mask (grammar steps always carry a sync
+        // barrier). Fail closed when no mask was published rather than
+        // letting the device argmax sample unconstrained.
+        let has_grammar = plan
+            .seqs
+            .iter()
+            .any(|s| s.emit_token && s.grammar_mask.is_some());
+        if has_grammar {
+            self.apply_grammar_masks(plan, &logits.view, &mut tokens, rows, vocab)?;
+        }
         // The instance returns logits compacted to emitting rows only (last
         // row of each emitting segment, in plan order); consume them in order.
         let mut sampled_tokens = Vec::new();
@@ -562,6 +576,52 @@ impl CudaModelRunner {
             logits,
         ))
     }
+    /// Re-pick grammar-constrained emitting rows host-side: read the full
+    /// logits tensor back, then for each masked sequence apply its
+    /// engine-published mask (softcap-aware greedy argmax). Fails closed
+    /// when the registry or a sequence's mask is missing.
+    fn apply_grammar_masks(
+        &mut self,
+        plan: &RankStepPlan,
+        logits_view: &ribn_core::TensorView,
+        tokens: &mut [u32],
+        rows: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
+            RibnError::Execution(
+                "grammar-constrained sequences require an installed GrammarMaskRegistry".into(),
+            )
+        })?;
+        let all_logits = self.backend.read_tensor_f32(logits_view)?;
+        if all_logits.len() != rows * vocab {
+            return Err(RibnError::Execution(format!(
+                "logits tensor holds {} values, expected {rows}x{vocab}",
+                all_logits.len()
+            )));
+        }
+        let softcap = self.instance.logit_softcap();
+        let mut emit_row = 0usize;
+        for seq in &plan.seqs {
+            if seq.emit_token && !seq.token_ids.is_empty() {
+                if let Some(handle) = seq.grammar_mask {
+                    let mask = registry.get(handle).ok_or_else(|| {
+                        RibnError::Execution(format!(
+                            "no grammar mask published for handle {}",
+                            handle.0
+                        ))
+                    })?;
+                    let row = &all_logits[emit_row * vocab..emit_row * vocab + vocab];
+                    tokens[emit_row] =
+                        masked_greedy_argmax(row, softcap, &mask).ok_or_else(|| {
+                            RibnError::Execution("grammar mask allows no finite logit".into())
+                        })?;
+                }
+                emit_row += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl ModelRunner for CudaModelRunner {
@@ -581,5 +641,9 @@ impl ModelRunner for CudaModelRunner {
     fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
         // `drain_pending` synchronizes the stream before `execute_step` returns.
         Ok(())
+    }
+
+    fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
+        self.grammar_masks = Some(masks);
     }
 }

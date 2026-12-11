@@ -4,13 +4,14 @@
 //! page leaks after drain + flush.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::{Body, HttpBody as _};
 use axum::http::{Request, StatusCode};
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use ribn_core::{
-    DType, GrammarFactory, ModelRunner, PageArena, ParallelConfig, RankStepPlan, Result,
-    StateLayout, StateSlotSpec, StepOutput, TokenizerBridge,
+    DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, ParallelConfig,
+    RankStepPlan, Result, StateLayout, StateSlotSpec, StepOutput, TokenizerBridge,
 };
 use ribn_server::api::AppState;
 use ribn_server::engine::{EngineOptions, ServingEngine};
@@ -31,15 +32,19 @@ struct MockRunner {
     output: Vec<u32>,
     progress: std::collections::HashMap<u64, usize>,
     fence: u64,
+    masks: Option<Arc<GrammarMaskRegistry>>,
+    mask_seen: Arc<AtomicBool>,
 }
 
 impl MockRunner {
-    fn new(output: Vec<u32>) -> Self {
+    fn new(output: Vec<u32>, mask_seen: Arc<AtomicBool>) -> Self {
         Self {
             layout: test_layout(),
             output,
             progress: std::collections::HashMap::new(),
             fence: 0,
+            masks: None,
+            mask_seen,
         }
     }
 }
@@ -60,6 +65,14 @@ impl ModelRunner for MockRunner {
             for seq in &plan.seqs {
                 if !seq.emit_token {
                     continue;
+                }
+                // Observe engine-published masks (plumbing proof): the real
+                // runners consume these; the mock only records presence.
+                if let Some(handle) = seq.grammar_mask
+                    && let Some(registry) = &self.masks
+                    && registry.get(handle).is_some()
+                {
+                    self.mask_seen.store(true, Ordering::Relaxed);
                 }
                 let entry = self.progress.entry(seq.req_id).or_insert(0);
                 let token = if *entry < self.output.len() {
@@ -82,6 +95,10 @@ impl ModelRunner for MockRunner {
 
     fn wait_fence(&self, _fence_id: ribn_core::FenceId) -> Result<()> {
         Ok(())
+    }
+
+    fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
+        self.masks = Some(masks);
     }
 }
 
@@ -174,25 +191,35 @@ fn scheduler_config() -> ribn_core::SchedulerConfig {
 }
 
 /// Spawn an engine serving the mock output payload and wrap it in the HTTP app state.
-fn setup(output: Vec<u32>, grammar: bool) -> Arc<AppState> {
+fn setup(
+    output: Vec<u32>,
+    grammar: bool,
+) -> (Arc<AppState>, Arc<AtomicBool>, Arc<GrammarMaskRegistry>) {
+    let mask_seen = Arc::new(AtomicBool::new(false));
+    let grammar_masks = Arc::new(GrammarMaskRegistry::default());
     let engine = ServingEngine::new(
         EngineOptions {
             scheduler_config: scheduler_config(),
             arena: test_arena(),
             tokenizer: Arc::new(ByteTokenizer),
             grammar_factory: grammar.then(byte_grammar_factory),
+            grammar_masks: Some(Arc::clone(&grammar_masks)),
             model_name: MODEL.to_owned(),
             model_fingerprint: 0,
         },
-        Box::new(MockRunner::new(output)),
+        Box::new(MockRunner::new(output, Arc::clone(&mask_seen))),
     )
     .expect("engine spawns");
-    Arc::new(AppState {
-        engine,
-        tokenizer: Arc::new(ByteTokenizer),
-        model_name: MODEL.to_owned(),
-        default_max_tokens: 64,
-    })
+    (
+        Arc::new(AppState {
+            engine,
+            tokenizer: Arc::new(ByteTokenizer),
+            model_name: MODEL.to_owned(),
+            default_max_tokens: 64,
+        }),
+        mask_seen,
+        grammar_masks,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +264,7 @@ fn chat_body(stream: bool, extra: Value) -> Value {
 
 #[tokio::test]
 async fn health_and_ready_and_metrics() {
-    let state = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let (state, _, _) = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
     let app = build_router(state.clone());
 
     let health = app
@@ -299,7 +326,7 @@ async fn health_and_ready_and_metrics() {
 
 #[tokio::test]
 async fn chat_completions_non_stream_and_stream() {
-    let state = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
+    let (state, _, _) = setup(vec![u32::from(b'h'), u32::from(b'i')], false);
     let app = build_router(state);
 
     // Non-streaming.
@@ -323,7 +350,7 @@ async fn chat_completions_non_stream_and_stream() {
 #[tokio::test]
 async fn chat_completions_json_schema_grammar() {
     let output = br#"{"a":"b"}"#.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
-    let state = setup(output, true);
+    let (state, mask_seen, grammar_masks) = setup(output, true);
     let app = build_router(state);
 
     let schema = json!({
@@ -343,11 +370,15 @@ async fn chat_completions_json_schema_grammar() {
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
     assert_eq!(value["choices"][0]["message"]["content"], r#"{"a":"b"}"#);
+    // The engine published a mask the runner could observe during the
+    // steps, and removed it on the terminal path (no registry leak).
+    assert!(mask_seen.load(Ordering::Relaxed));
+    assert!(grammar_masks.is_empty());
 }
 
 #[tokio::test]
 async fn responses_api() {
-    let state = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
+    let (state, _, _) = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
     let app = build_router(state);
 
     let body = json!({ "model": MODEL, "input": "hello", "max_output_tokens": 8 });
@@ -369,7 +400,7 @@ async fn responses_api() {
 
 #[tokio::test]
 async fn anthropic_messages_and_count_tokens() {
-    let state = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
+    let (state, _, _) = setup(vec![u32::from(b'o'), u32::from(b'k')], false);
     let app = build_router(state);
 
     let body = json!({
@@ -412,7 +443,7 @@ async fn anthropic_messages_and_count_tokens() {
 
 #[tokio::test]
 async fn unknown_fields_rejected_with_400() {
-    let state = setup(vec![u32::from(b'h')], false);
+    let (state, _, _) = setup(vec![u32::from(b'h')], false);
     let app = build_router(state);
 
     let cases = [
@@ -473,7 +504,7 @@ async fn unknown_fields_rejected_with_400() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mid_stream_disconnect_stress_leaks_no_pages() {
     let output = br#"{"a":"b"}"#.iter().map(|&b| u32::from(b)).collect::<Vec<_>>();
-    let state = setup(output, true);
+    let (state, _, _) = setup(output, true);
     let app = build_router(state.clone());
 
     let schema = json!({
@@ -559,7 +590,7 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
     // Enough tokens to overflow the bounded per-request mailbox (capacity 64)
     // when the client never polls its stream.
     let output = vec![u32::from(b'a'); 200];
-    let state = setup(output, false);
+    let (state, _, _) = setup(output, false);
 
     let slow = state
         .engine
@@ -592,7 +623,7 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
 
 #[tokio::test]
 async fn non_greedy_sampling_is_rejected_with_400_not_served_greedily() {
-    let state = setup(vec![u32::from(b'a')], false);
+    let (state, _, _) = setup(vec![u32::from(b'a')], false);
     let app = build_router(state);
     // All runners sample greedily; the API must refuse stochastic decoding
     // explicitly instead of silently returning deterministic tokens.

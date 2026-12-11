@@ -15,7 +15,7 @@ use ribn_core::{
     ResidencyClass, RibnError, RopeSpec, SafeTensorsProvider, SamplingParams, Scheduler,
     SchedulerConfig, StateLayout, StateSlotId, StateSlotSpec, StepEvent, StepOutput, StopMatcher,
     TensorView, TensorViewMut, Utf8StreamDecoder, WeightFormat, WeightStore, WeightView,
-    apply_mask_to_logits, kl_divergence, max_top_k_logprob_diff,
+    apply_mask_to_logits, kl_divergence, masked_greedy_argmax, max_top_k_logprob_diff,
 };
 
 fn ns(tenant_salt: u64) -> PrefixNamespace {
@@ -639,6 +639,89 @@ fn llguidance_cancellable_json_schema_and_cancellation() {
         g2.compute_mask_or_eos(),
         Err(RibnError::Cancelled)
     ));
+}
+
+fn byte_factory_for_mask_tests() -> GrammarFactory {
+    let mut words: Vec<Vec<u8>> = (0u8..=255).map(|b| vec![b]).collect();
+    words.push(Vec::new()); // 256 = EOS
+    let info = TokRxInfo::new(257, 256);
+    let trie = TokTrie::from(&info, &words);
+    let tok_env: llguidance::toktrie::TokEnv = Arc::new(ByteTokEnv { trie });
+    GrammarFactory::new(&tok_env).unwrap()
+}
+
+#[test]
+fn masked_greedy_argmax_respects_mask_softcap_and_fails_closed() {
+    let factory = byte_factory_for_mask_tests();
+    let mut grammar = factory
+        .compile_json_schema(serde_json::json!({"type": "string"}))
+        .unwrap();
+    let mask = grammar.compute_mask_or_eos().unwrap();
+    // Disallowed token has the top logit; the opening quote is allowed.
+    let mut logits = vec![0.0_f32; 257];
+    logits[u32::from(b'x') as usize] = 10.0;
+    logits[u32::from(b'"') as usize] = 5.0;
+    assert!(!mask.is_allowed(u32::from(b'x')));
+    assert_eq!(
+        masked_greedy_argmax(&logits, None, &mask),
+        Some(u32::from(b'"'))
+    );
+    // Softcap is monotonic: same pick under capping.
+    assert_eq!(
+        masked_greedy_argmax(&logits, Some(30.0), &mask),
+        Some(u32::from(b'"'))
+    );
+    // Drive the grammar to completion (`""`): only EOS remains allowed, and
+    // with its logit at -inf the masked argmax must fail closed (None).
+    for &b in br#""""# {
+        grammar.consume_token(u32::from(b)).unwrap();
+    }
+    let final_mask = grammar.compute_mask_or_eos().unwrap();
+    let dead = vec![f32::NEG_INFINITY; 257];
+    assert_eq!(masked_greedy_argmax(&dead, None, &final_mask), None);
+}
+
+/// Minimal byte-level [`TokenizerBridge`] for `GrammarFactory::from_bridge`.
+struct ByteBridge;
+
+impl ribn_core::TokenizerBridge for ByteBridge {
+    fn encode(&self, text: &str, _add_special_tokens: bool) -> ribn_core::Result<Vec<u32>> {
+        Ok(text.bytes().map(u32::from).collect())
+    }
+
+    fn token_bytes(&self, token_id: u32) -> ribn_core::Result<Vec<u8>> {
+        if token_id < 256 {
+            Ok(vec![u8::try_from(token_id).expect("byte-range id")])
+        } else {
+            Ok(Vec::new()) // EOS and beyond decode to no text bytes
+        }
+    }
+
+    fn eos_token_ids(&self) -> &[u32] {
+        static EOS: &[u32] = &[256];
+        EOS
+    }
+
+    fn vocab_size(&self) -> usize {
+        257
+    }
+}
+
+#[test]
+fn grammar_factory_from_bridge_compiles_and_masks() {
+    let factory = GrammarFactory::from_bridge(Arc::new(ByteBridge)).unwrap();
+    let mut grammar = factory
+        .compile_json_schema(serde_json::json!({
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+    let mask = grammar.compute_mask_or_eos().unwrap();
+    assert!(mask.is_allowed(u32::from(b'{')));
+    assert!(!mask.is_allowed(u32::from(b'x')));
+    grammar.consume_token(u32::from(b'{')).unwrap();
 }
 
 #[test]
