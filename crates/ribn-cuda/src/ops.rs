@@ -744,6 +744,15 @@ impl CudaGpuOps {
             let ctx = CudaContext::new(0).map_err(|err| {
                 RibnError::Execution(format!("failed to create CUDA context on device 0: {err}"))
             })?;
+            // SAFETY: this backend is single-stream and depth-1 synchronous
+            // (every drain synchronizes the stream), so cudarc's per-slice
+            // event tracking buys nothing: with it on, every `device_ptr`
+            // call waits on the slice's write event and records a read event
+            // (~9.4k driver calls/step measured under nsys). Disabling it
+            // before any allocation keeps all slices event-free; ordering is
+            // entirely by this one stream's program order, which is the
+            // manual-management contract `disable_event_tracking` requires.
+            unsafe { ctx.disable_event_tracking() };
             // A real non-blocking stream, not cudarc's legacy default stream:
             // CUDA-graph capture rejects the legacy stream, which would silently
             // disable graphing for the backend's lifetime.
@@ -1763,11 +1772,11 @@ impl CudaGpuOps {
             .functions
             .get(name)
             .ok_or_else(|| RibnError::Execution(format!("kernel {name} is missing")))?;
-        let mut param_ptrs: Vec<*mut std::ffi::c_void> = args.to_vec();
-        let params: *mut *mut std::ffi::c_void = if param_ptrs.is_empty() {
+        // The caller's pointer array outlives the synchronous launch call.
+        let params: *mut *mut std::ffi::c_void = if args.is_empty() {
             std::ptr::null_mut()
         } else {
-            param_ptrs.as_mut_ptr()
+            args.as_ptr().cast_mut()
         };
         // SAFETY: caller guarantees arg pointers/sizes for this kernel; the
         // context is bound by the drain caller and this is the backend stream.
@@ -1878,22 +1887,28 @@ impl CudaGpuOps {
             };
             match launch.kind {
                 LaunchKind::Kernel => {
-                    // Build the C argv: one pointer per declared kernel parameter, each pointing
-                    // at the owned `LaunchArg` payload inside this launch.
-                    let mut argv: Vec<*mut c_void> = Vec::with_capacity(launch.args.len());
-                    for arg in &launch.args {
-                        let raw: *mut c_void = match arg {
+                    // Build the C argv on the stack (the common case; every
+                    // kernel takes <= 12 args): one pointer per declared
+                    // kernel parameter, each pointing at the owned `LaunchArg`
+                    // payload inside this launch.
+                    let raw_of = |arg: &LaunchArg| -> *mut c_void {
+                        match arg {
                             LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
                             LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
                             LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
                             LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                        };
-                        argv.push(raw);
-                    }
-                    let params: *mut *mut c_void = if argv.is_empty() {
-                        std::ptr::null_mut()
+                        }
+                    };
+                    let mut argv_buf: [*mut c_void; 12] = [std::ptr::null_mut(); 12];
+                    let mut argv_vec: Vec<*mut c_void> = Vec::new();
+                    let params: *mut *mut c_void = if launch.args.len() <= argv_buf.len() {
+                        for (slot, arg) in argv_buf.iter_mut().zip(&launch.args) {
+                            *slot = raw_of(arg);
+                        }
+                        argv_buf.as_mut_ptr()
                     } else {
-                        argv.as_mut_ptr()
+                        argv_vec = launch.args.iter().map(&raw_of).collect();
+                        argv_vec.as_mut_ptr()
                     };
                     // SAFETY:
                     // - `launch.function` was loaded from the cubin in `new` and owns its module,
