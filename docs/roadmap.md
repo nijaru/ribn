@@ -103,23 +103,35 @@ sampling build fails on this host):
 | ribn   | 4    | 15.1 s | 8.50  | 55.2      | 130.7/228.4 ms | 44.5/55.7 ms |
 | vLLM   | 4    | 5.5 s  | 23.20 | 224.3     | 47.5/78.1 ms  | 11.1/13.8 ms |
 
-All runs 128/128 successful. Quality (per-question EM/token-F1 vs the vLLM
-baseline, frozen corpus screen): Ribn has losses on 63/128 cases at c1 and
-58/128 at c4 (gains 16 each) — `quality_sample_pass = false`. Finish-reason
-mix is identical (stop-dominated), so the gap is generated-content
-divergence (answers are coherent but different; avg 25.7 vs 39.3 chars),
-not stopping config. This blocks any throughput ranking claim: investigate
-whether Ribn-CUDA diverges from the CPU oracle on near-tie argmaxes over
-long greedy rollouts (short-step parity passes at KL ≤ 1.3e-4) before
-further perf work. Ribn c4 ITL (44.5 ms p50 vs 10.8 ms at c1) also shows
-decode serialization under concurrency to fix. SGLang was not installed on
-the desktop host and is not yet compared.
+All runs 128/128 successful. Quality initially **failed** (per-question
+EM/token-F1 losses on 63/128 cases at c1 and 58/128 at c4 vs the vLLM
+baseline; answers coherent but different, avg 25.7 vs 39.3 chars, finish
+mix identical). Root-caused to three shared-code bugs, all fixed and
+re-verified against the HF reference (step0 KL ≤ 0.003, full rollouts
+token-identical on sampled losing prompts):
+
+1. Gemma4 `layer_scalar` (checkpoint values 0.06–0.84) was applied only
+   inside the PLE tail; HF multiplies every layer output by it.
+2. Proportional RoPE paired channel `j` with `j + rotary_dim/2`; HF
+   `rotate_half` over the full head pairs `j` with `j + head_dim/2`
+   (full layers only — sliding layers were unaffected).
+3. CUDA split-K attention merge weighted each split by
+   `exp(shift) * local_sum` in both numerator and denominator, squaring
+   split contributions (hit decode and other rows=1/small-batch steps;
+   prefill rows>128 used splits=1 and masked it).
+
+Gate0 rerun after the fixes (artifacts `gate0-head/{ribn-c1,ribn-c4}-fixed`
++ `quality-c{1,4}-fixed`): **quality passes at c1 and c4** (0 losses,
+1 gain each; completion tokens 1218/1227 ≈ vLLM's). Ribn fixed perf:
+c1 5.07 req/s, 48.2 out tok/s, TTFT p50 59.3 ms, ITL p50 12.4 ms;
+c4 6.43 req/s, 61.7 out tok/s, TTFT p50 125.4 ms, ITL p50 45.8 ms (the
+c4 decode serialization below remains). SGLang was not installed on the
+desktop host and is not yet compared.
 
 Next gates, in order:
-1. Quality-divergence investigation: per-token ribn-CUDA vs CPU-oracle
-   agreement over full 64-token rollouts on losing SQuAD prompts; isolate
-   kernel numerics (WMMA operand conversion, split-K reduction order,
-   sampling argmax ties) from tokenization/prompt-config differences.
+1. (done) Quality-divergence investigation: HF-reference rollouts matched
+   vLLM and isolated the three bugs above (layer scalar, proportional-rope
+   pairing, split-K merge). Gate0 quality now passes at c1/c4.
 2. Concurrency scaling: fix c4 decode serialization (ITL blow-up), then
    extend matched evidence to 8/16/32/64 and arrival-rate SLO goodput;
    install and pin SGLang for the three-way comparison.
