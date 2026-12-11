@@ -539,6 +539,24 @@ pub struct CudaGpuOps {
     /// the caller, because the direct path is not independently qualified.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     graphs_disabled: bool,
+    /// Env-gated (`RIBN_STEP_TIMING`) per-kernel event timing for step-cost
+    /// attribution. When on, drains bypass graph replay (direct launches,
+    /// proven ITL-neutral) and bracket every kernel with pooled CUevents;
+    /// aggregates print to stderr every 16 steps. Diagnostic only.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    step_timing: bool,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_events: Vec<usize>,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_cursor: usize,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_steps: u64,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_host_ns: u128,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_sync_ns: u128,
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    timing_kernels: HashMap<&'static str, (u64, f32)>,
     layout: StateLayout,
 }
 
@@ -547,7 +565,7 @@ pub struct CudaGpuOps {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl Drop for CudaGpuOps {
     fn drop(&mut self) {
-        if self.graphs.is_empty() {
+        if self.graphs.is_empty() && self.timing_events.is_empty() {
             return;
         }
         let _ = self.ctx.bind_to_thread();
@@ -555,6 +573,12 @@ impl Drop for CudaGpuOps {
             // SAFETY: handles were instantiated by this backend and are used nowhere else.
             unsafe {
                 cudarc::driver::sys::cuGraphExecDestroy(exec as cudarc::driver::sys::CUgraphExec);
+            }
+        }
+        for &ev in &self.timing_events {
+            // SAFETY: handles were created by this backend and are used nowhere else.
+            unsafe {
+                cudarc::driver::sys::cuEventDestroy(ev as cudarc::driver::sys::CUevent);
             }
         }
     }
@@ -624,6 +648,7 @@ impl CudaGpuOps {
     /// Propagates scratch validation failures; on Linux + `cuda` also cubin/context/allocation
     /// failures and missing kernel symbols. On every other configuration this always fails
     /// with [`RibnError::Execution`] (CUDA device unavailable).
+    #[allow(clippy::too_many_lines)]
     pub fn new(layout: StateLayout, scratch_bytes: usize, kv_pages: u32) -> Result<Self> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -717,6 +742,13 @@ impl CudaGpuOps {
                 graphs: HashMap::new(),
                 graph_order: VecDeque::new(),
                 graphs_disabled: std::env::var_os("RIBN_NO_CUDA_GRAPHS").is_some(),
+                step_timing: std::env::var_os("RIBN_STEP_TIMING").is_some(),
+                timing_events: Vec::new(),
+                timing_cursor: 0,
+                timing_steps: 0,
+                timing_host_ns: 0,
+                timing_sync_ns: 0,
+                timing_kernels: HashMap::new(),
                 layout,
             })
         }
@@ -1287,12 +1319,68 @@ impl CudaGpuOps {
         hasher.finish()
     }
 
+    /// Next pair of pooled timing events (created lazily, reused cyclically;
+    /// reuse is safe because elapsed times are read after the step's sync).
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn next_timing_event_pair(&mut self) -> Result<(usize, usize)> {
+        use cudarc::driver::sys;
+        if self.timing_events.is_empty() {
+            for _ in 0..4096 {
+                let mut ev: sys::CUevent = std::ptr::null_mut();
+                // SAFETY: creates one timing-enabled event owned by this backend.
+                check_result(
+                    unsafe { sys::cuEventCreate(std::ptr::from_mut(&mut ev), 0) },
+                    "timing event create",
+                )?;
+                self.timing_events.push(ev as usize);
+            }
+        }
+        let n = self.timing_events.len();
+        let i = self.timing_cursor % n;
+        let j = (i + 1) % n;
+        self.timing_cursor = (i + 2) % n;
+        Ok((self.timing_events[i], self.timing_events[j]))
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn report_step_timing(&self) {
+        let steps = f64::from(u32::try_from(self.timing_steps).unwrap_or(u32::MAX)).max(1.0);
+        let mut rows: Vec<(&'static str, u64, f32)> = self
+            .timing_kernels
+            .iter()
+            .map(|(name, (count, ms))| (*name, *count, *ms))
+            .collect();
+        rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        let kernel_total: f32 = rows.iter().map(|r| r.2).sum();
+        eprintln!(
+            "[ribn-timing] steps={} host_launch={:.3}ms/step sync_wait={:.3}ms/step kernel_events={:.3}ms/step",
+            self.timing_steps,
+            self.timing_host_ns as f64 / 1e6 / steps,
+            self.timing_sync_ns as f64 / 1e6 / steps,
+            kernel_total / steps as f32,
+        );
+        for (name, count, ms) in rows.iter().take(18) {
+            eprintln!(
+                "[ribn-timing]   {name} count={:.1}/step {:.3}ms/step",
+                *count as f64 / steps,
+                ms / steps as f32,
+            );
+        }
+    }
+
     /// Submit every launch on the stream without synchronizing. Used for ordinary
     /// drains and inside CUDA-graph capture (where kernels are recorded, not run).
+    /// When `timed`, brackets each launch with pooled CUevents and returns
+    /// `(kernel, start, end)` handles for post-sync elapsed queries.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn launch_all(&self, pending: &[PendingLaunch]) -> Result<()> {
+    fn launch_all(
+        &mut self,
+        pending: &[PendingLaunch],
+        timed: bool,
+    ) -> Result<Vec<(&'static str, usize, usize)>> {
         use cudarc::driver::sys;
         use std::ffi::c_void;
+        let mut events = Vec::new();
         for launch in pending {
             // Build the C argv: one pointer per declared kernel parameter, each pointing
             // at the owned `LaunchArg` payload inside this launch.
@@ -1321,6 +1409,17 @@ impl CudaGpuOps {
             // - No dynamic shared memory (0) and no extra args (null), matching every
             //   kernel in `kernels.cu`; the context is bound by the caller and the stream
             //   is the one all buffers were allocated/copied on.
+            let bracket = if timed {
+                let (start, end) = self.next_timing_event_pair()?;
+                // SAFETY: pooled timing events created by this backend on this stream.
+                check_result(
+                    unsafe { sys::cuEventRecord(start as sys::CUevent, self.stream.cu_stream()) },
+                    "timing start event record",
+                )?;
+                Some((start, end))
+            } else {
+                None
+            };
             let result = unsafe {
                 sys::cuLaunchKernel(
                     launch.function.cu_function(),
@@ -1337,8 +1436,16 @@ impl CudaGpuOps {
                 )
             };
             check_result(result, &format!("launch of kernel {}", launch.name))?;
+            if let Some((start, end)) = bracket {
+                // SAFETY: pooled timing events created by this backend on this stream.
+                check_result(
+                    unsafe { sys::cuEventRecord(end as sys::CUevent, self.stream.cu_stream()) },
+                    "timing end event record",
+                )?;
+                events.push((launch.name, start, end));
+            }
         }
-        Ok(())
+        Ok(events)
     }
 
     /// Evict least-recently-used captured graphs until the cache is within
@@ -1365,6 +1472,7 @@ impl CudaGpuOps {
     ///
     /// # Errors
     /// Returns the first launch/bind/synchronize failure, naming the offending kernel.
+    #[allow(clippy::too_many_lines)]
     pub fn drain_pending(&mut self) -> Result<()> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -1374,7 +1482,7 @@ impl CudaGpuOps {
             })?;
             let pending = std::mem::take(&mut self.pending);
             let stream = self.stream.cu_stream();
-            if !self.graphs_disabled && !pending.is_empty() {
+            if !self.graphs_disabled && !self.step_timing && !pending.is_empty() {
                 let signature = Self::launch_signature(&pending);
                 if let Some(&exec) = self.graphs.get(&signature) {
                     if let Some(pos) = self.graph_order.iter().position(|s| *s == signature) {
@@ -1409,7 +1517,7 @@ impl CudaGpuOps {
                     )));
                 }
                 {
-                    let launched = self.launch_all(&pending);
+                    let launched = self.launch_all(&pending, false);
                     let mut graph: sys::CUgraph = std::ptr::null_mut();
                     let ended =
                         unsafe { sys::cuStreamEndCapture(stream, std::ptr::from_mut(&mut graph)) };
@@ -1460,11 +1568,42 @@ impl CudaGpuOps {
                     return Ok(());
                 }
             }
-            self.launch_all(&pending)?;
+            let timed = self.step_timing;
+            let t0 = std::time::Instant::now();
+            let events = self.launch_all(&pending, timed)?;
+            if timed {
+                self.timing_host_ns += t0.elapsed().as_nanos();
+            }
+            let t1 = std::time::Instant::now();
             // SAFETY: `cu_stream()` is the stream created in `new`, owned by `self.stream`
             // for this call's duration; synchronizing it waits for every launch above.
             let result = unsafe { sys::cuStreamSynchronize(stream) };
+            if timed {
+                self.timing_sync_ns += t1.elapsed().as_nanos();
+            }
             check_result(result, "stream synchronize after launches")?;
+            if timed {
+                for (name, start, end) in &events {
+                    let mut ms: f32 = 0.0;
+                    // SAFETY: both events were recorded on this stream before the sync.
+                    let r = unsafe {
+                        sys::cuEventElapsedTime(
+                            std::ptr::from_mut(&mut ms),
+                            *start as sys::CUevent,
+                            *end as sys::CUevent,
+                        )
+                    };
+                    if r == sys::CUresult::CUDA_SUCCESS {
+                        let ent = self.timing_kernels.entry(name).or_insert((0, 0.0));
+                        ent.0 += 1;
+                        ent.1 += ms;
+                    }
+                }
+                self.timing_steps += 1;
+                if self.timing_steps % 16 == 0 {
+                    self.report_step_timing();
+                }
+            }
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
