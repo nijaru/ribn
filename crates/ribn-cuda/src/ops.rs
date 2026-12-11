@@ -1865,6 +1865,7 @@ impl CudaGpuOps {
     /// When `timed`, brackets each launch with pooled CUDA events and returns
     /// `(kernel, start, end)` handles for post-sync elapsed queries.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_lines)]
     fn launch_all(
         &mut self,
         pending: &[PendingLaunch],
@@ -1900,7 +1901,7 @@ impl CudaGpuOps {
                         }
                     };
                     let mut argv_buf: [*mut c_void; 12] = [std::ptr::null_mut(); 12];
-                    let mut argv_vec: Vec<*mut c_void> = Vec::new();
+                    let argv_vec: Vec<*mut c_void>;
                     let params: *mut *mut c_void = if launch.args.len() <= argv_buf.len() {
                         for (slot, arg) in argv_buf.iter_mut().zip(&launch.args) {
                             *slot = raw_of(arg);
