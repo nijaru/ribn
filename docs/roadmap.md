@@ -173,6 +173,26 @@ throughput drops (22.8→17.3, 24.1→17.1 req/s) and SLO goodput worsens
 sharing, so the cap stays opt-in (artifacts `ribn-c{32,64}-cap256`,
 `ribn-slo16-cap256`, quality PASS).
 
+cuBLAS GEMM for decode rows 16..=64 followed (`8d7a3e5`): a standalone
+bench showed the hand b32 kernel at ~240 GB/s effective vs cuBLAS
+~850 GB/s (b16 ~500 GB/s, b8 at parity). Integrated via cudarc's
+`cublasGemmEx` as a pending-launch kind (graph capture bypassed for
+cuBLAS steps), f32 activations cast to bf16 staging (mixed bf16×f32
+GemmEx is unsupported on sm_89), a 32 MiB workspace, and a hand-kernel
+fallback when cuBLAS returns `NOT_SUPPORTED` for a shape. Cast/fallback
+metadata is pre-staged at encode time — `sync_scratch` uploads the meta
+region before drain, so staging during drain silently never reaches
+the device (an early version corrupted outputs exactly that way).
+Desktop at HEAD (artifacts `ribn-c{32,64}-blas`, `ribn-slo16-blas` +
+`quality-c{32,64}-blas`): synthetic parity 7/7; c32 24.07 req/s, TTFT
+p50 236.8 ms, ITL p50 86.0 ms (rerun 23.99/243.1/87.0, quality PASS;
+the first run flipped the known unstable case `5725d8a3…` once);
+c64 24.81 req/s, TTFT p50 877.1 ms, ITL p50 128.5 ms, quality PASS;
+SLO16 good 25/256 (was 20), ITL p50 75.8 ms (was 83). End-to-end gains
+are modest (+3–6% throughput): `RIBN_STEP_TIMING` attribution shows
+host launch (~11 ms/step at c1, ~28 ms/step at c32 under
+instrumentation) and non-linear kernels now dominate the step.
+
 Three-way Gate0 (SGLang 1.0.0, pinned `pypi-1.0.0-sglenv`, artifacts
 `gate0-head/sglang-c{1,4}` + `quality-sglang-c{1,4}`; its JIT kernels
 need a gcc-15 host shim on this box — nvcc rejects the default gcc-16):
@@ -191,9 +211,11 @@ Next gates, in order:
 2. Concurrency scaling: (done) c4 decode serialization fixed via batched
    GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
    SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: ITL at c32+ is bound by decode step cost (kernel/launch
-overhead), not prefill sharing — the decode-protective cap was A/B'd
-   and rejected as default (above); scaling
+   Remaining: ITL at c32+ is bound by decode step cost — host launch
+overhead next (per-launch argv allocation and ~9.4k SyncOnDrop
+buffer-event pairs per step), then evaluating cuBLAS for the prefill
+WMMA GEMM path; the decode-protective cap was A/B'd and rejected as
+   default (above); scaling
    runs should repeat in opposite arm order. Note
    default KV sizing caps feasible concurrency at 9 at `--max-model-len
    8192` on the 4090 (use a smaller model-len cap for higher-concurrency
