@@ -42,6 +42,6 @@ pub use text::{
     MAX_STOP_BYTES, MAX_STOP_SEQUENCES, StopMatcher, TokenizerBridge, Utf8StreamDecoder,
 };
 pub use weights::{
-    PackageConfinement, ResidencyClass, SafeTensorsProvider, StoredWeight, TensorMeta,
+    HostTable, PackageConfinement, ResidencyClass, SafeTensorsProvider, StoredWeight, TensorMeta,
     TensorProvider, WeightStore,
 };

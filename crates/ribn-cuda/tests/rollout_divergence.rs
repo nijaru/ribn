@@ -112,7 +112,7 @@ fn e4b_rollout_divergence() {
             .with_kv_dtype(DType::Bf16),
     );
     let plan = arch.inspect(&cfg, &provider).expect("inspect");
-    let store = WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice)
+    let store = WeightStore::load_from_provider(provider, |_| ResidencyClass::PinnedDevice)
         .expect("weight store");
     let vocab = plan.vocab_size;
     let mut cpu = if mode == "cuda_only" {

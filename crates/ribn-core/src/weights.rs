@@ -22,15 +22,13 @@ const SNAPSHOTS_DIR: &str = "snapshots";
 const BLOBS_DIR: &str = "blobs";
 const REPOSITORY_PREFIX: &str = "models--";
 
-/// Memory residency tier for model weights.
+/// Placement decision at load time, not a measurement of physical residency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ResidencyClass {
-    /// Attention, norms, routers, shared experts (always in VRAM / Metal shared).
+    /// Materialize the payload for backend binding (CUDA upload, Metal shared or CPU).
     PinnedDevice,
-    /// Sparse per-token host tables (e.g., Qwen4 20B N-gram table, Gemma 4 PLE).
+    /// Provider-backed dense row lookup, never staged for device upload.
     HostLookup,
-    /// Routed `MoE` experts (100% VRAM in datacenter; optional host-RAM spill in local mode).
-    TieredExpert,
 }
 
 /// Metadata describing a single named tensor exposed by a [`TensorProvider`].
@@ -42,11 +40,28 @@ pub struct TensorMeta {
     pub byte_len: usize,
 }
 
-/// Format-agnostic source of model weight tensors (`SafeTensors` today; future `.ribn`/S3/IPC).
+/// Source of named weight payloads and tensor-relative byte ranges.
 pub trait TensorProvider: Send + Sync {
     fn list_tensors(&self) -> &[TensorMeta];
     fn read_tensor_into(&self, name: &str, dst: &mut [u8]) -> Result<()>;
     fn mmap_tensor(&self, name: &str) -> Result<Option<&[u8]>>;
+
+    /// Read a bounded range relative to the tensor. Never fall back to a
+    /// full tensor read for a lookup: the table may exceed working memory.
+    fn read_range(&self, name: &str, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let source = self.mmap_tensor(name)?.ok_or_else(|| {
+            RibnError::InvalidConfig(format!("provider has no range access for {name}"))
+        })?;
+        let end = offset
+            .checked_add(dst.len())
+            .ok_or_else(|| RibnError::InvalidArgument("tensor range overflow".into()))?;
+        dst.copy_from_slice(
+            source
+                .get(offset..end)
+                .ok_or_else(|| RibnError::InvalidArgument("tensor range out of bounds".into()))?,
+        );
+        Ok(())
+    }
 }
 
 /// Confined local Hugging Face package resolver preventing path traversal outside a package
@@ -253,9 +268,23 @@ impl TensorProvider for SafeTensorsProvider {
                 dst.len()
             )));
         }
+        self.read_range(name, 0, dst)
+    }
+
+    fn read_range(&self, name: &str, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| RibnError::NotFound(format!("tensor not found: {name}")))?;
+        if offset > entry.data_range.len() || dst.len() > entry.data_range.len() - offset {
+            return Err(RibnError::InvalidArgument(format!(
+                "tensor range out of bounds: {name}"
+            )));
+        }
+        let start = entry.data_range.start + offset;
         match &self.shards[entry.shard_index] {
             SafeTensorsBacking::Bytes(buf) => {
-                dst.copy_from_slice(&buf[entry.data_range.clone()]);
+                dst.copy_from_slice(&buf[start..start + dst.len()]);
                 Ok(())
             }
             #[cfg(unix)]
@@ -263,10 +292,7 @@ impl TensorProvider for SafeTensorsProvider {
                 use std::os::unix::fs::FileExt;
                 let mut done = 0usize;
                 while done < dst.len() {
-                    match file.read_at(
-                        &mut dst[done..],
-                        entry.data_range.start as u64 + done as u64,
-                    ) {
+                    match file.read_at(&mut dst[done..], start as u64 + done as u64) {
                         Ok(0) => {
                             return Err(RibnError::Execution(
                                 "unexpected EOF reading safetensors shard".into(),
@@ -284,7 +310,7 @@ impl TensorProvider for SafeTensorsProvider {
                 let mut file = file_mutex
                     .lock()
                     .map_err(|_| RibnError::Execution("safetensors file lock poisoned".into()))?;
-                file.seek(SeekFrom::Start(entry.data_range.start as u64))?;
+                file.seek(SeekFrom::Start(start as u64))?;
                 file.read_exact(dst)?;
                 Ok(())
             }
@@ -423,19 +449,74 @@ pub struct StoredWeight {
     pub name: String,
     pub shape: Vec<usize>,
     pub format: WeightFormat,
-    pub residency: ResidencyClass,
     pub data: Arc<[u8]>,
     pub scales: Option<Arc<[u8]>>,
 }
 
-/// In-memory / host-accessible weight store indexed by tensor name.
-///
-/// Backends may wrap or mirror `PinnedDevice` tensors on device while keeping `HostLookup` tables
-/// resident in host RAM.
-#[derive(Clone, Debug, Default)]
+/// An immutable row source. Clones retain the opened provider, not a copy of its payload.
+#[derive(Clone)]
+pub struct HostTable {
+    provider: Arc<dyn TensorProvider>,
+    meta: TensorMeta,
+    row_bytes: usize,
+}
+
+impl HostTable {
+    fn new(provider: Arc<dyn TensorProvider>, meta: &TensorMeta) -> Result<Self> {
+        let ([rows, cols], WeightFormat::Dense(dtype)) = (meta.shape.as_slice(), meta.format)
+        else {
+            return Err(RibnError::TensorFormat(format!(
+                "host lookup {} requires a dense matrix",
+                meta.name
+            )));
+        };
+        let row_bytes = cols
+            .checked_mul(dtype.byte_size())
+            .ok_or_else(|| RibnError::TensorFormat("row width overflow".into()))?;
+        if *rows == 0 || row_bytes == 0 || rows.checked_mul(row_bytes) != Some(meta.byte_len) {
+            return Err(RibnError::TensorFormat(format!(
+                "invalid host lookup dimensions for {}",
+                meta.name
+            )));
+        }
+        Ok(Self {
+            provider,
+            meta: meta.clone(),
+            row_bytes,
+        })
+    }
+
+    #[must_use]
+    pub const fn meta(&self) -> &TensorMeta {
+        &self.meta
+    }
+
+    #[must_use]
+    pub const fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Read exactly one encoded row; no implicit conversion or staging.
+    pub fn read_row(&self, row: usize, dst: &mut [u8]) -> Result<()> {
+        if row >= self.meta.shape[0] || dst.len() != self.row_bytes {
+            return Err(RibnError::InvalidArgument(format!(
+                "invalid row or destination for {}",
+                self.meta.name
+            )));
+        }
+        self.provider
+            .read_range(&self.meta.name, row * self.row_bytes, dst)
+    }
+}
+
+/// Disjoint device staging and provider-backed host tables. Only staged
+/// weights can be taken by a device resolver.
+#[derive(Clone, Default)]
 pub struct WeightStore {
     tensors: BTreeMap<String, StoredWeight>,
+    tables: BTreeMap<String, HostTable>,
     total_bytes: usize,
+    lookup_bytes: usize,
 }
 
 impl WeightStore {
@@ -447,7 +528,7 @@ impl WeightStore {
     /// Insert a tensor into the store.
     pub fn insert(&mut self, weight: StoredWeight) -> Result<()> {
         let bytes = weight.data.len() + weight.scales.as_ref().map_or(0, |s| s.len());
-        if self.tensors.contains_key(&weight.name) {
+        if self.tensors.contains_key(&weight.name) || self.tables.contains_key(&weight.name) {
             return Err(RibnError::InvalidArgument(format!(
                 "weight already present in WeightStore: {}",
                 weight.name
@@ -463,7 +544,7 @@ impl WeightStore {
 
     /// Load all tensors from a [`TensorProvider`] using a caller-provided residency classifier.
     pub fn load_from_provider(
-        provider: &dyn TensorProvider,
+        provider: impl TensorProvider + 'static,
         classify: impl FnMut(&TensorMeta) -> ResidencyClass,
     ) -> Result<Self> {
         Self::load_impl(provider, classify, None)
@@ -476,7 +557,7 @@ impl WeightStore {
     /// # Errors
     /// Propagates provider read failures and duplicate/invalid tensor entries.
     pub fn load_from_provider_filtered(
-        provider: &dyn TensorProvider,
+        provider: impl TensorProvider + 'static,
         classify: impl FnMut(&TensorMeta) -> ResidencyClass,
         keep: &std::collections::HashSet<String>,
     ) -> Result<Self> {
@@ -484,17 +565,40 @@ impl WeightStore {
     }
 
     fn load_impl(
-        provider: &dyn TensorProvider,
+        provider: impl TensorProvider + 'static,
         mut classify: impl FnMut(&TensorMeta) -> ResidencyClass,
         keep: Option<&std::collections::HashSet<String>>,
     ) -> Result<Self> {
-        let metas: Vec<&TensorMeta> = provider
+        let provider: Arc<dyn TensorProvider> = Arc::new(provider);
+        let mut store = Self::new();
+        let mut metas = Vec::new();
+        for meta in provider
             .list_tensors()
             .iter()
-            .filter(|meta| keep.is_none_or(|keep| keep.contains(&meta.name)))
-            .collect();
-        let residencies: Vec<ResidencyClass> = metas.iter().map(|meta| classify(meta)).collect();
-        let fetch = |meta: &TensorMeta, residency: ResidencyClass| -> Result<StoredWeight> {
+            .filter(|meta| keep.is_none_or(|k| k.contains(&meta.name)))
+        {
+            match classify(meta) {
+                ResidencyClass::PinnedDevice => metas.push(meta),
+                ResidencyClass::HostLookup => {
+                    let table = HostTable::new(Arc::clone(&provider), meta)?;
+                    if store.tables.insert(meta.name.clone(), table).is_some() {
+                        return Err(RibnError::InvalidArgument(format!(
+                            "duplicate table: {}",
+                            meta.name
+                        )));
+                    }
+                    store.lookup_bytes =
+                        store
+                            .lookup_bytes
+                            .checked_add(meta.byte_len)
+                            .ok_or_else(|| {
+                                RibnError::OutOfMemory("host lookup total overflow".into())
+                            })?;
+                }
+            }
+        }
+        store.total_bytes = store.lookup_bytes;
+        let fetch = |meta: &TensorMeta| -> Result<StoredWeight> {
             let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
                 Arc::from(slice)
             } else {
@@ -506,7 +610,6 @@ impl WeightStore {
                 name: meta.name.clone(),
                 shape: meta.shape.clone(),
                 format: meta.format,
-                residency,
                 data,
                 scales: None,
             })
@@ -520,14 +623,16 @@ impl WeightStore {
             .map_or(1, std::num::NonZero::get)
             .min(16)
             .min(metas.len());
-        let mut store = Self::new();
         if workers <= 1 {
-            for (meta, residency) in metas.iter().zip(residencies) {
-                store.insert(fetch(meta, residency)?)?;
+            for meta in metas {
+                store.insert(fetch(meta)?)?;
             }
             return Ok(store);
         }
-        let total_bytes: usize = metas.iter().map(|meta| meta.byte_len).sum();
+        let total_bytes = metas
+            .iter()
+            .try_fold(0usize, |n, m| n.checked_add(m.byte_len))
+            .ok_or_else(|| RibnError::OutOfMemory("staging size overflow".into()))?;
         let target = total_bytes.div_ceil(workers);
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
@@ -546,14 +651,11 @@ impl WeightStore {
             let mut handles = Vec::new();
             for &(offset, end) in &ranges {
                 let part = &metas[offset..end];
-                let part_res = &residencies[offset..end];
                 let fetch_ref = &fetch;
-                handles.push(scope.spawn(move || {
-                    part.iter()
-                        .zip(part_res)
-                        .map(|(meta, residency)| fetch_ref(meta, *residency))
-                        .collect::<Vec<_>>()
-                }));
+                handles
+                    .push(scope.spawn(move || {
+                        part.iter().map(|meta| fetch_ref(meta)).collect::<Vec<_>>()
+                    }));
             }
             for handle in handles {
                 match handle.join() {
@@ -569,6 +671,11 @@ impl WeightStore {
     }
 
     #[must_use]
+    pub fn host_table(&self, name: &str) -> Option<&HostTable> {
+        self.tables.get(name)
+    }
+
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&StoredWeight> {
         self.tensors.get(name)
     }
@@ -581,21 +688,22 @@ impl WeightStore {
     pub fn take(&mut self, name: &str) -> Option<StoredWeight> {
         let weight = self.tensors.remove(name)?;
         let bytes = weight.data.len() + weight.scales.as_ref().map_or(0, |s| s.len());
-        self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        self.total_bytes -= bytes;
         Some(weight)
     }
 
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tensors.len()
+        self.tensors.len() + self.tables.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tensors.is_empty()
+        self.tensors.is_empty() && self.tables.is_empty()
     }
 
     #[must_use]
+    /// Logical payload including host tables; not a measurement of resident memory.
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -603,10 +711,9 @@ impl WeightStore {
     /// Total bytes matching a given [`ResidencyClass`].
     #[must_use]
     pub fn bytes_for_residency(&self, class: ResidencyClass) -> usize {
-        self.tensors
-            .values()
-            .filter(|w| w.residency == class)
-            .map(|w| w.data.len() + w.scales.as_ref().map_or(0, |s| s.len()))
-            .sum()
+        match class {
+            ResidencyClass::PinnedDevice => self.total_bytes - self.lookup_bytes,
+            ResidencyClass::HostLookup => self.lookup_bytes,
+        }
     }
 }

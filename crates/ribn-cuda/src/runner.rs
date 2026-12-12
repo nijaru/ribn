@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
-    ResidencyClass, Result, RibnError, StateLayout, StepOutput, StepPlan, StoredWeight, TensorMeta,
-    TensorProvider, WeightStore, WeightView,
+    Result, RibnError, StateLayout, StepOutput, StepPlan, StoredWeight, TensorMeta, TensorProvider,
+    WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -161,7 +161,6 @@ impl CudaModelRunner {
                     name: meta.name.clone(),
                     shape: meta.shape.clone(),
                     format: meta.format,
-                    residency: ResidencyClass::PinnedDevice,
                     data: Arc::from(&[][..]),
                     scales: None,
                 })?;
@@ -290,7 +289,6 @@ impl CudaModelRunner {
             name: meta.name.clone(),
             shape: meta.shape.clone(),
             format: meta.format,
-            residency: ResidencyClass::PinnedDevice,
             data,
             scales: None,
         })

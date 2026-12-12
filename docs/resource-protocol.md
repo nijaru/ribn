@@ -63,10 +63,13 @@ Device-bound weights and host row lookups have different owners. Loading a
 host lookup must not copy the entire tensor into a staging store or implicitly
 upload it. The lookup retains its source and charges the logical table size
 separately from device-bound payload. A lookup read is bounded by the caller's
-row buffer. This does not imply GGUF decoding, expert spill or GPU lookup
-kernels.
+row buffer. [WeightStore](../crates/ribn-core/src/weights.rs) accepts dense
+two-dimensional tables; the SafeTensors provider reads from an open descriptor
+or in-memory slice. The current Gemma server still binds its weights to the
+backend. GGUF decoding, expert spill and GPU lookup kernels are not implemented.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
+[weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and
 [transport tests](../crates/ribn-server/src/router.rs).
 

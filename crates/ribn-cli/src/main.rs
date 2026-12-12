@@ -541,7 +541,7 @@ fn model_snapshot_fingerprint(model_dir: &std::path::Path) -> u64 {
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn build_runner(
     prepared: &ribn_models::PreparedModel,
-    provider: &ribn_core::SafeTensorsProvider,
+    provider: ribn_core::SafeTensorsProvider,
     quantize_fp8: bool,
     timer: &mut PhaseTimer,
 ) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
@@ -552,7 +552,7 @@ fn build_runner(
     let runner = cli(ribn_cuda::CudaModelRunner::new_streaming(
         &prepared.architecture,
         &prepared.plan,
-        provider,
+        &provider,
         &prepared.tensors,
         prepared.scratch_bytes,
         prepared.kv_pages,
@@ -578,6 +578,10 @@ fn build_runner(
             prepared.kv_pages,
         ))?
     };
+    // CUDA streams from borrowed descriptors; close them after the upload
+    // workers join. Metal transferred ownership to the placement loader.
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    drop(provider);
     timer.mark("runner bind + H2D");
     Ok(Box::new(runner))
 }
@@ -640,7 +644,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     let tokenizer_thread =
         std::thread::spawn(move || tokenizer::HfTokenizerBridge::load(&tokenizer_path));
 
-    let runner = build_runner(&prepared, &provider, args.quantize_fp8, &mut timer)?;
+    let runner = build_runner(&prepared, provider, args.quantize_fp8, &mut timer)?;
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(tokenizer_thread
         .join()
         .map_err(|_| CliError("tokenizer load thread panicked".into()))?)?);
