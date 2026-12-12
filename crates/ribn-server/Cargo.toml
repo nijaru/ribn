@@ -13,11 +13,14 @@ ribn-models = { path = "../ribn-models" }
 serde.workspace = true
 serde_json.workspace = true
 axum = "0.8"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal", "net", "time"] }
 tokio-stream = "0.1"
 futures-util = "0.3"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 llguidance.workspace = true
 

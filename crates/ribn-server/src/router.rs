@@ -11,7 +11,12 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::{self, AppState};
-use ribn_core::Result;
+use hyper::server::conn::http1;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use ribn_core::{Result, RibnError};
+use std::time::Duration;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 /// Build the full router (APIs + `/metrics`, `/healthz`, `/readyz`).
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -71,23 +76,192 @@ async fn shutdown_signal() {
     }
 }
 
-/// Bind `bind`, serve, and gracefully drain on `SIGTERM`: stop admitting, let in-flight
-/// requests finish, flush the prefix cache, then exit.
+/// Serve one HTTP/1 request per connection. Stop transport before draining the engine.
 ///
 /// # Errors
-/// Returns an error if the socket cannot be bound or the server fails.
-pub async fn serve_tcp(state: Arc<AppState>, bind: SocketAddr) -> Result<()> {
+/// Returns invalid configuration, listener, task or engine shutdown errors.
+pub async fn serve_tcp(
+    state: Arc<AppState>,
+    bind: SocketAddr,
+    max_connections: usize,
+    connection_deadline: Duration,
+) -> Result<()> {
+    validate(bind, max_connections, connection_deadline)?;
     let listener = TcpListener::bind(bind).await?;
-    eprintln!("ribn: serving on {bind}");
-    let router = build_router(Arc::clone(&state));
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            eprintln!("ribn: SIGTERM received; draining");
-            if let Err(err) = state.engine.drain().await {
-                eprintln!("ribn: drain failed: {err}");
-            }
-        })
-        .await?;
+    eprintln!("ribn: serving on {}", listener.local_addr()?);
+    let result = serve(
+        listener,
+        build_router(Arc::clone(&state)),
+        max_connections,
+        connection_deadline,
+        shutdown_signal(),
+    )
+    .await;
+    state.engine.drain().await?;
+    result
+}
+
+fn validate(bind: SocketAddr, max_connections: usize, deadline: Duration) -> Result<()> {
+    if !bind.ip().is_loopback() {
+        return Err(RibnError::InvalidArgument(
+            "TCP binding must be loopback".into(),
+        ));
+    }
+    if max_connections == 0 || deadline.is_zero() || Instant::now().checked_add(deadline).is_none()
+    {
+        return Err(RibnError::InvalidArgument(
+            "expected positive connection count and representable positive deadline".into(),
+        ));
+    }
     Ok(())
+}
+
+async fn serve(
+    listener: TcpListener,
+    router: Router,
+    limit: usize,
+    deadline: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    tokio::pin!(shutdown);
+    // Completed tasks count against capacity until reaped; shutdown never needs a slot.
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break Ok(()),
+            Some(done) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(err) = done {
+                    break Err(RibnError::Execution(format!("HTTP connection task failed: {err}")));
+                }
+            }
+            accepted = listener.accept(), if connections.len() < limit => {
+                let (socket, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    Err(err) => break Err(err.into()),
+                };
+                let Some(expires) = Instant::now().checked_add(deadline) else {
+                    break Err(RibnError::InvalidArgument("connection deadline overflow".into()));
+                };
+                let service = TowerToHyperService::new(router.clone());
+                connections.spawn(async move {
+                    let connection = http1::Builder::new()
+                        .keep_alive(false)
+                        .serve_connection(TokioIo::new(socket), service);
+                    // Peer errors and expiration are connection-local, even mid-handler.
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(expires) => {},
+                        _ = connection => {},
+                    }
+                });
+            }
+        }
+    };
+    drop(listener);
+    connections.shutdown().await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio::sync::{Notify, oneshot};
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn rejects_invalid_listener_settings() {
+        let local = "[::1]:0".parse().unwrap();
+        assert!(validate(local, 1, WAIT).is_ok());
+        assert!(validate("0.0.0.0:0".parse().unwrap(), 1, WAIT).is_err());
+        assert!(validate(local, 0, WAIT).is_err());
+        assert!(validate(local, 1, Duration::ZERO).is_err());
+        assert!(validate(local, 1, Duration::MAX).is_err());
+    }
+
+    async fn request(addr: SocketAddr, path: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(format!("GET /{path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn saturated_listener_resumes_after_absolute_handler_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let entered = Arc::new(Notify::new());
+        let started = entered.clone();
+        let router = Router::new().route("/healthz", get(healthz)).route(
+            "/hold",
+            get(move || async move {
+                started.notify_one();
+                std::future::pending::<()>().await;
+            }),
+        );
+        let (stop, stopped) = oneshot::channel();
+        let server = tokio::spawn(serve(
+            listener,
+            router,
+            1,
+            Duration::from_millis(500),
+            async {
+                stopped.await.unwrap();
+            },
+        ));
+        let mut first = request(addr, "hold").await;
+        timeout(WAIT, entered.notified()).await.unwrap();
+        let mut second = request(addr, "healthz").await;
+        assert!(
+            timeout(Duration::from_millis(80), second.readable())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            timeout(WAIT, first.read_u8())
+                .await
+                .unwrap()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        let mut response = String::new();
+        timeout(WAIT, second.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with("ok\n"));
+        stop.send(()).unwrap();
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_abandons_saturated_connection_without_waiting_for_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone().notified_owned();
+        let router = Router::new().route(
+            "/hold",
+            get(move || async move {
+                stop.notify_one();
+                std::future::pending::<()>().await;
+            }),
+        );
+        let server = tokio::spawn(serve(listener, router, 1, Duration::from_secs(60), stopped));
+        let mut client = request(addr, "hold").await;
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            timeout(WAIT, client.read(&mut [0])).await.unwrap().unwrap(),
+            0
+        );
+    }
 }
