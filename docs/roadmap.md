@@ -19,9 +19,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    the last KV owner, selective sampling readback and cost-aware scheduling.
    Keep a change only if correctness and end-to-end goodput survive. Neither
    the rejected prefill cap nor accuracy-changing FP8 is a new default.
-4. Prove another model against a pinned reference within a measured memory
-   envelope. Qwen4-35B-A3B does not fit a 24 GiB 4090 at BF16 or FP8.
-   Do not infer model support from state descriptors or older Qwen3.8 results.
+4. Use Qwen4-35B-A3B as the lead integration workload. Start the
+   [quantized reference preflight](../benchmarks/qwen4-qualification.md#local-quantized-reference)
+   alongside Gemma regression work. The 24 GiB 4090 cannot hold BF16 or FP8
+   weights, but that does not rule out mixed host/device IQ4 execution.
+   Qualify those configurations separately. State descriptors and Qwen3.8
+   results do not establish Qwen4 support.
 
 See [decision milestones](#decision-milestones) and the
 [competitive matrix](#first-competitive-acceptance-matrix) for selection
