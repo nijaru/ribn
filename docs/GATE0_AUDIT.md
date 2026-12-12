@@ -1,5 +1,8 @@
 # Gate 0 Audit: Pre-Rewrite Baseline, Metal Trace & Salvage Inventory
 
+> Historical evidence only. Commands and feature names refer to the recorded
+> revisions. Use the [verification guide](README.md#verification) for current gates.
+
 **Audited commit:** `6ec66052a12ec98275366438c3bf3951724acbf2` (`main`)  
 **Date:** 2026-12-08  
 **Hardware:** Apple M3 Max (40-core GPU, Metal 4, 128 GiB unified memory), macOS 26.7.3 (`25G342`)  

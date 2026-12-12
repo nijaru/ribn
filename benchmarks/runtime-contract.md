@@ -1,8 +1,36 @@
 # Runtime contract verification
 
-Historical device runs used `run-gemma` and `serve-gemma` on their recorded
-revisions. Current CLI equivalents are `run <package-dir>` and
-`serve <package-dir>` with the same model and transport options.
+## Current workspace
+
+Start with the [host verification gate](../docs/README.md#verification).
+For device qualification use a dedicated, idle target and the full pinned
+Gemma 4 E4B IT BF16 snapshot. Set `RIBN_GEMMA4_E4B` to the checkpoint
+directory, unset `RIBN_TRUNCATE_LAYERS`, and run tests serially.
+
+```sh
+# Linux CUDA with nvcc
+cargo test --locked --release -p ribn-cuda --features cuda --test cuda_parity -- --test-threads=1
+cargo test --locked --release -p ribn-cuda --features cuda --test real_model_parity -- --ignored --test-threads=1
+
+# macOS Metal
+cargo test --locked --release -p ribn-metal --test metal_parity -- --test-threads=1
+cargo test --locked --release -p ribn-metal --test real_model_parity -- --ignored --test-threads=1
+```
+
+A skipped probe or zero selected tests is not a pass. Record the revision,
+toolchain, device, snapshot hash, effective limits and actual test counts.
+Parity is necessary but does not exercise the complete CLI loading and
+transport path. Also test cold first request, repeated requests, mixed
+lengths, saturation, disconnect and teardown via the [server](../docs/serving.md).
+Compare matched prompt IDs, output budgets and answer quality before using
+the [competitive matrix](../docs/roadmap.md#first-competitive-acceptance-matrix).
+Report latency distributions and sustainable goodput, not just peak throughput.
+
+## Historical verification record
+
+Everything below describes older revisions, including removed crates,
+commands and tests. Use those revisions for reproduction. There is no
+current `run` or `bench` command.
 
 ## Host-only gates
 

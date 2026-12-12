@@ -1,58 +1,52 @@
 # Ribn
 
-Ribn is an early Rust inference engine for serving models across hardware.
-`ribn serve` runs Gemma 4 E4B BF16 SafeTensors checkpoints on Apple silicon
-(Metal) or Linux NVIDIA (`--features cuda`, `sm_89`+); it is not a
-general-purpose format loader.
-[Qwen4-35B-A3B](benchmarks/qwen4-qualification.md) is the flagship integration target
-and is not yet supported.
+Ribn is a Rust inference engine for serving text on a single GPU. The current
+server loads the Gemma 4 text tower from local SafeTensors. Linux CUDA is the
+primary performance target; macOS Metal is the local and regression backend.
+The CPU runner is a numerical reference, not a serving option.
 
 ## Try it
 
-Use the Rust toolchain pinned in `rust-toolchain.toml`. Ribn takes a local model
-path: `inspect MODEL` examines it, `run MODEL` streams one reply, and
-`serve MODEL` starts a loopback HTTP server. Add `--help` to any command for
-its options.
-
-If you already have a GGUF file, inspect its metadata without a GPU. This does
-not check whether Ribn can run the model.
+Use the [pinned Rust toolchain](rust-toolchain.toml). These commands need
+neither a model nor a GPU:
 
 ```sh
-cargo run --locked -p ribn-cli -- inspect /path/model.gguf
+cargo run --locked -p ribn-cli -- serve --help
+cargo run --locked -p ribn-cli -- verify
 ```
 
-### Qwen3.8 on NVIDIA CUDA
+`verify` checks a small CPU linear operation and scheduler prefix reuse.
+It does not run a checkpoint, compare devices or measure serving speed.
 
-Use `Qwen3.8-27B-UD-Q4_K_M.gguf` from `unsloth/Qwen3.8-27B-GGUF` (16.46 GB).
-The [device qualification](benchmarks/runtime-contract.md#device-re-execution-2026-10-16-dc4aed0)
-records the artifact hash and tested RTX 4090 setup. You need a CUDA-capable
-NVIDIA GPU with enough memory for the model and request state.
+For generation, start with a local **Gemma 4 E4B IT BF16** directory containing
+`config.json`, `model.safetensors` and `tokenizer.json`. Keep the checkpoint's
+`generation_config.json` with it for special token IDs. Build for your host:
 
 ```sh
-cargo run --locked --release -p ribn-cli --features cuda -- \
-  run /path/Qwen3.8-27B-UD-Q4_K_M.gguf --prompt 'Explain a mutex.' --max-tokens 128
+# Linux with the CUDA toolkit, nvcc and a supported NVIDIA GPU (target: sm_89+)
+cargo build --release --locked -p ribn-cli --features cuda
+
+# Or macOS on Apple silicon
+cargo build --release --locked -p ribn-cli
 ```
 
-### Gemma 4 on Apple silicon or NVIDIA CUDA
-
-Use the `google/gemma-4-E4B-it` BF16 SafeTensors snapshot specified in the
-[artifact manifest](benchmarks/gemma4-reference/model.toml). Pass the local
-snapshot directory, not the individual weights file. The BF16 weights file
-alone is about 16 GB; allow additional memory for execution. On macOS, use
-`inspect /path/to/package` with `--features metal` to calculate the requested
-resident layout without loading weights or initializing Metal.
+Start a loopback server, then send a request from another terminal:
 
 ```sh
-cargo run --locked --release -p ribn-cli --features metal -- \
-  run /path/to/gemma-4-E4B-it --prompt 'Explain a mutex.' --max-tokens 128
+target/release/ribn serve /path/to/checkpoint --model-name gemma \
+  --max-model-len 2048 --max-concurrency 1
 ```
 
-Use `--features cuda` instead of `--features metal` on NVIDIA. `--raw` selects
-plain completion instead of chat; `--file` and piped stdin also work. Input over
-the 256 KiB envelope (including the role in chat mode) is rejected, not truncated.
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gemma","messages":[{"role":"user","content":"What is a prefix cache?"}],"max_tokens":64}'
+```
 
-See [serving](docs/serving.md) for the loopback HTTP quickstart and supported
-completion/chat subset. Sampling support depends on the executor. The server
-is not for public exposure.
+The [serving guide](docs/serving.md) covers streaming, API limits and memory
+settings. Ribn does not download models, serve GGUF or expose a public network
+endpoint. Qwen4 is a [qualification target](benchmarks/qwen4-qualification.md),
+not a supported checkpoint.
 
-[Maintainer guide](docs/README.md) · [Apache-2.0](LICENSE)
+See the [source map](docs/architecture.md), [verification guide](docs/README.md)
+and [roadmap](docs/roadmap.md) for implementation status and performance evidence.

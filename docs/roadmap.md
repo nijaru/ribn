@@ -7,6 +7,34 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
+1. Requalify the consolidated host runtime on the actual device paths.
+   Start with cold and warm Gemma 4 E4B BF16 parity, then check the served
+   prompt IDs, common-history logits, answers, cancellation and memory recovery.
+   Test both direct launch and graph reuse. Host tests do not renew device evidence.
+2. Reproduce matched latency-objective goodput against contemporaneous
+   incumbents. The earlier paired c32 runs measured 41.69–43.20 req/s vs
+   vLLM 59.90, median ITL 44–45 vs 30.1 ms. Passing the synthetic SLO16
+   cases did not close that gap. Resolve SGLang input-ID differences first.
+3. Use profiles to choose between reducing discarded Gemma prompt work after
+   the last KV owner, selective sampling readback and cost-aware scheduling.
+   Keep a change only if correctness and end-to-end goodput survive. Neither
+   the rejected prefill cap nor accuracy-changing FP8 is a new default.
+4. Prove another model against a pinned reference within a measured memory
+   envelope. Qwen4-35B-A3B does not fit a 24 GiB 4090 at BF16 or FP8.
+   Do not infer model support from state descriptors or older Qwen3.8 results.
+
+See [decision milestones](#decision-milestones) and the
+[competitive matrix](#first-competitive-acceptance-matrix) for selection
+criteria. Distributed execution, disaggregation and storage tiers remain
+conditional. [Architecture](architecture.md) and [serving](serving.md) own
+current implementation status and CLI behavior.
+
+## Prior delivery and qualification record
+
+The dated entries below describe their original revisions. Older numbered
+work items include superseded implementations and proposals; they are not
+the current backlog. Preserve the measurements and rejection criteria.
+
 **Status (2026-12-09, merged to `main` 2026-12-10):** the six-crate v2 workspace
 replaced the v0 tree on `main` (the numbered order below predates it and
 remains the reference for unfinished items). Delivered: 6-crate
