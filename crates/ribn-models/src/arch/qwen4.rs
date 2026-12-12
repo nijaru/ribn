@@ -15,25 +15,43 @@ const DIM: usize = 128;
 const EPS: f32 = 1e-6;
 const SCALE: f32 = 0.088_388_346; // 1/sqrt(128)
 
-/// Batched pointwise operations for differential replay of the branch mixers
-/// and recurrent convolution. Inputs and outputs are FP32, before BF16 rounding.
+/// FP32 operations whose device rounding can change a subsequent BF16 or
+/// quantized value. The differential probe only sees these scalar operands.
 #[derive(Clone, Copy)]
-pub enum Activation {
+pub enum Pointwise {
     Sigmoid,
     Silu,
+    Rsqrt,
+    Exp2,
+    Exp,
+    Softplus,
+    Sin,
+    Cos,
 }
 
-impl Activation {
+pub type Math<'a> = dyn FnMut(Pointwise, &mut [f32]) + 'a;
+
+impl Pointwise {
     pub fn host(self, row: &mut [f32]) {
         for x in row {
-            // SiLU divides directly; multiplying by a rounded reciprocal
-            // can move a convolution value across a BF16 midpoint.
-            let numerator = match self {
-                Self::Sigmoid => 1.,
-                Self::Silu => *x,
+            *x = match self {
+                Self::Sigmoid => 1. / (1. + (-*x).exp()),
+                // Direct division and multiplication by sigmoid round differently.
+                Self::Silu => *x / (1. + (-*x).exp()),
+                Self::Rsqrt => f64::from(*x).sqrt().recip() as f32,
+                Self::Exp2 => x.exp2(),
+                Self::Exp => x.exp(),
+                Self::Softplus if *x > 20. => *x,
+                Self::Softplus => x.exp().ln_1p(),
+                Self::Sin => x.sin(),
+                Self::Cos => x.cos(),
             };
-            *x = numerator / (1. + (-*x).exp());
         }
+    }
+
+    fn scalar(self, math: &mut Math<'_>, mut x: f32) -> f32 {
+        math(self, std::slice::from_mut(&mut x));
+        x
     }
 }
 
@@ -135,13 +153,25 @@ pub fn delta_step(
     log_decay: f32,
     beta: f32,
 ) -> [f32; DIM] {
-    let normalize = |x: [f32; DIM], gain: f32| {
-        let scale = gain * (warp_dot(&x, &x) + EPS).sqrt().recip();
+    delta_with(state, q, k, v, log_decay, beta, &mut Pointwise::host)
+}
+
+fn delta_with(
+    state: &mut [[f32; DIM]; DIM],
+    q: &[u16; DIM],
+    k: &[u16; DIM],
+    v: &[u16; DIM],
+    log_decay: f32,
+    beta: f32,
+    math: &mut Math<'_>,
+) -> [f32; DIM] {
+    let mut normalize = |x: [f32; DIM], gain: f32| {
+        let scale = gain * Pointwise::Rsqrt.scalar(math, warp_dot(&x, &x) + EPS);
         x.map(|a| a * scale)
     };
     let q = normalize(q.map(bf16_to_f32), SCALE);
     let k = normalize(k.map(bf16_to_f32), 1.);
-    let decay = log_decay.exp();
+    let decay = Pointwise::Exp.scalar(math, log_decay);
     std::array::from_fn(|j| {
         let row = &mut state[j];
         for x in &mut *row {

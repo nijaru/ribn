@@ -307,12 +307,12 @@ branches matched exactly. Across 32 block steps the worst mixed-input
 relative L2 was 7.39e-9 (block 1, position 2051). Projected outputs had
 zero relative L2. All 256 ordered expert choices, 4,096 sparse ranks and
 32 final BF16 branch arrays matched exactly. Worst FP32 recurrent carry
-relative L2 was 1.36e-7. Matching warp reductions fixed block 6; block 7
+relative L2 was 1.35e-7. Matching warp reductions fixed block 6; block 7
 also needed single-rounding reciprocal RMS and closer simulation of tensor
 core accumulation. The CPU eight-product alignment model is an approximation,
 not a hardware guarantee.
 
-**Full decode gate: failed.** `RIBN_FULL=1` adds the remaining base blocks
+**Full decode replay: exact with CUDA pointwise math only.** `RIBN_FULL=1` adds the remaining base blocks
 and output head (not the optional prediction block). The replay advances
 four positions per layer so it only needs one layer's weights and history
 at a time. It records numerical failures but continues on the same input
@@ -327,34 +327,49 @@ IDs without resetting branches, carry, KV or selected experts.
   feed-forward mixer on identical residuals found one differing BF16
   channel. At position 2053 the block-8 projection itself differed.
   The first ordered expert mismatch was at block 10, position 2053.
-  Overall 74 of 160 ordered expert lists differed.
-- Propagated logit relative L2 was 0.02295, 0.02699, 0.01825 and 0.02540;
-  worst absolute error was 0.375. Top one matched at every position, but
+  Overall 72 of 160 ordered expert lists differed.
+- Propagated logit relative L2 was 0.02295, 0.02699, 0.02102 and 0.02554;
+  worst absolute error was 0.4375. Top one matched at every position, but
   no ordered top eight matched. Require relative L2 below 1e-3, maximum
   absolute error below 0.01 and exact ordered top eight, in addition to
   the intermediate checks. Top-one agreement is not a pass.
 
-**CUDA activation control.** On the same RTX 4090 with CUDA 13.4.92,
-the [pointwise probe](qwen4_pointwise.cu) evaluates only mixer SiLU,
-mixer sigmoid (including injection) and recurrent convolution SiLU.
-It receives Rust-computed FP32 operands, not captured activations. The
-host still computes the projections, recurrent updates, sparse attention,
-experts and output head. The CPU-only gate above never invokes the probe.
+**CUDA pointwise control: passed.** On an RTX 4090 with CUDA 13.4.92,
+`cuda_pointwise_token_to_logits` matched Seppia at positions 2050–2053
+on the pinned UD-IQ4_XS shards. All 160 block outputs, ordered expert
+IDs and routing weights matched, as did the 120 recurrent carries,
+40 sparse rank lists, appended KV rows, index pools, recurrent and
+sparse head outputs, final mixed rows and all 993,280 vocabulary logits.
+The control requires numerical equality for logits, not just the
+CPU-only error bounds. No captured intermediate replaces a computed row.
 
-- At block 8, position 2051, CUDA sigmoid corrected the feed-forward
-  mixer's channel 396. Leaving injection sigmoid on the host still gave
-  a residual relative L2 of 5.16e-8. At position 2053, convolution channel
-  3418 had the same FP32 input (`0xbd4da980`), but host and device SiLU
-  rounded to BF16 `0xbcc9` and `0xbcc8` respectively.
-- `cuda_activation_prefix` matched all four residual rows through block 9.
-  `cuda_activation_token_to_logits` failed at block 10, position 2052:
-  the projected update and post-attention branches matched, but the
-  feed-forward mixed row differed (relative L2 6.22e-5). Ordered experts
-  first differed at block 12, position 2053. Worst logit relative L2 was
-  2.46% and maximum absolute error rose to 0.4375. Neither replay passes.
+The verification build used GCC 16.2.1 with `-allow-unsupported-compiler`
+for both CUDA builds. The commands below use GCC 15 for Seppia instead.
 
-These are decode diagnostics, not a Ribn CUDA model runner, prefill from
-empty state or free-running generation.
+The [probe](qwen4_pointwise.cu) accepts only an operation, a count and
+Rust-computed FP32 operands. It supplies reciprocal square root, sigmoid,
+SiLU, exponential, softplus, approximate base-2 exponential and fast sine
+and cosine. Rust still loads and unpacks weights, reduces dot products,
+advances state, selects experts and computes the output head. The host
+test never invokes this helper.
+
+The first mismatches on identical inputs explain why the distinction matters:
+
+- At block 8, host and device convolution SiLU rounded the same input
+  (`0xbd4da980`) to BF16 `0xbcc9` and `0xbcc8`. At block 10, position
+  2052, a single normalized channel (5596) changed mixed channel 1500.
+  Using device reciprocal square root matched all 320 isolated mixer rows.
+- Sparse attention uses approximate base-2 exponentials, including in its
+  gate. Recurrent decay uses a thresholded softplus and exponential.
+  The shared expert divides directly for SiLU, while routed experts
+  multiply by the rounded sigmoid. Matching these operations moved the
+  first residual mismatch to block 31, position 2051.
+- For projected query and key rotation, reduce the angle with a split
+  2π before fast sine and cosine. Matching this step closed the remaining
+  residual and logit differences on this capture.
+
+This is a numerical control, not a Ribn CUDA model runner, a performance
+measurement, prefill from empty state or free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
@@ -385,17 +400,15 @@ RIBN_REPLAY=1 forward
 cargo test --release -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 export RIBN_PLE_SHARD="${MODEL%-00001-of-00002.gguf}-00002-of-00002.gguf"
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
-  --include-ignored --nocapture --test-threads=1 --skip token_to_logits --skip cuda_activation
+  --include-ignored --nocapture --test-threads=1 --skip token_to_logits
 # Optional pointwise control. Build in the disposable tree without fast math.
 export RIBN_QWEN4_POINTWISE="$SEPPIA/build/qwen4-pointwise"
 nvcc -std=c++17 -arch=sm_89 benchmarks/qwen4_pointwise.cu -o "$RIBN_QWEN4_POINTWISE"
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
-  cuda_activation_prefix --ignored --exact --nocapture
-# Both full gates currently fail. Run separately; --exact keeps the host gate independent.
+  cuda_pointwise_token_to_logits --ignored --exact --nocapture
+# Known failing CPU-only control. Keep it separate from the exact device-math replay.
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
   token_to_logits --ignored --exact --nocapture
-RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
-  cuda_activation_token_to_logits --ignored --exact --nocapture
 ```
 
 ### Hybrid continuation state
