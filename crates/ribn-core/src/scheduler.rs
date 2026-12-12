@@ -1,4 +1,4 @@
-//! Single-worker LPM + aging chunked-prefill scheduler with salted `RadixCache`, preemption,
+//! Single-worker LPM + aging chunked-prefill scheduler with salted `RadixCache`,
 //! cancellation cleanup, fail-fast capacity validation, and fence-gated page reclamation.
 
 use std::collections::{HashMap, VecDeque};
@@ -99,10 +99,7 @@ pub enum StepEvent {
 
 struct WaitingRequest {
     spec: RequestSpec,
-    /// Flattened token sequence (prompt + any previously generated tokens if preempted).
     all_tokens: Vec<u32>,
-    prompt_len: usize,
-    generated_tokens: usize,
     enqueued_step: u64,
 }
 
@@ -121,7 +118,6 @@ struct RunningRequest {
     owned_kv_blocks: Vec<Vec<KvBlock>>,
     /// Pages backing this request's recurrent slots.
     recurrent_pages: Vec<PageId>,
-    admitted_step: u64,
 }
 
 impl RunningRequest {
@@ -163,7 +159,6 @@ pub struct Scheduler {
     in_flight_plan: Option<RankStepPlan>,
     step_id: u64,
     last_fence: FenceId,
-    preemption_count: u64,
 }
 
 impl Scheduler {
@@ -231,7 +226,6 @@ impl Scheduler {
             in_flight_plan: None,
             step_id: 0,
             last_fence: FenceId(0),
-            preemption_count: 0,
         })
     }
 
@@ -289,54 +283,36 @@ impl Scheduler {
         self.running.len()
     }
 
-    #[must_use]
-    pub const fn preemption_count(&self) -> u64 {
-        self.preemption_count
-    }
-
-    /// Enqueue a new request into the waiting queue. Fails fast if prompt exceeds `max_model_len`.
-    pub fn enqueue(&mut self, spec: RequestSpec) -> Result<()> {
+    /// Admission owns one token history. An ID stays reserved through settlement,
+    /// including when its planned row was cancelled before execution.
+    pub fn enqueue(&mut self, mut spec: RequestSpec) -> Result<()> {
+        if self.waiting.iter().any(|r| r.spec.req_id == spec.req_id)
+            || self.running.iter().any(|r| r.spec.req_id == spec.req_id)
+            || self
+                .in_flight_plan
+                .as_ref()
+                .is_some_and(|p| p.seqs.iter().any(|s| s.req_id == spec.req_id.0))
+        {
+            return Err(RibnError::InvalidArgument("duplicate request id".into()));
+        }
         let mut all_tokens = Vec::new();
-        for span in &spec.inputs {
-            match span {
-                InputSpan::Tokens(toks) => all_tokens.extend_from_slice(toks),
-                InputSpan::Embeddings {
-                    content_hash, len, ..
-                } => {
-                    // Represent multimodal embedding positions deterministically in the prefix key.
-                    let base = (*content_hash as u32) | 0x8000_0000;
-                    for i in 0..*len {
-                        all_tokens.push(base.wrapping_add(i));
-                    }
-                }
+        for span in std::mem::take(&mut spec.inputs) {
+            let InputSpan::Tokens(tokens) = span else {
+                return Err(RibnError::InvalidArgument(
+                    "embedding execution is unsupported".into(),
+                ));
+            };
+            if all_tokens.is_empty() {
+                all_tokens = tokens;
+            } else {
+                all_tokens.extend(tokens);
             }
         }
-        if all_tokens.is_empty() {
-            return Err(RibnError::InvalidArgument(
-                "request must contain at least 1 input token".into(),
-            ));
-        }
-        let max_total = all_tokens
-            .len()
-            .saturating_add(spec.sampling.max_tokens as usize);
-        if all_tokens.len() > self.config.max_model_len as usize {
-            return Err(RibnError::InvalidArgument(format!(
-                "prompt length {} exceeds max_model_len {}",
-                all_tokens.len(),
-                self.config.max_model_len
-            )));
-        }
-        if max_total > self.config.max_model_len as usize && spec.sampling.max_tokens == 0 {
-            return Err(RibnError::InvalidArgument(
-                "request exceeds max_model_len".into(),
-            ));
-        }
-        let prompt_len = all_tokens.len();
+        spec.sampling
+            .validate(all_tokens.len(), self.config.max_model_len)?;
         self.waiting.push(WaitingRequest {
             spec,
             all_tokens,
-            prompt_len,
-            generated_tokens: 0,
             enqueued_step: self.step_id,
         });
         Ok(())
@@ -350,8 +326,8 @@ impl Scheduler {
             return Ok(Some(StepEvent::Finished {
                 req_id,
                 reason: FinishReason::Cancelled,
-                prompt_tokens: req.prompt_len,
-                generated_tokens: req.generated_tokens,
+                prompt_tokens: req.all_tokens.len(),
+                generated_tokens: 0,
             }));
         }
         if let Some(pos) = self.running.iter().position(|r| r.spec.req_id == req_id) {
@@ -381,7 +357,7 @@ impl Scheduler {
     }
 
     /// Build the next [`RankStepPlan`] enforcing decode priority, strict `max_tokens_per_step`
-    /// chunked-prefill budgeting, salted LPM + aging admission, and preemption under memory pressure.
+    /// chunked-prefill budgeting, salted LPM + aging admission, and unpinned prefix eviction.
     pub fn plan_step(&mut self) -> Result<Option<RankStepPlan>> {
         if self.in_flight_plan.is_some() {
             return Err(RibnError::Execution(
@@ -435,23 +411,22 @@ impl Scheduler {
         seqs: &mut Vec<SeqStep>,
         scheduled_req_ids: &mut Vec<RequestId>,
     ) -> Result<()> {
-        let mut idx = 0;
-        while idx < self.running.len() && *remaining_budget > 0 {
+        for idx in 0..self.running.len() {
+            if *remaining_budget == 0 {
+                break;
+            }
             if !self.running[idx].is_decoding() {
-                idx += 1;
                 continue;
             }
             let req_id = self.running[idx].spec.req_id;
             let needed_blocks = self.additional_kv_blocks_needed(&self.running[idx], 1);
-            if !self.ensure_kv_blocks_with_preemption(req_id, needed_blocks, scheduled_req_ids)? {
-                idx += 1;
-                continue;
+            if !self.try_ensure_free_pages(needed_blocks * self.kv_pages_per_logical_block())? {
+                return Err(RibnError::Execution(
+                    "reserved decode capacity unavailable".into(),
+                ));
             }
-            let Some(cur_idx) = self.running.iter().position(|r| r.spec.req_id == req_id) else {
-                continue;
-            };
-            self.allocate_additional_kv_blocks(cur_idx, needed_blocks)?;
-            let req = &self.running[cur_idx];
+            self.allocate_additional_kv_blocks(idx, needed_blocks)?;
+            let req = &self.running[idx];
             let pos = req.computed_tokens as u32;
             let token_id = *req.all_tokens.last().expect("running req has tokens");
             seqs.push(SeqStep {
@@ -467,7 +442,6 @@ impl Scheduler {
             });
             scheduled_req_ids.push(req_id);
             *remaining_budget -= 1;
-            idx = cur_idx + 1;
         }
         Ok(())
     }
@@ -614,15 +588,14 @@ impl Scheduler {
 
             let running_req = RunningRequest {
                 spec: waiting_req.spec,
+                prompt_len: waiting_req.all_tokens.len(),
                 all_tokens: waiting_req.all_tokens,
-                prompt_len: waiting_req.prompt_len,
-                generated_tokens: waiting_req.generated_tokens,
+                generated_tokens: 0,
                 computed_tokens: prefix.matched_tokens,
                 cached_prefix_tokens: prefix.matched_tokens,
                 pinned_nodes: prefix.nodes,
                 owned_kv_blocks,
                 recurrent_pages,
-                admitted_step: current_step,
             };
 
             let start = running_req.computed_tokens;
@@ -697,6 +670,11 @@ impl Scheduler {
                     "unexpected completion row for non-emitting request {req_id}"
                 )));
             }
+            if tokens.len() > 1 {
+                return Err(RibnError::Execution(
+                    "expected one sampled token per emitting sequence".into(),
+                ));
+            }
             if tokens.is_empty() && expect_row(seq) && is_running(*req_id) {
                 return Err(RibnError::Execution(format!(
                     "malformed completion row for request {req_id}: empty token list"
@@ -713,7 +691,7 @@ impl Scheduler {
         }
         if let Some(rows) = logprobs {
             let mut seen_lp: Vec<u64> = Vec::with_capacity(rows.len());
-            for (req_id, _lps) in rows {
+            for (req_id, lps) in rows {
                 if seen_lp.contains(req_id) {
                     return Err(RibnError::Execution(format!(
                         "duplicate logprob row for request {req_id}"
@@ -726,11 +704,34 @@ impl Scheduler {
                         plan.step_id
                     )));
                 };
+                if seq
+                    .sampling
+                    .top_logprobs
+                    .is_none_or(|k| lps.top.len() > usize::from(k))
+                    || !lps.sampled_logprob.is_finite()
+                    || lps.top.iter().any(|(_, lp)| !lp.is_finite())
+                {
+                    return Err(RibnError::Execution(format!(
+                        "invalid logprob report for request {req_id}"
+                    )));
+                }
                 if !expect_row(seq) && is_running(*req_id) {
                     return Err(RibnError::Execution(format!(
                         "unexpected logprob row for non-emitting request {req_id}"
                     )));
                 }
+            }
+        }
+        for seq in &plan.seqs {
+            if expect_row(seq)
+                && is_running(seq.req_id)
+                && seq.sampling.top_logprobs.is_some()
+                && !logprobs.is_some_and(|rows| rows.iter().any(|(id, _)| *id == seq.req_id))
+            {
+                return Err(RibnError::Execution(format!(
+                    "missing logprob report for request {}",
+                    seq.req_id
+                )));
             }
         }
         Ok(())
@@ -923,47 +924,6 @@ impl Scheduler {
         Ok(self.arena.free_pages() >= needed_pages)
     }
 
-    fn ensure_kv_blocks_with_preemption(
-        &mut self,
-        protected_req_id: RequestId,
-        needed_blocks: usize,
-        scheduled_req_ids: &[RequestId],
-    ) -> Result<bool> {
-        let needed_pages = needed_blocks * self.kv_pages_per_logical_block();
-        if self.try_ensure_free_pages(needed_pages)? {
-            return Ok(true);
-        }
-        // Preempt most recently admitted running request other than `protected_req_id`.
-        while self.arena.free_pages() < needed_pages {
-            let victim_pos = self
-                .running
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| {
-                    r.spec.req_id != protected_req_id && !scheduled_req_ids.contains(&r.spec.req_id)
-                })
-                .max_by_key(|(_, r)| r.admitted_step)
-                .map(|(i, _)| i);
-            let Some(vpos) = victim_pos else {
-                return Ok(false);
-            };
-            let victim = self.running.remove(vpos);
-            self.preemption_count += 1;
-            let req_back = WaitingRequest {
-                spec: victim.spec.clone(),
-                all_tokens: victim.all_tokens.clone(),
-                prompt_len: victim.prompt_len,
-                generated_tokens: victim.generated_tokens,
-                enqueued_step: victim.admitted_step,
-            };
-            self.release_running_resources(victim, self.last_fence)?;
-            self.waiting.push(req_back);
-            // Evict any newly unpinned leaves if needed.
-            let _ = self.try_ensure_free_pages(needed_pages)?;
-        }
-        Ok(self.arena.free_pages() >= needed_pages)
-    }
-
     fn release_running_resources(&mut self, req: RunningRequest, fence_id: FenceId) -> Result<()> {
         if !req.pinned_nodes.is_empty() {
             self.radix.unpin_nodes(&req.pinned_nodes)?;
@@ -986,10 +946,13 @@ impl Scheduler {
         for (i, req) in self.waiting.iter().enumerate() {
             let waited = current_step.saturating_sub(req.enqueued_step);
             let aged = waited >= self.config.max_wait_steps;
-            let lpm_depth = self
-                .radix
-                .match_prefix(req.spec.namespace, &req.all_tokens, true)
-                .matched_tokens;
+            let lpm_depth = if self.layout.has_recurrent_slots() {
+                0
+            } else {
+                self.radix
+                    .match_prefix(req.spec.namespace, &req.all_tokens, true)
+                    .matched_tokens
+            };
             // Higher `aged` first; if aged, oldest enqueued first; otherwise highest LPM depth,
             // then oldest enqueued first.
             let is_better = match best_key {

@@ -472,7 +472,7 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
 }
 
 #[test]
-fn scheduler_stress_1000_requests_with_preemption_and_cancellations_leaks_zero_pages() {
+fn scheduler_stress_1000_requests_with_prefix_eviction_and_cancellations_leaks_zero_pages() {
     let layout = simple_kv_layout(4, 2, 64);
     let total_pages = 16u32;
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, total_pages).unwrap();
@@ -1297,6 +1297,59 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
 }
 
 #[test]
+fn admission_and_logprob_contracts_hold_before_commit() {
+    let mut scheduler = Scheduler::new(
+        SchedulerConfig {
+            max_concurrency: 1,
+            max_model_len: 8,
+            ..SchedulerConfig::default()
+        },
+        simple_kv_layout(4, 2, 64),
+        PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 2).unwrap(),
+    )
+    .unwrap();
+    let mut spec = RequestSpec {
+        req_id: RequestId(1),
+        namespace: ns(1),
+        inputs: vec![InputSpan::Tokens(vec![10; 6])],
+        sampling: SamplingParams {
+            max_tokens: 0,
+            top_logprobs: Some(0),
+            ..SamplingParams::default()
+        },
+        eos_token_ids: vec![999],
+        grammar_mask: None,
+    };
+    assert!(scheduler.enqueue(spec.clone()).is_err());
+    spec.sampling.max_tokens = 3;
+    assert!(scheduler.enqueue(spec.clone()).is_err());
+    spec.sampling.max_tokens = 2;
+    scheduler.enqueue(spec.clone()).unwrap();
+    assert!(scheduler.enqueue(spec).is_err());
+    let plan = scheduler.plan_step().unwrap().unwrap();
+    let receipt = StepOutput {
+        step_id: plan.step_id,
+        fence_id: FenceId(1),
+        sampled_tokens: vec![(1, vec![99])],
+        top_logprobs: None,
+    };
+    assert!(scheduler.complete_step(receipt.clone()).is_err());
+    assert_eq!(scheduler.arena().retired_fence(), FenceId(0));
+    scheduler
+        .complete_step(StepOutput {
+            top_logprobs: Some(vec![(
+                1,
+                ribn_core::TokenLogprobs {
+                    sampled_logprob: -1.0,
+                    top: vec![],
+                },
+            )]),
+            ..receipt
+        })
+        .unwrap();
+}
+
+#[test]
 fn complete_step_rejects_malformed_receipts_without_mutating() {
     let layout = simple_kv_layout(4, 2, 64);
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
@@ -1354,6 +1407,7 @@ fn complete_step_rejects_malformed_receipts_without_mutating() {
         (p2.step_id, vec![(1, vec![50]), (1, vec![51])], "duplicate"),
         (p2.step_id, vec![(1, vec![50]), (77, vec![1])], "unexpected"),
         (p2.step_id, vec![(1, vec![])], "empty token list"),
+        (p2.step_id, vec![(1, vec![50, 51])], "one sampled token"),
     ] {
         let err = sched
             .complete_step(StepOutput {
@@ -1651,7 +1705,7 @@ fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
     let cfg = SchedulerConfig {
         max_tokens_per_step: 64,
         max_concurrency: 4,
-        max_model_len: 32,
+        max_model_len: 64,
         max_wait_steps: 3,
         sync_step: true,
         prefill_cap_when_decoding: 8,
