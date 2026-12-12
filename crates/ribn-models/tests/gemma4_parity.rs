@@ -651,7 +651,7 @@ fn planned_arena_matches_real_mixed_forward() {
         for (id, prompt) in [(1, &[1, 2, 3, 4][..]), (2, &[5][..]), (3, &[6, 7][..])] {
             scheduler.enqueue(request(id, prompt, 2)).unwrap();
         }
-        let mut step = scheduler.plan_step().unwrap().unwrap();
+        let mut step = (*scheduler.plan_step().unwrap().unwrap()).clone();
         assert_eq!(step.seqs.len(), 3);
         let limits = SchedulerConfig {
             max_model_len: 64,

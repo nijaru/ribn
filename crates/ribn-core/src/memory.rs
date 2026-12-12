@@ -1,6 +1,6 @@
 //! Uniform physical pages with fence-gated deferred reclamation.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,14 +33,16 @@ enum PageState {
 /// Manages uniform `64 KiB` or `128 KiB` physical pages over a single contiguous registered region.
 ///
 /// Freed pages enter `pending_free` tagged with the step's [`FenceId`] and only return to
-/// `free_list` when [`PageArena::retire_fence`] advances past that fence. This guarantees no
+/// free pool when [`PageArena::retire_fence`] advances past that fence. This guarantees no
 /// in-flight device reader or async overlap step can observe recycled pages.
 #[derive(Debug)]
 pub struct PageArena {
     pub region_id: MemoryRegionId,
     pub page_size_bytes: usize,
     pub total_pages: u32,
-    free_list: Vec<PageId>,
+    /// Disjoint, maximally coalesced half-open ranges keyed by first page.
+    free_runs: BTreeMap<u32, u32>,
+    free_count: usize,
     pending_free: VecDeque<(FenceId, Vec<PageId>)>,
     pending_free_count: usize,
     retired_fence: FenceId,
@@ -67,14 +69,13 @@ impl PageArena {
                 "PageArena total_pages must be > 0".into(),
             ));
         }
-        // Push in reverse order so PageId(0) pops first for deterministic allocation ordering.
-        let free_list = (0..total_pages).rev().map(PageId).collect();
         let page_states = vec![PageState::Free; total_pages as usize];
         Ok(Self {
             region_id,
             page_size_bytes,
             total_pages,
-            free_list,
+            free_runs: BTreeMap::from([(0, total_pages)]),
+            free_count: total_pages as usize,
             pending_free: VecDeque::new(),
             pending_free_count: 0,
             retired_fence: FenceId(0),
@@ -121,7 +122,7 @@ impl PageArena {
     /// Number of immediately allocatable pages.
     #[must_use]
     pub fn free_pages(&self) -> usize {
-        self.free_list.len()
+        self.free_count
     }
 
     /// Number of pages awaiting hardware fence retirement.
@@ -133,7 +134,7 @@ impl PageArena {
     /// Number of currently live (in-use, not free and not pending free) pages.
     #[must_use]
     pub fn in_use_pages(&self) -> usize {
-        (self.total_pages as usize) - self.free_list.len() - self.pending_free_count
+        (self.total_pages as usize) - self.free_count - self.pending_free_count
     }
 
     /// Most recent retired hardware fence.
@@ -147,36 +148,24 @@ impl PageArena {
         if count == 0 {
             return Ok(Vec::new());
         }
-        if self.free_list.len() < count {
+        if self.free_count < count {
             return Err(RibnError::OutOfMemory(format!(
                 "PageArena exhausted: requested {count} pages, free={}, pending_free={}, total={}",
-                self.free_list.len(),
-                self.pending_free_count,
-                self.total_pages
+                self.free_count, self.pending_free_count, self.total_pages
             )));
         }
         // Multi-page allocations must be one contiguous ascending run: device
         // KV addressing reaches a logical block's later pages by byte-offset
         // overflow from the block's first page. Fail loudly when fragmented
         // instead of silently returning a scattered run.
-        let mut run_start: Option<u32> = None;
-        let mut run_len = 0usize;
-        for id in 0..self.total_pages {
-            if self.page_states[id as usize] == PageState::Free {
-                run_len += 1;
-                if run_len == count {
-                    run_start = Some(id + 1 - count as u32);
-                    break;
-                }
-            } else {
-                run_len = 0;
-            }
-        }
-        let Some(start) = run_start else {
+        let Some((&start, &limit)) = self
+            .free_runs
+            .iter()
+            .find(|&(&lo, &hi)| (hi - lo) as usize >= count)
+        else {
             return Err(RibnError::OutOfMemory(format!(
                 "no contiguous run of {count} pages (free={}, total={})",
-                self.free_list.len(),
-                self.total_pages
+                self.free_count, self.total_pages
             )));
         };
         let end = start + count as u32;
@@ -184,14 +173,18 @@ impl PageArena {
         for page in &out {
             self.page_states[page.0 as usize] = PageState::Live;
         }
-        self.free_list.retain(|p| p.0 < start || p.0 >= end);
+        self.free_runs.remove(&start);
+        if end < limit {
+            self.free_runs.insert(end, limit);
+        }
+        self.free_count -= count;
         Ok(out)
     }
 
     /// Defer reclamation of `pages` until `fence_id` has completed on device.
     ///
     /// If `fence_id <= self.retired_fence`, the fence is already retired and the pages return
-    /// immediately to `free_list`. Rejects out-of-range or double-freed page IDs.
+    /// immediately to free pool. Rejects out-of-range or double-freed page IDs.
     pub fn free_deferred(&mut self, fence_id: FenceId, mut pages: Vec<PageId>) -> Result<()> {
         if pages.is_empty() {
             return Ok(());
@@ -220,10 +213,7 @@ impl PageArena {
             }
         }
         if fence_id <= self.retired_fence {
-            for &page in &pages {
-                self.page_states[page.0 as usize] = PageState::Free;
-            }
-            self.free_list.extend(pages);
+            self.reclaim(&pages);
             return Ok(());
         }
 
@@ -235,6 +225,32 @@ impl PageArena {
         Ok(())
     }
 
+    // Free batches were sorted and validated before changing ownership.
+    fn reclaim(&mut self, mut pages: &[PageId]) {
+        self.free_count += pages.len();
+        while let Some(&PageId(first)) = pages.first() {
+            let n = pages
+                .iter()
+                .enumerate()
+                .take_while(|(i, p)| p.0 == first + *i as u32)
+                .count();
+            pages = &pages[n..];
+            let mut end = first + n as u32;
+            self.page_states[first as usize..end as usize].fill(PageState::Free);
+            let mut start = first;
+            if let Some((&lo, &hi)) = self.free_runs.range(..first).next_back()
+                && hi == first
+            {
+                self.free_runs.remove(&lo);
+                start = lo;
+            }
+            if let Some(limit) = self.free_runs.remove(&end) {
+                end = limit;
+            }
+            self.free_runs.insert(start, end);
+        }
+    }
+
     /// Immediately free pages that were never exposed to device execution (e.g., admission rollback).
     pub fn free_immediate(&mut self, pages: Vec<PageId>) -> Result<()> {
         let fence = self.retired_fence;
@@ -242,7 +258,7 @@ impl PageArena {
     }
 
     /// Advance the hardware completion frontier to `fence_id` and return all newly safe pages
-    /// to the shared `free_list`. Returns the number of reclaimed pages.
+    /// to the shared free pool. Returns the number of reclaimed pages.
     pub fn retire_fence(&mut self, fence_id: FenceId) -> usize {
         if fence_id > self.retired_fence {
             self.retired_fence = fence_id;
@@ -253,10 +269,7 @@ impl PageArena {
             if entry_fence <= self.retired_fence {
                 reclaimed += pages.len();
                 self.pending_free_count -= pages.len();
-                for &page in &pages {
-                    self.page_states[page.0 as usize] = PageState::Free;
-                }
-                self.free_list.extend(pages);
+                self.reclaim(&pages);
             } else {
                 remaining.push_back((entry_fence, pages));
             }
