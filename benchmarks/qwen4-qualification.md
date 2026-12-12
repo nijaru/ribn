@@ -154,6 +154,34 @@ RIBN_QWEN4_ORACLE="$work/oracle" RIBN_PLE_SHARD="$RIBN_PLE_SHARD" \
 rm "$work/reference" "$work/oracle" && rmdir "$work"
 ```
 
+### Packed projection CPU check
+
+The [Rust shard reader](../crates/ribn-models/src/arch/qwen4/shard.rs) checks
+shard one's length and the SHA-256 of its aligned directory before reading
+the pinned GGUF v3 tensor records. It checks shape and encoding at lookup
+and reads one selected expert at a time. It is not a general GGUF loader or
+a substitute for the full payload hashes. The 911 offsets and lengths matched
+`gguf==0.19.0` on the pinned public header.
+
+A separate CPU check used bounded public ranges for nine complete matrices:
+block 0 Q5_K QKV+gate, Q8_0 beta+alpha and output; block 3 Q8_0 query+gate,
+key, value and output, plus both BF16 index projections. A disposable harness
+remapped their offsets to a compact file; it did not open a full checkpoint.
+For each matrix with input width 2048 or 4096, compare the Rust projection
+with `gguf.quants.dequantize` followed by a float64 matrix-vector product,
+cast to FP32 then rounded to BF16. Use zero-based channel `i` and two inputs:
+
+1. 127 when `i % 32 == 0`, otherwise `(17*i) % 253 - 126`.
+2. BF16-rounded `sin(0.123*i) * (0.05 + ((i // 32) % 19) / 8)`.
+
+For quantized weights, independently round activations per 32 values:
+`rint(x * (127 / maxabs))` with FP32 scaling and ties to even, then
+multiply by `maxabs * float32(1/127)`. Index projections use BF16 directly.
+Of 26,304 outputs per input, one query+gate value differed on the first
+input and four QKV+gate values on the second. Worst per-matrix relative L2
+was 6.63e-5 and 3.36e-5 respectively. This checks packed arithmetic, not
+agreement with CUDA on live activations.
+
 ### Captured decode replay
 
 The [capture tool](qwen4_capture.py) instruments a disposable copy of
@@ -225,8 +253,8 @@ local: they include checkpoint weights and activations. Delete the disposable
 tree after verification; do not install or serve the instrumented build.
 
 ```sh
-uv run --no-project --python 3.13 --with gguf==0.19.0 python -B \
-  benchmarks/qwen4_capture.py "$SEPPIA" --model-dir "$(dirname "$MODEL")"
+uv run --python 3.13 benchmarks/qwen4_inventory.py --local "$(dirname "$MODEL")"
+python3 benchmarks/qwen4_capture.py "$SEPPIA"
 export PATH="$CUDA_HOME/bin:$PATH"
 cmake -S "$SEPPIA" -B "$SEPPIA/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=89-real -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15 \
@@ -247,6 +275,14 @@ cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 RIBN_QWEN4_SHARD="$MODEL" cargo test -p ribn-models --test qwen4_experts -- \
   --include-ignored --nocapture
 ```
+
+The results above for captured replay used Seppia's projections and the
+original manifest-based weight reads. The current tests read the shard
+directly. Two additional gates are **pending** on fresh captures:
+`native_inputs` compares attention mixing plus Rust input projections to
+the captured per-head inputs; `native_output_to_experts` takes emitted Rust
+heads through Rust output projections and the same coupled expert checks.
+They test each side separately, not a continuous Rust forward.
 
 ### Hybrid continuation state
 

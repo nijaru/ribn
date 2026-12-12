@@ -2,6 +2,9 @@
 //! artifact. Not a registered architecture. See benchmarks/qwen4-qualification.md.
 pub mod decode;
 pub mod experts;
+mod packed;
+pub mod projections;
+pub mod shard;
 
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32};
 use ribn_core::{HostTable, Result, RibnError};
