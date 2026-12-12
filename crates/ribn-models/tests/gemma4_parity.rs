@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use ribn_core::{
     DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace,
-    RequestId, RequestSpec, ResidencyClass, SamplingParams, Scheduler, SchedulerConfig,
-    StateLayout, StepEvent, StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat,
-    WeightStore, kl_divergence,
+    RequestId, RequestSpec, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent,
+    StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat, WeightStore, kl_divergence,
 };
 use ribn_models::{
     AttentionKind, CpuRefModelRunner, Gemma4Architecture, Gemma4Config, Gemma4Instance,
@@ -67,7 +66,6 @@ fn dense(name: &str, shape: &[usize], seed: u32, dtype: DType) -> StoredWeight {
         name: name.to_owned(),
         shape: shape.to_vec(),
         format: WeightFormat::Dense(dtype),
-        residency: ResidencyClass::PinnedDevice,
         data: data.into(),
         scales: None,
     }

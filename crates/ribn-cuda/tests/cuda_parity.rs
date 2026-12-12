@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use ribn_core::{
     DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace,
-    RequestId, RequestSpec, ResidencyClass, SamplingParams, Scheduler, SchedulerConfig,
-    StateLayout, StepEvent, StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat,
-    WeightStore, kl_divergence, max_top_k_logprob_diff,
+    RequestId, RequestSpec, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent,
+    StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat, WeightStore, kl_divergence,
+    max_top_k_logprob_diff,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{
@@ -76,7 +76,6 @@ fn dense(name: &str, shape: &[usize], seed: u32, dtype: DType) -> StoredWeight {
         name: name.to_owned(),
         shape: shape.to_vec(),
         format: WeightFormat::Dense(dtype),
-        residency: ResidencyClass::PinnedDevice,
         data: data.into(),
         scales: None,
     }

@@ -24,7 +24,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    alongside Gemma regression work. The 24 GiB 4090 cannot hold BF16 or FP8
    weights, but that does not rule out mixed host/device IQ4 execution.
    Qualify those configurations separately. State descriptors and Qwen3.8
-   results do not establish Qwen4 support.
+   results do not establish Qwen4 support. The host scheduler can own
+   [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
+   and dense tables support provider-backed row reads. The next integration
+   gate is to validate packed row decoding and compare hybrid state updates
+   with a reference across chunk, page and sparse-selection boundaries.
+   Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
 [competitive matrix](#first-competitive-acceptance-matrix) for selection

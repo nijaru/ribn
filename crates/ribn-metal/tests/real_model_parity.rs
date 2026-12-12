@@ -93,7 +93,7 @@ fn e4b_metal_matches_cpu_greedy() {
             .with_kv_dtype(DType::Bf16),
     );
     let plan = arch.inspect(&cfg, &provider).expect("inspect");
-    let store = WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice)
+    let store = WeightStore::load_from_provider(provider, |_| ResidencyClass::PinnedDevice)
         .expect("weight store");
     let vocab = plan.vocab_size;
     println!(

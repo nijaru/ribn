@@ -1,8 +1,8 @@
 //! Mixture-of-experts block: on-device top-k routing plus grouped expert GEMMs.
 
 use ribn_core::{
-    BufferRef, MoeRoutingBuf, ResidencyClass, Result, RibnError, StoredWeight, TensorView,
-    TensorViewMut, WeightFormat, WeightStore,
+    BufferRef, MoeRoutingBuf, Result, RibnError, StoredWeight, TensorView, TensorViewMut,
+    WeightFormat, WeightStore,
 };
 
 use crate::layers::ffn::{ACTIVATION_DTYPE, GatedActivation};
@@ -243,7 +243,6 @@ pub fn pack_experts(
         name: format!("{prefix}.{PACKED_GATE_UP_SUFFIX}"),
         shape: vec![num_experts as usize, intermediate * 2, hidden],
         format,
-        residency: ResidencyClass::TieredExpert,
         data: gate_up_bytes.into(),
         scales: None,
     })?;
@@ -251,7 +250,6 @@ pub fn pack_experts(
         name: format!("{prefix}.{PACKED_DOWN_SUFFIX}"),
         shape: vec![num_experts as usize, hidden, intermediate],
         format,
-        residency: ResidencyClass::TieredExpert,
         data: down_bytes.into(),
         scales: None,
     })?;

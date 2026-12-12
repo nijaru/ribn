@@ -991,7 +991,7 @@ fn incremental_utf8_and_stop_matcher_and_safetensors_provider() {
     let serialized = safetensors::serialize(BTreeMap::from([("w", tv)]), None).unwrap();
     let provider = SafeTensorsProvider::from_bytes(serialized).unwrap();
     let store =
-        WeightStore::load_from_provider(&provider, |_| ResidencyClass::PinnedDevice).unwrap();
+        WeightStore::load_from_provider(provider, |_| ResidencyClass::PinnedDevice).unwrap();
     assert_eq!(store.len(), 1);
     assert_eq!(store.get("w").unwrap().shape, vec![2, 2]);
     assert_eq!(store.bytes_for_residency(ResidencyClass::PinnedDevice), 16);
