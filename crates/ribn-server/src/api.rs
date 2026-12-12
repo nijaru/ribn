@@ -64,10 +64,15 @@ fn internal_error(message: impl std::fmt::Display) -> Response {
 }
 
 /// Map an engine admission failure: invalid arguments are the client's
-/// fault (400); everything else is an internal fault (500).
+/// fault (400); temporary capacity limits are service unavailability (503).
 fn submit_error(err: RibnError) -> Response {
     match err {
         RibnError::InvalidArgument(_) => bad_request(err),
+        RibnError::CapacityExceeded(_) => (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": err.to_string(), "type": "server_error"}})),
+        )
+            .into_response(),
         _ => internal_error(err),
     }
 }
@@ -144,6 +149,65 @@ fn render_chat_prompt(tokenizer: &dyn TokenizerBridge, messages: &[ChatMessage])
     tokenizer.render_chat(&pairs)
 }
 
+const MISSING_FINISH: &str = "stream ended without a finish event";
+
+/// A closed mailbox is not proof of success. Stop after the first terminal,
+/// even if the producer fails to close, and turn premature EOF into failure.
+fn terminal_stream<S: futures_util::Stream<Item = StreamEvent> + Unpin>(
+    stream: S,
+) -> impl futures_util::Stream<Item = StreamEvent> {
+    futures_util::stream::unfold(Some(stream), |state| async move {
+        let mut stream = state?;
+        let event = stream.next().await.unwrap_or_else(|| StreamEvent::Failed {
+            message: MISSING_FINISH.to_owned(),
+        });
+        let next = matches!(event, StreamEvent::Token { .. }).then_some(stream);
+        Some((event, next))
+    })
+}
+
+struct Generation {
+    text: String,
+    reason: FinishReason,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+}
+
+async fn collect(
+    mut stream: impl futures_util::Stream<Item = StreamEvent> + Unpin,
+    mut on_logprobs: impl FnMut(u32, &str, TokenLogprobs, usize),
+) -> Result<Generation, Response> {
+    let mut text = String::new();
+    loop {
+        match stream.next().await {
+            Some(StreamEvent::Token {
+                token_id,
+                text: delta,
+                logprobs,
+            }) => {
+                if let Some(lps) = logprobs {
+                    on_logprobs(token_id, &delta, lps, text.len());
+                }
+                text.push_str(&delta);
+            }
+            Some(StreamEvent::Finished {
+                reason,
+                prompt_tokens,
+                completion_tokens,
+            }) => {
+                return Ok(Generation {
+                    text,
+                    reason,
+                    prompt_tokens,
+                    completion_tokens,
+                });
+            }
+            Some(StreamEvent::Failed { message }) => return Err(internal_error(message)),
+            None => return Err(internal_error(MISSING_FINISH)),
+        }
+    }
+}
+
 fn finish_reason_str(reason: FinishReason) -> &'static str {
     match reason {
         FinishReason::Eos | FinishReason::Stop => "stop",
@@ -206,7 +270,9 @@ impl ResponseFormat {
     /// Extract the JSON schema, rejecting unsupported format kinds.
     pub fn schema(&self) -> Result<Option<Value>, String> {
         match self.kind.as_str() {
-            "text" | "json_object" => Ok(None),
+            "text" if self.json_schema.is_none() => Ok(None),
+            "json_object" if self.json_schema.is_none() => Ok(Some(json!({"type":"object"}))),
+            "text" | "json_object" => Err("'json_schema' requires type 'json_schema'".into()),
             "json_schema" => match &self.json_schema {
                 Some(spec) => Ok(Some(spec.schema.clone())),
                 None => Err("response_format json_schema requires a 'schema' field".to_string()),
@@ -247,7 +313,8 @@ pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -276,6 +343,12 @@ pub async fn chat_completions(
         Ok(req) => req,
         Err(resp) => return resp,
     };
+    if request.model != state.model_name {
+        return unknown_model(&request.model);
+    }
+    if !request.stream && request.stream_options.is_some() {
+        return bad_request("'stream_options' requires 'stream': true");
+    }
     if request.messages.is_empty() {
         return bad_request("'messages' must contain at least one message");
     }
@@ -319,6 +392,9 @@ pub async fn chat_completions(
             id,
             model,
             Arc::clone(&state.tokenizer),
+            request
+                .stream_options
+                .is_some_and(|opts| opts.include_usage),
         ))
         .into_response()
     } else {
@@ -339,58 +415,46 @@ fn chat_sse_stream(
     id: String,
     model: String,
     tokenizer: Arc<dyn TokenizerBridge>,
+    include_usage: bool,
 ) -> futures_util::stream::BoxStream<
     'static,
     Result<axum::response::sse::Event, std::convert::Infallible>,
 > {
-    stream.flat_map(move |event| {
-                let chunk = match &event {
-                    StreamEvent::Token {
-                        token_id,
-                        text,
-                        logprobs,
-                    } => {
-                        let mut chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [{ "index": 0, "delta": { "content": text }, "finish_reason": null }],
-                        });
-                        if let Some(lps) = logprobs {
-                            chunk["choices"][0]["delta"]["logprobs"] = json!({
-                                "content": [chat_logprob_entry(
-                                    tokenizer.as_ref(),
-                                    *token_id,
-                                    text,
-                                    lps,
-                                )],
-                            });
-                        }
-                        chunk
-                    }
-                    StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "model": model,
-                        "choices": [{ "index": 0, "delta": {}, "finish_reason": finish_reason_str(*reason) }],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                        },
-                    }),
-                    StreamEvent::Failed { message } => json!({
-                        "error": { "message": message, "type": "server_error" },
-                    }),
-                };
-                let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
-                    vec![Ok(sse_event(&chunk))];
-                if matches!(event, StreamEvent::Finished { .. } | StreamEvent::Failed { .. }) {
-                    events.push(Ok(sse_done()));
+    let role = sse_event(&json!({
+        "id": id, "object": "chat.completion.chunk", "model": model,
+        "choices": [{"index":0,"delta":{"role":"assistant"},"finish_reason":null}],
+    }));
+    let chunks = terminal_stream(stream).flat_map(move |event| {
+        let chunk = |choice: Value| sse_event(&json!({
+            "id": id, "object": "chat.completion.chunk", "model": model, "choices": [choice],
+        }));
+        let mut events = Vec::new();
+        match event {
+            StreamEvent::Token { token_id, text, logprobs } => {
+                let mut choice = json!({"index":0,"delta":{"content":text},"finish_reason":null});
+                if let Some(lps) = logprobs {
+                    choice["logprobs"] = json!({"content":[chat_logprob_entry(tokenizer.as_ref(),token_id,&text,&lps)]});
                 }
-                futures_util::stream::iter(events)
-            })
-            .boxed()
+                events.push(Ok(chunk(choice)));
+            }
+            StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => {
+                events.push(Ok(chunk(json!({"index":0,"delta":{},"finish_reason":finish_reason_str(reason)}))));
+                if include_usage {
+                    events.push(Ok(sse_event(&json!({
+                        "id": id, "object":"chat.completion.chunk", "model":model, "choices":[],
+                        "usage":usage_json(prompt_tokens,completion_tokens),
+                    }))));
+                }
+                events.push(Ok(sse_done()));
+            }
+            StreamEvent::Failed { message } => {
+                events.push(Ok(sse_event(&json!({"error":{"message":message,"type":"server_error"}}))));
+                events.push(Ok(sse_done()));
+            }
+        }
+        futures_util::stream::iter(events)
+    });
+    futures_util::stream::iter([Ok(role)]).chain(chunks).boxed()
 }
 
 async fn collect_chat(
@@ -400,46 +464,19 @@ async fn collect_chat(
     tokenizer: Arc<dyn TokenizerBridge>,
     want_logprobs: bool,
 ) -> Response {
-    let mut text = String::new();
-    let mut finish = None;
-    let mut usage = None;
-    let mut lp_entries: Vec<Value> = Vec::new();
-    let mut stream = stream;
-    while let Some(event) = stream.next().await {
-        match event {
-            StreamEvent::Token {
-                token_id,
-                text: delta,
-                logprobs,
-            } => {
-                if want_logprobs && let Some(lps) = &logprobs {
-                    lp_entries.push(chat_logprob_entry(
-                        tokenizer.as_ref(),
-                        token_id,
-                        &delta,
-                        lps,
-                    ));
-                }
-                text.push_str(&delta);
-            }
-            StreamEvent::Finished {
-                reason,
-                prompt_tokens,
-                completion_tokens,
-            } => {
-                finish = Some(finish_reason_str(reason));
-                usage = Some(json!({
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                }));
-                break;
-            }
-            StreamEvent::Failed { message } => return internal_error(message),
-        }
-    }
-    let Some(finish) = finish else {
-        return internal_error("stream ended without a finish event");
+    let mut lp_entries = Vec::new();
+    let Generation {
+        text,
+        reason,
+        prompt_tokens,
+        completion_tokens,
+    } = match collect(stream, |id, delta, lps, _| {
+        lp_entries.push(chat_logprob_entry(tokenizer.as_ref(), id, delta, &lps));
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(response) => return response,
     };
     let mut value = json!({
         "id": id,
@@ -448,13 +485,9 @@ async fn collect_chat(
         "choices": [{
             "index": 0,
             "message": { "role": "assistant", "content": text },
-            "finish_reason": finish,
+            "finish_reason": finish_reason_str(reason),
         }],
-        "usage": usage.unwrap_or_else(|| json!({
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        })),
+        "usage": usage_json(prompt_tokens,completion_tokens),
     });
     if want_logprobs {
         value["choices"][0]["logprobs"] = json!({ "content": lp_entries });
@@ -492,15 +525,19 @@ pub async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String
     if id == state.model_name {
         Json(model_json(&state.model_name)).into_response()
     } else {
-        (
-            axum::http::StatusCode::NOT_FOUND,
-            Json(json!({ "error": {
+        unknown_model(&id)
+    }
+}
+
+fn unknown_model(id: &str) -> Response {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        Json(json!({ "error": {
                 "message": format!("model '{id}' not found"),
                 "type": "invalid_request_error",
             } })),
-        )
-            .into_response()
-    }
+    )
+        .into_response()
 }
 
 /// Completion finish reason: `OpenAI` completions admit only `stop`/`length`
@@ -548,10 +585,8 @@ impl CompletionPrompt {
 pub struct CompletionRequest {
     pub model: String,
     pub prompt: CompletionPrompt,
-    #[serde(default)]
+    #[serde(default, alias = "max_completion_tokens")]
     pub max_tokens: Option<u32>,
-    #[serde(default)]
-    pub max_completion_tokens: Option<u32>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -578,6 +613,12 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
         Ok(req) => req,
         Err(resp) => return resp,
     };
+    if request.model != state.model_name {
+        return unknown_model(&request.model);
+    }
+    if !request.stream && request.stream_options.is_some() {
+        return bad_request("'stream_options' requires 'stream': true");
+    }
     if request.n.is_some_and(|n| n != 1) {
         return bad_request("'n' other than 1 is not supported");
     }
@@ -598,10 +639,7 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
         request.top_p,
         request.top_k,
         request.seed,
-        request
-            .max_tokens
-            .or(request.max_completion_tokens)
-            .unwrap_or(state.default_max_tokens),
+        request.max_tokens.unwrap_or(state.default_max_tokens),
         top_logprobs,
     );
     let engine_request = EngineRequest {
@@ -654,7 +692,7 @@ fn completions_sse_stream(
     Result<axum::response::sse::Event, std::convert::Infallible>,
 > {
     let mut lp_offset = 0usize;
-    stream
+    terminal_stream(stream)
         .flat_map(move |event| {
             let chunk = match &event {
                 StreamEvent::Token { text, logprobs, .. } => {
@@ -720,52 +758,26 @@ async fn collect_completions(
     tokenizer: Arc<dyn TokenizerBridge>,
     want_logprobs: bool,
 ) -> Response {
-    let mut text = String::new();
-    let mut finish = None;
-    let mut usage = None;
-    let mut lp_entries: Vec<(String, TokenLogprobs, usize)> = Vec::new();
-    let mut stream = stream;
-    while let Some(event) = stream.next().await {
-        match event {
-            StreamEvent::Token {
-                text: delta,
-                logprobs,
-                ..
-            } => {
-                if want_logprobs && let Some(lps) = logprobs {
-                    lp_entries.push((delta.clone(), lps, text.len()));
-                }
-                text.push_str(&delta);
-            }
-            StreamEvent::Finished {
-                reason,
-                prompt_tokens,
-                completion_tokens,
-            } => {
-                finish = Some(completion_finish_reason(reason));
-                usage = Some(json!({
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                }));
-                break;
-            }
-            StreamEvent::Failed { message } => return internal_error(message),
-        }
-    }
-    let Some(finish) = finish else {
-        return internal_error("stream ended without a finish event");
+    let mut lp_entries = Vec::new();
+    let Generation {
+        text,
+        reason,
+        prompt_tokens,
+        completion_tokens,
+    } = match collect(stream, |_, delta, lps, offset| {
+        lp_entries.push((delta.to_owned(), lps, offset));
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(response) => return response,
     };
     let mut value = json!({
         "id": id,
         "object": "text_completion",
         "model": model,
-        "choices": [{ "index": 0, "text": text, "finish_reason": finish }],
-        "usage": usage.unwrap_or_else(|| json!({
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "total_tokens": 0,
-        })),
+        "choices": [{ "index": 0, "text": text, "finish_reason": completion_finish_reason(reason) }],
+        "usage": usage_json(prompt_tokens,completion_tokens),
     });
     if want_logprobs {
         value["choices"][0]["logprobs"] = legacy_logprobs_object(tokenizer.as_ref(), &lp_entries);
@@ -826,12 +838,34 @@ pub struct ResponsesRequest {
     pub top_p: Option<f32>,
 }
 
+fn response_status(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Length => "incomplete",
+        FinishReason::Cancelled => "cancelled",
+        FinishReason::Eos | FinishReason::Stop => "completed",
+    }
+}
+
+fn incomplete_details(reason: FinishReason) -> Option<Value> {
+    matches!(reason, FinishReason::Length).then(|| json!({"reason":"max_output_tokens"}))
+}
+
 /// `POST /v1/responses` (stateless by default; streaming SSE and non-streaming).
 pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Bytes) -> Response {
     let request: ResponsesRequest = match parse_body(&body) {
         Ok(req) => req,
         Err(resp) => return resp,
     };
+    if request.model != state.model_name {
+        return unknown_model(&request.model);
+    }
+    if let ResponsesInput::Items(items) = &request.input
+        && items
+            .iter()
+            .any(|item| item.kind.as_deref().is_some_and(|kind| kind != "message"))
+    {
+        return bad_request("only message input items are supported");
+    }
     let prompt = request.input.render();
     if prompt.trim().is_empty() {
         return bad_request("'input' must not be empty");
@@ -861,7 +895,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
     let model = state.model_name.clone();
 
     if request.stream {
-        let sse = stream
+        let sse = terminal_stream(stream)
             .flat_map(move |event| {
                 let events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
                     match &event {
@@ -873,15 +907,16 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
                         StreamEvent::Finished {
                             prompt_tokens,
                             completion_tokens,
-                            ..
+                            reason,
                         } => vec![
                             Ok(sse_event(&json!({
-                                "type": "response.completed",
+                                "type": format!("response.{}",response_status(*reason)),
                                 "response": {
                                     "id": id,
                                     "object": "response",
                                     "model": model,
-                                    "status": "completed",
+                                    "status": response_status(*reason),
+                                    "incomplete_details": incomplete_details(*reason),
                                     "usage": {
                                         "input_tokens": prompt_tokens,
                                         "output_tokens": completion_tokens,
@@ -910,42 +945,27 @@ async fn collect_responses(
     id: String,
     model: String,
 ) -> Response {
-    let mut text = String::new();
-    let mut usage = None;
-    let mut stream = stream;
-    while let Some(event) = stream.next().await {
-        match event {
-            StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
-            StreamEvent::Finished {
-                prompt_tokens,
-                completion_tokens,
-                ..
-            } => {
-                usage = Some(json!({
-                    "input_tokens": prompt_tokens,
-                    "output_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                }));
-                break;
-            }
-            StreamEvent::Failed { message } => return internal_error(message),
-        }
-    }
+    let Generation {
+        text,
+        reason,
+        prompt_tokens,
+        completion_tokens,
+    } = match collect(stream, |_, _, _, _| {}).await {
+        Ok(result) => result,
+        Err(response) => return response,
+    };
     Json(json!({
         "id": id,
         "object": "response",
         "model": model,
-        "status": "completed",
+        "status": response_status(reason),
+        "incomplete_details": incomplete_details(reason),
         "output": [{
             "type": "message",
             "role": "assistant",
             "content": [{ "type": "output_text", "text": text }],
         }],
-        "usage": usage.unwrap_or_else(|| json!({
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-        })),
+        "usage": {"input_tokens":prompt_tokens,"output_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens},
     }))
     .into_response()
 }
@@ -955,12 +975,10 @@ async fn collect_responses(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AnthropicContentBlock {
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub text: Option<String>,
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum AnthropicContentBlock {
+    #[serde(rename = "text")]
+    Text { text: String },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -977,7 +995,7 @@ impl AnthropicContent {
             Self::Text(text) => text.clone(),
             Self::Blocks(blocks) => blocks
                 .iter()
-                .filter_map(|b| b.text.clone())
+                .map(|AnthropicContentBlock::Text { text }| text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n"),
         }
@@ -1009,18 +1027,25 @@ pub struct MessagesRequest {
     pub top_p: Option<f32>,
 }
 
-impl MessagesRequest {
-    #[must_use]
-    pub fn prompt(&self) -> String {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(system) = &self.system {
-            parts.push(format!("system: {system}"));
-        }
-        for message in &self.messages {
-            parts.push(format!("{}: {}", message.role, message.content.render()));
-        }
-        parts.join("\n")
+fn messages_prompt(
+    tokenizer: &dyn TokenizerBridge,
+    system: Option<String>,
+    messages: Vec<AnthropicMessage>,
+) -> Result<String, Response> {
+    if messages.is_empty() {
+        return Err(bad_request("'messages' must contain at least one message"));
     }
+    let mut pairs = Vec::with_capacity(messages.len() + 1);
+    if let Some(system) = system {
+        pairs.push(("system".to_owned(), system));
+    }
+    for message in messages {
+        if matches!(&message.content, AnthropicContent::Blocks(blocks) if blocks.is_empty()) {
+            return Err(bad_request("content blocks must not be empty"));
+        }
+        pairs.push((message.role, message.content.render()));
+    }
+    Ok(tokenizer.render_chat(&pairs))
 }
 
 fn anthropic_stop_reason(reason: FinishReason) -> &'static str {
@@ -1037,9 +1062,13 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    if request.messages.is_empty() {
-        return bad_request("'messages' must contain at least one message");
+    if request.model != state.model_name {
+        return unknown_model(&request.model);
     }
+    let prompt = match messages_prompt(state.tokenizer.as_ref(), request.system, request.messages) {
+        Ok(prompt) => prompt,
+        Err(resp) => return resp,
+    };
     let sampling = AppState::sampling_from(
         request.temperature,
         request.top_p,
@@ -1049,7 +1078,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
         None,
     );
     let engine_request = EngineRequest {
-        prompt: request.prompt(),
+        prompt,
         prompt_tokens: None,
         sampling,
         stop: request.stop_sequences.unwrap_or_default(),
@@ -1066,37 +1095,24 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
         let sse = anthropic_sse(stream, &id, &model).boxed();
         axum::response::Sse::new(sse).into_response()
     } else {
-        let mut text = String::new();
-        let mut usage = None;
-        let mut stop_reason = "end_turn";
-        let mut stream = stream;
-        while let Some(event) = stream.next().await {
-            match event {
-                StreamEvent::Token { text: delta, .. } => text.push_str(&delta),
-                StreamEvent::Finished {
-                    reason,
-                    prompt_tokens,
-                    completion_tokens,
-                } => {
-                    stop_reason = anthropic_stop_reason(reason);
-                    usage = Some(json!({
-                        "input_tokens": prompt_tokens,
-                        "output_tokens": completion_tokens,
-                    }));
-                    break;
-                }
-                StreamEvent::Failed { message } => return internal_error(message),
-            }
-        }
+        let Generation {
+            text,
+            reason,
+            prompt_tokens,
+            completion_tokens,
+        } = match collect(stream, |_, _, _, _| {}).await {
+            Ok(result) => result,
+            Err(response) => return response,
+        };
         Json(json!({
             "id": id,
             "type": "message",
             "role": "assistant",
             "model": model,
             "content": [{ "type": "text", "text": text }],
-            "stop_reason": stop_reason,
+            "stop_reason": anthropic_stop_reason(reason),
             "stop_sequence": null,
-            "usage": usage.unwrap_or_else(|| json!({ "input_tokens": 0, "output_tokens": 0 })),
+            "usage": { "input_tokens": prompt_tokens, "output_tokens": completion_tokens },
         }))
         .into_response()
     }
@@ -1125,7 +1141,14 @@ fn anthropic_sse(
             })
             .to_string(),
         );
-    futures_util::stream::once(async move { Ok(message_start) }).chain(stream.flat_map(move |event| {
+    let block_start = sse_event_named(
+        "content_block_start",
+        &json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }),
+    );
+    futures_util::stream::iter([Ok(message_start), Ok(block_start)]).chain(terminal_stream(stream).flat_map(move |event| {
         let events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
             match &event {
             StreamEvent::Token { text, .. } => vec![Ok(sse_event_named(
@@ -1139,7 +1162,7 @@ fn anthropic_sse(
             StreamEvent::Finished {
                 reason,
                 completion_tokens,
-                ..
+                prompt_tokens,
             } => vec![
                 Ok(sse_event_named(
                     "content_block_stop",
@@ -1150,7 +1173,7 @@ fn anthropic_sse(
                     &json!({
                         "type": "message_delta",
                         "delta": { "stop_reason": anthropic_stop_reason(*reason) },
-                        "usage": { "output_tokens": completion_tokens },
+                        "usage": { "input_tokens": prompt_tokens, "output_tokens": completion_tokens },
                     }),
                 )),
                 Ok(sse_event_named("message_stop", &json!({ "type": "message_stop" }))),
@@ -1179,19 +1202,13 @@ pub async fn count_tokens(State(state): State<Arc<AppState>>, body: axum::body::
         Ok(req) => req,
         Err(resp) => return resp,
     };
-    if request.messages.is_empty() {
-        return bad_request("'messages' must contain at least one message");
+    if request.model != state.model_name {
+        return unknown_model(&request.model);
     }
-    let mut prompt = String::new();
-    if let Some(system) = &request.system {
-        let _ = std::fmt::Write::write_fmt(&mut prompt, format_args!("system: {system}\n"));
-    }
-    for message in &request.messages {
-        let _ = std::fmt::Write::write_fmt(
-            &mut prompt,
-            format_args!("{}: {}\n", message.role, message.content.render()),
-        );
-    }
+    let prompt = match messages_prompt(state.tokenizer.as_ref(), request.system, request.messages) {
+        Ok(prompt) => prompt,
+        Err(resp) => return resp,
+    };
     let tokens = match state.tokenizer.encode(&prompt, true) {
         Ok(tokens) => tokens,
         Err(err) => return internal_error(err),
@@ -1225,4 +1242,45 @@ pub fn usage_json(prompt_tokens: usize, completion_tokens: usize) -> Value {
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn premature_eof_is_not_success() {
+        let partial = || {
+            stream::iter([StreamEvent::Token {
+                token_id: 104,
+                text: "h".into(),
+                logprobs: None,
+            }])
+        };
+        let result = collect(partial(), |_, _, _, _| {}).await;
+        assert!(
+            matches!(result, Err(response) if response.status() == StatusCode::INTERNAL_SERVER_ERROR)
+        );
+        let events = terminal_stream(partial()).collect::<Vec<_>>().await;
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::Token { .. }, StreamEvent::Failed { message }] if message == MISSING_FINISH)
+        );
+
+        let events = terminal_stream(stream::iter([StreamEvent::Failed {
+            message: "original".into(),
+        }]))
+        .collect::<Vec<_>>()
+        .await;
+        assert!(
+            matches!(events.as_slice(), [StreamEvent::Failed { message }] if message == "original")
+        );
+    }
+
+    #[test]
+    fn exhausted_capacity_is_service_unavailable() {
+        let response = submit_error(RibnError::CapacityExceeded("busy".into()));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
 }
