@@ -28,10 +28,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
    and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
    checks the first GDN and sparse attention cores through residual mixing,
-   routing and expert execution on four real decode positions. Seppia still
-   supplies the attention projections and the full forward. Next replace the
-   projection handoff with Ribn's own packed projections, then check consecutive
-   layers on common histories before timing or choosing a backend.
+   routing and expert execution on four real decode positions. That replay used
+   Seppia's attention projections. [Rust packed projections](../benchmarks/qwen4-qualification.md#packed-projection-cpu-check)
+   have an independent CPU arithmetic check. Next compare both sides of the
+   projection handoff on fresh captures, then check consecutive layers on common
+   histories before timing or choosing a backend.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

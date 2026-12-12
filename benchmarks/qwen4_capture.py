@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import tempfile
 from pathlib import Path
 
 FORWARD_SHA = "f1f5a623788140dadf36605c6f2afbf0a2e8f1703f58d75f362324a4a4c572ee"
@@ -175,35 +174,15 @@ HOOKS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
-    parser.add_argument(
-        "--model-dir",
-        type=Path,
-        help="verify shard 1 and index packed expert weights (gguf 0.19.0)",
-    )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
     source = path.read_bytes()
     if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
         parser.error("expected pristine pinned forward.cpp")
-    if args.model_dir:
-        from qwen4_inventory import Directory, directory_bytes
-
-        with tempfile.TemporaryDirectory() as tmp:
-            header = Path(tmp) / "directory"
-            header.write_bytes(directory_bytes(0, args.model_dir))
-            entries = Directory(header).entries
     lines = source.decode().splitlines(keepends=True)
     for line, hook in sorted(HOOKS.items(), reverse=True):
         lines.insert(line - 1, hook)
     (args.source / "capture").mkdir(mode=0o700)
-    if args.model_dir:
-        manifest = {
-            name: [kind, offset, size]
-            for offset, name, kind, size in entries
-            if name.startswith(("blk.0.", "blk.3."))
-        }
-        with (args.source / "capture/weights.json").open("x") as file:
-            json.dump(manifest, file)
     ids = [100 + (i * 197 + i // 19) % 30000 for i in range(2055)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)
