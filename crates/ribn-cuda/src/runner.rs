@@ -6,8 +6,7 @@ use std::sync::Arc;
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
     ResidencyClass, Result, RibnError, StateLayout, StepOutput, StepPlan, StoredWeight, TensorMeta,
-    TensorProvider, TokenLogprobs, WeightStore, WeightView, logprob_of_token, sample_from_logits,
-    sampling_uniform, top_logprobs_for_row,
+    TensorProvider, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -429,7 +428,7 @@ impl CudaModelRunner {
     }
     /// Re-sample host-processed emitting rows (grammar-masked or
     /// stochastic): read the full logits tensor back, then pick each such
-    /// row with `sample_from_logits` (engine-published mask when the
+    /// row with `SeqStep::sample_host` (engine-published mask when the
     /// sequence is grammar-constrained, seeded uniform at the sequence's
     /// absolute emission position). Fails closed when a grammar row has
     /// no published mask rather than sampling unconstrained.
@@ -455,49 +454,12 @@ impl CudaModelRunner {
             if seq.emit_token && !seq.token_ids.is_empty() {
                 let needs_host = seq.grammar_mask.is_some() || seq.sampling.needs_host_sampling();
                 if needs_host {
-                    let mask = match seq.grammar_mask {
-                        Some(handle) => {
-                            let registry = self.grammar_masks.as_ref().ok_or_else(|| {
-                                RibnError::Execution(
-                                    "grammar-constrained sequences require an installed GrammarMaskRegistry"
-                                        .into(),
-                                )
-                            })?;
-                            Some(registry.get(handle).ok_or_else(|| {
-                                RibnError::Execution(format!(
-                                    "no grammar mask published for handle {}",
-                                    handle.0
-                                ))
-                            })?)
-                        }
-                        None => None,
-                    };
-                    let row = &all_logits[emit_row * vocab..emit_row * vocab + vocab];
-                    let position = seq.position_offset + seq.token_ids.len() as u32;
-                    let uniform = sampling_uniform(seq.sampling.seed, position);
-                    tokens[emit_row] =
-                        sample_from_logits(row, softcap, mask.as_deref(), &seq.sampling, uniform)
-                            .ok_or_else(|| {
-                            RibnError::Execution("no finite logit available to sample".into())
-                        })?;
-                    if let Some(k) = seq.sampling.top_logprobs {
-                        let sampled_logprob =
-                            logprob_of_token(row, softcap, mask.as_deref(), tokens[emit_row])
-                                .ok_or_else(|| {
-                                    RibnError::Execution("sampled token has no logprob".into())
-                                })?;
-                        reports.push((
-                            seq.req_id,
-                            TokenLogprobs {
-                                sampled_logprob,
-                                top: top_logprobs_for_row(
-                                    row,
-                                    softcap,
-                                    mask.as_deref(),
-                                    usize::from(k),
-                                ),
-                            },
-                        ));
+                    let row = &all_logits[emit_row * vocab..(emit_row + 1) * vocab];
+                    let (token, report) =
+                        seq.sample_host(row, softcap, self.grammar_masks.as_deref())?;
+                    tokens[emit_row] = token;
+                    if let Some(report) = report {
+                        reports.push((seq.req_id, report));
                     }
                 }
                 emit_row += 1;

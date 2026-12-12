@@ -881,6 +881,54 @@ fn logprob_of_token_matches_reference_log_softmax() {
 }
 
 #[test]
+fn host_sampling_keeps_masked_model_distribution_and_bounded_reports() {
+    let mut grammar = byte_factory_for_mask_tests()
+        .compile_json_schema(serde_json::json!({"type":"string"}))
+        .unwrap();
+    let masks = ribn_core::GrammarMaskRegistry::default();
+    let handle = GrammarMaskHandle(7);
+    let mut seq = ribn_core::SeqStep {
+        req_id: 7,
+        token_ids: vec![1, 2],
+        position_offset: 3,
+        kv_page_tables: vec![],
+        recurrent_pages: vec![],
+        adapter_id: None,
+        grammar_mask: Some(handle),
+        emit_token: true,
+        sampling: SamplingParams {
+            temperature: 0.7,
+            top_k: 1,
+            top_logprobs: Some(2),
+            ..Default::default()
+        },
+    };
+    let mut logits = vec![0.0; 257];
+    logits[b'x' as usize] = 10.0;
+    logits[b'"' as usize] = 1.0;
+    assert!(seq.sample_host(&logits, None, None).is_err());
+    assert!(seq.sample_host(&logits, None, Some(&masks)).is_err());
+    masks.set(handle, grammar.compute_mask_or_eos().unwrap());
+    let (token, report) = seq.sample_host(&logits, None, Some(&masks)).unwrap();
+    assert_eq!(token, u32::from(b'"'));
+    let report = report.unwrap();
+    assert_eq!(report.top[0], (token, report.sampled_logprob));
+    assert!(report.top.iter().all(|(id, _)| *id != u32::from(b'x')));
+    assert!(report.top.capacity() <= 2);
+    seq.grammar_mask = None;
+    logits.fill(0.0);
+    let (token, report) = seq.sample_host(&logits, None, None).unwrap();
+    let report = report.unwrap();
+    assert_eq!(token, 0);
+    assert_eq!(report.top, vec![(0, -257_f32.ln()), (1, -257_f32.ln())]);
+    seq.sampling.top_logprobs = Some(0);
+    let (_, report) = seq.sample_host(&logits, None, None).unwrap();
+    let report = report.unwrap();
+    assert_eq!(report.sampled_logprob.to_bits(), (-257_f32.ln()).to_bits());
+    assert_eq!(report.top.capacity(), 0);
+}
+
+#[test]
 fn scheduler_preserves_stochastic_sampling() {
     let layout = simple_kv_layout(4, 2, 64);
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();

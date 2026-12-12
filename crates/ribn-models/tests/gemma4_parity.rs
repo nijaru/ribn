@@ -642,6 +642,55 @@ fn preflight_enforces_context_page_and_scratch_limits() {
 }
 
 #[test]
+fn mixed_sampling_reports_follow_compact_gemma_rows() {
+    let mut fixture = fixture(&dense_hybrid_json());
+    let mut scheduler = scheduler_for(fixture.runner.state_layout());
+    for (id, prompt, k) in [
+        (1, &[1, 2, 3][..], None),
+        (2, &[4, 5][..], Some(0)),
+        (3, &[6][..], Some(5)),
+    ] {
+        let mut req = request(id, prompt, 1);
+        req.sampling.top_logprobs = k;
+        req.sampling.temperature = 0.8;
+        req.sampling.top_k = 7;
+        scheduler.enqueue(req).unwrap();
+    }
+    let plan = scheduler.plan_step().unwrap().unwrap();
+    let (output, logits) = fixture.runner.execute_step_with_logits(&plan).unwrap();
+    let all = fixture
+        .runner
+        .backend_mut()
+        .read_tensor_f32(&logits.view)
+        .unwrap();
+    let softcap = fixture.runner.instance().logit_softcap();
+    let reports = output.top_logprobs.as_ref().unwrap();
+    assert_eq!(reports.len(), 2);
+    for (i, seq) in plan.seqs.iter().enumerate() {
+        let row = all.chunks_exact(fixture.config.vocab_size).nth(i).unwrap();
+        let uniform = ribn_core::sampling_uniform(seq.sampling.seed, seq.token_ids.len() as u32);
+        let token =
+            ribn_core::sample_from_logits(row, softcap, None, &seq.sampling, uniform).unwrap();
+        assert_eq!(output.sampled_tokens[i], (seq.req_id, vec![token]));
+        if let Some(k) = seq.sampling.top_logprobs {
+            let (_, report) = reports.iter().find(|(id, _)| *id == seq.req_id).unwrap();
+            assert_eq!(
+                report.sampled_logprob.to_bits(),
+                ribn_core::logprob_of_token(row, softcap, None, token)
+                    .unwrap()
+                    .to_bits()
+            );
+            assert_eq!(
+                report.top,
+                ribn_core::top_logprobs_for_row(row, softcap, None, usize::from(k))
+            );
+        }
+    }
+    scheduler.complete_step(output).unwrap();
+    assert_eq!(scheduler.running_len(), 0);
+}
+
+#[test]
 fn planned_arena_matches_real_mixed_forward() {
     let mut ple = dense_hybrid_json();
     ple["hidden_size_per_layer_input"] = json!(8);

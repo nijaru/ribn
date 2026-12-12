@@ -24,8 +24,7 @@ use ribn_core::{
     AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
     ModelRunner, MoeRoutingBuf, PAGE_SIZE_64K, PageId, RecurrentMeta, Result, RibnError, RopeSpec,
     ScratchArena, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec, StepOutput, StepPlan,
-    TensorView, TensorViewMut, TokenLogprobs, WeightFormat, WeightStore, WeightView,
-    logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    TensorView, TensorViewMut, WeightFormat, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -1510,50 +1509,13 @@ impl MetalModelRunner {
                         "model emitted fewer logit rows than the step planned".into(),
                     ));
                 }
-                let row = &all[emit_row * vocab..emit_row * vocab + vocab];
-                let mask = match seq.grammar_mask {
-                    Some(handle) => {
-                        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
-                            RibnError::Execution(
-                                "grammar-constrained sequences require an installed GrammarMaskRegistry"
-                                    .into(),
-                            )
-                        })?;
-                        Some(registry.get(handle).ok_or_else(|| {
-                            RibnError::Execution(format!(
-                                "no grammar mask published for handle {}",
-                                handle.0
-                            ))
-                        })?)
-                    }
-                    None => None,
-                };
-                let position = seq.position_offset + seq.token_ids.len() as u32;
-                let uniform = sampling_uniform(seq.sampling.seed, position);
-                let token =
-                    sample_from_logits(row, softcap, mask.as_deref(), &seq.sampling, uniform)
-                        .ok_or_else(|| {
-                            RibnError::Execution("no finite logit available to sample".into())
-                        })?;
-                if let Some(k) = seq.sampling.top_logprobs {
-                    let sampled_logprob = logprob_of_token(row, softcap, mask.as_deref(), token)
-                        .ok_or_else(|| {
-                            RibnError::Execution("sampled token has no logprob".into())
-                        })?;
-                    top_logprobs.push((
-                        seq.req_id,
-                        TokenLogprobs {
-                            sampled_logprob,
-                            top: top_logprobs_for_row(
-                                row,
-                                softcap,
-                                mask.as_deref(),
-                                usize::from(k),
-                            ),
-                        },
-                    ));
-                }
+                let row = &all[emit_row * vocab..(emit_row + 1) * vocab];
+                let (token, report) =
+                    seq.sample_host(row, softcap, self.grammar_masks.as_deref())?;
                 sampled_tokens.push((seq.req_id, vec![token]));
+                if let Some(report) = report {
+                    top_logprobs.push((seq.req_id, report));
+                }
                 emit_row += 1;
             }
         }
