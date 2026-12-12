@@ -96,6 +96,21 @@ zero-based block 1. Tokenizer metadata says `pre=qwen4`, no automatic BOS and
 EOS 248046, while PLE has its own EOS 248044. Verify generation stops and
 n-gram boundary handling independently rather than copying one ID into both roles.
 
+### Host prerequisites
+
+Run `cargo test -p ribn-core --test iq4_lookup --test hybrid_history`.
+The [lookup fixture](../crates/ribn-core/tests/iq4_lookup.rs) reduces the
+second directory to three synthetic 128-element rows. It checks a 72-byte
+row against a `gguf==0.19.0` IQ4_NL vector, including nibble order and
+independent block scales. This reader does not load shard 1 or compute PLE IDs.
+
+The [history probe](../crates/ribn-core/tests/hybrid_history.rs) compares
+chunked CPU carry and paged four-token sums with a contiguous reference.
+It checks the 204→205 page split, the 2,048→2,049 read cap and lane reuse
+after cancellation. The CPU recurrence is `0.9 * state + input`; pooling
+and selection are test operations, not Qwen4 GDN or sparse attention.
+Neither test verifies checkpoint payloads, logits or device execution.
+
 ### Hybrid continuation state
 
 The inventory's `seppia_fp8_state_model` uses the pinned headers and

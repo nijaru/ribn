@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ribn_core::{
-    CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, Result,
-    RibnError, StateLayout, StepOutput, StepPlan, WeightStore, WeightView,
+    CpuRefBackend, DeviceTensor, FenceId, GrammarMaskRegistry, ModelRunner, Result, RibnError,
+    StateLayout, StepOutput, StepPlan, WeightStore, WeightView,
 };
 
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan};
@@ -103,7 +103,7 @@ impl CpuRefModelRunner {
         &mut self,
         plan: &StepPlan,
     ) -> Result<(StepOutput, DeviceTensor)> {
-        self.backend.scratch().reset();
+        self.backend.begin_step(plan);
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
         let mut dims = logits.view.shape.iter().rev();
         let vocab = *dims

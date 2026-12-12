@@ -50,6 +50,22 @@ impl CpuRefBackend {
         })
     }
 
+    /// Start one scheduler step. A recycled page is not a continuation:
+    /// clear every slot keyed by the new request's first recurrent page.
+    pub fn begin_step(&mut self, plan: &crate::runner::StepPlan) {
+        self.scratch.reset();
+        if self.recurrent.is_empty() {
+            return;
+        }
+        for row in &plan.seqs {
+            if row.position_offset == 0
+                && let Some(first) = row.recurrent_pages.first()
+            {
+                self.recurrent.retain(|(_, page), _| page != first);
+            }
+        }
+    }
+
     /// Register an external read/write host buffer (e.g., model weights or step inputs) and
     /// return its [`BufferRef`].
     pub fn register_buffer(&mut self, bytes: Vec<u8>) -> BufferRef {
