@@ -43,6 +43,25 @@ fn simple_kv_layout(block_tokens: u32, kv_heads: u32, head_dim: u32) -> StateLay
 }
 
 #[test]
+fn e4m3fn_matches_the_format_for_every_byte() {
+    for bits in 0..=u8::MAX {
+        let sign = if bits & 0x80 == 0 { 1. } else { -1. };
+        let exp = i32::from((bits >> 3) & 15);
+        let fraction = f32::from(bits & 7) / 8.;
+        let expected = match (exp, bits & 7) {
+            (15, 7) => f32::NAN,
+            (0, _) => sign * fraction * 2f32.powi(-6),
+            _ => sign * (1. + fraction) * 2f32.powi(exp - 7),
+        };
+        assert_eq!(
+            fp8_e4m3_to_f32(bits).to_bits(),
+            expected.to_bits(),
+            "{bits:#x}"
+        );
+    }
+}
+
+#[test]
 fn dtype_conversions_and_quant_formats() {
     for &v in &[0.0_f32, -0.0, 1.0, -3.5, 128.25, 65504.0, 1e-4] {
         let bf = bf16_to_f32(f32_to_bf16(v));
@@ -63,7 +82,6 @@ fn dtype_conversions_and_quant_formats() {
     assert_eq!(f32_to_fp16(midpoint), 0);
     assert_eq!(f32_to_fp16(midpoint.next_up()), 1);
     assert_eq!(f32_to_fp16(-midpoint.next_up()), 0x8001);
-    assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, mant=0
     assert!((fp8_e5m2_to_f32(0x3c) - 1.0).abs() < 1e-6); // exp=15, mant=0
 
     assert_eq!(

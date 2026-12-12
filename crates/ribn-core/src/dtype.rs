@@ -234,21 +234,24 @@ pub fn f32_to_fp16(value: f32) -> u16 {
 /// Decode FP8 E4M3 (FNUZ=false, OCP E4M3FN) to `f32`.
 #[must_use]
 pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
-    let sign = if (bits & 0x80) != 0 {
-        -1.0_f32
-    } else {
-        1.0_f32
+    // Decode once at compile time rather than exponentiating for every KV byte.
+    static VALUES: [f32; 256] = {
+        let mut values = [0.; 256];
+        let mut i = 0;
+        while i < 256 {
+            let exp = (i >> 3) & 15;
+            let mant = i & 7;
+            let sign = if i < 128 { 1. } else { -1. };
+            values[i] = match (exp, mant) {
+                (15, 7) => f32::NAN,
+                (0, _) => sign * mant as f32 / 512.,
+                _ => sign * ((8 + mant) << exp) as f32 / 1024.,
+            };
+            i += 1;
+        }
+        values
     };
-    let exp = (bits >> 3) & 0x0f;
-    let mant = bits & 0x07;
-    if exp == 0x0f && mant == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        sign * (f32::from(mant) / 8.0) * 2.0_f32.powi(-6)
-    } else {
-        sign * (1.0 + f32::from(mant) / 8.0) * 2.0_f32.powi(i32::from(exp) - 7)
-    }
+    VALUES[usize::from(bits)]
 }
 
 /// Decode FP8 E5M2 (IEEE-like) to `f32`.
