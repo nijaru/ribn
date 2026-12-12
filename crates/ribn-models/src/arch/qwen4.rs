@@ -15,6 +15,28 @@ const DIM: usize = 128;
 const EPS: f32 = 1e-6;
 const SCALE: f32 = 0.088_388_346; // 1/sqrt(128)
 
+/// Batched pointwise operations for differential replay of the branch mixers
+/// and recurrent convolution. Inputs and outputs are FP32, before BF16 rounding.
+#[derive(Clone, Copy)]
+pub enum Activation {
+    Sigmoid,
+    Silu,
+}
+
+impl Activation {
+    pub fn host(self, row: &mut [f32]) {
+        for x in row {
+            // SiLU divides directly; multiplying by a rounded reciprocal
+            // can move a convolution value across a BF16 midpoint.
+            let numerator = match self {
+                Self::Sigmoid => 1.,
+                Self::Silu => *x,
+            };
+            *x = numerator / (1. + (-*x).exp());
+        }
+    }
+}
+
 /// Newest token first. PLE boundaries differ from generation stops.
 #[derive(Clone, Copy, Debug)]
 pub struct PleHistory([u32; 2]);

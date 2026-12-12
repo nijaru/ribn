@@ -334,8 +334,27 @@ IDs without resetting branches, carry, KV or selected experts.
   absolute error below 0.01 and exact ordered top eight, in addition to
   the intermediate checks. Top-one agreement is not a pass.
 
-This is CPU replay against a CUDA reference, not Ribn CUDA execution,
-prefill from empty state or free-running generation.
+**CUDA activation control.** On the same RTX 4090 with CUDA 13.4.92,
+the [pointwise probe](qwen4_pointwise.cu) evaluates only mixer SiLU,
+mixer sigmoid (including injection) and recurrent convolution SiLU.
+It receives Rust-computed FP32 operands, not captured activations. The
+host still computes the projections, recurrent updates, sparse attention,
+experts and output head. The CPU-only gate above never invokes the probe.
+
+- At block 8, position 2051, CUDA sigmoid corrected the feed-forward
+  mixer's channel 396. Leaving injection sigmoid on the host still gave
+  a residual relative L2 of 5.16e-8. At position 2053, convolution channel
+  3418 had the same FP32 input (`0xbd4da980`), but host and device SiLU
+  rounded to BF16 `0xbcc9` and `0xbcc8` respectively.
+- `cuda_activation_prefix` matched all four residual rows through block 9.
+  `cuda_activation_token_to_logits` failed at block 10, position 2052:
+  the projected update and post-attention branches matched, but the
+  feed-forward mixed row differed (relative L2 6.22e-5). Ordered experts
+  first differed at block 12, position 2053. Worst logit relative L2 was
+  2.46% and maximum absolute error rose to 0.4375. Neither replay passes.
+
+These are decode diagnostics, not a Ribn CUDA model runner, prefill from
+empty state or free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
@@ -366,10 +385,17 @@ RIBN_REPLAY=1 forward
 cargo test --release -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 export RIBN_PLE_SHARD="${MODEL%-00001-of-00002.gguf}-00002-of-00002.gguf"
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
-  --include-ignored --nocapture --test-threads=1 --skip token_to_logits
-# Unresolved full gate, run separately:
+  --include-ignored --nocapture --test-threads=1 --skip token_to_logits --skip cuda_activation
+# Optional pointwise control. Build in the disposable tree without fast math.
+export RIBN_QWEN4_POINTWISE="$SEPPIA/build/qwen4-pointwise"
+nvcc -std=c++17 -arch=sm_89 benchmarks/qwen4_pointwise.cu -o "$RIBN_QWEN4_POINTWISE"
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
-  token_to_logits --ignored --nocapture
+  cuda_activation_prefix --ignored --exact --nocapture
+# Both full gates currently fail. Run separately; --exact keeps the host gate independent.
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
+  token_to_logits --ignored --exact --nocapture
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
+  cuda_activation_token_to_logits --ignored --exact --nocapture
 ```
 
 ### Hybrid continuation state

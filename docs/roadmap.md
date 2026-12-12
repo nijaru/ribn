@@ -30,10 +30,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    matches token lookup, PLE and block outputs 0–7 at four decode positions.
    The isolated output head matches, but the 40-block replay fails: residuals
    first differ in block 8, ordered experts in block 10, and propagated
-   logit relative L2 reaches 2.70%. Resolve the block-8 mixer and recurrent
-   projection differences on identical inputs before timing or choosing a
-   backend. Seppia supplies the initial histories; prefill from empty state
-   remains a separate gate.
+   logit relative L2 reaches 2.70%. Evaluating mixer and convolution
+   activations on CUDA moves the first residual mismatch to block 10,
+   position 2052. Trace its feed-forward mixer on identical post-attention
+   branches before timing or choosing a backend. Neither full replay passes.
+   Seppia supplies the initial histories; prefill from empty state remains
+   a separate gate.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

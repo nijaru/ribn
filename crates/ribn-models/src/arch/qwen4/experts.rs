@@ -1,6 +1,7 @@
 //! Single-token CPU reference for the pinned GGUF feed-forward path.
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
+use super::Activation as Pointwise;
 use super::packed::{Activation, Format, down_q4, quantize, quantize_with, round, tree_sum};
 use super::shard::{Kind, Shard};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
@@ -93,29 +94,42 @@ impl Mixer {
     /// Normalize each branch separately. The fused down projection ends with
     /// four injection logits, not additional low-rank hidden channels.
     pub fn mix(&self, state: &Branches) -> Result<(Hidden, [f32; 4])> {
+        self.mix_with(state, Pointwise::host)
+    }
+
+    pub fn mix_with(
+        &self,
+        state: &Branches,
+        mut activate: impl FnMut(Pointwise, &mut [f32]),
+    ) -> Result<(Hidden, [f32; 4])> {
         let normalized = normalize(state, &self.norm);
         let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
-        let inject = std::array::from_fn(|i| 2. * sigmoid(raw[256 + i] * 0.25));
+        let mut inject = std::array::from_fn(|i| raw[256 + i] * 0.25);
+        activate(Pointwise::Sigmoid, &mut inject);
+        let inject = inject.map(|x| 2. * x);
         Ok((
-            mix_branches(&normalized, &raw, Format::Q6K, &self.up_q6)?,
+            mix_branches(&normalized, &raw, Format::Q6K, &self.up_q6, activate)?,
             inject,
         ))
     }
 }
 
-fn mix_branches(normalized: &[u16], raw: &[f32], format: Format, up: &[u8]) -> Result<Hidden> {
-    let lo: Vec<_> = raw[..256]
-        .iter()
-        .map(|v| {
-            let x = v * 0.25;
-            bits(x / (1. + (-x).exp()))
-        })
-        .collect();
-    let gates = format.project(up, &quantize(&lo)?, 8192)?;
+fn mix_branches(
+    normalized: &[u16],
+    raw: &[f32],
+    format: Format,
+    up: &[u8],
+    mut activate: impl FnMut(Pointwise, &mut [f32]),
+) -> Result<Hidden> {
+    let mut lo: Vec<_> = raw[..256].iter().map(|v| v * 0.25).collect();
+    activate(Pointwise::Silu, &mut lo);
+    let lo: Vec<_> = lo.into_iter().map(bits).collect();
+    let mut gates = format.project(up, &quantize(&lo)?, 8192)?;
+    activate(Pointwise::Sigmoid, &mut gates);
     let mixed = std::array::from_fn(|j| {
         let v = |branch: usize| {
             let i = j + 2048 * branch;
-            bf(normalized[i]) * sigmoid(gates[i])
+            bf(normalized[i]) * gates[i]
         };
         bits(((v(0) + v(1)) + (v(2) + v(3))) * 0.25)
     });
@@ -150,7 +164,7 @@ impl OutputHead {
     pub fn mix(&self, state: &Branches) -> Result<Hidden> {
         let normalized = normalize(state, &self.norm);
         let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
-        mix_branches(&normalized, &raw, Format::Q8(1), &self.up)
+        mix_branches(&normalized, &raw, Format::Q8(1), &self.up, Pointwise::host)
     }
     pub fn logits(&self, x: &Hidden) -> Result<Vec<f32>> {
         Format::Q6K.project(&self.vocab, &quantize(x)?, 248_320)

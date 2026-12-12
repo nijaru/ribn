@@ -1,6 +1,7 @@
 //! Replay isolated projections and consecutive blocks against the same decode histories.
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_models::arch::qwen4::{
+    Activation,
     experts::{Branches, Hidden, Mixer, OutputHead, Router, combine, inject, route},
     projections::{AttentionProjections, GdnProjections},
     shard::Shard,
@@ -209,18 +210,65 @@ fn tied_experts_are_stable_and_shared_gate_is_separate() {
 #[test]
 #[ignore = "requires consecutive block capture and pinned first shard"]
 fn consecutive_blocks() {
-    replay_blocks(3, 5);
+    replay_blocks(3, 5, Activation::host);
 }
 #[test]
 #[ignore = "requires eight-block capture and both verified shards"]
 fn from_tokens() {
-    replay_blocks(0, 8);
+    replay_blocks(0, 8, Activation::host);
 }
 
 #[test]
 #[ignore = "requires RIBN_FULL capture and both verified shards"]
 fn token_to_logits() {
-    replay_blocks(0, 40);
+    replay_blocks(0, 40, Activation::host);
+}
+
+// Keep the device control separate: the host gate must never pick it up
+// from the environment. The helper receives only Rust-computed operands.
+#[test]
+#[ignore = "requires full capture, both shards and the CUDA pointwise probe"]
+fn cuda_activation_prefix() {
+    replay_cuda_activations(10);
+}
+
+#[test]
+#[ignore = "requires full capture, both shards and the CUDA pointwise probe"]
+fn cuda_activation_token_to_logits() {
+    replay_cuda_activations(40);
+}
+
+fn replay_cuda_activations(end: usize) {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(std::env::var_os("RIBN_QWEN4_POINTWISE").unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut bytes = Vec::new();
+    replay_blocks(0, end, |op, row| {
+        let tag = match op {
+            Activation::Sigmoid => 0u32,
+            Activation::Silu => 1,
+        };
+        bytes.clear();
+        bytes.extend(tag.to_le_bytes());
+        bytes.extend(u32::try_from(row.len()).unwrap().to_le_bytes());
+        bytes.extend(row.iter().flat_map(|x| x.to_le_bytes()));
+        input.write_all(&bytes).unwrap();
+        let data = &mut bytes[8..];
+        output.read_exact(data).unwrap();
+        for (dst, chunk) in row.iter_mut().zip(data.as_chunks::<4>().0) {
+            *dst = f32::from_le_bytes(*chunk);
+            assert!(dst.is_finite());
+        }
+    });
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }
 
 // Continue on the same teacher-forced tokens after numerical failures so
@@ -328,6 +376,17 @@ fn check_head(
     checks.require(mixed_error < 0.01, format_args!("{pos} output mixer"));
 }
 
+fn restore_attention(sparse_read: impl Fn(usize, &str) -> Vec<u8>) -> AttentionHistory {
+    let kv = |name: &str| rows::<_, 2>(rows::<_, 256>(&sparse_read(2050, name)))[..2050].to_vec();
+    AttentionHistory::restore(
+        kv("kc"),
+        kv("vc"),
+        rows(&sparse_read(2050, "pool")).to_vec(),
+        &rows(&words(&sparse_read(2050, "tail"), f32::from_le_bytes))[..2],
+    )
+    .unwrap()
+}
+
 fn sparse_step(
     cache: &mut ribn_models::arch::qwen4::decode::AttentionHistory,
     attention: &AttentionProjections,
@@ -420,6 +479,7 @@ impl GdnReplay {
         pos: usize,
         read: impl Fn(usize, &str) -> Vec<u8>,
         checks: &mut Checks,
+        activate: &mut impl FnMut(Activation, &mut [f32]),
     ) -> Hidden {
         let Self {
             gdn,
@@ -435,6 +495,7 @@ impl GdnReplay {
             carry.as_mut_slice().try_into().unwrap(),
             &mut [[0; 128]; 64],
             &mut heads,
+            activate,
         );
         let error = relative_f32(
             carry.as_flattened().as_flattened().iter().copied(),
@@ -474,7 +535,7 @@ fn check_ple(
     );
 }
 
-fn replay_blocks(start: usize, end: usize) {
+fn replay_blocks(start: usize, end: usize, mut activate: impl FnMut(Activation, &mut [f32])) {
     let dir = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let read = |pos: usize, name: &str| std::fs::read(dir.join(format!("{pos}-{name}"))).unwrap();
@@ -505,20 +566,9 @@ fn replay_blocks(start: usize, end: usize) {
             }
         };
         let mut attention = (layer % 4 == 3).then(|| {
-            let kv = |name: &str| {
-                rows::<_, 2>(rows::<_, 256>(&sparse_read(2050, name)))[..2050].to_vec()
-            };
-            let cache = AttentionHistory::restore(
-                kv("kc"),
-                kv("vc"),
-                rows(&sparse_read(2050, "pool")).to_vec(),
-                &rows(&words(&sparse_read(2050, "tail"), f32::from_le_bytes))[..2],
-            )
-            .unwrap();
-
             (
                 AttentionProjections::load(&mut shard, layer).unwrap(),
-                cache,
+                restore_attention(sparse_read),
             )
         });
         let mut gdn_state = attention
@@ -538,16 +588,21 @@ fn replay_blocks(start: usize, end: usize) {
                 state.as_flattened() == before,
                 format_args!("{layer}/{pos} branch input"),
             );
-            let (x, coeff) = attn.mix(state).unwrap();
+            let (x, coeff) = attn.mix_with(state, &mut activate).unwrap();
             let input_err = relative(&x, &row(&format!("{layer}-attn-input")));
             let projected = if let Some((weights, cache)) = &mut attention {
                 sparse_step(cache, weights, &x, pos, sparse_read, &mut checks)
             } else {
-                gdn_state.as_mut().unwrap().step(&x, pos, read, &mut checks)
+                gdn_state
+                    .as_mut()
+                    .unwrap()
+                    .step(&x, pos, read, &mut checks, &mut activate)
             };
             let proj_err = relative(&projected, &row(&format!("{layer}-projection")));
             inject(state, &projected, coeff);
-            let (mixed, add) = ffn.mix(state).unwrap();
+            let residual_err = relative(state.as_flattened(), &row(&format!("{layer}-residual")));
+            let (mixed, add) = ffn.mix_with(state, &mut activate).unwrap();
+            let mix_err = relative(&mixed, &row(&format!("{layer}-mixed")));
             let routing = router.dispatch(&mixed).unwrap();
             let expected = words(&read(pos, &format!("{layer}-ids")), u32::from_le_bytes);
             let same = routing.experts().iter().map(|p| p.0 as u32).eq(expected);
@@ -558,7 +613,7 @@ fn replay_blocks(start: usize, end: usize) {
             inject(state, &update, add);
             let after = relative(state.as_flattened(), &row(&format!("{layer}-after")));
             eprintln!(
-                "{layer}/{pos}: input {input_err:e}, projected {proj_err:e}, ids {same}, after {after:e}"
+                "{layer}/{pos}: input {input_err:e}, projected {proj_err:e}, residual {residual_err:e}, mixed {mix_err:e}, ids {same}, after {after:e}"
             );
             checks.require(
                 same && input_err < 0.01 && proj_err < 0.01 && after < 0.01,
