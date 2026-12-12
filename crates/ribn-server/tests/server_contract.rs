@@ -11,8 +11,8 @@ use axum::http::{Request, StatusCode};
 use futures_util::StreamExt;
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use ribn_core::{
-    DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, ParallelConfig,
-    RankStepPlan, Result, StateLayout, StateSlotSpec, StepOutput, TokenLogprobs, TokenizerBridge,
+    DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, Result, StateLayout,
+    StateSlotSpec, StepOutput, StepPlan, TokenLogprobs, TokenizerBridge,
 };
 use ribn_server::api::AppState;
 use ribn_server::engine::{EngineOptions, ServingEngine};
@@ -57,11 +57,7 @@ impl ModelRunner for MockRunner {
         &self.layout
     }
 
-    fn parallel_config(&self) -> ParallelConfig {
-        ParallelConfig::single_device()
-    }
-
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
+    fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
         if self.fail {
             return Err(ribn_core::RibnError::Execution(
                 "injected runner failure".into(),
@@ -70,7 +66,7 @@ impl ModelRunner for MockRunner {
         self.fence += 1;
         let mut sampled = Vec::new();
         let mut logprob_rows: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
-        for plan in plans {
+        {
             for seq in &plan.seqs {
                 if !seq.emit_token {
                     continue;
@@ -106,15 +102,11 @@ impl ModelRunner for MockRunner {
             }
         }
         Ok(StepOutput {
-            step_id: plans.first().map_or(0, |p| p.step_id),
+            step_id: plan.step_id,
             fence_id: ribn_core::FenceId(self.fence),
             sampled_tokens: sampled,
             top_logprobs: (!logprob_rows.is_empty()).then_some(logprob_rows),
         })
-    }
-
-    fn wait_fence(&self, _fence_id: ribn_core::FenceId) -> Result<()> {
-        Ok(())
     }
 
     fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
@@ -206,7 +198,6 @@ fn scheduler_config() -> ribn_core::SchedulerConfig {
         max_model_len: 1024,
         max_wait_steps: 16,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     }
 }
 

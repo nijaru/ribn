@@ -217,21 +217,6 @@ impl StateLayout {
             .sum()
     }
 
-    /// True if any recurrent slot lacks rollback/ping-pong support, forcing a synchronous step
-    /// barrier when active.
-    #[must_use]
-    pub fn requires_recurrent_sync_barrier(&self) -> bool {
-        self.slots.iter().any(|spec| {
-            matches!(
-                spec,
-                StateSlotSpec::Recurrent {
-                    supports_rollback: false,
-                    ..
-                }
-            )
-        })
-    }
-
     /// Verify that every KV group's logical block packs to an exact integer multiple of
     /// `page_size_bytes` (Invariant 4).
     pub fn verify_exact_kv_page_packing(&self, page_size_bytes: usize) -> Result<()> {

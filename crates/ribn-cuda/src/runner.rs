@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use ribn_core::{
     BufferRef, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner,
-    ParallelConfig, RankStepPlan, ResidencyClass, Result, RibnError, StateLayout, StepOutput,
-    StoredWeight, TensorMeta, TensorProvider, TokenLogprobs, WeightStore, WeightView,
-    logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    ResidencyClass, Result, RibnError, StateLayout, StepOutput, StepPlan, StoredWeight, TensorMeta,
+    TensorProvider, TokenLogprobs, WeightStore, WeightView, logprob_of_token, sample_from_logits,
+    sampling_uniform, top_logprobs_for_row,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -324,14 +324,8 @@ impl CudaModelRunner {
     /// Propagates forward execution, submission, and sampling failures.
     pub fn execute_step_with_logits(
         &mut self,
-        plans: &[RankStepPlan],
+        plan: &StepPlan,
     ) -> Result<(StepOutput, DeviceTensor)> {
-        let [plan] = plans else {
-            return Err(RibnError::InvalidConfig(format!(
-                "CudaModelRunner executes a single rank per step, got {} plans",
-                plans.len()
-            )));
-        };
         self.backend.begin_step();
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
 
@@ -381,8 +375,7 @@ impl CudaModelRunner {
             tokens
         };
         // Rows that need host-side picking (grammar masks, stochastic
-        // sampling) are re-sampled from a full logits readback (these
-        // steps always carry a sync barrier). Fail closed on a grammar
+        // sampling) are re-sampled from a full logits readback. Fail closed on a grammar
         // row with no published mask rather than letting the device
         // argmax sample unconstrained.
         let has_host_rows = plan.seqs.iter().any(|s| {
@@ -442,7 +435,7 @@ impl CudaModelRunner {
     /// no published mask rather than sampling unconstrained.
     fn apply_host_sampling(
         &mut self,
-        plan: &RankStepPlan,
+        plan: &StepPlan,
         logits_view: &ribn_core::TensorView,
         tokens: &mut [u32],
         rows: usize,
@@ -519,18 +512,9 @@ impl ModelRunner for CudaModelRunner {
         &self.layout
     }
 
-    fn parallel_config(&self) -> ParallelConfig {
-        ParallelConfig::single_device()
-    }
-
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
-        self.execute_step_with_logits(plans)
+    fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
+        self.execute_step_with_logits(plan)
             .map(|(output, _logits)| output)
-    }
-
-    fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
-        // `drain_pending` synchronizes the stream before `execute_step` returns.
-        Ok(())
     }
 
     fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {

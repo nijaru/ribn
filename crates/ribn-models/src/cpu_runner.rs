@@ -9,10 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ribn_core::{
-    CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, ParallelConfig,
-    RankStepPlan, Result, RibnError, SamplingParams, StateLayout, StepOutput, TokenLogprobs,
-    WeightStore, WeightView, logprob_of_token, sample_from_logits, sampling_uniform,
-    top_logprobs_for_row,
+    CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, Result,
+    RibnError, SamplingParams, StateLayout, StepOutput, StepPlan, TokenLogprobs, WeightStore,
+    WeightView, logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan};
@@ -103,14 +102,8 @@ impl CpuRefModelRunner {
     /// Propagates forward execution and sampling failures.
     pub fn execute_step_with_logits(
         &mut self,
-        plans: &[RankStepPlan],
+        plan: &StepPlan,
     ) -> Result<(StepOutput, DeviceTensor)> {
-        let [plan] = plans else {
-            return Err(RibnError::InvalidConfig(format!(
-                "CpuRefModelRunner executes a single rank per step, got {} plans",
-                plans.len()
-            )));
-        };
         self.backend.scratch().reset();
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
         let mut dims = logits.view.shape.iter().rev();
@@ -229,17 +222,8 @@ impl ModelRunner for CpuRefModelRunner {
         &self.layout
     }
 
-    fn parallel_config(&self) -> ParallelConfig {
-        ParallelConfig::single_device()
-    }
-
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
-        self.execute_step_with_logits(plans)
+    fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
+        self.execute_step_with_logits(plan)
             .map(|(output, _logits)| output)
-    }
-
-    fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
-        // The oracle completes every op synchronously before `execute_step` returns.
-        Ok(())
     }
 }

@@ -10,9 +10,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, InputSpan, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId,
-    RequestSpec, ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
-    WeightStore,
+    DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
+    ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, WeightStore,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
@@ -56,7 +55,7 @@ fn kl_divergence(p: &[f32], q: &[f32]) -> f32 {
     kl
 }
 
-fn emitting_row_index(plan: &ribn_core::RankStepPlan) -> usize {
+fn emitting_row_index(plan: &ribn_core::StepPlan) -> usize {
     // Logits come back compacted to emitting rows (last row of each emitting
     // segment, in plan order), so the emitting row is row 0 here.
     for seq in &plan.seqs {
@@ -130,7 +129,7 @@ fn e4b_cuda_matches_cpu_greedy() {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            inputs: vec![InputSpan::Tokens(prompt)],
+            prompt,
             sampling: SamplingParams {
                 temperature: 0.0,
                 max_tokens: MAX_TOKENS,
@@ -145,11 +144,9 @@ fn e4b_cuda_matches_cpu_greedy() {
     while let Some(step_plan) = scheduler.plan_step().expect("plan step") {
         step += 1;
         let row = emitting_row_index(&step_plan);
-        let (cpu_out, cpu_tensor) = cpu
-            .execute_step_with_logits(std::slice::from_ref(&step_plan))
-            .expect("cpu step");
+        let (cpu_out, cpu_tensor) = cpu.execute_step_with_logits(&step_plan).expect("cpu step");
         let (cuda_out, cuda_tensor) = cuda
-            .execute_step_with_logits(std::slice::from_ref(&step_plan))
+            .execute_step_with_logits(&step_plan)
             .expect("cuda step");
         let cpu_all = cpu
             .backend()

@@ -14,9 +14,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use ribn_core::{
     CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
-    GrammarMaskRegistry, InputSpan, ModelRunner, PageArena, PrefixNamespace, RequestId,
-    RequestSpec, Result, RibnError, SamplingParams, Scheduler, SchedulerConfig, StateLayout,
-    StepEvent, StopMatcher, TokenLogprobs, TokenizerBridge, Utf8StreamDecoder,
+    GrammarMaskRegistry, ModelRunner, PageArena, PrefixNamespace, RequestId, RequestSpec, Result,
+    RibnError, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent, StopMatcher,
+    TokenLogprobs, TokenizerBridge, Utf8StreamDecoder,
 };
 
 /// Two additional slots are reserved for decoder tail and terminal event.
@@ -577,7 +577,7 @@ impl ServingEngine {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            inputs: vec![InputSpan::Tokens(tokens.into_boxed_slice().into_vec())],
+            prompt: tokens.into_boxed_slice().into_vec(),
             sampling,
             eos_token_ids: self.tokenizer.eos_token_ids().to_vec(),
             grammar_mask: grammar.as_ref().map(|g| g.handle),
@@ -813,7 +813,7 @@ impl Worker {
         let exec_plan = if cancelled.is_empty() {
             plan
         } else {
-            ribn_core::RankStepPlan {
+            ribn_core::StepPlan {
                 seqs: plan
                     .seqs
                     .iter()
@@ -824,7 +824,7 @@ impl Worker {
             }
         };
 
-        let output = self.runner.execute_step(&[exec_plan])?;
+        let output = self.runner.execute_step(&exec_plan)?;
         let events = self.scheduler.complete_step(output)?;
         for event in events {
             self.dispatch_event(event)?;
@@ -835,7 +835,7 @@ impl Worker {
     /// Validate grammar matchers for every planned sequence, publishing each
     /// sequence's current mask for the runner and cancelling aborted requests.
     /// Returns the cancelled request ids (their scheduler state is already reclaimed).
-    fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> Result<Vec<RequestId>> {
+    fn validate_step_grammars(&mut self, plan: &ribn_core::StepPlan) -> Result<Vec<RequestId>> {
         let mut cancelled: Vec<RequestId> = Vec::new();
         for seq in &plan.seqs {
             let Some(handle) = seq.grammar_mask else {
