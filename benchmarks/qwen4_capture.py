@@ -9,6 +9,8 @@ FORWARD_SHA = "f1f5a623788140dadf36605c6f2afbf0a2e8f1703f58d75f362324a4a4c572ee"
 
 VALIDATE_SHA = "2fccc75200186d35d92e4cf05eacfbe848fe75ca4d9da7060e78757935fdc217"
 
+MOE_SHA = "2117b5f477e4b84effd478469f1468ad2aa8488055f48bf2195c5008df748fab"
+
 # Insert before original line numbers; never replace the model computation.
 HELPER = r"""
 #include <cuda_runtime.h>
@@ -18,8 +20,10 @@ HELPER = r"""
 #include <vector>
 namespace {
 constexpr bool ribn_cold = @COLD@;
+bool ribn_prefill() { return ribn_cold && std::getenv("RIBN_PREFILL") != nullptr; }
 bool ribn_full() { return ribn_cold || std::getenv("RIBN_FULL") != nullptr; }
 int ribn_position(const int64_t* device) {
+    if (ribn_prefill()) return -1;  // Keep the paired decode files intact.
     int64_t pos = -1;
     if (cudaDeviceSynchronize() != cudaSuccess ||
         cudaMemcpy(&pos, device, sizeof(pos), cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -170,9 +174,10 @@ HOOKS = {
         }
 """,
     1604: r"""
-    const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1 &&
-        (layer_idx <= 7 || ribn_full()) ? ribn_position(state_->dev_pos) : -1;
-    const auto coupled_name = std::to_string(layer_idx) + "-";
+    const bool first_prefill = ribn_prefill() && is_prefill && layer_idx == 0 && pos0 == 0;
+    const int coupled_pos = !c.is_measuring() && tokens == 1 && (layer_idx <= 7 || ribn_full())
+        ? (is_prefill ? (first_prefill ? 0 : -1) : ribn_position(state_->dev_pos)) : -1;
+    const auto coupled_name = first_prefill ? "prefill-" : std::to_string(layer_idx) + "-";
 """,
     1656: r"""
         if (coupled_pos >= 0) {
@@ -209,6 +214,48 @@ HOOKS = {
 }
 
 
+# The route tensors live only inside nn::MoE::prefill. Scope the observer to
+# block zero instead of counting calls (which would include workspace sizing).
+OBSERVER = """
+#include <cstddef>
+inline thread_local void (*ribn_moe_save)(const char*, const void*, std::size_t) = nullptr;
+"""
+
+COLD_HOOKS = {
+    1533: r"""
+                if (lw.idx == 0 && tokens == 1 && ribn_position(state_->dev_pos) == 0)
+                    ribn_save(0,"0-activation",up_act.data,8*512*2);
+""",
+    1576: r"""
+    const bool trace_moe = ribn_prefill() && !c.is_measuring() && lw.idx == 0 && tokens == 1;
+    if (trace_moe) {
+        if (cache.active() || cvec_dir || shape.top_k != 8 || shape.inter != 512 || hidden != 2048)
+            throw std::runtime_error("unsupported prefill MoE capture");
+        ribn_moe_save = [](const char* name, const void* data, std::size_t bytes) {
+            ribn_save(0, std::string("prefill-") + name, data, bytes);
+        };
+    }
+""",
+    1577: r"""
+    if (trace_moe) {
+        ribn_moe_save("shared-logit",shared_gate.data,2);
+        ribn_moe_save("shared",shared_out.data,2048*2);
+        ribn_moe_save("routed",moe_bf16.data,2048*2);
+        ribn_moe_save = nullptr;
+    }
+""",
+}
+
+MOE_HOOK = r"""
+        if (ribn_moe_save) {
+            ribn_moe_save("ids",idx.data,8*4);
+            ribn_moe_save("weights",wts.data,8*4);
+            ribn_moe_save("activation",act.data,8*512*2);
+            ribn_moe_save("down",down_buf.data,8*2048*2);
+        }
+"""
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
@@ -221,6 +268,12 @@ def main():
     if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
         parser.error("expected pristine pinned forward.cpp")
     if args.cold:
+        moe = args.source / "src/nn/moe.cpp"
+        moe_source = moe.read_bytes()
+        if hashlib.sha256(moe_source).hexdigest() != MOE_SHA:
+            parser.error("expected pristine pinned moe.cpp")
+        moe_lines = moe_source.decode().splitlines(keepends=True)
+        moe_lines.insert(358 - 1, MOE_HOOK)
         driver = args.source / "src/engine/validate.cpp"
         original = driver.read_bytes()
         if hashlib.sha256(original).hexdigest() != VALIDATE_SHA:
@@ -229,18 +282,21 @@ def main():
         # reset but use the same decode entry point as the remaining tokens.
         code = original.decode()
         start = code.index("    const models::PrefillRequest req{")
-        end = code.index("\n}", start)
-        cold_driver = code[:start] + """    if (ids.size() != 1)
+        cold_driver = "#include <cstdlib>\n" + code[:start] + """    if (ids.size() != 1)
         throw std::invalid_argument("expected one cold token");
-    return decode_logits(ids.front(), 0);""" + code[end:]
+    if (!std::getenv("RIBN_PREFILL")) return decode_logits(ids.front(), 0);
+""" + code[start:]
     lines = source.decode().splitlines(keepends=True)
-    for line, hook in sorted(HOOKS.items(), reverse=True):
+    hooks = HOOKS | COLD_HOOKS if args.cold else HOOKS
+    for line, hook in sorted(hooks.items(), reverse=True):
         lines.insert(line - 1, hook.replace("@COLD@", "true" if args.cold else "false"))
     (args.source / "capture").mkdir(mode=0o700)
     ids = [100 + (i * 197 + i // 19) % 30000 for i in range(6 if args.cold else 2055)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)
     if args.cold:
+        lines.insert(0, OBSERVER)
+        moe.write_text(OBSERVER + "".join(moe_lines))
         driver.write_text(cold_driver)
     path.write_text("".join(lines))
 

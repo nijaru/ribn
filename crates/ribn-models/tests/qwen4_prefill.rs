@@ -1,0 +1,133 @@
+//! CPU-only isolation of block zero in paired Seppia captures. No model weights.
+use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
+use std::path::PathBuf;
+
+// Seppia route.cu combine_vec_top8_kernel accumulates in rank order. The
+// decode Q4_K path accumulates even and odd slots separately. Keep the same
+// BF16 down rows for both so only the weighting/reduction changes.
+fn reduce(down: &[f32], weights: &[f32], lanes: usize) -> Vec<f32> {
+    assert_eq!(weights.len(), 8);
+    assert_eq!(down.len(), 8 * 2048);
+    let mut sums = vec![[0f32; 2]; 2048];
+    for (rank, (row, weight)) in down.as_chunks::<2048>().0.iter().zip(weights).enumerate() {
+        for (acc, value) in sums.iter_mut().zip(row) {
+            acc[rank % lanes] += value * weight;
+        }
+    }
+    sums.into_iter().map(|[a, b]| bf(bits(a + b))).collect()
+}
+
+#[test]
+fn reduction_order_is_visible_after_bf16_rounding() {
+    let mut down = vec![0.; 8 * 2048];
+    down[0] = 1.;
+    down[2048] = 2f32.powi(-25);
+    down[4096] = -1.;
+    let weights = [0.125; 8];
+    assert_eq!(bits(reduce(&down, &weights, 1)[0]), 0);
+    assert_eq!(bits(reduce(&down, &weights, 2)[0]), bits(2f32.powi(-28)));
+}
+
+struct Capture(PathBuf);
+impl Capture {
+    fn read<T, const N: usize>(&self, name: &str, n: usize, parse: fn([u8; N]) -> T) -> Vec<T> {
+        let path = self.0.join(format!("0-{name}"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(bytes.len(), n * N, "{name}");
+        bytes.as_chunks().0.iter().copied().map(parse).collect()
+    }
+
+    fn row(&self, name: &str, n: usize, fp32: bool) -> Vec<f32> {
+        let row = if fp32 {
+            self.read(name, n, f32::from_le_bytes)
+        } else {
+            self.read(name, n, |b| bf(u16::from_le_bytes(b)))
+        };
+        assert!(row.iter().all(|v| v.is_finite()), "{name}");
+        row
+    }
+}
+
+fn compare(label: &str, a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    let changed = a
+        .iter()
+        .zip(b)
+        .filter(|(x, y)| x.to_bits() != y.to_bits())
+        .count();
+    let max = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0., f32::max);
+    eprintln!("{label}: {changed}/{} differ, max abs {max:e}", a.len());
+}
+
+#[test]
+#[ignore = "requires paired --cold and RIBN_PREFILL=1 captures"]
+fn first_block_moe() {
+    let capture = Capture(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap().into());
+    let pre = |key, n, fp32| capture.row(&format!("prefill-{key}"), n, fp32);
+    let dec = |key, n, fp32| capture.row(&format!("0-{key}"), n, fp32);
+    for (name, n, fp32) in [
+        ("residual", 8192, false),
+        ("mixed", 2048, false),
+        ("inject", 4, true),
+    ] {
+        assert!(
+            pre(name, n, fp32) == dec(name, n, fp32),
+            "different MoE input: {name}"
+        );
+    }
+    for (name, n) in [("shared-logit", 1), ("shared", 2048), ("after", 8192)] {
+        compare(name, &pre(name, n, false), &dec(name, n, false));
+    }
+    let routed = pre("routed", 2048, false);
+    let decoded = dec("routed", 2048, true);
+    compare("routed", &routed, &decoded);
+    let down = pre("down", 8 * 2048, false);
+    let weights = pre("weights", 8, true);
+    assert!(
+        reduce(&down, &weights, 1) == routed,
+        "prefill slot reduction mismatch"
+    );
+    compare("reduction order only", &reduce(&down, &weights, 2), &routed);
+
+    let ids = capture.read("prefill-ids", 8, u32::from_le_bytes);
+    let other = capture.read("0-ids", 8, u32::from_le_bytes);
+    eprintln!("expert IDs: prefill {ids:?}, decode {other:?}");
+    for order in [&ids, &other] {
+        assert!(
+            order
+                .iter()
+                .enumerate()
+                .all(|(i, id)| *id < 256 && !order[..i].contains(id))
+        );
+    }
+    let act = pre("activation", 8 * 512, false);
+    let other_act = dec("activation", 8 * 512, false);
+    let mut aligned = Vec::with_capacity(down.len());
+    let mut aligned_weights = Vec::with_capacity(8);
+    for (j, id) in other.into_iter().enumerate() {
+        let Some(i) = ids.iter().position(|&v| v == id) else {
+            eprintln!("different expert sets; cannot isolate down projection");
+            return;
+        };
+        aligned_weights.push(weights[i]);
+        compare(
+            &format!("expert {id} activation"),
+            &act[i * 512..][..512],
+            &other_act[j * 512..][..512],
+        );
+        aligned.extend_from_slice(&down[i * 2048..][..2048]);
+    }
+    let decode_weights = dec("weights", 8, true);
+    compare("weights by expert", &aligned_weights, &decode_weights);
+    let reweighted = reduce(&aligned, &decode_weights, 2);
+    compare(
+        "decode routing and reduction on prefill slots",
+        &reweighted,
+        &routed,
+    );
+    compare("remaining expert difference", &reweighted, &decoded);
+}
