@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use llguidance::toktrie::SimpleVob;
 
-use crate::error::Result;
+use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageId};
 use crate::state::StateLayout;
 
@@ -69,6 +69,35 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
+    /// Validate the request before admission, not after sampling its first token.
+    pub fn validate(&self, prompt_len: usize, max_model_len: u32) -> Result<()> {
+        if prompt_len == 0 || self.max_tokens == 0 {
+            return Err(RibnError::InvalidArgument(
+                "prompt and max_tokens must be nonempty".into(),
+            ));
+        }
+        if prompt_len.saturating_add(self.max_tokens as usize) > max_model_len as usize {
+            return Err(RibnError::InvalidArgument(format!(
+                "prompt ({prompt_len}) plus max_tokens ({}) exceeds max_model_len ({max_model_len})",
+                self.max_tokens
+            )));
+        }
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(RibnError::InvalidArgument(
+                "temperature must be finite and >= 0".into(),
+            ));
+        }
+        if !(0.0 < self.top_p && self.top_p <= 1.0) {
+            return Err(RibnError::InvalidArgument("top_p must be in (0, 1]".into()));
+        }
+        if self.top_logprobs.is_some_and(|k| k > 20) {
+            return Err(RibnError::InvalidArgument(
+                "top_logprobs must be at most 20".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// True for pure greedy decoding (`temperature == 0`, `top_p == 1`,
     /// `top_k == 0`): eligible for the device argmax fast path.
     #[must_use]
