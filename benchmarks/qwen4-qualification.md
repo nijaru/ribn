@@ -429,8 +429,9 @@ callback as the blocks. Rerun both exact gates before claiming parity.
 This tests decode, not prefill. With normal one-token prefill, the first
 block's mixed MoE input matched but its output already differed (relative
 L2 0.00450). In cold mode the capture tool also edits the pinned
-`src/engine/validate.cpp`: after reset it calls `decode_logits` at zero
-instead of prefilling. It does not change the model kernels.
+`src/engine/validate.cpp` and `src/nn/moe.cpp`. By default the validation
+driver calls `decode_logits` at zero after reset. The optional paired run
+below keeps normal prefill. Neither path changes the model kernels.
 
 Use a **second pristine tree**. Repeat the build above with
 `python3 benchmarks/qwen4_capture.py --cold "$SEPPIA"` instead of the
@@ -443,6 +444,32 @@ probe as above. Skip the restored-history tests and run:
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
   cuda_cold_token_to_logits --ignored --exact --nocapture
 ```
+
+### Isolate one-token prefill from decode
+
+After the cold capture, use the **same instrumented build and input** in a
+fresh process. Leave `RIBN_REPLAY` unset. The second pass writes only
+`0-prefill-*` files, preserving the decode rows. The analysis needs neither
+GPU access nor checkpoint files.
+
+```sh
+RIBN_PREFILL=1 forward
+cargo test -p ribn-models --test qwen4_prefill -- first_block_moe --ignored --exact --nocapture
+```
+
+The [diagnostic](../crates/ribn-models/tests/qwen4_prefill.rs) requires
+identical block-zero residuals, mixer outputs and injection coefficients.
+It checks that the eight BF16 down-projection rows and FP32 routing weights
+reconstruct the captured prefill sum exactly. It then changes only the
+reduction from rank order to even/odd partial sums. If the expert sets
+match, it also aligns the rows by expert ID and applies decode weights and
+order. Compare the remaining difference with the per-expert activation
+errors before attributing it to the down projection. Shared gating and
+shared outputs are reported separately.
+
+A passing diagnostic validates the comparison, **not** equality between
+prefill and decode. Only synthetic captures have exercised this diagnostic;
+the paired checkpoint run is pending.
 
 ### Hybrid continuation state
 
