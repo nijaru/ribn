@@ -248,7 +248,6 @@ fn synthetic_scheduler(pages: u32) -> Result<Scheduler> {
             max_model_len: 1024,
             max_wait_steps: 16,
             prefill_cap_when_decoding: 0,
-            sync_step: true,
         },
         synthetic_layout(),
         synthetic_arena(pages),
@@ -269,7 +268,7 @@ fn check_prefix() -> Result<(bool, usize, usize)> {
     scheduler.enqueue(ribn_core::RequestSpec {
         req_id: ribn_core::RequestId(1),
         namespace: synthetic_namespace(),
-        inputs: vec![ribn_core::InputSpan::Tokens(tokens.clone())],
+        prompt: tokens.clone(),
         sampling: ribn_core::SamplingParams {
             max_tokens: 16,
             ..ribn_core::SamplingParams::default()

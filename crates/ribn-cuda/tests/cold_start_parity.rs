@@ -27,8 +27,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, InputSpan, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId,
-    RequestSpec, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
+    DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
+    SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{Gemma4Architecture, ModelArchitecture};
@@ -115,7 +115,7 @@ fn cold_first_step_matches_oracle() {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            inputs: vec![InputSpan::Tokens(prompt)],
+            prompt,
             sampling: SamplingParams {
                 temperature: 0.0,
                 max_tokens: 8,
@@ -129,7 +129,7 @@ fn cold_first_step_matches_oracle() {
     let mut tokens = Vec::new();
     while let Some(step_plan) = scheduler.plan_step().expect("plan step") {
         let (out, _tensor) = cuda
-            .execute_step_with_logits(std::slice::from_ref(&step_plan))
+            .execute_step_with_logits(&step_plan)
             .expect("cuda step");
         for (_req, ids) in &out.sampled_tokens {
             tokens.extend(ids.iter().copied());

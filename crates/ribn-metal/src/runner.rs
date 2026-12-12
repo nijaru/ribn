@@ -22,10 +22,10 @@ use metal::{
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
     AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
-    ModelRunner, MoeRoutingBuf, PAGE_SIZE_64K, PageId, ParallelConfig, RankStepPlan, RecurrentMeta,
-    Result, RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout, StateSlotId,
-    StateSlotSpec, StepOutput, TensorView, TensorViewMut, TokenLogprobs, WeightFormat, WeightStore,
-    WeightView, logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    ModelRunner, MoeRoutingBuf, PAGE_SIZE_64K, PageId, RecurrentMeta, Result, RibnError, RopeSpec,
+    ScratchArena, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec, StepOutput, StepPlan,
+    TensorView, TensorViewMut, TokenLogprobs, WeightFormat, WeightStore, WeightView,
+    logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -1482,14 +1482,8 @@ impl MetalModelRunner {
     /// Propagates forward execution, submission, and sampling failures.
     pub fn execute_step_with_logits(
         &mut self,
-        plans: &[RankStepPlan],
+        plan: &StepPlan,
     ) -> Result<(StepOutput, DeviceTensor)> {
-        let [plan] = plans else {
-            return Err(RibnError::InvalidConfig(format!(
-                "MetalModelRunner executes a single rank per step, got {} plans",
-                plans.len()
-            )));
-        };
         self.backend.begin_step();
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
         self.backend.sync_scratch()?;
@@ -1593,18 +1587,9 @@ impl ModelRunner for MetalModelRunner {
         &self.layout
     }
 
-    fn parallel_config(&self) -> ParallelConfig {
-        ParallelConfig::single_device()
-    }
-
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
-        self.execute_step_with_logits(plans)
+    fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
+        self.execute_step_with_logits(plan)
             .map(|(output, _logits)| output)
-    }
-
-    fn wait_fence(&self, _fence_id: FenceId) -> Result<()> {
-        // `execute_step` waits for command-buffer completion before returning.
-        Ok(())
     }
 
     fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {

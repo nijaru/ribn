@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ribn_core::{
-    DeviceTensor, GpuOps, RankStepPlan, Result, RibnError, StateLayout, TensorProvider,
-    WeightStore, WeightView,
+    DeviceTensor, GpuOps, Result, RibnError, StateLayout, StepPlan, TensorProvider, WeightStore,
+    WeightView,
 };
 
 use crate::arch::Gemma4Architecture;
@@ -64,7 +64,7 @@ pub trait ModelInstance: Send + Sync {
     }
 
     /// Must NOT allocate memory or sync to host. Uses `ops.scratch()` for all intermediates.
-    fn forward_step(&self, plan: &RankStepPlan, ops: &mut dyn GpuOps) -> Result<DeviceTensor>;
+    fn forward_step(&self, plan: &StepPlan, ops: &mut dyn GpuOps) -> Result<DeviceTensor>;
 }
 
 /// Open registry mapping Hugging Face `architectures` strings to [`ModelArchitecture`] factories.

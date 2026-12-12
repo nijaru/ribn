@@ -5,8 +5,8 @@
 use std::sync::{Arc, OnceLock};
 
 use ribn_core::{
-    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, GpuOps, PageId, RankStepPlan, Result,
-    RibnError, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec, TensorProvider, TensorView,
+    AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, GpuOps, PageId, Result, RibnError,
+    ScratchSlice, StateLayout, StateSlotId, StateSlotSpec, StepPlan, TensorProvider, TensorView,
     WeightStore,
 };
 
@@ -1290,7 +1290,7 @@ impl Gemma4Instance {
     /// # Errors
     /// Rejects page tables that are not a whole number of KV groups, or that do not cover the
     /// positions a sequence reaches.
-    fn build_descriptors(&self, plan: &RankStepPlan) -> Result<StepDescriptors> {
+    fn build_descriptors(&self, plan: &StepPlan) -> Result<StepDescriptors> {
         let rows = plan.total_tokens();
         let groups = self.num_kv_groups.max(1);
         let block_tokens = self.state_layout.kv_block_tokens;
@@ -1825,14 +1825,14 @@ impl ModelInstance for Gemma4Instance {
         self.config.final_logit_softcapping
     }
 
-    fn forward_step(&self, plan: &RankStepPlan, ops: &mut dyn GpuOps) -> Result<DeviceTensor> {
+    fn forward_step(&self, plan: &StepPlan, ops: &mut dyn GpuOps) -> Result<DeviceTensor> {
         let bindings = self.bound.get().ok_or_else(|| {
             RibnError::Execution("Gemma 4 forward_step called before bind_weights".into())
         })?;
         let desc = self.build_descriptors(plan)?;
         if desc.rows == 0 {
             return Err(RibnError::InvalidArgument(
-                "RankStepPlan carries no tokens".into(),
+                "StepPlan carries no tokens".into(),
             ));
         }
         let mut emit_rows: Vec<u32> = Vec::new();

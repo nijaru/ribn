@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, GpuOps, InputSpan, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
-    PrefixNamespace, RankStepPlan, RequestId, RequestSpec, ResidencyClass, SamplingParams,
-    Scheduler, SchedulerConfig, StateLayout, StepEvent, StoredWeight, TensorMeta, TensorProvider,
-    WeightFormat, WeightStore, kl_divergence, max_top_k_logprob_diff,
+    DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace,
+    RequestId, RequestSpec, ResidencyClass, SamplingParams, Scheduler, SchedulerConfig,
+    StateLayout, StepEvent, StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat,
+    WeightStore, kl_divergence, max_top_k_logprob_diff,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{
@@ -288,7 +288,7 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
             adapter_id: None,
             tenant_salt: 0,
         },
-        inputs: vec![InputSpan::Tokens(prompt.to_vec())],
+        prompt: prompt.to_vec(),
         sampling: SamplingParams {
             temperature: 0.0,
             max_tokens,
@@ -300,7 +300,7 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
 }
 
 /// Index of the logit row that emits a token for a single-sequence plan.
-fn emitting_row_index(plan: &RankStepPlan) -> usize {
+fn emitting_row_index(plan: &StepPlan) -> usize {
     // Logits come back compacted to emitting rows (last row of each emitting
     // segment, in plan order), so for these single-sequence plans the
     // emitting row is row 0 whatever its absolute position was.
@@ -346,11 +346,11 @@ fn run_turn(
         let record = logits.is_none();
         let (cpu_output, cpu_tensor) = pair
             .cpu
-            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .execute_step_with_logits(&plan)
             .expect("cpu step executes");
         let (cuda_output, cuda_tensor) = pair
             .cuda
-            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .execute_step_with_logits(&plan)
             .expect("cuda step executes");
         assert_eq!(
             cpu_output.sampled_tokens, cuda_output.sampled_tokens,
@@ -589,7 +589,7 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
         let Some(plan) = scheduler.plan_step().expect("step plans") else {
             break;
         };
-        let output = pair.cuda.execute_step(&[plan]).expect("step executes");
+        let output = pair.cuda.execute_step(&plan).expect("step executes");
         marks.push(pair.cuda.backend_mut().scratch().high_water_mark());
         scheduler.complete_step(output).expect("step commits");
     }
@@ -635,11 +635,11 @@ fn emit_logits(value: &Value, prompt: &[u32], budget: usize) -> ((Vec<f32>, Vec<
         }
         let (cpu_out, cpu_tensor) = pair
             .cpu
-            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .execute_step_with_logits(&plan)
             .expect("cpu step executes");
         let (out, tensor) = pair
             .cuda
-            .execute_step_with_logits(std::slice::from_ref(&plan))
+            .execute_step_with_logits(&plan)
             .expect("cuda step executes");
         if !out.sampled_tokens.is_empty() {
             let cpu_logits = pair

@@ -9,14 +9,14 @@ use ribn_core::dtype::{
 };
 use ribn_core::{
     AttnMeta, BufferRef, CpuRefBackend, DType, DeviceSlice, FenceId, FinishReason, GpuOps,
-    GrammarFactory, GrammarMaskHandle, IndexerPool, InputSpan, InsertOutcome, KvBlockPool,
-    MemoryRegionId, MoeRoutingBuf, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId,
-    PrefixNamespace, RadixCache, RecurrentMeta, RecurrentPool, RequestId, RequestSpec,
-    ResidencyClass, RibnError, RopeSpec, SafeTensorsProvider, SamplingParams, Scheduler,
-    SchedulerConfig, StateLayout, StateSlotId, StateSlotSpec, StepEvent, StepOutput, StopMatcher,
-    TensorView, TensorViewMut, Utf8StreamDecoder, WeightFormat, WeightStore, WeightView,
-    apply_mask_to_logits, kl_divergence, masked_greedy_argmax, max_top_k_logprob_diff,
-    sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    GrammarFactory, GrammarMaskHandle, IndexerPool, InsertOutcome, KvBlockPool, MemoryRegionId,
+    MoeRoutingBuf, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId, PrefixNamespace, RadixCache,
+    RecurrentMeta, RecurrentPool, RequestId, RequestSpec, ResidencyClass, RibnError, RopeSpec,
+    SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StateSlotId,
+    StateSlotSpec, StepEvent, StepOutput, StopMatcher, TensorView, TensorViewMut,
+    Utf8StreamDecoder, WeightFormat, WeightStore, WeightView, apply_mask_to_logits, kl_divergence,
+    masked_greedy_argmax, max_top_k_logprob_diff, sample_from_logits, sampling_uniform,
+    top_logprobs_for_row,
 };
 
 fn ns(tenant_salt: u64) -> PrefixNamespace {
@@ -193,7 +193,6 @@ fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0].pages_per_block, 4); // SWA group = 256 KiB = 4 * 64 KiB
     assert_eq!(groups[1].pages_per_block, 1); // Global V=K group = 64 KiB = 1 * 64 KiB
-    assert!(!gemma_layout.requires_recurrent_sync_barrier());
 
     // Qwen4-35B-A3B style hybrid: GDN recurrent + QSA KV + SparseIndexer
     let qwen4_layout = StateLayout::new(
@@ -219,7 +218,6 @@ fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
         32,
     )
     .unwrap();
-    assert!(qwen4_layout.requires_recurrent_sync_barrier());
 
     let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_128K, 16).unwrap();
     let kv_pool = KvBlockPool::new(&qwen4_layout, PAGE_SIZE_128K);
@@ -327,7 +325,6 @@ fn scheduler_fail_fast_capacity_validation() {
         max_model_len: 64, // needs 4 pages * 2 concurrency = 8 pages > 4!
         max_wait_steps: 4,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     };
     let Err(err) = Scheduler::new(cfg, layout, arena) else {
         panic!("expected CapacityExceeded");
@@ -344,7 +341,7 @@ fn scheduler_fail_fast_capacity_validation() {
 }
 
 #[test]
-fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
+fn scheduler_chunked_prefill_lpm_aging_and_grammar() {
     let layout = simple_kv_layout(4, 2, 64);
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
     let cfg = SchedulerConfig {
@@ -353,7 +350,6 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: false, // async overlap enabled when eligible
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
 
@@ -362,7 +358,7 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 14, 15, 16, 17])],
+            prompt: vec![10, 11, 12, 13, 14, 15, 16, 17],
             sampling: SamplingParams {
                 max_tokens: 2,
                 ..SamplingParams::default()
@@ -375,7 +371,6 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
     // Step 1: strict budget caps prefill chunk to 6 tokens (out of 8) -> emit_token = false
     let p1 = sched.plan_step().unwrap().unwrap();
     assert_eq!(p1.total_tokens(), 6);
-    assert!(!p1.sync_barrier); // async eligible
     assert!(!p1.seqs[0].emit_token);
     sched
         .complete_step(StepOutput {
@@ -399,12 +394,11 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         })
         .unwrap();
 
-    // Enqueue a grammar-constrained request: must force sync_barrier = true!
     sched
         .enqueue(RequestSpec {
             req_id: RequestId(2),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 88])],
+            prompt: vec![10, 11, 12, 13, 88],
             sampling: SamplingParams {
                 max_tokens: 1,
                 ..SamplingParams::default()
@@ -415,10 +409,7 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
         .unwrap();
 
     let p3 = sched.plan_step().unwrap().unwrap();
-    assert!(
-        p3.sync_barrier,
-        "llguidance-constrained step must force sync_barrier=true"
-    );
+    assert_eq!(p3.seqs[1].grammar_mask, Some(GrammarMaskHandle(42)));
     // Request 1 gets decode priority (1 token) + Request 2 gets prefix hit of 4 tokens, so only 1 token computed!
     assert_eq!(p3.seqs.len(), 2);
     assert_eq!(p3.seqs[0].req_id, 1);
@@ -464,7 +455,6 @@ fn scheduler_stress_1000_requests_with_prefix_eviction_and_cancellations_leaks_z
         max_model_len: 16,
         max_wait_steps: 4,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
 
@@ -490,7 +480,7 @@ fn scheduler_stress_1000_requests_with_prefix_eviction_and_cancellations_leaks_z
                 .enqueue(RequestSpec {
                     req_id: RequestId(next_id),
                     namespace: ns(tenant),
-                    inputs: vec![InputSpan::Tokens(prompt)],
+                    prompt,
                     sampling: SamplingParams {
                         max_tokens: 4,
                         ..SamplingParams::default()
@@ -891,7 +881,7 @@ fn logprob_of_token_matches_reference_log_softmax() {
 }
 
 #[test]
-fn scheduler_stochastic_sampling_forces_sync_barrier() {
+fn scheduler_preserves_stochastic_sampling() {
     let layout = simple_kv_layout(4, 2, 64);
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
     let cfg = SchedulerConfig {
@@ -900,14 +890,13 @@ fn scheduler_stochastic_sampling_forces_sync_barrier() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11])],
+            prompt: vec![10, 11],
             sampling: SamplingParams {
                 temperature: 0.7,
                 max_tokens: 1,
@@ -919,10 +908,7 @@ fn scheduler_stochastic_sampling_forces_sync_barrier() {
         .unwrap();
     let plan = sched.plan_step().unwrap().unwrap();
     assert!(plan.seqs[0].emit_token);
-    assert!(
-        plan.sync_barrier,
-        "stochastic sampling forces a sync barrier"
-    );
+    assert!(plan.seqs[0].sampling.needs_host_sampling());
 }
 
 #[test]
@@ -1293,7 +1279,7 @@ fn admission_and_logprob_contracts_hold_before_commit() {
     let mut spec = RequestSpec {
         req_id: RequestId(1),
         namespace: ns(1),
-        inputs: vec![InputSpan::Tokens(vec![10; 6])],
+        prompt: vec![10; 6],
         sampling: SamplingParams {
             max_tokens: 0,
             top_logprobs: Some(0),
@@ -1341,14 +1327,13 @@ fn complete_step_rejects_malformed_receipts_without_mutating() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13, 14, 15, 16, 17])],
+            prompt: vec![10, 11, 12, 13, 14, 15, 16, 17],
             sampling: SamplingParams {
                 max_tokens: 2,
                 ..SamplingParams::default()
@@ -1431,14 +1416,13 @@ fn abandon_in_flight_step_settles_all_cancelled_plan() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13])],
+            prompt: vec![10, 11, 12, 13],
             sampling: SamplingParams {
                 max_tokens: 4,
                 ..SamplingParams::default()
@@ -1516,14 +1500,13 @@ fn admission_alloc_failure_rolls_back_without_losing_request() {
         max_model_len: 16,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![10, 11, 12, 13])],
+            prompt: vec![10, 11, 12, 13],
             sampling: SamplingParams {
                 max_tokens: 1,
                 ..SamplingParams::default()
@@ -1569,7 +1552,6 @@ fn sliding_window_capacity_counts_full_history_allocation() {
         max_model_len: 64,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
-        sync_step: true,
     };
     let capped_arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 4).unwrap();
     assert!(Scheduler::new(cfg.clone(), layout.clone(), capped_arena).is_err());
@@ -1615,14 +1597,13 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
             max_model_len: 64,
             max_wait_steps: 3,
             prefill_cap_when_decoding: 0,
-            sync_step: true,
         };
         let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
         let prompt: Vec<u32> = (1..=20).collect();
         let spec = |req_id: u64| RequestSpec {
             req_id: RequestId(req_id),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(prompt.clone())],
+            prompt: prompt.clone(),
             sampling: SamplingParams {
                 max_tokens: 8,
                 ..SamplingParams::default()
@@ -1689,7 +1670,6 @@ fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
         max_concurrency: 4,
         max_model_len: 64,
         max_wait_steps: 3,
-        sync_step: true,
         prefill_cap_when_decoding: 8,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
@@ -1698,7 +1678,7 @@ fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
         .enqueue(RequestSpec {
             req_id: RequestId(1),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens(vec![1, 2, 3, 4])],
+            prompt: vec![1, 2, 3, 4],
             sampling: SamplingParams {
                 max_tokens: 4,
                 ..SamplingParams::default()
@@ -1726,7 +1706,7 @@ fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
         .enqueue(RequestSpec {
             req_id: RequestId(2),
             namespace: ns(1),
-            inputs: vec![InputSpan::Tokens((100..132).collect())],
+            prompt: (100..132).collect(),
             sampling: SamplingParams {
                 max_tokens: 2,
                 ..SamplingParams::default()

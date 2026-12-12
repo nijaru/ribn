@@ -12,9 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, InputSpan, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId,
-    RequestSpec, ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
-    WeightStore,
+    DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
+    ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, WeightStore,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
@@ -43,7 +42,7 @@ fn snapshot_dir() -> PathBuf {
         .unwrap_or_else(|| panic!("no snapshot under {}", base.display()))
 }
 
-fn emitting_row_index(plan: &ribn_core::RankStepPlan) -> Option<usize> {
+fn emitting_row_index(plan: &ribn_core::StepPlan) -> Option<usize> {
     for seq in &plan.seqs {
         if seq.emit_token && !seq.token_ids.is_empty() {
             return Some(0);
@@ -161,7 +160,7 @@ fn e4b_rollout_divergence() {
                         adapter_id: None,
                         tenant_salt: 0,
                     },
-                    inputs: vec![InputSpan::Tokens(prompt.clone())],
+                    prompt: prompt.clone(),
                     sampling: SamplingParams {
                         temperature: 0.0,
                         max_tokens: MAX_TOKENS,
@@ -175,7 +174,7 @@ fn e4b_rollout_divergence() {
             while let Some(step_plan) = sched.plan_step().expect("plan step") {
                 let row = emitting_row_index(&step_plan);
                 let (out, tensor) = cuda
-                    .execute_step_with_logits(std::slice::from_ref(&step_plan))
+                    .execute_step_with_logits(&step_plan)
                     .expect("cuda step");
                 let row_logits = match row {
                     Some(row) => {
@@ -234,7 +233,7 @@ fn e4b_rollout_divergence() {
                         adapter_id: None,
                         tenant_salt: 0,
                     },
-                    inputs: vec![InputSpan::Tokens(prompt.clone())],
+                    prompt: prompt.clone(),
                     sampling: SamplingParams {
                         temperature: 0.0,
                         max_tokens: MAX_TOKENS,
@@ -247,9 +246,7 @@ fn e4b_rollout_divergence() {
             let mut step = 0usize;
             while let Some(step_plan) = sched.plan_step().expect("plan step") {
                 let row = emitting_row_index(&step_plan);
-                let (out, tensor) = cpu
-                    .execute_step_with_logits(std::slice::from_ref(&step_plan))
-                    .expect("cpu step");
+                let (out, tensor) = cpu.execute_step_with_logits(&step_plan).expect("cpu step");
                 let row_logits = match row {
                     Some(row) => {
                         let all = cpu

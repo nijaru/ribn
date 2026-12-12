@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, GpuOps, InputSpan, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
-    PrefixNamespace, RankStepPlan, RequestId, RequestSpec, ResidencyClass, SamplingParams,
-    Scheduler, SchedulerConfig, StateLayout, StepEvent, StoredWeight, TensorMeta, TensorProvider,
-    WeightFormat, WeightStore, kl_divergence,
+    DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace,
+    RequestId, RequestSpec, ResidencyClass, SamplingParams, Scheduler, SchedulerConfig,
+    StateLayout, StepEvent, StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat,
+    WeightStore, kl_divergence,
 };
 use ribn_models::{
     AttentionKind, CpuRefModelRunner, Gemma4Architecture, Gemma4Config, Gemma4Instance,
@@ -343,7 +343,7 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
             adapter_id: None,
             tenant_salt: 0,
         },
-        inputs: vec![InputSpan::Tokens(prompt.to_vec())],
+        prompt: prompt.to_vec(),
         sampling: SamplingParams {
             temperature: 0.0,
             max_tokens,
@@ -357,7 +357,7 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
 /// Index into the returned logits for a single-sequence plan. Logits are
 /// compacted to emitting rows (last row of each emitting segment), so the
 /// emitting row is row 0 regardless of the segment's absolute position.
-fn emitting_row_index(plan: &RankStepPlan) -> usize {
+fn emitting_row_index(plan: &StepPlan) -> usize {
     for seq in &plan.seqs {
         if seq.emit_token && !seq.token_ids.is_empty() {
             return 0;
@@ -403,7 +403,7 @@ fn run_turn(
         };
         let (output, tensor) = fixture
             .runner
-            .execute_step_with_logits(&[plan])
+            .execute_step_with_logits(&plan)
             .expect("step executes");
         if let Some(row) = row {
             let all = fixture
@@ -672,9 +672,7 @@ fn planned_arena_matches_real_mixed_forward() {
             for (idx, seq) in step.seqs.iter_mut().enumerate() {
                 seq.emit_token = idx < emit;
             }
-            let (_, logits) = runner
-                .execute_step_with_logits(std::slice::from_ref(&step))
-                .unwrap();
+            let (_, logits) = runner.execute_step_with_logits(&step).unwrap();
             let ribn_core::BufferRef::Scratch(slice) = logits.view.buffer else {
                 panic!("expected scratch logits")
             };
@@ -695,7 +693,7 @@ fn planned_arena_matches_real_mixed_forward() {
             seq.emit_token = true;
         }
         assert!(matches!(
-            runner.execute_step(&[step]),
+            runner.execute_step(&step),
             Err(ribn_core::RibnError::OutOfMemory(_))
         ));
     }
@@ -720,7 +718,7 @@ fn scratch_high_water_mark_is_flat_after_warmup() {
         let Some(plan) = scheduler.plan_step().expect("step plans") else {
             break;
         };
-        let output = fixture.runner.execute_step(&[plan]).expect("step executes");
+        let output = fixture.runner.execute_step(&plan).expect("step executes");
         marks.push(fixture.runner.backend_mut().scratch().high_water_mark());
         scheduler.complete_step(output).expect("step commits");
     }
@@ -913,9 +911,8 @@ fn forward_step_requires_bound_weights() {
         .expect("layout resolves");
     let instance = Gemma4Instance::new(config.clone(), layout.clone()).expect("instance builds");
 
-    let plan = RankStepPlan {
+    let plan = StepPlan {
         step_id: 1,
-        rank: 0,
         seqs: vec![ribn_core::SeqStep {
             req_id: 0,
             token_ids: vec![1, 2],
@@ -927,7 +924,6 @@ fn forward_step_requires_bound_weights() {
             sampling: SamplingParams::default(),
             emit_token: true,
         }],
-        sync_barrier: true,
     };
     let mut backend =
         ribn_core::CpuRefBackend::new(layout.clone(), SCRATCH_BYTES).expect("backend builds");

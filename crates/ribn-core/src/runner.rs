@@ -1,5 +1,4 @@
-//! Whole-step `ModelRunner` hardware boundary (`RankStepPlan`, `StepOutput`, `ParallelConfig`,
-//! `Comm`), ragged-token native and multimodal-ready (`InputSpan`).
+//! Single-owner synchronous execution of ragged text steps.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,40 +8,9 @@ use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageId};
 use crate::state::StateLayout;
 
-/// Opaque handle to pre-computed multimodal embeddings (computed pre-admission outside the AR loop).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EmbeddingHandle(pub u64);
-
 /// Opaque handle referencing an active `llguidance` token mask for a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GrammarMaskHandle(pub u64);
-
-/// Prompt input span supporting both text tokens and pre-computed multimodal embeddings.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum InputSpan {
-    Tokens(Vec<u32>),
-    Embeddings {
-        content_hash: u64,
-        len: u32,
-        handle: EmbeddingHandle,
-    },
-}
-
-impl InputSpan {
-    /// Number of sequence positions occupied by this span.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::Tokens(toks) => toks.len(),
-            Self::Embeddings { len, .. } => *len as usize,
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
 
 /// Per-request sampling configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -291,7 +259,7 @@ pub fn logprob_of_token(
         .map(|(_, v)| v - log_denom)
 }
 
-/// Per-sequence ragged execution descriptor within a [`RankStepPlan`].
+/// Per-sequence ragged execution descriptor within a [`StepPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeqStep {
     pub req_id: u64,
@@ -313,17 +281,14 @@ pub struct SeqStep {
     pub emit_token: bool,
 }
 
-/// Whole-step execution plan for one data-parallel attention rank.
+/// One ragged execution batch, independent of physical lowering.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RankStepPlan {
+pub struct StepPlan {
     pub step_id: u64,
-    pub rank: u32,
     pub seqs: Vec<SeqStep>,
-    /// Forced true for `--sync-step`, `llguidance`-constrained steps, or non-ping-pong recurrent slots.
-    pub sync_barrier: bool,
 }
 
-impl RankStepPlan {
+impl StepPlan {
     /// Total ragged tokens across all sequences in this plan.
     #[must_use]
     pub fn total_tokens(&self) -> usize {
@@ -355,75 +320,13 @@ pub struct StepOutput {
     pub top_logprobs: Option<Vec<RequestTopLogprobs>>,
 }
 
-/// Parallelism topology configuration (`world_size == 1` in Milestone 1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParallelConfig {
-    pub tp_size: u32,
-    pub dp_attn_size: u32,
-    pub ep_size: u32,
-}
-
-impl Default for ParallelConfig {
-    fn default() -> Self {
-        Self {
-            tp_size: 1,
-            dp_attn_size: 1,
-            ep_size: 1,
-        }
-    }
-}
-
-impl ParallelConfig {
-    #[must_use]
-    pub const fn single_device() -> Self {
-        Self {
-            tp_size: 1,
-            dp_attn_size: 1,
-            ep_size: 1,
-        }
-    }
-
-    #[must_use]
-    pub const fn world_size(self) -> u32 {
-        self.tp_size * self.dp_attn_size
-    }
-}
-
-/// Collective communicator interface (no-op for `world_size == 1`; NCCL/NVLink P2P in Milestone 2).
-pub trait Comm: Send + Sync {
-    fn rank(&self) -> u32;
-    fn world_size(&self) -> u32;
-    fn all_reduce_sum_f32(&self, buf: &mut [f32]) -> Result<()>;
-}
-
-/// Single-device no-op communicator (`world_size = 1`).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LocalComm;
-
-impl Comm for LocalComm {
-    fn rank(&self) -> u32 {
-        0
-    }
-
-    fn world_size(&self) -> u32 {
-        1
-    }
-
-    fn all_reduce_sum_f32(&self, _buf: &mut [f32]) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// Whole-step hardware execution boundary.
-///
-/// `ribn-core` never invokes per-op GPU kernels; it submits `&[RankStepPlan]` and receives
-/// [`StepOutput`] + a [`FenceId`] for deferred page reclamation.
-pub trait ModelRunner: Send + Sync {
+/// A prepared model is exclusively owned by one worker. Successful return
+/// means all reads and writes for this step are complete. No other operation
+/// may reuse plan storage on failure: the owner must stop and drop the runner.
+/// An asynchronous backend needs a different completion contract.
+pub trait ModelRunner: Send {
     fn state_layout(&self) -> &StateLayout;
-    fn parallel_config(&self) -> ParallelConfig;
-    /// Length 1 for single-GPU or pure TP; length `dp_attn_size` for DP-Attn + EP.
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput>;
-    fn wait_fence(&self, fence_id: FenceId) -> Result<()>;
+    fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput>;
     /// Install the shared grammar-mask registry consulted for sequences
     /// carrying a `grammar_mask`. Runners that support constrained
     /// sampling consume masks here; a runner faced with a masked sequence

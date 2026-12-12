@@ -9,7 +9,7 @@ use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
 use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 use crate::runner::{
-    GrammarMaskHandle, InputSpan, RankStepPlan, SamplingParams, SeqStep, StepOutput, TokenLogprobs,
+    GrammarMaskHandle, SamplingParams, SeqStep, StepOutput, StepPlan, TokenLogprobs,
 };
 use crate::state::{KvBlock, KvBlockPool, KvGroupId, RecurrentPool, StateLayout};
 
@@ -31,7 +31,7 @@ pub enum FinishReason {
 pub struct RequestSpec {
     pub req_id: RequestId,
     pub namespace: PrefixNamespace,
-    pub inputs: Vec<InputSpan>,
+    pub prompt: Vec<u32>,
     pub sampling: SamplingParams,
     pub eos_token_ids: Vec<u32>,
     pub grammar_mask: Option<GrammarMaskHandle>,
@@ -48,8 +48,6 @@ pub struct SchedulerConfig {
     pub max_model_len: u32,
     /// Waiting steps after which a waiting request receives anti-starvation priority boost.
     pub max_wait_steps: u64,
-    /// Force synchronous step barriers (`--sync-step`; default `true` in Milestone 1).
-    pub sync_step: bool,
     /// When > 0, cap total prefill tokens scheduled in a step that also
     /// carries decode tokens (decode-protective chunking): prefill work
     /// otherwise stretches the step every decode in it must wait out,
@@ -66,7 +64,6 @@ impl Default for SchedulerConfig {
             max_concurrency: 64,
             max_model_len: 8192,
             max_wait_steps: 16,
-            sync_step: true,
             prefill_cap_when_decoding: 0,
         }
     }
@@ -156,7 +153,7 @@ pub struct Scheduler {
     radix: RadixCache,
     waiting: Vec<WaitingRequest>,
     running: Vec<RunningRequest>,
-    in_flight_plan: Option<RankStepPlan>,
+    in_flight_plan: Option<StepPlan>,
     step_id: u64,
     last_fence: FenceId,
 }
@@ -295,19 +292,7 @@ impl Scheduler {
         {
             return Err(RibnError::InvalidArgument("duplicate request id".into()));
         }
-        let mut all_tokens = Vec::new();
-        for span in std::mem::take(&mut spec.inputs) {
-            let InputSpan::Tokens(tokens) = span else {
-                return Err(RibnError::InvalidArgument(
-                    "embedding execution is unsupported".into(),
-                ));
-            };
-            if all_tokens.is_empty() {
-                all_tokens = tokens;
-            } else {
-                all_tokens.extend(tokens);
-            }
-        }
+        let all_tokens = std::mem::take(&mut spec.prompt);
         spec.sampling
             .validate(all_tokens.len(), self.config.max_model_len)?;
         self.waiting.push(WaitingRequest {
@@ -356,9 +341,9 @@ impl Scheduler {
         Ok(count)
     }
 
-    /// Build the next [`RankStepPlan`] enforcing decode priority, strict `max_tokens_per_step`
+    /// Build the next [`StepPlan`] enforcing decode priority, strict `max_tokens_per_step`
     /// chunked-prefill budgeting, salted LPM + aging admission, and unpinned prefix eviction.
-    pub fn plan_step(&mut self) -> Result<Option<RankStepPlan>> {
+    pub fn plan_step(&mut self) -> Result<Option<StepPlan>> {
         if self.in_flight_plan.is_some() {
             return Err(RibnError::Execution(
                 "cannot plan a new step before completing the previous in-flight step".into(),
@@ -382,23 +367,9 @@ impl Scheduler {
             return Ok(None);
         }
 
-        let has_grammar = seqs.iter().any(|s| s.grammar_mask.is_some());
-        // Stochastic sampling and logprob reporting force host-side logit
-        // processing in the runners, so the step synchronizes like a
-        // grammar step.
-        let has_host_sampling = seqs
-            .iter()
-            .any(|s| s.emit_token && s.sampling.needs_host_sampling());
-        let sync_barrier = self.config.sync_step
-            || has_grammar
-            || has_host_sampling
-            || self.layout.requires_recurrent_sync_barrier();
-
-        let plan = RankStepPlan {
+        let plan = StepPlan {
             step_id: current_step,
-            rank: 0,
             seqs,
-            sync_barrier,
         };
         debug_assert!(plan.total_tokens() <= self.config.max_tokens_per_step);
         self.in_flight_plan = Some(plan.clone());
@@ -646,7 +617,7 @@ impl Scheduler {
     /// may legitimately be absent from the receipt, or present (the runner may
     /// have executed the unfiltered plan); every other emitting sequence must
     /// have exactly one non-empty row, and no other rows may appear.
-    fn validate_receipt(&self, plan: &RankStepPlan, output: &StepOutput) -> Result<()> {
+    fn validate_receipt(&self, plan: &StepPlan, output: &StepOutput) -> Result<()> {
         let sampled = &output.sampled_tokens;
         let logprobs = output.top_logprobs.as_deref();
         let is_running = |req_id: u64| self.running.iter().any(|r| r.spec.req_id.0 == req_id);

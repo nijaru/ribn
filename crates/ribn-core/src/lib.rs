@@ -27,9 +27,9 @@ pub use ops::{
 };
 pub use radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 pub use runner::{
-    Comm, EmbeddingHandle, GrammarMaskHandle, InputSpan, LocalComm, ModelRunner, ParallelConfig,
-    RankStepPlan, RequestTopLogprobs, SamplingParams, SeqStep, StepOutput, TokenLogprobs,
-    logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    GrammarMaskHandle, ModelRunner, RequestTopLogprobs, SamplingParams, SeqStep, StepOutput,
+    StepPlan, TokenLogprobs, logprob_of_token, sample_from_logits, sampling_uniform,
+    top_logprobs_for_row,
 };
 pub use scheduler::{
     CapacityReport, FinishReason, RequestId, RequestSpec, Scheduler, SchedulerConfig, StepEvent,
