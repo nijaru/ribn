@@ -820,8 +820,9 @@ impl Worker {
                     .filter(|s| !cancelled.contains(&RequestId(s.req_id)))
                     .cloned()
                     .collect(),
-                ..plan
+                step_id: plan.step_id,
             }
+            .into()
         };
 
         let output = self.runner.execute_step(&exec_plan)?;

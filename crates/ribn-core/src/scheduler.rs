@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
@@ -11,7 +12,7 @@ use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, Radi
 use crate::runner::{
     GrammarMaskHandle, SamplingParams, SeqStep, StepOutput, StepPlan, TokenLogprobs,
 };
-use crate::state::{KvBlock, KvBlockPool, KvGroupId, RecurrentPool, StateLayout};
+use crate::state::{RecurrentPool, StateLayout};
 
 /// Unique request identifier managed by the scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -96,7 +97,6 @@ pub enum StepEvent {
 
 struct WaitingRequest {
     spec: RequestSpec,
-    all_tokens: Vec<u32>,
     enqueued_step: u64,
 }
 
@@ -112,7 +112,7 @@ struct RunningRequest {
     /// Pinned `RadixCache` node chain covering `[0..cached_prefix_tokens]`.
     pinned_nodes: Vec<RadixNodeId>,
     /// Uncached KV blocks owned exclusively by this request (covering `[cached_prefix_tokens..]`).
-    owned_kv_blocks: Vec<Vec<KvBlock>>,
+    owned_kv_blocks: VecDeque<Vec<PageId>>,
     /// Pages backing this request's recurrent slots.
     recurrent_pages: Vec<PageId>,
 }
@@ -135,9 +135,7 @@ impl RunningRequest {
             }
         }
         for block_set in &self.owned_kv_blocks {
-            for blk in block_set {
-                pages.extend_from_slice(&blk.pages);
-            }
+            pages.extend_from_slice(block_set);
         }
         pages
     }
@@ -148,12 +146,13 @@ pub struct Scheduler {
     config: SchedulerConfig,
     layout: StateLayout,
     arena: PageArena,
-    kv_pool: KvBlockPool,
+    pages_per_block: usize,
+    cacheable: bool,
     recurrent_pool: RecurrentPool,
     radix: RadixCache,
     waiting: Vec<WaitingRequest>,
     running: Vec<RunningRequest>,
-    in_flight_plan: Option<StepPlan>,
+    in_flight_plan: Option<Arc<StepPlan>>,
     step_id: u64,
     last_fence: FenceId,
 }
@@ -207,7 +206,12 @@ impl Scheduler {
         }
 
         let page_size = arena.page_size_bytes;
-        let kv_pool = KvBlockPool::new(&layout, page_size);
+        let groups = layout.kv_groups(page_size);
+        let pages_per_block = groups.iter().map(|g| g.pages_per_block).sum();
+        // A prefix is reusable only if it restores the entire model state.
+        let cacheable = !groups.is_empty()
+            && !layout.has_recurrent_slots()
+            && groups.iter().all(|g| g.prefix_cacheable);
         let recurrent_pool = RecurrentPool::new(&layout, page_size);
         let radix = RadixCache::new(layout.kv_block_tokens)?;
 
@@ -215,7 +219,8 @@ impl Scheduler {
             config,
             layout,
             arena,
-            kv_pool,
+            pages_per_block,
+            cacheable,
             recurrent_pool,
             radix,
             waiting: Vec::new(),
@@ -282,7 +287,7 @@ impl Scheduler {
 
     /// Admission owns one token history. An ID stays reserved through settlement,
     /// including when its planned row was cancelled before execution.
-    pub fn enqueue(&mut self, mut spec: RequestSpec) -> Result<()> {
+    pub fn enqueue(&mut self, spec: RequestSpec) -> Result<()> {
         if self.waiting.iter().any(|r| r.spec.req_id == spec.req_id)
             || self.running.iter().any(|r| r.spec.req_id == spec.req_id)
             || self
@@ -292,12 +297,10 @@ impl Scheduler {
         {
             return Err(RibnError::InvalidArgument("duplicate request id".into()));
         }
-        let all_tokens = std::mem::take(&mut spec.prompt);
         spec.sampling
-            .validate(all_tokens.len(), self.config.max_model_len)?;
+            .validate(spec.prompt.len(), self.config.max_model_len)?;
         self.waiting.push(WaitingRequest {
             spec,
-            all_tokens,
             enqueued_step: self.step_id,
         });
         Ok(())
@@ -311,7 +314,7 @@ impl Scheduler {
             return Ok(Some(StepEvent::Finished {
                 req_id,
                 reason: FinishReason::Cancelled,
-                prompt_tokens: req.all_tokens.len(),
+                prompt_tokens: req.spec.prompt.len(),
                 generated_tokens: 0,
             }));
         }
@@ -343,7 +346,7 @@ impl Scheduler {
 
     /// Build the next [`StepPlan`] enforcing decode priority, strict `max_tokens_per_step`
     /// chunked-prefill budgeting, salted LPM + aging admission, and unpinned prefix eviction.
-    pub fn plan_step(&mut self) -> Result<Option<StepPlan>> {
+    pub fn plan_step(&mut self) -> Result<Option<Arc<StepPlan>>> {
         if self.in_flight_plan.is_some() {
             return Err(RibnError::Execution(
                 "cannot plan a new step before completing the previous in-flight step".into(),
@@ -372,7 +375,8 @@ impl Scheduler {
             seqs,
         };
         debug_assert!(plan.total_tokens() <= self.config.max_tokens_per_step);
-        self.in_flight_plan = Some(plan.clone());
+        let plan = Arc::new(plan);
+        self.in_flight_plan = Some(Arc::clone(&plan));
         Ok(Some(plan))
     }
 
@@ -391,7 +395,7 @@ impl Scheduler {
             }
             let req_id = self.running[idx].spec.req_id;
             let needed_blocks = self.additional_kv_blocks_needed(&self.running[idx], 1);
-            if !self.try_ensure_free_pages(needed_blocks * self.kv_pages_per_logical_block())? {
+            if !self.try_ensure_free_pages(needed_blocks * self.pages_per_block)? {
                 return Err(RibnError::Execution(
                     "reserved decode capacity unavailable".into(),
                 ));
@@ -440,7 +444,7 @@ impl Scheduler {
             }
             let chunk = uncomputed.min(*remaining_budget);
             let needed_blocks = self.additional_kv_blocks_needed(&self.running[r_idx], chunk);
-            let pages_needed = needed_blocks * self.kv_pages_per_logical_block();
+            let pages_needed = needed_blocks * self.pages_per_block;
             if !self.try_ensure_free_pages(pages_needed)? {
                 continue;
             }
@@ -478,31 +482,24 @@ impl Scheduler {
         {
             let best_wait_idx = self.pick_next_waiting(current_step);
             let candidate = &self.waiting[best_wait_idx];
-            // Recurrent state is not restored on prefix reuse: admission allocates
-            // fresh recurrent pages and forwards only the uncached suffix, which
-            // would silently drop the prefix's recurrent history. Prefix reuse
-            // therefore stays disabled for recurrent layouts until checkpoint/
-            // restore parity is implemented and qualified. KV blocks are still
-            // inserted into the radix on completion (their contents are valid);
-            // they are simply never matched here.
-            let prefix = if self.layout.has_recurrent_slots() {
+            let prefix = if self.cacheable {
+                self.radix
+                    .match_prefix(candidate.spec.namespace, &candidate.spec.prompt, true)
+            } else {
                 PrefixMatch {
                     nodes: Vec::new(),
                     matched_tokens: 0,
                     pages: Vec::new(),
                 }
-            } else {
-                self.radix
-                    .match_prefix(candidate.spec.namespace, &candidate.all_tokens, true)
             };
-            let uncached_tokens = candidate.all_tokens.len() - prefix.matched_tokens;
+            let uncached_tokens = candidate.spec.prompt.len() - prefix.matched_tokens;
             let chunk = uncached_tokens.min(*remaining_budget);
             let total_after_chunk = prefix.matched_tokens + chunk;
             let blocks_needed_total =
                 total_after_chunk.div_ceil(self.layout.kv_block_tokens as usize);
             let new_blocks = blocks_needed_total.saturating_sub(prefix.nodes.len());
-            let pages_needed = new_blocks * self.kv_pages_per_logical_block()
-                + self.recurrent_pool.pages_per_request();
+            let pages_needed =
+                new_blocks * self.pages_per_block + self.recurrent_pool.pages_per_request();
 
             // Protect the selected prefix before pressure eviction; otherwise
             // the capacity check can evict the very nodes this plan will use.
@@ -531,11 +528,11 @@ impl Scheduler {
                     return Err(err);
                 }
             };
-            let mut owned_kv_blocks = Vec::with_capacity(new_blocks);
+            let mut owned_kv_blocks = VecDeque::with_capacity(new_blocks);
             let mut alloc_err: Option<RibnError> = None;
             for _ in 0..new_blocks {
                 match self.alloc_logical_kv_block_set() {
-                    Ok(block_set) => owned_kv_blocks.push(block_set),
+                    Ok(block_set) => owned_kv_blocks.push_back(block_set),
                     Err(err) => {
                         alloc_err = Some(err);
                         break;
@@ -548,19 +545,18 @@ impl Scheduler {
                     .recurrent_pool
                     .free_request(&mut self.arena, fence, recurrent_pages);
                 for block_set in owned_kv_blocks {
-                    for block in block_set {
-                        let _ = self.kv_pool.free_block(&mut self.arena, fence, block);
-                    }
+                    self.arena.free_immediate(block_set)?;
                 }
                 self.radix.unpin_nodes(&prefix.nodes)?;
                 return Err(err);
             }
-            let waiting_req = self.waiting.remove(best_wait_idx);
+            let mut waiting_req = self.waiting.remove(best_wait_idx);
+            let all_tokens = std::mem::take(&mut waiting_req.spec.prompt);
 
             let running_req = RunningRequest {
                 spec: waiting_req.spec,
-                prompt_len: waiting_req.all_tokens.len(),
-                all_tokens: waiting_req.all_tokens,
+                prompt_len: all_tokens.len(),
+                all_tokens,
                 generated_tokens: 0,
                 computed_tokens: prefix.matched_tokens,
                 cached_prefix_tokens: prefix.matched_tokens,
@@ -708,6 +704,41 @@ impl Scheduler {
         Ok(())
     }
 
+    fn publish_blocks(&mut self, pos: usize, fence: FenceId) -> Result<()> {
+        let block_tokens = self.layout.kv_block_tokens as usize;
+        // Promote any newly completed full owned KV blocks into the salted RadixCache.
+        while self.cacheable
+            && self.running[pos].computed_tokens
+                >= self.running[pos].cached_prefix_tokens + block_tokens
+            && !self.running[pos].owned_kv_blocks.is_empty()
+        {
+            let start = self.running[pos].cached_prefix_tokens;
+            let block_toks = self.running[pos].all_tokens[start..start + block_tokens].to_vec();
+            let pages = self.running[pos]
+                .owned_kv_blocks
+                .pop_front()
+                .expect("checked owned block");
+            let parent = self.running[pos].pinned_nodes.last().copied();
+            let ns = self.running[pos].spec.namespace;
+
+            match self.radix.insert_block(ns, parent, block_toks, pages)? {
+                InsertOutcome::Inserted { node_id } => {
+                    self.running[pos].pinned_nodes.push(node_id);
+                }
+                InsertOutcome::Deduplicated {
+                    node_id,
+                    duplicate_pages,
+                } => {
+                    self.running[pos].pinned_nodes.push(node_id);
+                    self.arena.free_deferred(fence, duplicate_pages)?;
+                }
+            }
+            self.running[pos].cached_prefix_tokens += block_tokens;
+        }
+
+        Ok(())
+    }
+
     /// Commit hardware step results, retire `output.fence_id`, publish newly filled KV blocks
     /// into `RadixCache`, and reclaim pages for completed requests.
     ///
@@ -746,8 +777,6 @@ impl Scheduler {
 
         let mut events = Vec::new();
         let mut completed_ids: Vec<(RequestId, FinishReason)> = Vec::new();
-        let block_tokens = self.layout.kv_block_tokens as usize;
-
         for seq in &plan.seqs {
             let req_id = RequestId(seq.req_id);
             let Some(pos) = self.running.iter().position(|r| r.spec.req_id == req_id) else {
@@ -757,32 +786,7 @@ impl Scheduler {
 
             self.running[pos].computed_tokens += seq.token_ids.len();
 
-            // Promote any newly completed full owned KV blocks into the salted RadixCache.
-            while self.running[pos].computed_tokens
-                >= self.running[pos].cached_prefix_tokens + block_tokens
-                && !self.running[pos].owned_kv_blocks.is_empty()
-            {
-                let start = self.running[pos].cached_prefix_tokens;
-                let block_toks = self.running[pos].all_tokens[start..start + block_tokens].to_vec();
-                let block_set = self.running[pos].owned_kv_blocks.remove(0);
-                let pages: Vec<PageId> = block_set.into_iter().flat_map(|b| b.pages).collect();
-                let parent = self.running[pos].pinned_nodes.last().copied();
-                let ns = self.running[pos].spec.namespace;
-
-                match self.radix.insert_block(ns, parent, block_toks, pages)? {
-                    InsertOutcome::Inserted { node_id } => {
-                        self.running[pos].pinned_nodes.push(node_id);
-                    }
-                    InsertOutcome::Deduplicated {
-                        node_id,
-                        duplicate_pages,
-                    } => {
-                        self.running[pos].pinned_nodes.push(node_id);
-                        self.arena.free_deferred(output.fence_id, duplicate_pages)?;
-                    }
-                }
-                self.running[pos].cached_prefix_tokens += block_tokens;
-            }
+            self.publish_blocks(pos, output.fence_id)?;
 
             if seq.emit_token
                 && let Some(tokens) = sampled_map.remove(&seq.req_id)
@@ -840,45 +844,24 @@ impl Scheduler {
         self.arena.retire_fence(fence_id)
     }
 
-    fn kv_pages_per_logical_block(&self) -> usize {
-        self.kv_pool
-            .groups()
-            .iter()
-            .map(|g| g.pages_per_block)
-            .sum()
-    }
-
     fn additional_kv_blocks_needed(&self, req: &RunningRequest, extra_tokens: usize) -> usize {
         let total_tokens_after = req.computed_tokens + extra_tokens;
         let required_blocks = total_tokens_after.div_ceil(self.layout.kv_block_tokens as usize);
         required_blocks.saturating_sub(req.total_kv_blocks_allocated())
     }
 
-    fn alloc_logical_kv_block_set(&mut self) -> Result<Vec<KvBlock>> {
-        let group_ids: Vec<KvGroupId> = self.kv_pool.groups().iter().map(|g| g.group_id).collect();
-        let mut blocks = Vec::with_capacity(group_ids.len());
-        for gid in group_ids {
-            match self.kv_pool.alloc_block(&mut self.arena, gid) {
-                Ok(block) => blocks.push(block),
-                Err(err) => {
-                    // Roll back the partially allocated set: its pages are not
-                    // yet referenced by any plan or device work, so immediate
-                    // reclaim at the retired fence is safe.
-                    let fence = self.arena.retired_fence();
-                    for block in blocks {
-                        let _ = self.kv_pool.free_block(&mut self.arena, fence, block);
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        Ok(blocks)
+    // All KV groups share a lifetime. Allocate their flattened table as
+    // one fixed-width run so eviction always restores a reusable block.
+    fn alloc_logical_kv_block_set(&mut self) -> Result<Vec<PageId>> {
+        self.arena.alloc_pages(self.pages_per_block)
     }
 
     fn allocate_additional_kv_blocks(&mut self, running_idx: usize, count: usize) -> Result<()> {
         for _ in 0..count {
             let block_set = self.alloc_logical_kv_block_set()?;
-            self.running[running_idx].owned_kv_blocks.push(block_set);
+            self.running[running_idx]
+                .owned_kv_blocks
+                .push_back(block_set);
         }
         Ok(())
     }
@@ -900,9 +883,7 @@ impl Scheduler {
             self.radix.unpin_nodes(&req.pinned_nodes)?;
         }
         for block_set in req.owned_kv_blocks {
-            for blk in block_set {
-                self.kv_pool.free_block(&mut self.arena, fence_id, blk)?;
-            }
+            self.arena.free_deferred(fence_id, block_set)?;
         }
         if !req.recurrent_pages.is_empty() {
             self.recurrent_pool
@@ -917,11 +898,11 @@ impl Scheduler {
         for (i, req) in self.waiting.iter().enumerate() {
             let waited = current_step.saturating_sub(req.enqueued_step);
             let aged = waited >= self.config.max_wait_steps;
-            let lpm_depth = if self.layout.has_recurrent_slots() {
+            let lpm_depth = if aged || !self.cacheable {
                 0
             } else {
                 self.radix
-                    .match_prefix(req.spec.namespace, &req.all_tokens, true)
+                    .match_prefix(req.spec.namespace, &req.spec.prompt, true)
                     .matched_tokens
             };
             // Higher `aged` first; if aged, oldest enqueued first; otherwise highest LPM depth,

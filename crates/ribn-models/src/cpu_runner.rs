@@ -218,6 +218,10 @@ fn sample_row(
     Ok((token, report))
 }
 impl ModelRunner for CpuRefModelRunner {
+    fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
+        self.grammar_masks = Some(masks);
+    }
+
     fn state_layout(&self) -> &StateLayout {
         &self.layout
     }

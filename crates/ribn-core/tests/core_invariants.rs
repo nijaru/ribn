@@ -1589,7 +1589,7 @@ fn scheduler_rejects_sparse_indexer_layouts_until_backed() {
 
 #[test]
 fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
-    fn second_admission(layout: StateLayout) -> (usize, u32) {
+    fn second_admission(layout: StateLayout, cacheable: bool) -> (usize, u32) {
         let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
         let cfg = SchedulerConfig {
             max_tokens_per_step: 64,
@@ -1623,6 +1623,7 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
                 top_logprobs: None,
             })
             .unwrap();
+        assert_eq!(sched.arena().in_use_pages() > 0, cacheable);
         // Second request with the identical prompt: observe what admission
         // actually forwards.
         sched.enqueue(spec(2)).unwrap();
@@ -1642,7 +1643,7 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
 
     // Plain KV layout: the 16-token prefix block is reused.
     let plain = StateLayout::new(vec![kv_slot()], 16).unwrap();
-    assert_eq!(second_admission(plain), (4, 16));
+    assert_eq!(second_admission(plain, true), (4, 16));
 
     // Recurrent layout: recurrent state cannot be restored from a prefix hit
     // (fresh pages, suffix-only forward), so admission must recompute all 20
@@ -1658,7 +1659,41 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
         16,
     )
     .unwrap();
-    assert_eq!(second_admission(recurrent), (20, 0));
+    assert_eq!(second_admission(recurrent, false), (20, 0));
+    let mut private = kv_slot();
+    if let StateSlotSpec::KvCache {
+        prefix_cacheable, ..
+    } = &mut private
+    {
+        *prefix_cacheable = false;
+    }
+    let mixed = StateLayout::new(vec![kv_slot(), private], 16).unwrap();
+    assert_eq!(second_admission(mixed, false), (20, 0));
+}
+
+#[test]
+fn retired_runs_coalesce_across_both_neighbors_only_after_completion() {
+    let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 9).unwrap();
+    let all = arena.alloc_pages(9).unwrap();
+    arena.free_deferred(FenceId(5), all[3..6].to_vec()).unwrap();
+    arena
+        .free_deferred(
+            FenceId(2),
+            vec![all[8], all[0], all[7], all[1], all[2], all[6]],
+        )
+        .unwrap();
+    assert_eq!(arena.retire_fence(FenceId(2)), 6);
+    assert!(arena.alloc_pages(4).is_err());
+    assert_eq!(
+        (
+            arena.free_pages(),
+            arena.pending_free_pages(),
+            arena.in_use_pages()
+        ),
+        (6, 3, 0)
+    );
+    assert_eq!(arena.retire_fence(FenceId(5)), 3);
+    assert_eq!(arena.alloc_pages(9).unwrap(), all);
 }
 
 #[test]
