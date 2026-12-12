@@ -15,6 +15,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, GGUFReader
+from qwen4_state import state_profile
 
 REVISION = "400b9113d44de8dfb8541a690aebbeaf8f597d3b"
 BASE = f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{REVISION}/UD-IQ4_XS"
@@ -42,6 +43,8 @@ class Directory(GGUFReader):
         self.entries = []
         for field in fields:
             _, name, _, dims, dtype, offset = field.parts
+            if bytes(name) == b"output.weight":
+                self.output_rows = int(dims[1])
             kind = GGMLQuantizationType(int(dtype[0]))
             block, size = GGML_QUANT_SIZES[kind]
             if int(dims[0]) % block:
@@ -83,7 +86,7 @@ def directory_bytes(index, local):
     return header
 
 
-def inventory(local):
+def inventory(local, context):
     names = set()
     components = defaultdict(Counter)
     counts = Counter()
@@ -113,6 +116,7 @@ def inventory(local):
                         "tokenizer.ggml.add_bos_token",
                     )
                 }
+                profile = state_profile(metadata, reader.output_rows, context)
                 expected = fields["split.tensors.count"].contents()
                 main_layers = (
                     metadata["qwen4exp.block_count"]
@@ -156,6 +160,7 @@ def inventory(local):
         "full_hashes_verified": local is not None,
         "shards": shards,
         "metadata": metadata,
+        "seppia_fp8_state_model": profile,
         "tensor_counts": counts,
         "packed_bytes_by_component": components,
     }
@@ -174,9 +179,15 @@ def main():
         type=Path,
         help="directory containing both shards; verify full SHA-256 offline",
     )
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=262144,
+        help="context ceiling for the FP8 reference state model (default: 262144)",
+    )
     args = parser.parse_args()
     try:
-        result = inventory(args.local)
+        result = inventory(args.local, args.context)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2, sort_keys=True))

@@ -92,11 +92,47 @@ Measure repacking, staging, driver allocations, recurrent state, indexer, KV
 and any external drafter separately. The embedded prediction block is not DFlash2.
 
 The 40 base blocks have 30 recurrent and 10 attention entries. PLE is at
-zero-based block 1. The indexer declares top-k 2,048 and attention compression
-ratio 4; test the transition by **eligible index entries**, not raw prompt
-length. Tokenizer metadata says `pre=qwen4`, no automatic BOS and EOS 248046,
-while PLE has its own EOS 248044. Verify generation stops and n-gram boundary
-handling independently rather than copying one ID into both roles.
+zero-based block 1. Tokenizer metadata says `pre=qwen4`, no automatic BOS and
+EOS 248046, while PLE has its own EOS 248044. Verify generation stops and
+n-gram boundary handling independently rather than copying one ID into both roles.
+
+### Hybrid continuation state
+
+The inventory's `seppia_fp8_state_model` uses the pinned headers and
+[Seppia's layout](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/arch.h#L79-L149).
+It models one fresh sequence with elastic FP8 KV, no drafter and a
+`--context` ceiling (default 262144). These are computed payload sizes,
+not measured placement, peak VRAM or a Ribn admission policy.
+
+- **Fixed live state:** 62,914,560 bytes of FP32 GDN matrices, 2,949,120 of
+  GDN convolution history, 294,912 of PLE convolution history and 20,480 of
+  uncompressed index tails. The [device checkpoint](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/qwen4.cpp#L581-L618)
+  holds another copy plus one FP32 logit row (248,320 outputs). It does not
+  duplicate all KV. Restoring a prefix also needs the matching history and
+  positions, including two previous tokens for trigram lookup.
+- **Growing state:** ten attention layers × two KV heads × (256 K + 256 V)
+  [FP8 bytes](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/include/seppia/kv.h#L65-L74)
+  per token, plus ten 128-byte index keys per four-token block, rounded up.
+  [Growth](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/qwen4.cpp#L949-L970)
+  starts at up to 16,384 tokens and advances in 8,192-token steps.
+- **Read budget:** [selection](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/forward.cpp#L995-L1014)
+  uses a 2,048-token budget, or 512 four-token blocks. This limits reads,
+  not storage. Compare 2,048 vs 2,049 processed tokens and a prefill chunk
+  that crosses that boundary. Separately test 16,384 vs 16,385 for growth.
+
+| Processed tokens | Growth target | KV + index pool (MiB) | Including fixed state and checkpoint (MiB) |
+| ---: | ---: | ---: | ---: |
+| 2,048 or 2,049 | 16,384 | 165 | 292.17 |
+| 16,385 | 24,576 | 247.5 | 374.67 |
+| 65,536 | 65,536 | 660 | 787.17 |
+| 131,072 | 131,072 | 1,320 | 1,447.17 |
+| 262,144 | 262,144 | 2,640 | 2,767.17 |
+
+With the 18.22 GiB packed placement above, the last row gives a **20.92 GiB
+subtotal**. The remaining nominal 3.08 GiB on a 24 GiB card must not be
+treated as available capacity: allocator rounding, repacking, scratch, fixed
+I/O, runtime and other consumers are excluded. Measure these before adding
+concurrency or a drafter.
 
 ## First qualification slice
 
