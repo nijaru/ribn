@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
-This is a preflight plan, not a run report. The first target is bounded,
+This records a directory inspection and a preflight plan, not an inference run. The first target is bounded,
 text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
@@ -56,6 +56,47 @@ whether this configuration fits.
   separately as a user-facing baseline. Distinguish queued arrivals from
   parallel decode. A single-active-request result is not a batched throughput
   result, and an IQ4 result does not establish BF16 datacenter parity.
+
+### Verified directory inventory
+
+Reproduce with [the inventory script](qwen4_inventory.py). The first command
+requests only the two aligned GGUF directories (11,006,752 bytes total).
+The second reads the entire local pair to check both SHA-256 hashes against
+the [pinned LFS records](https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-IQ4_XS).
+Run the latter separately from cold-start measurements: it warms the file cache.
+
+```sh
+uv run --python 3.13 benchmarks/qwen4_inventory.py --public-headers
+uv run --python 3.13 benchmarks/qwen4_inventory.py --local /path/to/UD-IQ4_XS
+```
+
+The public headers identify **qwen4exp**, not the SafeTensors config name.
+The two directories contain 912 tensors. Packed block sizes and offsets
+reconcile exactly with the published file sizes (32,036,540,704 bytes total).
+No local payload verification or runtime measurement is implied.
+
+| Mutually exclusive storage | Packed bytes | Representation |
+| --- | ---: | --- |
+| Shard 2: per-layer n-gram table | 11,520,258,048 | IQ4_NL, not IQ4_XS |
+| Shard 1: ordinary input embeddings | 349,634,560 | Q5_K |
+| Shard 1: prediction block 40 | 593,886,208 | Includes its own experts and indexer |
+| Shard 1: routed experts in blocks 0–39 | 17,448,304,640 | IQ4_XS gate/up, Q4_K down |
+| Shard 1: other base tensors | 2,113,450,496 | Includes output head, shared experts and PLE projections |
+
+With just the n-gram table off device, packed weights occupy **19.10 GiB**.
+Excluding ordinary input embeddings and the optional prediction block as well
+leaves **18.22 GiB**. These are placement scenarios, not allocation totals.
+The [PLE reader](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/ple.cpp)
+chooses host I/O separately from [embedding placement](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/load.cpp).
+Measure repacking, staging, driver allocations, recurrent state, indexer, KV
+and any external drafter separately. The embedded prediction block is not DFlash2.
+
+The 40 base blocks have 30 recurrent and 10 attention entries. PLE is at
+zero-based block 1. The indexer declares top-k 2,048 and attention compression
+ratio 4; test the transition by **eligible index entries**, not raw prompt
+length. Tokenizer metadata says `pre=qwen4`, no automatic BOS and EOS 248046,
+while PLE has its own EOS 248044. Verify generation stops and n-gram boundary
+handling independently rather than copying one ID into both roles.
 
 ## First qualification slice
 
