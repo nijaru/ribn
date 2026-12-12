@@ -142,6 +142,7 @@ pub type KvRow = [[u8; 256]; 2];
 pub type AttentionHeads = [[u16; 256]; 16];
 
 /// Contiguous CPU reference history for one layer, not a device allocation plan.
+#[derive(Default)]
 pub struct AttentionHistory {
     keys: Vec<KvRow>,
     values: Vec<KvRow>,
@@ -267,7 +268,11 @@ impl AttentionHistory {
             let (raw, gate) = input.query_gate[h].split_at(256);
             let q = prepare(raw, weights.query, &rotation, math).map(bf);
             let group = h / 8;
-            let (sums, denom) = self.attend(&q, group, &positions, math);
+            let (sums, denom) = if n <= 256 {
+                self.attend_short(&q, group, math)
+            } else {
+                self.attend(&q, group, &positions, math)
+            };
             // Sparse attention uses a base-2 fast sigmoid, unlike the mixers.
             let mut exp: [f32; 256] =
                 std::array::from_fn(|j| -bf(gate[j]) * std::f32::consts::LOG2_E);
@@ -275,6 +280,52 @@ impl AttentionHistory {
             *head = std::array::from_fn(|j| bits(sums[j] * denom.recip() * (1. + exp[j]).recip()));
         }
         Ok(selected)
+    }
+
+    // The short FP8 path distributes tokens over four warps. Each keeps
+    // its own online softmax in FP32, with no half-rounded probabilities.
+    fn attend_short(
+        &self,
+        query: &[f32; 256],
+        group: usize,
+        math: &mut Math<'_>,
+    ) -> ([f32; 256], f32) {
+        let mut peaks = [f32::NEG_INFINITY; 4];
+        let mut masses = [0f32; 4];
+        let mut sums = [[0f32; 256]; 4];
+        for (t, (keys, values)) in self.keys.iter().zip(&self.values).enumerate() {
+            let w = t % 4;
+            let lanes: [f32; 32] = std::array::from_fn(|lane| {
+                [0, 128].into_iter().fold(0., |acc, offset| {
+                    let start = offset + lane * 4;
+                    (start..start + 4).rev().fold(acc, |sum, j| {
+                        query[j].mul_add(fp8_e4m3_to_f32(keys[group][j]), sum)
+                    })
+                })
+            });
+            let score = super::packed::tree_sum(lanes) * (std::f32::consts::LOG2_E / 16.);
+            let peak = peaks[w].max(score);
+            let mut factors = [peaks[w] - peak, score - peak];
+            math(Pointwise::Exp2, &mut factors);
+            let [scale, p] = factors;
+            peaks[w] = peak;
+            masses[w] = scale.mul_add(masses[w], p);
+            for (dst, &v) in sums[w].iter_mut().zip(&values[group]) {
+                *dst = scale.mul_add(*dst, p * fp8_e4m3_to_f32(v));
+            }
+        }
+        let peak = peaks.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        let mut factors = peaks.map(|p| p - peak);
+        math(Pointwise::Exp2, &mut factors);
+        let mut total = [0.; 256];
+        let mut denom = 0.;
+        for ((weight, mass), row) in factors.into_iter().zip(masses).zip(sums) {
+            denom = weight.mul_add(mass, denom);
+            for (dst, v) in total.iter_mut().zip(row) {
+                *dst = weight.mul_add(v, *dst);
+            }
+        }
+        (total, denom)
     }
 
     // Match the pinned FP8 cooperative decode path. Each split has its own
@@ -365,6 +416,25 @@ mod tests {
         terms[0] = -3. * tiny;
         assert_eq!(mma8(-1., terms).to_bits(), (-1f32).to_bits());
         assert!(mma8(f32::NAN, [0.; 8]).is_nan());
+    }
+
+    #[test]
+    fn short_attention_rescales_a_warp_before_merging_in_fp32() {
+        let mut keys = vec![[[0; 256]; 2]; 5];
+        let mut values = keys.clone();
+        let mut q = [0.; 256];
+        q[128] = 16.;
+        keys[4][1][128] = pack(1.);
+        values[0][1][0] = pack(1.);
+        values[1][1][1] = pack(1.);
+        let history =
+            AttentionHistory::restore(keys, values, vec![[0; 128]], &[[0.; 128]]).unwrap();
+        let (sum, mass) = history.attend_short(&q, 1, &mut Pointwise::host);
+        // Token 4 raises warp 0's maximum. Token 1 rescales only at merge.
+        let p = (-1f32).exp();
+        assert!((sum[0] - p).abs() < 1e-7);
+        assert!((sum[1] - p).abs() < 1e-7);
+        assert!((mass - (1. + 4. * p)).abs() < 1e-6);
     }
 
     #[test]

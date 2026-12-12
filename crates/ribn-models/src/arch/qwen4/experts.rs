@@ -161,15 +161,12 @@ impl OutputHead {
         })
     }
     pub fn mix(&self, state: &Branches) -> Result<Hidden> {
-        let normalized = normalize(state, &self.norm);
+        self.mix_with(state, &mut Pointwise::host)
+    }
+    pub fn mix_with(&self, state: &Branches, math: &mut Math<'_>) -> Result<Hidden> {
+        let normalized = normalize_with(state, &self.norm, math);
         let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
-        mix_branches(
-            &normalized,
-            &raw,
-            Format::Q8(1),
-            &self.up,
-            &mut Pointwise::host,
-        )
+        mix_branches(&normalized, &raw, Format::Q8(1), &self.up, math)
     }
     pub fn logits(&self, x: &Hidden) -> Result<Vec<f32>> {
         Format::Q6K.project(&self.vocab, &quantize(x)?, 248_320)

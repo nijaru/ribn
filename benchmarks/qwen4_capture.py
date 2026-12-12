@@ -7,7 +7,9 @@ from pathlib import Path
 
 FORWARD_SHA = "f1f5a623788140dadf36605c6f2afbf0a2e8f1703f58d75f362324a4a4c572ee"
 
-# Insert before original line numbers; never replace the upstream computation.
+VALIDATE_SHA = "2fccc75200186d35d92e4cf05eacfbe848fe75ca4d9da7060e78757935fdc217"
+
+# Insert before original line numbers; never replace the model computation.
 HELPER = r"""
 #include <cuda_runtime.h>
 #include <fstream>
@@ -15,13 +17,14 @@ HELPER = r"""
 #include <stdexcept>
 #include <vector>
 namespace {
-bool ribn_full() { return std::getenv("RIBN_FULL") != nullptr; }
+constexpr bool ribn_cold = @COLD@;
+bool ribn_full() { return ribn_cold || std::getenv("RIBN_FULL") != nullptr; }
 int ribn_position(const int64_t* device) {
     int64_t pos = -1;
     if (cudaDeviceSynchronize() != cudaSuccess ||
         cudaMemcpy(&pos, device, sizeof(pos), cudaMemcpyDeviceToHost) != cudaSuccess)
         throw std::runtime_error("position capture failed");
-    return pos >= 2050 && pos <= 2053 ? int(pos) : -1;
+    return (ribn_cold ? pos >= 0 && pos <= 4 : pos >= 2050 && pos <= 2053) ? int(pos) : -1;
 }
 void ribn_save(int pos, const std::string& name, const void* ptr, size_t bytes) {
     std::vector<char> buf(bytes);
@@ -120,13 +123,13 @@ HOOKS = {
     const int capture_qsa = !c.is_measuring() && !is_prefill && tokens == 1 && (full_idx <= 1 || ribn_full())
         ? ribn_position(state_->dev_pos) : -1;
     if (capture_qsa >= 0) {
-        if (!use_sparse || deferred || state_->kv_fmt != kv::Format::fp8 || state_->rope_pos_delta)
+        if (use_sparse == ribn_cold || deferred || state_->kv_fmt != kv::Format::fp8 || state_->rope_pos_delta)
             throw std::runtime_error("unsupported QSA capture");
         auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_qsa,qsa_prefix+n,p,bytes);};
         save("qg",qg_ptr,8192*2);
         save("k",k_src_ptr,512*2);
         save("v",v_src_ptr,512*2);
-        save("iq",idx_src_ptr,512*2);
+        if (use_sparse) save("iq",idx_src_ptr,512*2);
         save("ik",merged_idx_qk ? idx_src_ptr+512 : k_idx.data,128*2);
         save("qw",lw.qsa.q_norm,256*4);
         save("kw",lw.qsa.k_norm,256*4);
@@ -196,8 +199,8 @@ HOOKS = {
     1315: r"""
             if (capture_qsa >= 0) {
                 const int len = capture_qsa+1;
-                ribn_save(capture_qsa,qsa_prefix+"pool",state_->qsa_k_pool[full_idx],(len/4)*128);
-                ribn_save(capture_qsa,qsa_prefix+"blocks",sel_blocks.data,512*4);
+                if (len >= 4) ribn_save(capture_qsa,qsa_prefix+"pool",state_->qsa_k_pool[full_idx],(len/4)*128);
+                if (use_sparse) ribn_save(capture_qsa,qsa_prefix+"blocks",sel_blocks.data,512*4);
                 ribn_save(capture_qsa,qsa_prefix+"kc",dec.k_cache,len*512);
                 ribn_save(capture_qsa,qsa_prefix+"vc",dec.v_cache,len*512);
                 ribn_save(capture_qsa,qsa_prefix+"attention",attn_out.data,4096*2);
@@ -209,18 +212,36 @@ HOOKS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
+    parser.add_argument(
+        "--cold", action="store_true", help="decode positions 0–4 from reset instead of prefilling"
+    )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
     source = path.read_bytes()
     if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
         parser.error("expected pristine pinned forward.cpp")
+    if args.cold:
+        driver = args.source / "src/engine/validate.cpp"
+        original = driver.read_bytes()
+        if hashlib.sha256(original).hexdigest() != VALIDATE_SHA:
+            parser.error("expected pristine pinned validate.cpp")
+        # The ppl driver always calls prefill for the first logit. Keep the
+        # reset but use the same decode entry point as the remaining tokens.
+        code = original.decode()
+        start = code.index("    const models::PrefillRequest req{")
+        end = code.index("\n}", start)
+        cold_driver = code[:start] + """    if (ids.size() != 1)
+        throw std::invalid_argument("expected one cold token");
+    return decode_logits(ids.front(), 0);""" + code[end:]
     lines = source.decode().splitlines(keepends=True)
     for line, hook in sorted(HOOKS.items(), reverse=True):
-        lines.insert(line - 1, hook)
+        lines.insert(line - 1, hook.replace("@COLD@", "true" if args.cold else "false"))
     (args.source / "capture").mkdir(mode=0o700)
-    ids = [100 + (i * 197 + i // 19) % 30000 for i in range(2055)]
+    ids = [100 + (i * 197 + i // 19) % 30000 for i in range(6 if args.cold else 2055)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)
+    if args.cold:
+        driver.write_text(cold_driver)
     path.write_text("".join(lines))
 
 

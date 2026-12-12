@@ -373,7 +373,7 @@ measurement, prefill from empty state or free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
-the toolkit. Run from Ribn. The script edits only the pinned forward file
+the toolkit. Run from Ribn. By default the script edits only the pinned forward file
 and creates a private capture directory in that tree. Keep the captures
 local: they include checkpoint weights and activations. Delete the disposable
 tree after verification; do not install or serve the instrumented build.
@@ -409,6 +409,39 @@ RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_exper
 # Known failing CPU-only control. Keep it separate from the exact device-math replay.
 RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
   token_to_logits --ignored --exact --nocapture
+```
+
+### Decode from reset (gate open)
+
+The cold control uses the same two shards and five teacher-forced tokens
+at positions 0–4. Rust starts with empty KV and index state, zero GDN and
+PLE convolution histories, zero recurrent matrices and the default PLE
+token history. Captures supply comparisons, not initial state.
+
+In a pilot, the first mismatch was block 3, position 1. Seppia's short
+FP8 decode path uses four independent FP32 online softmax accumulators
+through 256 tokens, not the half-rounded probabilities of the sparse path.
+After matching that arithmetic, all 200 block outputs and 1,241,600 logits
+matched. **The exact gate still failed**: the final mixed row at position 3
+had relative L2 error 8.39e-6. The output mixer now uses the same pointwise
+callback as the blocks. Rerun both exact gates before claiming parity.
+
+This tests decode, not prefill. With normal one-token prefill, the first
+block's mixed MoE input matched but its output already differed (relative
+L2 0.00450). In cold mode the capture tool also edits the pinned
+`src/engine/validate.cpp`: after reset it calls `decode_logits` at zero
+instead of prefilling. It does not change the model kernels.
+
+Use a **second pristine tree**. Repeat the build above with
+`python3 benchmarks/qwen4_capture.py --cold "$SEPPIA"` instead of the
+default instrumentation. Set `RIBN_QWEN4_CAPTURE` and
+`RIBN_QWEN4_POINTWISE` to paths in that tree, run `forward` once with
+the same `--prefill-tail 5` and no `RIBN_REPLAY`, and build the pointwise
+probe as above. Skip the restored-history tests and run:
+
+```sh
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
+  cuda_cold_token_to_logits --ignored --exact --nocapture
 ```
 
 ### Hybrid continuation state
