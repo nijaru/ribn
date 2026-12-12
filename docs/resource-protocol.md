@@ -58,15 +58,20 @@ contiguous. New pages for a step are claimed together before exposing any
 table. Cancellation and completion release all three resources. No partial
 state is published to the prefix cache. A page claim is not a GPU mapping
 or evidence that a shipped model implements sparse attention.
+`StateLayout::index_entry_spans` resolves complete or partial entries only
+within the planned history. At position zero the CPU reference clears
+recurrent carry keyed to the recycled lane before executing any rows.
 
 Device-bound weights and host row lookups have different owners. Loading a
 host lookup must not copy the entire tensor into a staging store or implicitly
 upload it. The lookup retains its source and charges the logical table size
 separately from device-bound payload. A lookup read is bounded by the caller's
 row buffer. [WeightStore](../crates/ribn-core/src/weights.rs) accepts dense
-two-dimensional tables; the SafeTensors provider reads from an open descriptor
-or in-memory slice. The current Gemma server still binds its weights to the
-backend. GGUF decoding, expert spill and GPU lookup kernels are not implemented.
+provider-backed matrices and [IQ4_NL tables](../crates/ribn-core/src/weights/iq4.rs)
+from a canonical single-table second GGUF shard. The latter checks the
+expected split directory and file length, not payload identity. Decoding
+uses caller-owned packed and FP32 row buffers. Neither path changes Gemma
+placement or implements expert spill or GPU lookup kernels.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),

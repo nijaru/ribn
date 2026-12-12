@@ -185,6 +185,44 @@ impl StateLayout {
             .sum()
     }
 
+    /// Resolve one packed entry to page-local spans in stream order.
+    /// The last (partial) entry is writable, but page padding is not history.
+    pub fn index_entry_spans(
+        &self,
+        row: &crate::runner::SeqStep,
+        entry: usize,
+        page_bytes: usize,
+    ) -> Result<impl Iterator<Item = (PageId, std::ops::Range<usize>)>> {
+        let layout = self
+            .index_layout()?
+            .ok_or_else(|| RibnError::InvalidConfig("layout has no sparse index".into()))?;
+        let invalid = || {
+            RibnError::InvalidArgument("index entry outside planned history or page table".into())
+        };
+        let tokens = (row.position_offset as usize)
+            .checked_add(row.token_ids.len())
+            .ok_or_else(invalid)?;
+        if page_bytes == 0 || entry >= tokens.div_ceil(layout.tokens as usize) {
+            return Err(invalid());
+        }
+        let width = layout.bytes as usize;
+        let start = entry.checked_mul(width).ok_or_else(invalid)?;
+        let end = start.checked_add(width).ok_or_else(invalid)?;
+        let pages = row
+            .index_pages
+            .get(start / page_bytes..end.div_ceil(page_bytes))
+            .ok_or_else(invalid)?;
+        let mut offset = start % page_bytes;
+        let mut remaining = width;
+        Ok(pages.iter().copied().map(move |page| {
+            let len = remaining.min(page_bytes - offset);
+            let range = offset..offset + len;
+            remaining -= len;
+            offset = 0;
+            (page, range)
+        }))
+    }
+
     pub(crate) fn index_layout(&self) -> Result<Option<IndexLayout>> {
         let mut packed = None;
         for slot in &self.slots {
