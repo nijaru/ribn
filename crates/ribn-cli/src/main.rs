@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Thin `ribn` CLI: strict hand-rolled argument parsing (any unrecognized flag exits 2) with
-//! `serve`, `verify`, `bench`, and `doctor` subcommands.
+//! `serve`, `verify`, and `doctor` subcommands.
 
 use std::fmt;
 use std::process::{Command, ExitCode};
@@ -10,9 +10,9 @@ use std::time::Instant;
 mod tokenizer;
 
 use ribn_core::{
-    CpuRefBackend, DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
-    ParallelConfig, RankStepPlan, Result, Scheduler, SchedulerConfig, StateLayout, StateSlotSpec,
-    StepEvent, StepOutput, TensorView, TensorViewMut, WeightFormat, WeightView,
+    CpuRefBackend, DType, GpuOps, MemoryRegionId, PAGE_SIZE_64K, PageArena, Result, Scheduler,
+    SchedulerConfig, StateLayout, StateSlotSpec, StepEvent, StepOutput, TensorView, TensorViewMut,
+    WeightFormat, WeightView,
 };
 
 // ---------------------------------------------------------------------------
@@ -49,24 +49,10 @@ struct ServeArgs {
     quantize_fp8: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct VerifyArgs {
-    layers: usize,
-    prompts: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct BenchArgs {
-    prompts: usize,
-    concurrency: usize,
-    output_tokens: usize,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 enum CliCommand {
     Serve(ServeArgs),
-    Verify(VerifyArgs),
-    Bench(BenchArgs),
+    Verify,
     Doctor,
 }
 
@@ -92,27 +78,19 @@ fn parse_u32(flag: &str, value: &str) -> std::result::Result<u32, CliError> {
 /// Strict hand-rolled parser: every flag must be recognized, every value well-formed.
 fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
     let Some(command) = args.first() else {
-        return Err(CliError(
-            "usage: ribn <serve|verify|bench|doctor> [flags]".into(),
-        ));
+        return Err(CliError("usage: ribn <serve|verify|doctor> [flags]".into()));
     };
     let rest = &args[1..];
     match command.as_str() {
         "serve" => parse_serve(rest).map(CliCommand::Serve),
-        "verify" => parse_verify(rest).map(CliCommand::Verify),
-        "bench" => parse_bench(rest).map(CliCommand::Bench),
-        "doctor" => {
-            if rest.is_empty() {
-                Ok(CliCommand::Doctor)
-            } else {
-                Err(CliError(format!(
-                    "doctor accepts no flags, got '{}'",
-                    rest[0]
-                )))
-            }
-        }
+        "verify" if rest.is_empty() => Ok(CliCommand::Verify),
+        "doctor" if rest.is_empty() => Ok(CliCommand::Doctor),
+        "verify" | "doctor" => Err(CliError(format!(
+            "{command} accepts no flags, got '{}'",
+            rest[0]
+        ))),
         other => Err(CliError(format!(
-            "unknown command '{other}'; expected serve, verify, bench, or doctor"
+            "unknown command '{other}'; expected serve, verify, or doctor"
         ))),
     }
 }
@@ -240,70 +218,7 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     Ok(parsed)
 }
 
-fn parse_verify(args: &[String]) -> std::result::Result<VerifyArgs, CliError> {
-    let mut parsed = VerifyArgs {
-        layers: 4,
-        prompts: 8,
-    };
-    let mut index = 0;
-    while index < args.len() {
-        let flag = args[index].as_str();
-        match flag {
-            "--layers" => {
-                parsed.layers = parse_usize(flag, next_value(args, index, flag)?)?;
-                index += 2;
-            }
-            "--prompts" => {
-                parsed.prompts = parse_usize(flag, next_value(args, index, flag)?)?;
-                index += 2;
-            }
-            other => {
-                return Err(CliError(format!(
-                    "unrecognized flag '{other}' for `ribn verify`"
-                )));
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-fn parse_bench(args: &[String]) -> std::result::Result<BenchArgs, CliError> {
-    let mut parsed = BenchArgs {
-        prompts: 8,
-        concurrency: 4,
-        output_tokens: 32,
-    };
-    let mut index = 0;
-    while index < args.len() {
-        let flag = args[index].as_str();
-        match flag {
-            "--prompts" => {
-                parsed.prompts = parse_usize(flag, next_value(args, index, flag)?)?;
-                index += 2;
-            }
-            "--concurrency" => {
-                parsed.concurrency = parse_usize(flag, next_value(args, index, flag)?)?;
-                index += 2;
-            }
-            "--output-tokens" => {
-                parsed.output_tokens = parse_usize(flag, next_value(args, index, flag)?)?;
-                index += 2;
-            }
-            other => {
-                return Err(CliError(format!(
-                    "unrecognized flag '{other}' for `ribn bench`"
-                )));
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-// ---------------------------------------------------------------------------
-// Shared synthetic fixtures for verify / bench
-// ---------------------------------------------------------------------------
-
-const SYNTHETIC_OUTPUT: &[u8] = b"abcde";
+// Fixed synthetic host checks for `ribn verify`.
 const SYNTHETIC_EOS: u32 = 256;
 
 fn synthetic_layout() -> StateLayout {
@@ -340,64 +255,6 @@ fn synthetic_scheduler(pages: u32) -> Result<Scheduler> {
     )
 }
 
-/// Deterministic runner emitting `SYNTHETIC_OUTPUT` bytes then EOS for every request.
-struct SyntheticRunner {
-    layout: StateLayout,
-    progress: std::collections::HashMap<u64, usize>,
-    fence: u64,
-}
-
-impl SyntheticRunner {
-    fn new() -> Self {
-        Self {
-            layout: synthetic_layout(),
-            progress: std::collections::HashMap::new(),
-            fence: 0,
-        }
-    }
-}
-
-impl ModelRunner for SyntheticRunner {
-    fn state_layout(&self) -> &StateLayout {
-        &self.layout
-    }
-
-    fn parallel_config(&self) -> ParallelConfig {
-        ParallelConfig::single_device()
-    }
-
-    fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
-        self.fence += 1;
-        let mut sampled = Vec::new();
-        for plan in plans {
-            for seq in &plan.seqs {
-                if !seq.emit_token {
-                    continue;
-                }
-                let entry = self.progress.entry(seq.req_id).or_insert(0);
-                let token = if *entry < SYNTHETIC_OUTPUT.len() {
-                    let token = u32::from(SYNTHETIC_OUTPUT[*entry]);
-                    *entry += 1;
-                    token
-                } else {
-                    SYNTHETIC_EOS
-                };
-                sampled.push((seq.req_id, vec![token]));
-            }
-        }
-        Ok(StepOutput {
-            step_id: plans.first().map_or(0, |p| p.step_id),
-            fence_id: ribn_core::FenceId(self.fence),
-            sampled_tokens: sampled,
-            top_logprobs: None,
-        })
-    }
-
-    fn wait_fence(&self, _fence_id: ribn_core::FenceId) -> Result<()> {
-        Ok(())
-    }
-}
-
 fn synthetic_namespace() -> ribn_core::PrefixNamespace {
     ribn_core::PrefixNamespace {
         model_id: 0,
@@ -406,50 +263,59 @@ fn synthetic_namespace() -> ribn_core::PrefixNamespace {
     }
 }
 
-fn synthetic_request(scheduler: &mut Scheduler, req_id: u64, prompt_tokens: usize) -> Result<()> {
-    let tokens: Vec<u32> = (0..prompt_tokens)
-        .map(|i| u32::try_from(i % 256).expect("byte"))
-        .collect();
+fn check_prefix() -> Result<(bool, usize, usize)> {
+    let mut scheduler = synthetic_scheduler(256)?;
+    let tokens: Vec<u32> = (0..70).collect();
     scheduler.enqueue(ribn_core::RequestSpec {
-        req_id: ribn_core::RequestId(req_id),
+        req_id: ribn_core::RequestId(1),
         namespace: synthetic_namespace(),
-        inputs: vec![ribn_core::InputSpan::Tokens(tokens)],
+        inputs: vec![ribn_core::InputSpan::Tokens(tokens.clone())],
         sampling: ribn_core::SamplingParams {
             max_tokens: 16,
             ..ribn_core::SamplingParams::default()
         },
         eos_token_ids: vec![SYNTHETIC_EOS],
         grammar_mask: None,
-    })
-}
-
-/// Drive the scheduler to completion, returning `(finished, generated_tokens)`.
-fn drain_scheduler(
-    scheduler: &mut Scheduler,
-    runner: &mut SyntheticRunner,
-) -> Result<(usize, usize)> {
-    let mut finished = 0;
-    let mut generated = 0;
-    while scheduler.waiting_len() + scheduler.running_len() > 0 {
-        let Some(plan) = scheduler.plan_step()? else {
-            break;
-        };
-        let output = runner.execute_step(&[plan])?;
-        for event in scheduler.complete_step(output)? {
-            match event {
-                StepEvent::Token { .. } => generated += 1,
-                StepEvent::Finished { .. } => finished += 1,
+    })?;
+    let plan = scheduler.plan_step()?.ok_or_else(|| {
+        ribn_core::RibnError::Execution("verify: scheduler produced no prefill".into())
+    })?;
+    let events = scheduler.complete_step(StepOutput {
+        step_id: plan.step_id,
+        fence_id: ribn_core::FenceId(1),
+        sampled_tokens: vec![(1, vec![SYNTHETIC_EOS])],
+        top_logprobs: None,
+    })?;
+    let finished = matches!(
+        events.as_slice(),
+        [
+            StepEvent::Token {
+                token_id: SYNTHETIC_EOS,
+                ..
+            },
+            StepEvent::Finished {
+                reason: ribn_core::FinishReason::Eos,
+                ..
             }
-        }
-    }
-    Ok((finished, generated))
+        ]
+    );
+    let cached_pages = scheduler.radix().cached_pages();
+    let matched = scheduler
+        .radix()
+        .match_prefix(synthetic_namespace(), &tokens, true)
+        .matched_tokens;
+    Ok((
+        finished && cached_pages > 0 && matched == 64,
+        matched,
+        cached_pages,
+    ))
 }
 
 // ---------------------------------------------------------------------------
 // ribn verify
 // ---------------------------------------------------------------------------
 
-fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
+fn run_verify() -> std::result::Result<(), CliError> {
     // 1. Numerical parity: `CpuRefBackend::linear` vs a naive f32 matmul.
     let mut backend =
         CpuRefBackend::new(synthetic_layout(), 1 << 20).map_err(|err| CliError(err.to_string()))?;
@@ -495,6 +361,9 @@ fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
         .read_tensor_f32(&out_view)
         .map_err(|err| CliError(err.to_string()))?;
 
+    if backend_out.len() != rows * out_features || !backend_out.iter().all(|x| x.is_finite()) {
+        return Err(CliError("verify: invalid CPU linear output".into()));
+    }
     let mut max_abs_diff = 0.0f32;
     for row in 0..rows {
         for col in 0..out_features {
@@ -508,39 +377,18 @@ fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
     }
     let numerical_pass = max_abs_diff < 1e-5;
 
-    // 2. Prefix-hit parity: a repeated 70-token prompt must hit the radix cache.
-    let prompt_tokens = 70usize;
-    let mut scheduler = synthetic_scheduler(256).map_err(|err| CliError(err.to_string()))?;
-    let mut runner = SyntheticRunner::new();
-    synthetic_request(&mut scheduler, 1, prompt_tokens).map_err(|err| CliError(err.to_string()))?;
-    let (first_finished, _) =
-        drain_scheduler(&mut scheduler, &mut runner).map_err(|err| CliError(err.to_string()))?;
-    let cached_pages = scheduler.radix().cached_pages();
-
-    let tokens: Vec<u32> = (0..prompt_tokens).map(|i| i as u32 % 256).collect();
-    let matched = scheduler
-        .radix()
-        .match_prefix(synthetic_namespace(), &tokens, true)
-        .matched_tokens;
-    let prefix_pass = first_finished == 1 && cached_pages > 0 && matched >= 64;
-
-    // Exercise the configured prompt count through the scheduler for coverage.
-    for prompt in 0..args.prompts {
-        synthetic_request(&mut scheduler, 100 + prompt as u64, prompt_tokens)
-            .map_err(|err| CliError(err.to_string()))?;
-    }
-    drain_scheduler(&mut scheduler, &mut runner).map_err(|err| CliError(err.to_string()))?;
+    let (prefix_pass, matched, cached_pages) =
+        check_prefix().map_err(|err| CliError(err.to_string()))?;
 
     let receipt = serde_json::json!({
         "command": "verify",
-        "layers": args.layers,
-        "prompts": args.prompts,
+        "scope": "synthetic_host",
         "checks": {
-            "numerical_parity": {
+            "cpu_linear": {
                 "pass": numerical_pass,
                 "max_abs_diff": max_abs_diff,
             },
-            "prefix_hit_parity": {
+            "scheduler_prefix_lookup": {
                 "pass": prefix_pass,
                 "matched_tokens": matched,
                 "cached_pages": cached_pages,
@@ -552,154 +400,8 @@ fn run_verify(args: VerifyArgs) -> std::result::Result<(), CliError> {
     if numerical_pass && prefix_pass {
         Ok(())
     } else {
-        Err(CliError("verify: parity checks failed".into()))
+        Err(CliError("verify: synthetic host checks failed".into()))
     }
-}
-
-// ---------------------------------------------------------------------------
-// ribn bench
-// ---------------------------------------------------------------------------
-
-fn git_sha() -> String {
-    Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map_or_else(
-            || "unknown".to_owned(),
-            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
-        )
-}
-
-fn peak_rss_bytes() -> u64 {
-    // Linux: /proc/self/statm resident pages. Fallback (macOS): `ps -o rss=` in KiB.
-    let statm = std::fs::read_to_string("/proc/self/statm").ok();
-    if let Some(resident) = statm.as_deref().and_then(|s| s.split_whitespace().nth(1))
-        && let Ok(pages) = resident.parse::<u64>()
-    {
-        return pages * 4096;
-    }
-    Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .map(|kib| kib * 1024)
-        })
-        .unwrap_or(0)
-}
-
-fn model_hash_of(args: BenchArgs) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!(
-        "synthetic:{}:{}:{}",
-        args.prompts, args.concurrency, args.output_tokens
-    )
-    .hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
-fn run_bench(args: BenchArgs) -> std::result::Result<(), CliError> {
-    let prompts = args.prompts;
-    let mut scheduler = synthetic_scheduler(
-        64 * u32::try_from(prompts).map_err(|_| CliError("too many prompts".into()))?,
-    )
-    .map_err(|err| CliError(err.to_string()))?;
-    let mut runner = SyntheticRunner::new();
-
-    let start = Instant::now();
-    let mut enqueued_at = std::collections::HashMap::<u64, Instant>::new();
-    let mut first_token_at = std::collections::HashMap::<u64, Instant>::new();
-    let mut last_token_at = std::collections::HashMap::<u64, Instant>::new();
-    let mut itl_samples: Vec<u128> = Vec::new();
-
-    for prompt in 0..prompts {
-        let req_id = prompt as u64 + 1;
-        synthetic_request(&mut scheduler, req_id, 32).map_err(|err| CliError(err.to_string()))?;
-        enqueued_at.insert(req_id, start);
-    }
-
-    let mut finished = 0;
-    let mut generated = 0usize;
-    while scheduler.waiting_len() + scheduler.running_len() > 0 {
-        let Some(plan) = scheduler
-            .plan_step()
-            .map_err(|err| CliError(err.to_string()))?
-        else {
-            break;
-        };
-        let output = runner
-            .execute_step(&[plan])
-            .map_err(|err| CliError(err.to_string()))?;
-        for event in scheduler
-            .complete_step(output)
-            .map_err(|err| CliError(err.to_string()))?
-        {
-            match event {
-                StepEvent::Token { req_id, .. } => {
-                    let id = req_id.0;
-                    let now = Instant::now();
-                    match first_token_at.entry(id) {
-                        std::collections::hash_map::Entry::Vacant(slot) => {
-                            slot.insert(now);
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {
-                            if let Some(last) = last_token_at.insert(id, now) {
-                                itl_samples.push(now.duration_since(last).as_nanos());
-                            }
-                        }
-                    }
-                    generated += 1;
-                }
-                StepEvent::Finished { req_id, .. } => {
-                    finished += 1;
-                    let _ = req_id;
-                }
-            }
-        }
-    }
-    let elapsed = start.elapsed();
-
-    let ttft_ms: f64 = first_token_at
-        .iter()
-        .map(|(id, first)| first.duration_since(enqueued_at[id]).as_secs_f64() * 1000.0)
-        .sum::<f64>()
-        / first_token_at.len().max(1) as f64;
-    let itl_ms: f64 = if itl_samples.is_empty() {
-        0.0
-    } else {
-        itl_samples.iter().sum::<u128>() as f64 / itl_samples.len() as f64 / 1_000_000.0
-    };
-    let tok_per_s = generated as f64 / elapsed.as_secs_f64().max(f64::EPSILON);
-
-    let arena = scheduler.arena();
-    let receipt = serde_json::json!({
-        "command": "bench",
-        "git_sha": git_sha(),
-        "model_hash": model_hash_of(args),
-        "device": "cpu-ref",
-        "prompts": args.prompts,
-        "concurrency": args.concurrency,
-        "output_tokens": args.output_tokens,
-        "finished": finished,
-        "generated_tokens": generated,
-        "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
-        "ttft_ms": ttft_ms,
-        "itl_ms": itl_ms,
-        "tok_per_s": tok_per_s,
-        "peak_rss_bytes": peak_rss_bytes(),
-        "arena_free_pages": arena.free_pages(),
-        "arena_total_pages": arena.total_pages,
-    });
-    println!("{}", serde_json::to_string_pretty(&receipt).expect("json"));
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1137,8 +839,7 @@ fn main() -> ExitCode {
     };
     let result = match command {
         CliCommand::Serve(args) => run_serve(&args),
-        CliCommand::Verify(args) => run_verify(args),
-        CliCommand::Bench(args) => run_bench(args),
+        CliCommand::Verify => run_verify(),
         CliCommand::Doctor => {
             run_doctor();
             return ExitCode::SUCCESS;
@@ -1175,13 +876,6 @@ mod tests {
     fn unknown_serve_flag_exits_2() {
         let err = parse(&args(&["serve", "--model", "/tmp/m", "--bogus", "1"])).unwrap_err();
         assert!(err.to_string().contains("unrecognized flag '--bogus'"));
-    }
-
-    #[test]
-    fn unknown_verify_and_bench_flags_exit_2() {
-        assert!(parse(&args(&["verify", "--nope"])).is_err());
-        assert!(parse(&args(&["bench", "--nope"])).is_err());
-        assert!(parse(&args(&["doctor", "--nope"])).is_err());
     }
 
     #[test]
@@ -1253,36 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_and_bench_defaults() {
-        assert_eq!(
-            parse(&args(&["verify"])).unwrap(),
-            CliCommand::Verify(VerifyArgs {
-                layers: 4,
-                prompts: 8
-            })
-        );
-        assert_eq!(
-            parse(&args(&[
-                "bench",
-                "--prompts",
-                "16",
-                "--concurrency",
-                "2",
-                "--output-tokens",
-                "7"
-            ]))
-            .unwrap(),
-            CliCommand::Bench(BenchArgs {
-                prompts: 16,
-                concurrency: 2,
-                output_tokens: 7,
-            })
-        );
-    }
-
-    #[test]
     fn missing_flag_values_exit_2() {
         assert!(parse(&args(&["serve", "--model"])).is_err());
-        assert!(parse(&args(&["bench", "--prompts"])).is_err());
     }
 }
