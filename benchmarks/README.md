@@ -109,7 +109,7 @@ path strings.
 - [Runtime contract](runtime-contract.md) — runtime, driver and text-facade device gates.
 - [Encoder qualification](encoder-qualification.md) — BERT encoder numerical parity with an
   independent Hugging Face reference.
-- [Qwen4 qualification plan](qwen4-qualification.md) — release pins, baseline and first integration gates; not a run report.
+- [Qwen4 qualification plan](qwen4-qualification.md) — release pins, verified GGUF directory inventory and first integration gates; no inference results.
 - [Qwen3.8 prefill qualification](qwen-prefill-qualification.md) — qualified artifact and retained CUDA experiments.
 - [Runtime alignment](runtime-alignment/README.md) — host and CUDA frontend overhead.
 - [Loader memory](loader-memory/README.md) — sharded BERT host-loading peak and bit preservation.
