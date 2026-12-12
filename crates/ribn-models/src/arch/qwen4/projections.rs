@@ -1,7 +1,7 @@
 //! Packed, single-token CPU projections for the pinned Qwen4 GGUF.
 //! Inputs and results use BF16 bits, as do the decode and residual paths.
 use super::{
-    decode::{AttentionHeads, AttentionInput, GdnInput, Heads},
+    decode::{AttentionHeads, AttentionInput, AttentionWeights, GdnInput, GdnWeights, Heads},
     experts::Hidden,
     packed::{Activation, Format, quantize},
     shard::{Kind, Shard},
@@ -16,23 +16,51 @@ fn project<const N: usize>(format: Format, data: &[u8], x: &[Activation]) -> Res
     Ok(std::array::from_fn(|i| bits(values[i])))
 }
 
-fn index<const N: usize>(data: &[u8], x: &Hidden) -> Result<[u16; N]> {
+// The reference loads floating indexer weights as row-scaled INT8.
+// Activations stay BF16; this is not the grouped Q8_0 matrix path.
+struct IndexRow {
+    codes: [i8; 2048],
+    scale: f32,
+}
+
+fn index_rows(data: &[u8]) -> Result<Vec<IndexRow>> {
     let (rows, tail) = data.as_chunks::<4096>();
-    if rows.len() != N || !tail.is_empty() {
+    if !tail.is_empty() {
         return Err(RibnError::TensorFormat(
             "wrong index projection size".into(),
         ));
     }
+    rows.iter()
+        .map(|row| {
+            let w: [f32; 2048] =
+                std::array::from_fn(|i| bf(u16::from_le_bytes([row[2 * i], row[2 * i + 1]])));
+            if !w.iter().all(|v| v.is_finite()) {
+                return Err(RibnError::TensorFormat("non-finite index weight".into()));
+            }
+            let scale = w.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
+            let codes = if scale > 0. {
+                w.map(|v| (v / scale).round_ties_even() as i8)
+            } else {
+                [0; 2048]
+            };
+            Ok(IndexRow { codes, scale })
+        })
+        .collect()
+}
+
+fn index<const N: usize>(rows: &[IndexRow], x: &Hidden) -> Result<[u16; N]> {
     let mut out = [0; N];
+    if rows.len() != N {
+        return Err(RibnError::TensorFormat("wrong index row count".into()));
+    }
     for (y, row) in out.iter_mut().zip(rows) {
-        let dot = row
-            .as_chunks::<2>()
-            .0
+        let sum = row
+            .codes
             .iter()
             .zip(x)
-            .map(|(&w, &v)| bf(u16::from_le_bytes(w)) * bf(v))
+            .map(|(&w, &v)| f32::from(w) * bf(v))
             .sum::<f32>();
-        *y = bits(dot);
+        *y = bits(sum * row.scale);
         if !bf(*y).is_finite() {
             return Err(RibnError::Execution("non-finite index projection".into()));
         }
@@ -41,6 +69,10 @@ fn index<const N: usize>(data: &[u8], x: &Hidden) -> Result<[u16; N]> {
 }
 
 pub struct GdnProjections {
+    filter: Vec<f32>,
+    rate: Vec<f32>,
+    bias: Vec<f32>,
+    norm: Vec<f32>,
     qkv_z: Vec<u8>,
     beta_alpha: Vec<u8>,
     output: Vec<u8>,
@@ -70,29 +102,50 @@ impl GdnRows {
 impl GdnProjections {
     pub fn load(shard: &mut Shard, layer: usize) -> Result<Self> {
         Ok(Self {
+            filter: shard.floats(layer, "ssm_conv1d", &[4, 8192])?,
+            rate: shard.floats(layer, "ssm_a", &[32])?,
+            bias: shard.floats(layer, "ssm_dt.bias", &[32])?,
+            norm: shard.floats(layer, "ssm_norm", &[128])?,
             qkv_z: shard.matrix(layer, "attn_qkv_gate", Kind::Q5K, &[2048, 12288], None)?,
             beta_alpha: shard.matrix(layer, "ssm_beta_alpha", Kind::Q8, &[2048, 64], None)?,
             output: shard.matrix(layer, "ssm_out", Kind::Q8, &[4096, 2048], None)?,
         })
     }
+    #[must_use]
+    pub fn weights(&self) -> GdnWeights<'_> {
+        GdnWeights {
+            filter: self.filter.as_chunks::<4>().0.try_into().unwrap(),
+            negative_rate: self.rate.as_slice().try_into().unwrap(),
+            bias: self.bias.as_slice().try_into().unwrap(),
+            norm: self.norm.as_slice().try_into().unwrap(),
+        }
+    }
     pub fn input(&self, x: &Hidden) -> Result<GdnRows> {
         let q = quantize(x)?;
         Ok(GdnRows {
             qkv_z: project(Format::Q5K, &self.qkv_z, &q)?,
-            beta_alpha: project(Format::Q8, &self.beta_alpha, &q)?,
+            beta_alpha: project(Format::Q8(16), &self.beta_alpha, &q)?,
         })
     }
     pub fn output(&self, heads: &Heads) -> Result<Hidden> {
-        project(Format::Q8, &self.output, &quantize(heads.as_flattened())?)
+        project(
+            Format::Q8(2),
+            &self.output,
+            &quantize(heads.as_flattened())?,
+        )
     }
 }
 
 pub struct AttentionProjections {
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    iq_norm: Vec<f32>,
+    ik_norm: Vec<f32>,
     query_gate: Vec<u8>,
     key: Vec<u8>,
     value: Vec<u8>,
-    index_query: Vec<u8>,
-    index_key: Vec<u8>,
+    index_query: Vec<IndexRow>,
+    index_key: Vec<IndexRow>,
     output: Vec<u8>,
 }
 pub struct AttentionRows {
@@ -117,26 +170,56 @@ impl AttentionRows {
 impl AttentionProjections {
     pub fn load(shard: &mut Shard, layer: usize) -> Result<Self> {
         Ok(Self {
+            q_norm: shard.floats(layer, "attn_q_norm", &[256])?,
+            k_norm: shard.floats(layer, "attn_k_norm", &[256])?,
+            iq_norm: shard.floats(layer, "indexer.q_norm", &[128])?,
+            ik_norm: shard.floats(layer, "indexer.k_norm", &[128])?,
             query_gate: shard.matrix(layer, "attn_q", Kind::Q8, &[2048, 8192], None)?,
             key: shard.matrix(layer, "attn_k", Kind::Q8, &[2048, 512], None)?,
             value: shard.matrix(layer, "attn_v", Kind::Q8, &[2048, 512], None)?,
-            index_query: shard.matrix(layer, "indexer.q_proj", Kind::Bf16, &[2048, 512], None)?,
-            index_key: shard.matrix(layer, "indexer.k_proj", Kind::Bf16, &[2048, 128], None)?,
+            index_query: index_rows(&shard.matrix(
+                layer,
+                "indexer.q_proj",
+                Kind::Bf16,
+                &[2048, 512],
+                None,
+            )?)?,
+            index_key: index_rows(&shard.matrix(
+                layer,
+                "indexer.k_proj",
+                Kind::Bf16,
+                &[2048, 128],
+                None,
+            )?)?,
             output: shard.matrix(layer, "attn_output", Kind::Q8, &[4096, 2048], None)?,
         })
+    }
+    #[must_use]
+    pub fn weights(&self) -> AttentionWeights<'_> {
+        AttentionWeights {
+            query: self.q_norm.as_slice().try_into().unwrap(),
+            key: self.k_norm.as_slice().try_into().unwrap(),
+            index_query: self.iq_norm.as_slice().try_into().unwrap(),
+            index_key: self.ik_norm.as_slice().try_into().unwrap(),
+        }
     }
     pub fn input(&self, x: &Hidden) -> Result<AttentionRows> {
         let q = quantize(x)?;
         Ok(AttentionRows {
-            query_gate: project(Format::Q8, &self.query_gate, &q)?,
-            key: project(Format::Q8, &self.key, &q)?,
-            value: project(Format::Q8, &self.value, &q)?,
+            // The reference stacks all three into a single unsplit GEMV.
+            query_gate: project(Format::Q8(1), &self.query_gate, &q)?,
+            key: project(Format::Q8(1), &self.key, &q)?,
+            value: project(Format::Q8(1), &self.value, &q)?,
             index_query: index(&self.index_query, x)?,
             index_key: index(&self.index_key, x)?,
         })
     }
     pub fn output(&self, heads: &AttentionHeads) -> Result<Hidden> {
-        project(Format::Q8, &self.output, &quantize(heads.as_flattened())?)
+        project(
+            Format::Q8(2),
+            &self.output,
+            &quantize(heads.as_flattened())?,
+        )
     }
 }
 
@@ -159,15 +242,21 @@ mod tests {
     }
 
     #[test]
-    fn index_projection_uses_bf16_without_q8_rounding() {
+    fn index_weights_use_one_scale_per_row_and_keep_bf16_activations() {
         let mut x = [0; 2048];
         x[0] = bits(128.);
         x[1] = bits(0.125);
         let mut row = [0; 4096];
         row[2..4].copy_from_slice(&bits(-2.).to_le_bytes());
-        assert_eq!(index::<1>(&row, &x).unwrap(), [bits(-0.25)]);
-        assert!(index::<1>(&row[..4095], &x).is_err());
+        row[4094..].copy_from_slice(&bits(127.).to_le_bytes());
+        row[4..6].copy_from_slice(&bits(0.25).to_le_bytes());
+        x[2] = bits(1.);
+        assert_eq!(
+            index::<1>(&index_rows(&row).unwrap(), &x).unwrap(),
+            [bits(-0.25)]
+        );
+        assert!(index_rows(&row[..4095]).is_err());
         row[2..4].copy_from_slice(&bits(f32::INFINITY).to_le_bytes());
-        assert!(index::<1>(&row, &x).is_err());
+        assert!(index_rows(&row).is_err());
     }
 }

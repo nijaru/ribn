@@ -1,7 +1,7 @@
 //! Single-token CPU reference for the pinned GGUF feed-forward path.
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
-use super::packed::{Activation, Format, down_q4, quantize, round};
+use super::packed::{Activation, Format, down_q4, quantize, quantize_with, round, tree_sum};
 use super::shard::{Kind, Shard};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_core::{Result, RibnError};
@@ -88,7 +88,7 @@ impl Mixer {
                     .map(|(&x, w)| bits(bf(x) * inv * w)),
             );
         }
-        let raw = Format::Q8.project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
+        let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
         let inject = std::array::from_fn(|i| 2. * sigmoid(raw[256 + i] * 0.25));
         let lo: Vec<_> = raw[..256]
             .iter()
@@ -99,11 +99,11 @@ impl Mixer {
             .collect();
         let gates = Format::Q6K.project(&self.up_q6, &quantize(&lo)?, 8192)?;
         let mixed = std::array::from_fn(|j| {
-            let mut sum = 0.;
-            for i in (j..8192).step_by(2048) {
-                sum = bf(normalized[i]).mul_add(sigmoid(gates[i]), sum);
-            }
-            bits(sum * 0.25)
+            let v = |branch: usize| {
+                let i = j + 2048 * branch;
+                bf(normalized[i]) * sigmoid(gates[i])
+            };
+            bits(((v(0) + v(1)) + (v(2) + v(3))) * 0.25)
         });
         Ok((mixed, inject))
     }
@@ -149,7 +149,19 @@ impl Router {
 
 /// Scale only the selected logits to unit mass. Shared gating is independent.
 pub fn route(x: &Hidden, router: &[Hidden; 256], shared: &Hidden) -> Result<Routing> {
-    let dot = |w: &Hidden| x.iter().zip(w).map(|(&a, &b)| bf(a) * bf(b)).sum::<f32>();
+    let dot = |w: &Hidden| {
+        x.as_chunks::<256>()
+            .0
+            .iter()
+            .zip(w.as_chunks::<256>().0)
+            .map(|(x, w)| {
+                let lanes: [f32; 32] = std::array::from_fn(|i| {
+                    (i * 8..i * 8 + 8).fold(0., |acc, j| bf(x[j]).mul_add(bf(w[j]), acc))
+                });
+                tree_sum(lanes)
+            })
+            .sum::<f32>()
+    };
     let mut scores: Vec<_> = router.iter().map(dot).enumerate().collect();
     let shared_logit = round(dot(shared));
     if !shared_logit.is_finite() || scores.iter().any(|(_, s)| !s.is_finite()) {
@@ -158,13 +170,12 @@ pub fn route(x: &Hidden, router: &[Hidden; 256], shared: &Hidden) -> Result<Rout
     scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut experts: [(usize, f32); 8] = scores[..8].try_into().unwrap();
     let best = experts[0].1;
-    let mut sum = 0.;
     for (_, s) in &mut experts {
         *s = (*s - best).exp();
-        sum += *s;
     }
+    let inv = tree_sum(experts.map(|p| p.1)).recip();
     for (_, s) in &mut experts {
-        *s /= sum;
+        *s *= inv;
     }
     Ok(Routing {
         experts,
@@ -181,7 +192,7 @@ pub struct Expert {
 }
 impl Expert {
     fn forward(&self, x: &[Activation], shared: bool) -> Result<Vec<f32>> {
-        let first = if shared { Format::Q8 } else { Format::Iq4Xs };
+        let first = if shared { Format::Q8(8) } else { Format::Iq4Xs };
         let gate = first.project(&self.gate, x, 512)?;
         let up = first.project(&self.up, x, 512)?;
         let act: Vec<_> = gate
@@ -190,7 +201,7 @@ impl Expert {
             .map(|(g, u)| bits(g * sigmoid(g) * u))
             .collect();
         if shared {
-            Format::Q8.project(&self.down, &quantize(&act)?, 2048)
+            Format::Q8(1).project(&self.down, &quantize(&act)?, 2048)
         } else {
             down_q4(&self.down, &act)
         }
@@ -205,15 +216,17 @@ pub fn combine(
 ) -> Result<Hidden> {
     let act = quantize(x)?;
     let shared = shared.forward(&act, true)?;
-    let mut routed = [0.; 2048];
-    for (id, weight) in routing.experts {
+    let act = quantize_with(x, true)?;
+    let mut routed = [[0.; 2048]; 2];
+    for (rank, (id, weight)) in routing.experts.into_iter().enumerate() {
         let values = load(id)?.forward(&act, false)?;
-        for (dst, v) in routed.iter_mut().zip(values) {
+        for (dst, v) in routed[rank % 2].iter_mut().zip(values) {
             *dst += weight * v;
         }
     }
     let gate = sigmoid(routing.shared_logit);
-    let combined = std::array::from_fn(|i| bits(gate.mul_add(shared[i], round(routed[i]))));
+    let combined =
+        std::array::from_fn(|i| bits(gate.mul_add(shared[i], round(routed[0][i] + routed[1][i]))));
     if combined.iter().any(|&v| !bf(v).is_finite()) {
         return Err(RibnError::Execution("non-finite expert output".into()));
     }
