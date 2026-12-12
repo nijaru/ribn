@@ -34,20 +34,24 @@ pub fn recurrent(
     state: &mut [Matrix; 32],
     conv: &mut [[u16; 128]; 64],
     out: &mut Heads,
+    activate: impl FnOnce(super::Activation, &mut [f32]),
 ) {
-    for (i, dst) in conv.iter_mut().flatten().enumerate() {
+    let mut sums = vec![0.; 8192];
+    for (i, dst) in sums.iter_mut().enumerate() {
         let w = weights.filter[i];
         let x = bf(input.qkv[i]);
         let mut sum = w[0] * history[0][i];
         sum = w[1].mul_add(history[1][i], sum);
         sum = w[2].mul_add(history[2][i], sum);
         sum = w[3].mul_add(x, sum);
-        // Direct division matters: multiplying by the rounded reciprocal can
-        // change a BF16 midpoint and every subsequent state update.
-        *dst = bits(sum / (1. + (-sum).exp()));
+        *dst = sum;
         history[0][i] = history[1][i];
         history[1][i] = history[2][i];
         history[2][i] = x;
+    }
+    activate(super::Activation::Silu, &mut sums);
+    for (dst, value) in conv.as_flattened_mut().iter_mut().zip(sums) {
+        *dst = bits(value);
     }
     for h in 0..32 {
         let a = bf(input.a[h]) + weights.bias[h];

@@ -99,6 +99,7 @@ fn recurrent_continuation() {
             state.as_mut_slice().try_into().unwrap(),
             &mut conv,
             &mut gated,
+            ribn_models::arch::qwen4::Activation::host,
         );
         c.check("conv", conv.iter().flatten().copied().map(bf), 0.001);
         c.check("carry", state.iter().flatten().flatten().copied(), 0.0001);
@@ -205,6 +206,7 @@ fn recurrent_uses_tiled_keys_and_shifts_raw_history() {
         state.as_mut_slice().try_into().unwrap(),
         &mut conv,
         &mut out,
+        ribn_models::arch::qwen4::Activation::host,
     );
     assert_eq!(history[2][128].to_bits(), 1f32.to_bits());
     assert_ne!(conv[1][0], bits(1.));
