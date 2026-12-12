@@ -284,6 +284,24 @@ impl Expert {
     }
 }
 
+/// Reduce one token's eight BF16 down-projection rows in router rank order.
+/// Seppia's prefill combine kernel rounds each product and sum to FP32
+/// separately, then rounds once to BF16 before adding the shared expert.
+/// Decode instead uses two interleaved partial sums in the `Q4_K` down path.
+pub fn prefill_routed(slots: &[Hidden; 8], weights: &[f32; 8]) -> Result<Hidden> {
+    let mut sums = slots[0].map(|x| bf(x) * weights[0]);
+    for (slot, weight) in slots[1..].iter().zip(&weights[1..]) {
+        for (sum, &value) in sums.iter_mut().zip(slot) {
+            *sum += bf(value) * weight;
+        }
+    }
+    let row = sums.map(bits);
+    if row.iter().any(|&x| !bf(x).is_finite()) {
+        return Err(RibnError::Execution("non-finite prefill expert sum".into()));
+    }
+    Ok(row)
+}
+
 pub fn combine(
     x: &Hidden,
     routing: &Routing,

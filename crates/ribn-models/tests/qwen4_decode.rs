@@ -181,7 +181,14 @@ fn projected_outputs() {
 fn recurrent_uses_tiled_keys_and_shifts_raw_history() {
     let zero = vec![0f32; 32 * 128 * 128];
     let mut state: Vec<Matrix> = rows(rows::<_, 128>(&zero)).to_vec();
-    let filters = vec![[0., 0., 0., 1.]; 8192];
+    let mut filters = vec![[0., 0., 0., 1.]; 8192];
+    filters[128][2] = 1.;
+    let weights = GdnWeights {
+        filter: fixed(&filters),
+        negative_rate: &[-1.; 32],
+        bias: &[0.; 32],
+        norm: &[1.; 128],
+    };
     let mut history = rows::<_, 8192>(&zero[..3 * 8192]).to_vec();
     let mut conv = [[0; 128]; 64];
     let mut out = [[0; 128]; 32];
@@ -191,12 +198,7 @@ fn recurrent_uses_tiled_keys_and_shifts_raw_history() {
         x[slot * 128] = bits(1.);
     }
     recurrent(
-        &GdnWeights {
-            filter: fixed(&filters),
-            negative_rate: &[-1.; 32],
-            bias: &[0.; 32],
-            norm: &[1.; 128],
-        },
+        &weights,
         &GdnInput {
             qkv: &x,
             z: &[[0; 128]; 32],
@@ -214,6 +216,106 @@ fn recurrent_uses_tiled_keys_and_shifts_raw_history() {
     assert!(bf(out[1][0]) > 0.);
     assert_eq!(out[1], out[17]);
     assert_eq!(out[2], [0; 128]);
+
+    // Resume from the raw convolution rows and carry. Read the previous Q
+    // through the lag-one tap, with no new K/V, so only decay can change S.
+    let mut resumed = state.clone();
+    let mut prior = history.clone();
+    recurrent(
+        &weights,
+        &GdnInput {
+            qkv: &[0; 8192],
+            z: &[[0; 128]; 32],
+            a: &[0; 32],
+            b: &[0; 32],
+        },
+        prior.as_mut_slice().try_into().unwrap(),
+        resumed.as_mut_slice().try_into().unwrap(),
+        &mut conv,
+        &mut out,
+        &mut ribn_models::arch::qwen4::Pointwise::host,
+    );
+    assert_eq!(prior[1][128].to_bits(), 1f32.to_bits());
+    assert_eq!(prior[2][128].to_bits(), 0);
+    assert!(bf(out[1][0]) > 0.);
+    assert_eq!(out[1], out[17]);
+    assert!(state[1][0][0] > 0.);
+    for (before, after) in state
+        .as_flattened()
+        .as_flattened()
+        .iter()
+        .zip(resumed.as_flattened().as_flattened())
+    {
+        assert_eq!((before * 0.5).to_bits(), after.to_bits());
+    }
+}
+
+// All-zero queries make the result an independently checkable mean. Only
+// the appended rows carry values. The index query uses a non-rotary channel.
+fn append(cache: &mut AttentionHistory, index_query: f32) -> ribn_core::Result<(Vec<usize>, u16)> {
+    let mut query = [0; 128];
+    query[127] = bits(index_query);
+    let mut out = [[0; 256]; 16];
+    let blocks = cache.step(
+        &AttentionWeights {
+            query: &[1.; 256],
+            key: &[1.; 256],
+            index_query: &[1.; 128],
+            index_key: &[1.; 128],
+        },
+        &AttentionInput {
+            query_gate: &[[0; 512]; 16],
+            key: &[[0; 256]; 2],
+            value: &[[bits(2.); 256]; 2],
+            index_query: &[query; 4],
+            index_key: &[0; 128],
+        },
+        &mut out,
+        &mut ribn_models::arch::qwen4::Pointwise::host,
+    )?;
+    Ok((blocks, out[0][0]))
+}
+
+fn marked_prefix(n: usize) -> AttentionHistory {
+    let kv = vec![[[0; 256]; 2]; n];
+    let mut suffix = vec![[0.; 128]; n % 4];
+    suffix[0][127] = 1.;
+    AttentionHistory::restore(kv.clone(), kv, vec![[0; 128]; n / 4], &suffix).unwrap()
+}
+
+#[test]
+fn restored_tail_crosses_direct_and_sparse_thresholds() {
+    for boundary in [256, 2048] {
+        let mut cache = marked_prefix(boundary - 2);
+        for added in 1..=3 {
+            let n = boundary - 2 + added;
+            let (blocks, value) = append(&mut cache, 1.).unwrap();
+            assert_eq!(value, bits(added as f32 / n as f32), "visible: {n}");
+            assert_eq!(cache.pool().len(), n / 4);
+            if n <= 2048 {
+                assert!(blocks.into_iter().eq(0..n / 4));
+            } else {
+                // The block completed at 2048 includes the restored raw key.
+                // Rank it first, with the last unpooled token still visible.
+                assert_eq!(blocks[0], 511);
+                assert!(blocks[1..].iter().copied().eq(0..511));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_sparse_selection_can_retry_the_same_block_completion() {
+    let mut cache = marked_prefix(2051);
+    assert!(append(&mut cache, f32::NAN).is_err());
+    assert_eq!(cache.pool().len(), 512);
+    assert_eq!(cache.last_kv().unwrap().1[0][0], 0);
+    let (blocks, value) = append(&mut cache, 1.).unwrap();
+    assert_eq!(cache.pool().len(), 513);
+    assert_eq!(blocks[0], 512);
+    assert!(blocks[1..].iter().copied().eq(0..511));
+    // One old block was evicted from the selection, not from the cache.
+    assert_eq!(value, bits(1. / 2048.));
 }
 
 #[test]

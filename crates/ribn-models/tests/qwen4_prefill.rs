@@ -1,17 +1,18 @@
 //! CPU-only isolation of block zero in paired Seppia captures. No model weights.
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
+use ribn_models::arch::qwen4::experts::prefill_routed;
 use std::path::PathBuf;
 
 // Seppia route.cu combine_vec_top8_kernel accumulates in rank order. The
 // decode Q4_K path accumulates even and odd slots separately. Keep the same
 // BF16 down rows for both so only the weighting/reduction changes.
-fn reduce(down: &[f32], weights: &[f32], lanes: usize) -> Vec<f32> {
+fn decode_sum(down: &[f32], weights: &[f32]) -> Vec<f32> {
     assert_eq!(weights.len(), 8);
     assert_eq!(down.len(), 8 * 2048);
     let mut sums = vec![[0f32; 2]; 2048];
     for (rank, (row, weight)) in down.as_chunks::<2048>().0.iter().zip(weights).enumerate() {
         for (acc, value) in sums.iter_mut().zip(row) {
-            acc[rank % lanes] += value * weight;
+            acc[rank % 2] += value * weight;
         }
     }
     sums.into_iter().map(|[a, b]| bf(bits(a + b))).collect()
@@ -24,8 +25,18 @@ fn reduction_order_is_visible_after_bf16_rounding() {
     down[2048] = 2f32.powi(-25);
     down[4096] = -1.;
     let weights = [0.125; 8];
-    assert_eq!(bits(reduce(&down, &weights, 1)[0]), 0);
-    assert_eq!(bits(reduce(&down, &weights, 2)[0]), bits(2f32.powi(-28)));
+    let mut slots: Vec<_> = down.iter().copied().map(bits).collect();
+    let prefill = |v: &[u16]| prefill_routed(v.as_chunks::<2048>().0.try_into().unwrap(), &weights);
+    assert_eq!(prefill(&slots).unwrap()[0], 0);
+    assert_eq!(bits(decode_sum(&down, &weights)[0]), bits(2f32.powi(-28)));
+    // Four quarter-ULP contributions survive only with FP32 accumulation.
+    slots[2047] = bits(8.);
+    for rank in 1..=4 {
+        slots[rank * 2048 + 2047] = bits(1. / 64.);
+    }
+    assert_eq!(prefill(&slots).unwrap()[2047], bits(1. + 1. / 128.));
+    slots[7 * 2048 + 2047] = bits(f32::NAN);
+    assert!(prefill(&slots).is_err());
 }
 
 struct Capture(PathBuf);
@@ -85,13 +96,23 @@ fn first_block_moe() {
     let routed = pre("routed", 2048, false);
     let decoded = dec("routed", 2048, true);
     compare("routed", &routed, &decoded);
-    let down = pre("down", 8 * 2048, false);
+    let slots = capture.read("prefill-down", 8 * 2048, u16::from_le_bytes);
     let weights = pre("weights", 8, true);
+    let sum = prefill_routed(
+        slots.as_chunks::<2048>().0.try_into().unwrap(),
+        weights.as_slice().try_into().unwrap(),
+    )
+    .unwrap();
     assert!(
-        reduce(&down, &weights, 1) == routed,
+        sum.map(bf).as_slice() == routed,
         "prefill slot reduction mismatch"
     );
-    compare("reduction order only", &reduce(&down, &weights, 2), &routed);
+    let down: Vec<_> = slots.into_iter().map(bf).collect();
+    compare(
+        "reduction order only",
+        &decode_sum(&down, &weights),
+        &routed,
+    );
 
     let ids = capture.read("prefill-ids", 8, u32::from_le_bytes);
     let other = capture.read("0-ids", 8, u32::from_le_bytes);
@@ -123,7 +144,7 @@ fn first_block_moe() {
     }
     let decode_weights = dec("weights", 8, true);
     compare("weights by expert", &aligned_weights, &decode_weights);
-    let reweighted = reduce(&aligned, &decode_weights, 2);
+    let reweighted = decode_sum(&aligned, &decode_weights);
     compare(
         "decode routing and reduction on prefill slots",
         &reweighted,
