@@ -1,6 +1,19 @@
 use std::process::Command;
 
 #[test]
+fn serve_help_distinguishes_admission_from_running_capacity() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ribn"))
+        .args(["serve", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for flag in ["--max-requests", "--max-concurrency", "--max-connections"] {
+        assert!(help.contains(flag));
+    }
+}
+
+#[test]
 fn verify_runs_fixed_host_checks() {
     let output = Command::new(env!("CARGO_BIN_EXE_ribn"))
         .arg("verify")

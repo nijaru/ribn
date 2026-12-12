@@ -160,6 +160,21 @@ async fn serve(
         }
     };
     drop(listener);
+    // Let accepted requests finish, without extending any connection deadline
+    // or waiting a full connection lifetime for a stalled peer.
+    if result.is_ok() {
+        let grace = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(grace);
+        while !connections.is_empty() {
+            tokio::select! {
+                biased;
+                () = &mut grace => break,
+                Some(done) = connections.join_next() => {
+                    done.map_err(|err| RibnError::Execution(format!("HTTP connection task failed: {err}")))?;
+                }
+            }
+        }
+    }
     connections.shutdown().await;
     result
 }
@@ -241,6 +256,31 @@ mod tests {
         assert!(response.ends_with("ok\n"));
         stop.send(()).unwrap();
         timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_an_accepted_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone().notified_owned();
+        let router = Router::new().route(
+            "/finish",
+            get(move || async move {
+                stop.notify_one();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                "finished"
+            }),
+        );
+        let server = tokio::spawn(serve(listener, router, 1, WAIT, stopped));
+        let mut client = request(addr, "finish").await;
+        let mut response = String::new();
+        timeout(WAIT, client.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.ends_with("finished"));
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
