@@ -28,6 +28,35 @@ fn half(x: &[u8]) -> f32 {
     fp16_to_f32(u16::from_le_bytes([x[0], x[1]]))
 }
 
+fn q5(b: &[u8], g: usize, i: usize) -> u8 {
+    let low = (b[48 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+    low | (((b[16 + i] >> g) & 1) << 4)
+}
+
+// Direct lookup uses the file's scales, not the S8 GEMV repack.
+pub(super) fn embedding(row: &[u8; 1408]) -> Result<super::experts::Hidden> {
+    let mut out = [0; 2048];
+    for (dst, b) in out
+        .as_chunks_mut::<256>()
+        .0
+        .iter_mut()
+        .zip(row.as_chunks::<176>().0)
+    {
+        for (g, chunk) in dst.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let (s, m) = scale_min(b, g);
+            let scale = half(b) * f32::from(s);
+            let min = half(&b[2..]) * f32::from(m);
+            for (i, v) in chunk.iter_mut().enumerate() {
+                *v = bits(scale.mul_add(f32::from(q5(b, g, i)), -min));
+                if !bf(*v).is_finite() {
+                    return Err(RibnError::TensorFormat("non-finite token embedding".into()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(super) struct Activation {
     scale: f32,
     values: [i32; 32],
@@ -141,9 +170,7 @@ impl Format {
                         let mut dot = 0;
                         let (scale, min) = scale_min(b, g);
                         for (i, &a) in x.values.iter().enumerate() {
-                            let low = (b[48 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
-                            let high = (b[16 + i] >> g) & 1;
-                            dot += a * i32::from(low | (high << 4));
+                            dot += a * i32::from(q5(b, g, i));
                         }
 
                         let min = subscale(half(&b[2..]), f32::from(min));
@@ -278,6 +305,24 @@ mod tests {
         }
         b[j..j + 2].copy_from_slice(&[0, 40]);
         b
+    }
+
+    #[test]
+    fn embedding_uses_high_bits_and_packed_minima() {
+        let mut row = [0; 1408];
+        row[..4].copy_from_slice(&[0, 0x3c, 0, 0x38]); // d=1, dmin=0.5
+        row[4] = 0x42; // group 0 scale 2 and group 4 high bits
+        row[8] = 0x83; // group 0 min 3 and group 4 high bits
+        row[12] = 0x21; // group 4 scale 17 and min 34
+        row[16] = 0x11;
+        row[48] = 3;
+        row[112] = 2;
+        let out = embedding(&row).unwrap();
+        assert_eq!(out[0], bits(36.5));
+        assert_eq!(out[128], bits(289.));
+        assert_eq!(out[256], 0);
+        row[1] = 0x7c;
+        assert!(embedding(&row).is_err());
     }
 
     #[test]
