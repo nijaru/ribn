@@ -6,7 +6,7 @@ use ribn_core::{
 };
 
 use crate::layers::ffn::{ACTIVATION_DTYPE, GatedActivation};
-use crate::layers::{LayerCtx, scratch_slice, view, view_mut};
+use crate::layers::{LayerCtx, view, view_mut};
 
 /// Suffix of the packed expert gate/up tensor produced by [`pack_experts`].
 pub const PACKED_GATE_UP_SUFFIX: &str = "mlp.experts.gate_up.weight";
@@ -28,6 +28,34 @@ pub struct MoeBlock {
 }
 
 impl MoeBlock {
+    pub(crate) fn alloc_buffers(
+        &self,
+        rows: usize,
+        expert_dim: usize,
+        dtype: ribn_core::DType,
+        mut alloc: impl FnMut(usize) -> Result<ribn_core::ScratchSlice>,
+    ) -> Result<[ribn_core::ScratchSlice; 6]> {
+        let count = self.num_experts as usize;
+        let matrix = |n: usize, width: usize, ty: ribn_core::DType| {
+            n.checked_mul(width)
+                .and_then(|v| v.checked_mul(ty.byte_size()))
+                .ok_or_else(|| RibnError::OutOfMemory("MoE scratch overflow".into()))
+        };
+        let route = matrix(rows, self.top_k as usize, ACTIVATION_DTYPE)?;
+        let act = matrix(rows, expert_dim, dtype)?;
+        Ok([
+            alloc(matrix(rows, count, ACTIVATION_DTYPE)?)?,
+            alloc(route)?,
+            alloc(route)?,
+            alloc(matrix(1, count, ACTIVATION_DTYPE)?)?,
+            alloc(
+                act.checked_mul(2)
+                    .ok_or_else(|| RibnError::OutOfMemory("MoE gate overflow".into()))?,
+            )?,
+            alloc(act)?,
+        ])
+    }
+
     /// Bind router, packed expert gate/up, and packed expert down tensors.
     ///
     /// # Errors
@@ -110,7 +138,6 @@ impl MoeBlock {
             RibnError::InvalidArgument("MoE input must carry a row dimension".into())
         })?;
         let dtype = x.dtype;
-        let experts = rows.saturating_mul(self.top_k as usize);
         let expert_count = self.num_experts as usize;
 
         let router_w = ctx.weights().get(&self.router_name)?;
@@ -129,20 +156,16 @@ impl MoeBlock {
         let expert_dim = gate_up_w.shape[1] / 2;
 
         // Router logits: `[rows, num_experts]` in f32 (routing weights are f32-encoded).
-        let router_slice = scratch_slice(
-            ctx.ops(),
-            rows.saturating_mul(expert_count),
-            ACTIVATION_DTYPE,
-        )?;
+        let [router_slice, ids, weights, counts, gate_up, act] =
+            self.alloc_buffers(rows, expert_dim, dtype, |bytes| {
+                ctx.ops().scratch().alloc_range(bytes)
+            })?;
         let router_mut = view_mut(router_slice, ACTIVATION_DTYPE, vec![rows, expert_count]);
         ctx.ops().linear(x, router_w, &router_mut)?;
         let router_view = view(router_slice, ACTIVATION_DTYPE, vec![rows, expert_count]);
 
         // Routing metadata stays on device: `top_k_route` writes ids/weights/counts and
         // `moe_grouped_gemm` consumes them without a host sync.
-        let ids = scratch_slice(ctx.ops(), experts, ACTIVATION_DTYPE)?;
-        let weights = scratch_slice(ctx.ops(), experts, ACTIVATION_DTYPE)?;
-        let counts = scratch_slice(ctx.ops(), expert_count, ACTIVATION_DTYPE)?;
         let mut routing = MoeRoutingBuf {
             expert_ids: BufferRef::Scratch(ids),
             expert_weights: BufferRef::Scratch(weights),
@@ -154,16 +177,10 @@ impl MoeBlock {
         ctx.ops()
             .top_k_route(&router_view, self.top_k, &mut routing)?;
 
-        let gate_up = scratch_slice(
-            ctx.ops(),
-            rows.saturating_mul(expert_dim).saturating_mul(2),
-            dtype,
-        )?;
         let gate_up_mut = view_mut(gate_up, dtype, vec![rows, expert_dim * 2]);
         ctx.ops()
             .moe_grouped_gemm(x, gate_up_w, &routing, &gate_up_mut)?;
 
-        let act = scratch_slice(ctx.ops(), rows.saturating_mul(expert_dim), dtype)?;
         let act_mut = view_mut(act, dtype, vec![rows, expert_dim]);
         let gate_up_view = view(gate_up, dtype, vec![rows, expert_dim * 2]);
         match self.activation {

@@ -15,7 +15,7 @@ use ribn_core::{
 };
 use ribn_models::{
     AttentionKind, CpuRefModelRunner, Gemma4Architecture, Gemma4Config, Gemma4Instance,
-    Gemma4LayerSpec, ModelArchitecture, ModelInstance, ModelRegistry, expected_tensors,
+    Gemma4LayerSpec, GpuBackend, ModelArchitecture, ModelInstance, ModelRegistry, expected_tensors,
     pack_experts,
 };
 use serde_json::{Value, json};
@@ -586,6 +586,119 @@ fn bf16_checkpoint_executes_and_stays_deterministic() {
     let mut again = scheduler_for(fixture.runner.state_layout());
     let second = run_turn(&mut fixture, &mut again, 0, &prompt, 6, &mut None).tokens;
     assert_eq!(first, second, "bf16 execution must be deterministic");
+}
+
+fn prepare(
+    value: &Value,
+    limits: &SchedulerConfig,
+    backend: GpuBackend,
+) -> ribn_core::Result<ribn_models::PreparedModel> {
+    let config = Gemma4Config::from_value(value)?;
+    let mut provider = MetaProvider::new(&config, &config.layer_specs()?);
+    let mut extra = provider.tensors[0].clone();
+    extra.name = "vision.unused".into();
+    provider.tensors.push(extra);
+    Gemma4Architecture::new(BLOCK_TOKENS)?
+        .with_kv_dtype(DType::Fp32)
+        .prepare(value, &provider, limits, backend)
+}
+
+#[test]
+fn preflight_enforces_context_page_and_scratch_limits() {
+    let value = dense_hybrid_json();
+    let mut limits = SchedulerConfig {
+        max_model_len: 64,
+        max_concurrency: 1,
+        max_tokens_per_step: 8,
+        ..SchedulerConfig::default()
+    };
+    let plan = |limits: &SchedulerConfig| prepare(&value, limits, GpuBackend::Metal);
+    let single = plan(&limits).unwrap();
+    assert!(!single.tensors.contains("vision.unused"));
+    limits.max_concurrency = (65536 / single.kv_pages) as usize;
+    let full = plan(&limits).unwrap();
+    assert_eq!(full.kv_pages, 65536);
+    Scheduler::new(
+        limits.clone(),
+        full.plan.state_layout,
+        PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, full.kv_pages).unwrap(),
+    )
+    .unwrap();
+    limits.max_concurrency += 1;
+    assert!(plan(&limits).is_err());
+    limits.max_concurrency = usize::MAX;
+    assert!(plan(&limits).is_err());
+    limits.max_concurrency = 1;
+    limits.max_model_len = 65;
+    assert!(plan(&limits).is_err());
+    limits.max_model_len = 64;
+    limits.max_tokens_per_step = usize::MAX;
+    assert!(plan(&limits).is_err());
+    limits.max_tokens_per_step = 4_000_000;
+    assert!(matches!(
+        plan(&limits),
+        Err(ribn_core::RibnError::CapacityExceeded(_))
+    ));
+}
+
+#[test]
+fn planned_arena_matches_real_mixed_forward() {
+    let mut ple = dense_hybrid_json();
+    ple["hidden_size_per_layer_input"] = json!(8);
+    for value in [dense_hybrid_json(), ple, moe_kv_shared_json()] {
+        let mut fixture = fixture(&value);
+        let mut scheduler = scheduler_for(fixture.runner.state_layout());
+        for (id, prompt) in [(1, &[1, 2, 3, 4][..]), (2, &[5][..]), (3, &[6, 7][..])] {
+            scheduler.enqueue(request(id, prompt, 2)).unwrap();
+        }
+        let mut step = scheduler.plan_step().unwrap().unwrap();
+        assert_eq!(step.seqs.len(), 3);
+        let limits = SchedulerConfig {
+            max_model_len: 64,
+            max_tokens_per_step: step.total_tokens(),
+            max_concurrency: 3,
+            ..SchedulerConfig::default()
+        };
+        let metal = prepare(&value, &limits, GpuBackend::Metal).unwrap();
+        let cuda = prepare(&value, &limits, GpuBackend::Cuda).unwrap();
+        assert_eq!(
+            cuda.scratch_bytes,
+            metal.scratch_bytes.next_multiple_of(256) + 3 * size_of::<u32>()
+        );
+        let runner = &mut fixture.runner;
+        *runner.backend_mut().scratch() =
+            ribn_core::ScratchArena::new(metal.scratch_bytes, 256).unwrap();
+        for emit in [3, 2, 0] {
+            for (idx, seq) in step.seqs.iter_mut().enumerate() {
+                seq.emit_token = idx < emit;
+            }
+            let (_, logits) = runner
+                .execute_step_with_logits(std::slice::from_ref(&step))
+                .unwrap();
+            let ribn_core::BufferRef::Scratch(slice) = logits.view.buffer else {
+                panic!("expected scratch logits")
+            };
+            assert_eq!(
+                slice.len,
+                emit * fixture.config.vocab_size * size_of::<f32>()
+            );
+            let used = runner.backend_mut().scratch().used();
+            if emit == 3 {
+                assert_eq!(used, metal.scratch_bytes);
+            } else {
+                assert!(used < metal.scratch_bytes);
+            }
+        }
+        *runner.backend_mut().scratch() =
+            ribn_core::ScratchArena::new(metal.scratch_bytes - 1, 256).unwrap();
+        for seq in &mut step.seqs {
+            seq.emit_token = true;
+        }
+        assert!(matches!(
+            runner.execute_step(&[step]),
+            Err(ribn_core::RibnError::OutOfMemory(_))
+        ));
+    }
 }
 
 /// Repeated step shapes must not grow the scratch arena after warmup.
