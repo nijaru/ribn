@@ -1,4 +1,4 @@
-//! `CpuRefModelRunner`: the numerical oracle `ModelRunner` used by `ribn verify` and parity tests.
+//! `CpuRefModelRunner`: the numerical oracle `ModelRunner` used by parity tests.
 //!
 //! It owns exactly the three pieces the oracle needs — a [`ModelInstance`], a [`CpuRefBackend`],
 //! and the [`WeightStore`] they execute over — registers every weight once at construction, resets
@@ -94,7 +94,7 @@ impl CpuRefModelRunner {
 
     /// Execute one step, keeping the pre-sampling logits.
     ///
-    /// [`ModelRunner::execute_step`] samples and discards the distribution; `ribn verify` needs
+    /// [`ModelRunner::execute_step`] samples and discards the distribution; parity testing needs
     /// both to compute KL divergence and top-k logprob deltas against a candidate run. The
     /// returned tensor lives in the scratch arena and is only valid until the next step.
     ///

@@ -367,8 +367,6 @@ pub trait GpuOps {
         out: &TensorViewMut,
     ) -> Result<()>;
 
-    fn all_reduce_sum(&mut self, buf: &TensorViewMut) -> Result<()>;
-
     fn sample_greedy(
         &mut self,
         logits: &TensorView,

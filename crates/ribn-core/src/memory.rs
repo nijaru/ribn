@@ -15,7 +15,7 @@ pub const PAGE_SIZE_128K: usize = 131_072;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PageId(pub u32);
 
-/// Contiguous registered VRAM/unified-memory region identifier (RDMA/NIXL-ready).
+/// Identifier for a contiguous device or unified-memory region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MemoryRegionId(pub u32);
 

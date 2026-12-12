@@ -15,7 +15,7 @@ use crate::ops::{
 };
 use crate::state::{StateLayout, StateSlotId, StateSlotSpec};
 
-/// Reference f32-accumulated CPU backend for numerical parity verification (`ribn verify`).
+/// Reference f32-accumulated CPU backend for numerical parity verification.
 pub struct CpuRefBackend {
     scratch: ScratchArena,
     external_buffers: HashMap<u64, Vec<u8>>,
@@ -872,10 +872,6 @@ impl GpuOps for CpuRefBackend {
         self.embed(table, ids, out)
     }
 
-    fn all_reduce_sum(&mut self, _buf: &TensorViewMut) -> Result<()> {
-        Ok(())
-    }
-
     fn sample_greedy(
         &mut self,
         logits: &TensorView,
@@ -934,7 +930,7 @@ pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-/// Compute KL divergence `KL(P_ref || Q_cand)` from raw logit vectors for `ribn verify` parity.
+/// Compute KL divergence `KL(P_ref || Q_cand)` from raw logit vectors for parity testing.
 pub fn kl_divergence(ref_logits: &[f32], cand_logits: &[f32]) -> Result<f32> {
     if ref_logits.len() != cand_logits.len() || ref_logits.is_empty() {
         return Err(RibnError::InvalidArgument(
@@ -953,7 +949,7 @@ pub fn kl_divergence(ref_logits: &[f32], cand_logits: &[f32]) -> Result<f32> {
     Ok(kl.max(0.0) as f32)
 }
 
-/// Compute maximum absolute difference over the reference top-`k` logprobs (`ribn verify`).
+/// Compute maximum absolute difference over the reference top-`k` logprobs.
 pub fn max_top_k_logprob_diff(ref_logits: &[f32], cand_logits: &[f32], k: usize) -> Result<f32> {
     if ref_logits.len() != cand_logits.len() || ref_logits.is_empty() {
         return Err(RibnError::InvalidArgument(
