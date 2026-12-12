@@ -761,15 +761,15 @@ impl Scheduler {
             if seq.emit_token
                 && let Some(tokens) = sampled_map.remove(&seq.req_id)
             {
-                let lps = logprob_map.remove(&seq.req_id);
-                for (i, tok) in tokens.into_iter().enumerate() {
+                let mut lps = logprob_map.remove(&seq.req_id);
+                for tok in tokens {
                     let req = &mut self.running[pos];
                     req.all_tokens.push(tok);
                     req.generated_tokens += 1;
                     events.push(StepEvent::Token {
                         req_id,
                         token_id: tok,
-                        logprobs: if i == 0 { lps.clone() } else { None },
+                        logprobs: lps.take(),
                     });
 
                     let is_eos = req.spec.eos_token_ids.contains(&tok);
