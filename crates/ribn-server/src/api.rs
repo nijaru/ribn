@@ -694,7 +694,11 @@ fn completions_sse_stream(
     let mut lp_offset = 0usize;
     terminal_stream(stream)
         .flat_map(move |event| {
-            let chunk = match &event {
+            let terminal = matches!(
+                event,
+                StreamEvent::Finished { .. } | StreamEvent::Failed { .. }
+            );
+            let chunk = match event {
                 StreamEvent::Token { text, logprobs, .. } => {
                     let mut chunk = json!({
                         "id": id,
@@ -702,12 +706,12 @@ fn completions_sse_stream(
                         "model": model,
                         "choices": [{ "index": 0, "text": text, "finish_reason": null }],
                     });
-                    if let Some(lps) = logprobs {
-                        let entries = vec![(text.clone(), lps.clone(), lp_offset)];
-                        chunk["choices"][0]["logprobs"] =
-                            legacy_logprobs_object(tokenizer.as_ref(), &entries);
-                    }
+                    let offset = lp_offset;
                     lp_offset += text.len();
+                    if let Some(lps) = logprobs {
+                        chunk["choices"][0]["logprobs"] =
+                            legacy_logprobs_object(tokenizer.as_ref(), &[(text, lps, offset)]);
+                    }
                     chunk
                 }
                 StreamEvent::Finished {
@@ -722,7 +726,7 @@ fn completions_sse_stream(
                         "choices": [{
                             "index": 0,
                             "text": "",
-                            "finish_reason": completion_finish_reason(*reason),
+                            "finish_reason": completion_finish_reason(reason),
                         }],
                     });
                     if include_usage {
@@ -740,10 +744,7 @@ fn completions_sse_stream(
             };
             let mut events: Vec<Result<axum::response::sse::Event, std::convert::Infallible>> =
                 vec![Ok(sse_event(&chunk))];
-            if matches!(
-                event,
-                StreamEvent::Finished { .. } | StreamEvent::Failed { .. }
-            ) {
+            if terminal {
                 events.push(Ok(sse_done()));
             }
             futures_util::stream::iter(events)
