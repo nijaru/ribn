@@ -20,13 +20,10 @@ pub use grammar::{
     CancellableGrammar, GrammarCancelHandle, GrammarFactory, GrammarMaskRegistry,
     apply_mask_to_logits, masked_greedy_argmax,
 };
-pub use memory::{
-    BudgetGuard, DeviceBudget, FenceId, MemoryRegionId, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena,
-    PageId,
-};
+pub use memory::{FenceId, MemoryRegionId, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId};
 pub use ops::{
-    AttnMeta, BufferRef, DeviceSlice, DeviceTensor, GpuOps, MoeRoutingBuf, OpCapabilities,
-    RecurrentMeta, RopeSpec, ScratchArena, ScratchSlice, TensorView, TensorViewMut, WeightView,
+    AttnMeta, BufferRef, DeviceSlice, DeviceTensor, GpuOps, MoeRoutingBuf, RecurrentMeta, RopeSpec,
+    ScratchArena, ScratchSlice, TensorView, TensorViewMut, WeightView,
 };
 pub use radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 pub use runner::{

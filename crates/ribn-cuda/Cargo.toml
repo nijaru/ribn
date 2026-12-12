@@ -8,11 +8,7 @@ repository.workspace = true
 publish = false
 
 [features]
-# Linux-only real execution path. Milestone 1 keeps this feature dependency-free so the crate
-# builds with ZERO CUDA SDKs on any host (macOS dev machines, CI). Enabling `cuda` flips
-# `runner::cuda_device_available` and the vendor fast-path policy; the actual Rust CUDA stack
-# (`cutile`, `cuda-core`, `cuda-async` -- see `cuda-rust-probe/tile/Cargo.toml`) is wired in
-# Milestone 2 together with the NCCL/NVLink P2P communicator binding.
+# Host builds do not require the CUDA SDK.
 cuda = ["dep:cudarc"]
 
 [dependencies]

@@ -22,11 +22,10 @@ use metal::{
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
     AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
-    ModelRunner, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K, PageId, ParallelConfig,
-    RankStepPlan, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, ScratchSlice,
-    StateLayout, StateSlotId, StateSlotSpec, StepOutput, TensorView, TensorViewMut, TokenLogprobs,
-    WeightFormat, WeightStore, WeightView, logprob_of_token, sample_from_logits, sampling_uniform,
-    top_logprobs_for_row,
+    ModelRunner, MoeRoutingBuf, PAGE_SIZE_64K, PageId, ParallelConfig, RankStepPlan, RecurrentMeta,
+    Result, RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout, StateSlotId,
+    StateSlotSpec, StepOutput, TensorView, TensorViewMut, TokenLogprobs, WeightFormat, WeightStore,
+    WeightView, logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -675,16 +674,6 @@ impl MetalGpuOps {
 impl GpuOps for MetalGpuOps {
     fn read_tensor_f32(&mut self, view: &TensorView) -> Result<Vec<f32>> {
         self.read_f32(view)
-    }
-
-    fn capabilities(&self) -> OpCapabilities {
-        OpCapabilities {
-            supports_fp8: false,
-            supports_mxfp8: false,
-            supports_nvfp4: false,
-            supports_cuda_graph: false,
-            supports_async_overlap: false,
-        }
     }
 
     fn scratch(&mut self) -> &mut ScratchArena {

@@ -1,19 +1,4 @@
-//! CUDA `ModelRunner` implementation (Linux, `sm_80`+, CUDA 13.3+).
-//!
-//! [`CudaGpuOps`](crate::ops::CudaGpuOps) never launches kernels inside
-//! `ModelInstance::forward_step`: ops encode deferred launches, the runner syncs scratch once
-//! per step, drains every pending launch (synchronizing the stream), and samples greedily
-//! on the device (`sample_greedy`), reading back one token id per logit row.
-//!
-//! This module also establishes the runner contract types:
-//! - decode-only CUDA Graph batch-size bucket selection (`[1, 2, 4, 8, 16, 32, 64]`),
-//! - double-buffered 1-step-ahead step metadata slots at static device addresses,
-//! - automatic sync-barrier enforcement for `plan.sync_barrier`, forced `--sync-step`, and
-//!   recurrent slots lacking ping-pong rollback buffers.
-//!
-//! On hosts without a usable CUDA device (zero-SDK hosts or a missing `cuda` feature),
-//! construction delegates to [`CudaGpuOps::new`](crate::ops::CudaGpuOps::new), which fails fast
-//! with an explicit [`RibnError::Execution`] rather than faking GPU execution.
+//! Synchronous single-device execution, sampling and state management for CUDA.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -28,135 +13,7 @@ use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
 use crate::ops::CudaGpuOps;
 
-/// Decode-only CUDA Graph batch-size buckets. A decode step with `B` tokens runs the smallest
-/// bucket `>= B`; batches above the largest bucket or empty batches never enter a graph.
-pub const DECODE_GRAPH_BATCH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
-
-/// Default device scratch capacity for activations and double-buffered step metadata.
-pub const DEFAULT_CUDA_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
-
-/// Static byte size of one step-metadata buffer (double-buffered at static VRAM addresses).
-pub const STEP_METADATA_SLOT_BYTES: usize = 8 * 1024;
-
-/// Runtime configuration for [`CudaModelRunner`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CudaRunnerConfig {
-    /// Enable decode-only CUDA Graphs bucketed by batch size (Milestone 2 verifies zero-alloc
-    /// capture; selection logic is live from Milestone 1).
-    pub decode_graphs_enabled: bool,
-    /// Use double-buffered 1-step-ahead step metadata (Invariant 7 overlap prerequisite).
-    pub double_buffered_metadata: bool,
-    /// Force a synchronous barrier on every step (`--sync-step` parity/verification mode).
-    pub sync_barrier_forced: bool,
-    /// Device scratch capacity in bytes (must be `> 0`).
-    pub scratch_bytes: usize,
-}
-
-impl Default for CudaRunnerConfig {
-    fn default() -> Self {
-        Self {
-            decode_graphs_enabled: true,
-            double_buffered_metadata: true,
-            sync_barrier_forced: false,
-            scratch_bytes: DEFAULT_CUDA_SCRATCH_BYTES,
-        }
-    }
-}
-
-impl CudaRunnerConfig {
-    /// Validate the configuration before device initialization.
-    ///
-    /// # Errors
-    /// Returns `InvalidConfig` when `scratch_bytes` is zero.
-    pub fn validate(&self) -> Result<()> {
-        if self.scratch_bytes == 0 {
-            return Err(RibnError::InvalidConfig(
-                "CudaRunnerConfig scratch_bytes must be > 0".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Select the decode CUDA Graph bucket for a `B`-token decode step.
-    ///
-    /// Returns `None` when graphs are disabled or the batch does not fit any bucket
-    /// (`B == 0` or `B > 64`), meaning the step must run eagerly.
-    #[must_use]
-    pub fn select_graph_bucket(&self, batch_tokens: usize) -> Option<usize> {
-        if !self.decode_graphs_enabled || batch_tokens == 0 {
-            return None;
-        }
-        DECODE_GRAPH_BATCH_BUCKETS
-            .iter()
-            .copied()
-            .find(|&bucket| bucket >= batch_tokens)
-    }
-
-    /// Resolve whether a step must run behind a synchronous barrier.
-    ///
-    /// The barrier is automatic when any of these hold: the config forces it (`--sync-step`),
-    /// the plan requests it (`llguidance`-constrained or non-ping-pong recurrent steps), or the
-    /// state layout contains recurrent slots without rollback buffers.
-    #[must_use]
-    pub fn resolve_sync_barrier(&self, plan: &RankStepPlan, layout: &StateLayout) -> bool {
-        self.sync_barrier_forced || plan.sync_barrier || layout.requires_recurrent_sync_barrier()
-    }
-}
-
-/// Double-buffered 1-step-ahead step metadata descriptor.
-///
-/// Both slots live at static VRAM addresses (`region_base + slot * slot_bytes`); step `N`
-/// writes slot `N % 2` while step `N - 1` may still read its slot, which is the overlap
-/// prerequisite for Milestone 2 async execution (Invariant 5/7).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepMetadataDescriptor {
-    slot_bytes: usize,
-    region_base: u64,
-    next_slot: usize,
-}
-
-impl StepMetadataDescriptor {
-    /// Create a descriptor over two static slots of `slot_bytes` each.
-    ///
-    /// # Errors
-    /// Returns `InvalidConfig` when `slot_bytes` is zero.
-    pub fn new(slot_bytes: usize, region_base: u64) -> Result<Self> {
-        if slot_bytes == 0 {
-            return Err(RibnError::InvalidConfig(
-                "StepMetadataDescriptor slot_bytes must be > 0".into(),
-            ));
-        }
-        Ok(Self {
-            slot_bytes,
-            region_base,
-            next_slot: 0,
-        })
-    }
-
-    /// Slot index the next step writes into.
-    #[must_use]
-    pub const fn active_slot(&self) -> usize {
-        self.next_slot
-    }
-
-    /// Static device address of the active slot.
-    #[must_use]
-    pub const fn active_device_offset(&self) -> u64 {
-        self.region_base + (self.next_slot as u64) * (self.slot_bytes as u64)
-    }
-
-    /// Toggle the ping-pong buffers and return the new active slot index.
-    pub fn advance(&mut self) -> usize {
-        self.next_slot = (self.next_slot + 1) % 2;
-        self.next_slot
-    }
-}
-
-/// Whether this host can execute CUDA work at all.
-///
-/// Requires the `cuda` feature, a Linux `x86_64` target, and a live driver probe
-/// against an `sm_80`+ device with CUDA 13.3+ (see [`cuda_driver_probe_ok`]). Device execution
-/// is feature-gated and never faked on SDK-less hosts.
+/// Probe driver and device availability, not kernel compatibility.
 #[must_use]
 pub fn cuda_device_available() -> bool {
     if !cfg!(all(
@@ -204,11 +61,7 @@ pub fn cuda_driver_probe_ok() -> bool {
 
 /// Synchronous single-device [`ModelRunner`] over [`CudaGpuOps`].
 ///
-/// Mirrors `CpuRefModelRunner` and `MetalModelRunner`: one [`ModelInstance`], one backend,
-/// weights registered once at construction, and device-side greedy sampling
-/// (`sample_greedy`) after the stream synchronizes. Construction fails fast with [`RibnError::Execution`] on any host without a
-/// usable CUDA device (via [`CudaGpuOps::new`]), so a runner instance always implies
-/// executable hardware.
+/// Registers model weights once and rejects construction without a usable device.
 pub struct CudaModelRunner {
     instance: Box<dyn ModelInstance>,
     backend: CudaGpuOps,
