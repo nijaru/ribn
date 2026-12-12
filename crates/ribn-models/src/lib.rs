@@ -5,6 +5,7 @@ pub mod cpu_runner;
 pub mod layers;
 pub mod registry;
 
+pub use arch::gemma4::{GpuBackend, PreparedModel};
 pub use arch::{
     AttentionKind, Gemma4Architecture, Gemma4Config, Gemma4Instance, Gemma4LayerSpec,
     HiddenActivation, expected_tensors,

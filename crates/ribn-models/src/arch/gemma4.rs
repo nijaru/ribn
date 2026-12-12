@@ -1174,12 +1174,21 @@ impl Gemma4Architecture {
     }
 }
 
-impl ModelArchitecture for Gemma4Architecture {
-    fn arch_names(&self) -> &'static [&'static str] {
-        &["Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"]
-    }
+mod preparation;
+pub use preparation::{GpuBackend, PreparedModel};
 
-    fn inspect(&self, cfg: &serde_json::Value, provider: &dyn TensorProvider) -> Result<ModelPlan> {
+struct Inspection {
+    plan: ModelPlan,
+    config: Gemma4Config,
+    expected: Vec<(String, Vec<usize>)>,
+}
+
+impl Gemma4Architecture {
+    fn inspect_checkpoint(
+        &self,
+        cfg: &serde_json::Value,
+        provider: &dyn TensorProvider,
+    ) -> Result<Inspection> {
         let config = Gemma4Config::from_value(cfg)?;
         let (state_layout, specs) = config.state_layout(self.kv_block_tokens, self.kv_dtype)?;
         let expected = expected_tensors(&config, &specs);
@@ -1190,14 +1199,29 @@ impl ModelArchitecture for Gemma4Architecture {
                 .find(|meta| meta.name == name)
                 .map(|meta| meta.shape.clone())
         })?;
-        Ok(ModelPlan {
+        let plan = ModelPlan {
             arch_name: "Gemma4ForConditionalGeneration".to_owned(),
             vocab_size: config.vocab_size,
             hidden_size: config.hidden_size,
             max_position_embeddings: config.max_position_embeddings,
             state_layout,
             config: cfg.clone(),
+        };
+        Ok(Inspection {
+            plan,
+            config,
+            expected,
         })
+    }
+}
+
+impl ModelArchitecture for Gemma4Architecture {
+    fn arch_names(&self) -> &'static [&'static str] {
+        &["Gemma4ForConditionalGeneration", "Gemma4ForCausalLM"]
+    }
+
+    fn inspect(&self, cfg: &serde_json::Value, provider: &dyn TensorProvider) -> Result<ModelPlan> {
+        Ok(self.inspect_checkpoint(cfg, provider)?.plan)
     }
 
     fn build(&self, plan: &ModelPlan, store: Arc<WeightStore>) -> Result<Box<dyn ModelInstance>> {
@@ -1234,6 +1258,8 @@ struct StepDescriptors {
 
 /// Scratch activation buffers reused by every layer of one step.
 struct StepBuffers {
+    ids: ScratchSlice,
+    positions: ScratchSlice,
     hidden: ScratchSlice,
     tmp: ScratchSlice,
     ffn: ScratchSlice,
@@ -1245,8 +1271,7 @@ struct StepBuffers {
     k: ScratchSlice,
     v: ScratchSlice,
     logits: ScratchSlice,
-    /// Gather target for emitting rows feeding the `lm_head` `[rows, hidden]`
-    /// (only the sampled rows are filled; see the head of `forward_step`).
+    /// Compact gather target for the `lm_head`: `[emitting_rows, hidden]`.
     emit_hidden: ScratchSlice,
     /// Packed per-layer identity embeddings `[rows, layers*ple]` (PLE only).
     ple_identity: Option<ScratchSlice>,
@@ -1333,27 +1358,18 @@ impl Gemma4Instance {
         })
     }
 
-    /// Reserve the fixed activation set for `rows` tokens.
-    ///
-    /// Shapes depend only on the step's token count, so repeated step shapes keep the scratch
-    /// high-water mark flat after warmup.
-    ///
-    /// # Errors
-    /// Propagates scratch exhaustion.
-    fn alloc_buffers(&self, ops: &mut dyn GpuOps, rows: usize) -> Result<StepBuffers> {
-        fn ple_slice(
-            scratch: &mut ribn_core::ScratchArena,
-            count: usize,
-            enabled: bool,
-        ) -> Result<Option<ScratchSlice>> {
-            if enabled {
-                scratch.alloc_range(count).map(Some)
-            } else {
-                Ok(None)
-            }
-        }
-
-        let elem = ACTIVATION_DTYPE.byte_size();
+    // Run the same allocation sequence against the real arena or a counting cursor.
+    fn alloc_buffers(
+        &self,
+        rows: usize,
+        emit: usize,
+        mut alloc: impl FnMut(usize) -> Result<ScratchSlice>,
+    ) -> Result<StepBuffers> {
+        let bytes = |n: usize, width: usize| {
+            n.checked_mul(width)
+                .and_then(|v| v.checked_mul(ACTIVATION_DTYPE.byte_size()))
+                .ok_or_else(|| RibnError::OutOfMemory("Gemma step scratch overflow".into()))
+        };
         let hidden = self.config.hidden_size;
         let has_dense_ffn = self.layers.iter().any(|l| {
             matches!(
@@ -1363,32 +1379,41 @@ impl Gemma4Instance {
         });
         let inter = self.config.intermediate_size;
         let ple = self.config.hidden_size_per_layer_input;
-        let packed = ple * self.layers.len();
-        let ple_enabled = ple > 0;
+        let packed = ple
+            .checked_mul(self.layers.len())
+            .ok_or_else(|| RibnError::OutOfMemory("PLE width overflow".into()))?;
         let max_head_dim = self
             .specs
             .iter()
             .map(|spec| spec.head_dim as usize)
             .max()
             .unwrap_or(0);
-        let scratch = ops.scratch();
+        let inputs = rows
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| RibnError::OutOfMemory("step inputs overflow".into()))?;
         Ok(StepBuffers {
-            hidden: scratch.alloc_range(rows * hidden * elem)?,
-            tmp: scratch.alloc_range(rows * hidden * elem)?,
-            ffn: scratch.alloc_range(rows * hidden * elem)?,
-            ffn_gate: ple_slice(scratch, rows * inter * elem, has_dense_ffn)?,
-            ffn_up: ple_slice(scratch, rows * inter * elem, has_dense_ffn)?,
-            q: scratch.alloc_range(rows * self.max_q_width * elem)?,
-            attn: scratch.alloc_range(rows * self.max_q_width * elem)?,
-            k: scratch.alloc_range(rows * self.max_kv_width * elem)?,
-            v: scratch.alloc_range(rows * self.max_kv_width * elem)?,
-            logits: scratch.alloc_range(rows * self.config.vocab_size * elem)?,
-            emit_hidden: scratch.alloc_range(rows * hidden * elem)?,
-            ple_identity: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
-            ple_projection: ple_slice(scratch, rows * packed * elem, ple_enabled)?,
-            ple_a: ple_slice(scratch, rows * ple * elem, ple_enabled)?,
-            ple_b: ple_slice(scratch, rows * ple * elem, ple_enabled)?,
-            ones: scratch.alloc_range(max_head_dim * elem)?,
+            hidden: alloc(bytes(rows, hidden)?)?,
+            tmp: alloc(bytes(rows, hidden)?)?,
+            ffn: alloc(bytes(rows, hidden)?)?,
+            ffn_gate: has_dense_ffn
+                .then(|| alloc(bytes(rows, inter)?))
+                .transpose()?,
+            ffn_up: has_dense_ffn
+                .then(|| alloc(bytes(rows, inter)?))
+                .transpose()?,
+            q: alloc(bytes(rows, self.max_q_width)?)?,
+            attn: alloc(bytes(rows, self.max_q_width)?)?,
+            k: alloc(bytes(rows, self.max_kv_width)?)?,
+            v: alloc(bytes(rows, self.max_kv_width)?)?,
+            logits: alloc(bytes(emit, self.config.vocab_size)?)?,
+            emit_hidden: alloc(bytes(emit, hidden)?)?,
+            ple_identity: (ple > 0).then(|| alloc(bytes(rows, packed)?)).transpose()?,
+            ple_projection: (ple > 0).then(|| alloc(bytes(rows, packed)?)).transpose()?,
+            ple_a: (ple > 0).then(|| alloc(bytes(rows, ple)?)).transpose()?,
+            ple_b: (ple > 0).then(|| alloc(bytes(rows, ple)?)).transpose()?,
+            ones: alloc(bytes(1, max_head_dim)?)?,
+            ids: alloc(inputs)?,
+            positions: alloc(inputs)?,
         })
     }
 
@@ -1399,9 +1424,10 @@ impl Gemma4Instance {
     fn write_inputs(
         ops: &mut dyn GpuOps,
         desc: &StepDescriptors,
+        buffers: &StepBuffers,
     ) -> Result<(DeviceSlice<u32>, DeviceSlice<u32>)> {
-        let ids = ops.scratch().alloc_range(desc.rows * 4)?;
-        let positions = ops.scratch().alloc_range(desc.rows * 4)?;
+        let ids = buffers.ids;
+        let positions = buffers.positions;
         {
             let scratch = ops.scratch();
             let dst = scratch.bytes_mut(ids)?;
@@ -1809,8 +1835,21 @@ impl ModelInstance for Gemma4Instance {
                 "RankStepPlan carries no tokens".into(),
             ));
         }
-        let buffers = self.alloc_buffers(ops, desc.rows)?;
-        let (ids, positions) = Self::write_inputs(ops, &desc)?;
+        let mut emit_rows: Vec<u32> = Vec::new();
+        {
+            let mut start = 0u32;
+            for seq in &plan.seqs {
+                let end = start + seq.token_ids.len() as u32;
+                if seq.emit_token && !seq.token_ids.is_empty() {
+                    emit_rows.push(end - 1);
+                }
+                start = end;
+            }
+        }
+        let buffers = self.alloc_buffers(desc.rows, emit_rows.len(), |bytes| {
+            ops.scratch().alloc_range(bytes)
+        })?;
+        let (ids, positions) = Self::write_inputs(ops, &desc, &buffers)?;
         {
             let dst = ops.scratch().bytes_mut(buffers.ones)?;
             for chunk in dst.as_chunks_mut::<4>().0 {
@@ -1875,7 +1914,7 @@ impl ModelInstance for Gemma4Instance {
             &hidden_view,
             &view_mut(buffers.tmp, dtype, vec![desc.rows, hidden]),
         )?;
-        self.apply_lm_head(&mut ctx, &buffers, plan, desc.rows)
+        self.apply_lm_head(&mut ctx, &buffers, &emit_rows, desc.rows)
     }
 }
 
@@ -1891,23 +1930,12 @@ impl Gemma4Instance {
         &self,
         ctx: &mut LayerCtx<'_>,
         buffers: &StepBuffers,
-        plan: &RankStepPlan,
+        emit_rows: &[u32],
         rows: usize,
     ) -> Result<DeviceTensor> {
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
         let vocab = self.config.vocab_size;
-        let mut emit_rows: Vec<u32> = Vec::new();
-        {
-            let mut start = 0u32;
-            for seq in &plan.seqs {
-                let end = start + seq.token_ids.len() as u32;
-                if seq.emit_token && !seq.token_ids.is_empty() {
-                    emit_rows.push(end - 1);
-                }
-                start = end;
-            }
-        }
         let emit_count = emit_rows.len();
         let lm_head = ctx.weights().get(&self.lm_head_name)?;
         if emit_count == rows {

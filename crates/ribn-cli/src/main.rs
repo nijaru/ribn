@@ -472,56 +472,6 @@ async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, C
         .next()
         .ok_or_else(|| CliError(format!("--bind host '{host}' resolves to no addresses")))
 }
-
-/// Activation scratch bytes for one full scheduler step (`chunk_rows` rows).
-///
-/// Mirrors `Gemma4Instance::alloc_buffers`: f32 activations for hidden/tmp/ffn
-/// (3x hidden), dense FFN gate/up (2x intermediate, reused across layers),
-/// q/attn (2x `q_width`), k/v (2x `kv_width`), full-width logits (`vocab`), and the
-/// packed PLE buffers, with 25% headroom plus a fixed slack. Logits dominate:
-/// at the default 256-token chunk a flat 256 MiB arena exhausts scratch.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-fn scratch_bytes_for_chunk(
-    plan: &ribn_models::ModelPlan,
-    cfg: &serde_json::Value,
-    chunk_rows: usize,
-) -> std::result::Result<usize, CliError> {
-    let text_cfg = cfg.get("text_config").unwrap_or(cfg);
-    let cfg_usize = |key: &str, fallback: usize| -> usize {
-        text_cfg
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .map_or(fallback, |v| usize::try_from(v).unwrap_or(fallback))
-    };
-    let hidden = plan.hidden_size;
-    let head_dim = cfg_usize("head_dim", 0);
-    let max_head_dim = head_dim.max(cfg_usize("global_head_dim", head_dim));
-    let ple = cfg_usize("hidden_size_per_layer_input", 0);
-    let per_row_bytes = 4
-        * (plan.vocab_size
-            + 4 * hidden
-            + 2 * cfg_usize("intermediate_size", hidden)
-            + 2 * cfg_usize("num_attention_heads", 0) * max_head_dim
-            + 2 * cfg_usize("num_key_value_heads", 0) * max_head_dim
-            + 2 * ple * cfg_usize("num_hidden_layers", 0)
-            + 2 * ple
-            + max_head_dim);
-    per_row_bytes
-        .checked_mul(chunk_rows)
-        .and_then(|b| b.checked_mul(5))
-        .map(|b| b / 4 + 16 * 1024 * 1024)
-        .filter(|b| *b <= 4 * 1024 * 1024 * 1024)
-        .ok_or_else(|| {
-            CliError(format!(
-                "--max-tokens-per-step {chunk_rows} needs a scratch arena beyond the 4 GiB cap \
-                 ({per_row_bytes} bytes/row for this checkpoint); lower the chunk size"
-            ))
-        })
-        .map(|b| b.max(256 * 1024 * 1024))
-}
-
-/// Optional per-phase startup timings (`RIBN_STARTUP_TIMING=1`), stderr only.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 struct PhaseTimer {
     enabled: bool,
     last: Instant,
@@ -580,123 +530,53 @@ fn model_snapshot_fingerprint(model_dir: &std::path::Path) -> u64 {
     }
     hasher.finish()
 }
-
-/// Size the flat KV arena so the scheduler's capacity check passes at the configured
-/// concurrency/length (capped; infeasible configs are rejected by the scheduler).
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-fn sized_kv_pages(
-    layout: &StateLayout,
-    max_model_len: u32,
-    max_concurrency: usize,
-) -> std::result::Result<u32, CliError> {
-    const MAX_KV_PAGES: u64 = 65_536;
-    let total_pages_per_block: usize = layout
-        .kv_groups(PAGE_SIZE_64K)
-        .iter()
-        .map(|group| group.pages_per_block)
-        .sum();
-    let blocks_per_seq = max_model_len.div_ceil(layout.kv_block_tokens);
-    let wanted_pages = u64::from(blocks_per_seq)
-        * u64::try_from(total_pages_per_block).unwrap_or(u64::MAX)
-        * u64::try_from(max_concurrency).unwrap_or(u64::MAX);
-    let kv_pages = u32::try_from(wanted_pages.min(MAX_KV_PAGES))
-        .map_err(|_| CliError("KV page count overflows u32".to_owned()))?;
-    if wanted_pages > MAX_KV_PAGES {
-        eprintln!(
-            "ribn: warning: KV budget capped at {MAX_KV_PAGES} pages ({wanted_pages} wanted); infeasible configs are rejected"
-        );
-    }
-    Ok(kv_pages)
-}
-
-/// Serve a Gemma 4 checkpoint directory on the host GPU backend
-/// (Metal on macOS, CUDA on Linux with the `cuda` feature).
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn build_runner(
-    arch: &std::sync::Arc<dyn ribn_models::ModelArchitecture>,
-    plan: &ribn_models::ModelPlan,
+    prepared: &ribn_models::PreparedModel,
     provider: &ribn_core::SafeTensorsProvider,
-    keep: &std::collections::HashSet<String>,
-    scratch_bytes: usize,
-    kv_pages: u32,
     quantize_fp8: bool,
     timer: &mut PhaseTimer,
 ) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
-    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
-    if quantize_fp8 {
-        eprintln!("ribn: warning: --quantize-fp8 requires the CUDA backend; ignoring");
-    }
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
         result.map_err(|err| CliError(err.to_string()))
     }
-    // Linux/CUDA streams tensors provider->device (reads overlap H2D);
-    // other platforms materialize the host store first, as before.
     #[cfg(all(target_os = "linux", feature = "cuda"))]
-    {
-        let runner: Box<dyn ribn_core::ModelRunner> =
-            Box::new(cli(ribn_cuda::CudaModelRunner::new_streaming(
-                arch,
-                plan,
-                provider,
-                keep,
-                scratch_bytes,
-                kv_pages,
-                quantize_fp8,
-            ))?);
-        timer.mark("runner bind + H2D");
-        Ok(runner)
-    }
-    #[cfg(not(all(target_os = "linux", feature = "cuda")))]
-    {
-        build_runner_fallback(arch, plan, provider, keep, scratch_bytes, kv_pages, timer)
-    }
-}
-
-#[cfg(not(all(target_os = "linux", feature = "cuda")))]
-fn build_runner_fallback(
-    arch: &std::sync::Arc<dyn ribn_models::ModelArchitecture>,
-    plan: &ribn_models::ModelPlan,
-    provider: &ribn_core::SafeTensorsProvider,
-    keep: &std::collections::HashSet<String>,
-    scratch_bytes: usize,
-    kv_pages: u32,
-    timer: &mut PhaseTimer,
-) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
-    use ribn_core::{ResidencyClass, WeightStore};
-    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
-        result.map_err(|err| CliError(err.to_string()))
-    }
-    let store = cli(WeightStore::load_from_provider_filtered(
+    let runner = cli(ribn_cuda::CudaModelRunner::new_streaming(
+        &prepared.architecture,
+        &prepared.plan,
         provider,
-        |_| ResidencyClass::PinnedDevice,
-        keep,
+        &prepared.tensors,
+        prepared.scratch_bytes,
+        prepared.kv_pages,
+        quantize_fp8,
     ))?;
-    timer.mark("weight load (host)");
     #[cfg(target_os = "macos")]
-    {
-        let runner: Box<dyn ribn_core::ModelRunner> = Box::new(cli(
-            ribn_metal::MetalModelRunner::new(arch, plan, store, scratch_bytes, kv_pages),
-        )?);
-        timer.mark("runner bind + H2D");
-        Ok(runner)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        drop(store);
-        Err(CliError(
-            "ribn serve on this platform requires the `cuda` feature (Linux) or macOS/Metal".into(),
-        ))
-    }
+    let runner = {
+        use ribn_core::{ResidencyClass, WeightStore};
+        if quantize_fp8 {
+            eprintln!("ribn: warning: --quantize-fp8 requires the CUDA backend; ignoring");
+        }
+        let store = cli(WeightStore::load_from_provider_filtered(
+            provider,
+            |_| ResidencyClass::PinnedDevice,
+            &prepared.tensors,
+        ))?;
+        timer.mark("weight load (host)");
+        cli(ribn_metal::MetalModelRunner::new(
+            &prepared.architecture,
+            &prepared.plan,
+            store,
+            prepared.scratch_bytes,
+            prepared.kv_pages,
+        ))?
+    };
+    timer.mark("runner bind + H2D");
+    Ok(Box::new(runner))
 }
-
-#[allow(clippy::too_many_lines)]
 fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 
     use ribn_core::SafeTensorsProvider;
-    use ribn_models::{Gemma4Architecture, ModelArchitecture};
+    use ribn_models::{Gemma4Architecture, GpuBackend};
     use ribn_server::{AppState, EngineOptions, ServingEngine};
 
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
@@ -723,25 +603,6 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         model_dir.join("model.safetensors")
     ]))?;
     timer.mark("provider open");
-    let arch: Arc<dyn ModelArchitecture> =
-        Arc::new(cli(Gemma4Architecture::new(16))?.with_kv_dtype(DType::Bf16));
-    let plan = cli(arch.inspect(&cfg, &provider))?;
-    // Load only the tensors this arch binds: checkpoint files carry towers
-    // (vision/audio) that serving never reads.
-    let keep: std::collections::HashSet<String> = {
-        let config = cli(ribn_models::Gemma4Config::from_value(&cfg))?;
-        let specs = cli(config.layer_specs())?;
-        ribn_models::expected_tensors(&config, &specs)
-            .into_iter()
-            .map(|(name, _shape)| name)
-            .collect()
-    };
-    // Tokenizer parsing is pure CPU work; run it on a side thread so it
-    // overlaps runner construction (streaming reads/uploads) below.
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    let tokenizer_thread =
-        std::thread::spawn(move || tokenizer::HfTokenizerBridge::load(&tokenizer_path));
-
     let defaults = SchedulerConfig::default();
     let scheduler_config = SchedulerConfig {
         // Default step budget 1024 (Gate 0 evidence: vs 256, c32 TTFT p50
@@ -755,29 +616,25 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         ..defaults
     };
 
-    let kv_pages = sized_kv_pages(
-        &plan.state_layout,
-        scheduler_config.max_model_len,
-        scheduler_config.max_concurrency,
-    )?;
+    #[cfg(target_os = "macos")]
+    let backend = GpuBackend::Metal;
+    #[cfg(all(target_os = "linux", feature = "cuda"))]
+    let backend = GpuBackend::Cuda;
+    let prepared =
+        cli(Gemma4Architecture::default().prepare(&cfg, &provider, &scheduler_config, backend))?;
+    let kv_pages = prepared.kv_pages;
+    let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
+    // Tokenizer parsing is pure CPU work; run it on a side thread so it
+    // overlaps runner construction (streaming reads/uploads) below.
+    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_thread =
+        std::thread::spawn(move || tokenizer::HfTokenizerBridge::load(&tokenizer_path));
 
-    let scratch_bytes = scratch_bytes_for_chunk(&plan, &cfg, scheduler_config.max_tokens_per_step)?;
-
-    let runner = build_runner(
-        &arch,
-        &plan,
-        &provider,
-        &keep,
-        scratch_bytes,
-        kv_pages,
-        args.quantize_fp8,
-        &mut timer,
-    )?;
+    let runner = build_runner(&prepared, &provider, args.quantize_fp8, &mut timer)?;
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(tokenizer_thread
         .join()
         .map_err(|_| CliError("tokenizer load thread panicked".into()))?)?);
     timer.mark("tokenizer");
-    let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
     let model_name = args.model_name.clone().unwrap_or_else(|| {
         model_dir
             .file_name()
