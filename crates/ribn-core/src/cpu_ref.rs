@@ -10,8 +10,8 @@ use crate::dtype::{
 use crate::error::{Result, RibnError};
 use crate::memory::PageId;
 use crate::ops::{
-    AttnMeta, BufferRef, DeviceSlice, GpuOps, MoeRoutingBuf, OpCapabilities, RecurrentMeta,
-    RopeSpec, ScratchArena, TensorView, TensorViewMut, WeightView,
+    AttnMeta, BufferRef, DeviceSlice, GpuOps, MoeRoutingBuf, RecurrentMeta, RopeSpec, ScratchArena,
+    TensorView, TensorViewMut, WeightView,
 };
 use crate::state::{StateLayout, StateSlotId, StateSlotSpec};
 
@@ -263,16 +263,6 @@ fn gelu_pytorch_tanh(x: f32) -> f32 {
 impl GpuOps for CpuRefBackend {
     fn read_tensor_f32(&mut self, view: &TensorView) -> Result<Vec<f32>> {
         CpuRefBackend::read_tensor_f32(self, view)
-    }
-
-    fn capabilities(&self) -> OpCapabilities {
-        OpCapabilities {
-            supports_fp8: true,
-            supports_mxfp8: true,
-            supports_nvfp4: true,
-            supports_cuda_graph: false,
-            supports_async_overlap: false,
-        }
     }
 
     fn scratch(&mut self) -> &mut ScratchArena {

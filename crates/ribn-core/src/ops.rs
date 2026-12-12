@@ -5,17 +5,6 @@ use crate::error::{Result, RibnError};
 use crate::memory::PageId;
 use crate::state::StateSlotId;
 
-/// Hardware capability flags advertised by a [`GpuOps`] implementation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct OpCapabilities {
-    pub supports_fp8: bool,
-    pub supports_mxfp8: bool,
-    pub supports_nvfp4: bool,
-    pub supports_cuda_graph: bool,
-    pub supports_async_overlap: bool,
-}
-
 /// Pre-allocated bump-reset scratch arena guaranteeing zero heap/device allocations inside
 /// `ModelInstance::forward_step`.
 #[derive(Debug)]
@@ -244,8 +233,6 @@ pub struct DeviceTensor {
 /// Invariant 5: inside `ModelInstance::forward_step`, no op may allocate host/device memory or
 /// synchronize to host. All intermediates live in `ScratchArena`.
 pub trait GpuOps {
-    fn capabilities(&self) -> OpCapabilities;
-
     /// Read back a tensor as host `f32` values (diagnostics and qualification
     /// probes). Backends without a readback path return an execution error.
     fn read_tensor_f32(&mut self, _view: &TensorView) -> Result<Vec<f32>> {

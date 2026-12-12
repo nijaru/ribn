@@ -32,8 +32,8 @@ use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStrea
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
-    AttnMeta, BufferRef, DType, DeviceSlice, GpuOps, MoeRoutingBuf, OpCapabilities, PAGE_SIZE_64K,
-    PageId, RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, StateLayout, StateSlotId,
+    AttnMeta, BufferRef, DType, DeviceSlice, GpuOps, MoeRoutingBuf, PAGE_SIZE_64K, PageId,
+    RecurrentMeta, Result, RibnError, RopeSpec, ScratchArena, StateLayout, StateSlotId,
     StateSlotSpec, TensorView, TensorViewMut, WeightFormat, WeightView,
 };
 
@@ -3021,16 +3021,6 @@ impl CudaGpuOps {
 impl GpuOps for CudaGpuOps {
     fn read_tensor_f32(&mut self, view: &TensorView) -> Result<Vec<f32>> {
         self.read_f32(view)
-    }
-
-    fn capabilities(&self) -> OpCapabilities {
-        OpCapabilities {
-            supports_fp8: false,
-            supports_mxfp8: false,
-            supports_nvfp4: false,
-            supports_cuda_graph: false,
-            supports_async_overlap: false,
-        }
     }
 
     fn scratch(&mut self) -> &mut ScratchArena {

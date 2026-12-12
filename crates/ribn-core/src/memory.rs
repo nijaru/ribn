@@ -1,9 +1,6 @@
-//! Uniform small-page arena (`64 KiB` / `128 KiB`), contiguous registered memory region ID,
-//! fence-gated deferred page reclamation, and atomic device budget reservation.
+//! Uniform physical pages with fence-gated deferred reclamation.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,100 +22,6 @@ pub struct MemoryRegionId(pub u32);
 /// Monotonic hardware completion fence identifier returned by `ModelRunner::execute_step`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FenceId(pub u64);
-
-/// Shared atomic byte budget counter preventing co-hosted runtimes (AR + future non-AR batching)
-/// from oversubscribing device memory.
-#[derive(Clone, Debug)]
-pub struct DeviceBudget {
-    capacity_bytes: usize,
-    reserved_bytes: Arc<AtomicUsize>,
-}
-
-/// RAII lease returned by [`DeviceBudget::try_reserve`]. Automatically refunds bytes on drop.
-#[derive(Debug)]
-pub struct BudgetGuard {
-    bytes: usize,
-    reserved_bytes: Arc<AtomicUsize>,
-}
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.reserved_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
-        }
-    }
-}
-
-impl BudgetGuard {
-    /// Reserved byte count held by this guard.
-    #[must_use]
-    pub const fn bytes(&self) -> usize {
-        self.bytes
-    }
-}
-
-impl DeviceBudget {
-    /// Create a new device memory budget with `capacity_bytes`.
-    #[must_use]
-    pub fn new(capacity_bytes: usize) -> Self {
-        Self {
-            capacity_bytes,
-            reserved_bytes: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    /// Total capacity in bytes.
-    #[must_use]
-    pub const fn capacity_bytes(&self) -> usize {
-        self.capacity_bytes
-    }
-
-    /// Currently reserved bytes.
-    #[must_use]
-    pub fn reserved_bytes(&self) -> usize {
-        self.reserved_bytes.load(Ordering::Acquire)
-    }
-
-    /// Remaining unreserved bytes.
-    #[must_use]
-    pub fn available_bytes(&self) -> usize {
-        self.capacity_bytes.saturating_sub(self.reserved_bytes())
-    }
-
-    /// Atomically reserve `bytes` from the budget, returning an RAII [`BudgetGuard`].
-    pub fn try_reserve(&self, bytes: usize) -> Result<BudgetGuard> {
-        let mut current = self.reserved_bytes.load(Ordering::Acquire);
-        loop {
-            let next = current.checked_add(bytes).ok_or_else(|| {
-                RibnError::OutOfMemory(format!(
-                    "device budget overflow requesting {bytes} bytes (reserved={current}, capacity={})",
-                    self.capacity_bytes
-                ))
-            })?;
-            if next > self.capacity_bytes {
-                return Err(RibnError::OutOfMemory(format!(
-                    "insufficient device budget: requested {bytes} bytes, available {} bytes (capacity {})",
-                    self.capacity_bytes.saturating_sub(current),
-                    self.capacity_bytes
-                )));
-            }
-            match self.reserved_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(BudgetGuard {
-                        bytes,
-                        reserved_bytes: Arc::clone(&self.reserved_bytes),
-                    });
-                }
-                Err(observed) => current = observed,
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageState {
