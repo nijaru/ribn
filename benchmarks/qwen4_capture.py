@@ -64,10 +64,28 @@ void ribn_project(int pos, const std::string& name, void* input, void* output, L
 
 HOOKS = {
     1: HELPER,
+    737: r"""
+        const int ple_pos = tokens == 1 ? ribn_position(state_->dev_pos) : -1;
+        if (ple_pos >= 0) {
+            if (deferred || pp.embed_dim != 2048 || lw.idx != 1)
+                throw std::runtime_error("unsupported PLE capture");
+            ribn_save(ple_pos,"ple-input",hc_state.data,8192*2);
+            ribn_save(ple_pos,"ple-history",state_->ple_conv,9*8192*4);
+            ribn_save(ple_pos,"ple-embedding",ple_emb.data,2048*2);
+            ribn_save(ple_pos,"ple-key",key.data,8192*2);
+            ribn_save(ple_pos,"ple-value",val.data,2048*2);
+        }
+""",
+    745: r"""
+        if (ple_pos >= 0) {
+            ribn_save(ple_pos,"ple-gated",gated.data,8192*2);
+            ribn_save(ple_pos,"ple-normalized",gated_norm.data,8192*2);
+        }
+""",
     878: r"""
-    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && (lw.idx == 0 || lw.idx == 4)
+    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && (lw.idx <= 2 || lw.idx == 4)
         ? ribn_position(state_->dev_pos) : -1;
-    const std::string gdn_prefix = lw.idx == 4 ? "4-" : "";
+    const std::string gdn_prefix = lw.idx == 0 ? "" : std::to_string(lw.idx) + "-";
     if (capture_gdn >= 0) {
         if (use_deferred || !lw.gdn.a_is_neg_exp || shape.head_map != kernels::gdn::HeadMap::tiled)
             throw std::runtime_error("unsupported GDN capture");
@@ -121,7 +139,7 @@ HOOKS = {
     });
 """,
     1548: r"""
-            if (lw.idx == 0 || lw.idx == 3 || lw.idx == 4) {
+            if (lw.idx <= 4) {
                 const int pos = tokens == 1 ? ribn_position(state_->dev_pos) : -1;
                 if (pos >= 0) {
                     if (is_exl3_moe || cache.active() || cvec_dir)
@@ -148,7 +166,7 @@ HOOKS = {
 """,
     1604: r"""
     const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1 &&
-        (layer_idx == 0 || layer_idx == 3 || layer_idx == 4) ? ribn_position(state_->dev_pos) : -1;
+        layer_idx <= 4 ? ribn_position(state_->dev_pos) : -1;
     const auto coupled_name = std::to_string(layer_idx) + "-";
 """,
     1656: r"""

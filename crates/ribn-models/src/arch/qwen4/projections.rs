@@ -16,26 +16,24 @@ fn project<const N: usize>(format: Format, data: &[u8], x: &[Activation]) -> Res
     Ok(std::array::from_fn(|i| bits(values[i])))
 }
 
-// The reference loads floating indexer weights as row-scaled INT8.
+// The reference loads floating indexer and PLE weights as row-scaled INT8.
 // Activations stay BF16; this is not the grouped Q8_0 matrix path.
-struct IndexRow {
+pub(super) struct Int8Row {
     codes: [i8; 2048],
     scale: f32,
 }
 
-fn index_rows(data: &[u8]) -> Result<Vec<IndexRow>> {
+pub(super) fn int8_rows(data: &[u8]) -> Result<Vec<Int8Row>> {
     let (rows, tail) = data.as_chunks::<4096>();
     if !tail.is_empty() {
-        return Err(RibnError::TensorFormat(
-            "wrong index projection size".into(),
-        ));
+        return Err(RibnError::TensorFormat("wrong INT8 projection size".into()));
     }
     rows.iter()
         .map(|row| {
             let w: [f32; 2048] =
                 std::array::from_fn(|i| bf(u16::from_le_bytes([row[2 * i], row[2 * i + 1]])));
             if !w.iter().all(|v| v.is_finite()) {
-                return Err(RibnError::TensorFormat("non-finite index weight".into()));
+                return Err(RibnError::TensorFormat("non-finite INT8 weight".into()));
             }
             let scale = w.iter().map(|v| v.abs()).fold(0., f32::max) / 127.;
             let codes = if scale > 0. {
@@ -43,12 +41,12 @@ fn index_rows(data: &[u8]) -> Result<Vec<IndexRow>> {
             } else {
                 [0; 2048]
             };
-            Ok(IndexRow { codes, scale })
+            Ok(Int8Row { codes, scale })
         })
         .collect()
 }
 
-fn index<const N: usize>(rows: &[IndexRow], x: &Hidden) -> Result<[u16; N]> {
+pub(super) fn int8_project<const N: usize>(rows: &[Int8Row], x: &Hidden) -> Result<[u16; N]> {
     let mut out = [0; N];
     if rows.len() != N {
         return Err(RibnError::TensorFormat("wrong index row count".into()));
@@ -62,7 +60,7 @@ fn index<const N: usize>(rows: &[IndexRow], x: &Hidden) -> Result<[u16; N]> {
             .sum::<f32>();
         *y = bits(sum * row.scale);
         if !bf(*y).is_finite() {
-            return Err(RibnError::Execution("non-finite index projection".into()));
+            return Err(RibnError::Execution("non-finite INT8 projection".into()));
         }
     }
     Ok(out)
@@ -144,8 +142,8 @@ pub struct AttentionProjections {
     query_gate: Vec<u8>,
     key: Vec<u8>,
     value: Vec<u8>,
-    index_query: Vec<IndexRow>,
-    index_key: Vec<IndexRow>,
+    index_query: Vec<Int8Row>,
+    index_key: Vec<Int8Row>,
     output: Vec<u8>,
 }
 pub struct AttentionRows {
@@ -177,14 +175,14 @@ impl AttentionProjections {
             query_gate: shard.matrix(layer, "attn_q", Kind::Q8, &[2048, 8192], None)?,
             key: shard.matrix(layer, "attn_k", Kind::Q8, &[2048, 512], None)?,
             value: shard.matrix(layer, "attn_v", Kind::Q8, &[2048, 512], None)?,
-            index_query: index_rows(&shard.matrix(
+            index_query: int8_rows(&shard.matrix(
                 layer,
                 "indexer.q_proj",
                 Kind::Bf16,
                 &[2048, 512],
                 None,
             )?)?,
-            index_key: index_rows(&shard.matrix(
+            index_key: int8_rows(&shard.matrix(
                 layer,
                 "indexer.k_proj",
                 Kind::Bf16,
@@ -210,8 +208,8 @@ impl AttentionProjections {
             query_gate: project(Format::Q8(1), &self.query_gate, &q)?,
             key: project(Format::Q8(1), &self.key, &q)?,
             value: project(Format::Q8(1), &self.value, &q)?,
-            index_query: index(&self.index_query, x)?,
-            index_key: index(&self.index_key, x)?,
+            index_query: int8_project(&self.index_query, x)?,
+            index_key: int8_project(&self.index_key, x)?,
         })
     }
     pub fn output(&self, heads: &AttentionHeads) -> Result<Hidden> {
@@ -252,11 +250,11 @@ mod tests {
         row[4..6].copy_from_slice(&bits(0.25).to_le_bytes());
         x[2] = bits(1.);
         assert_eq!(
-            index::<1>(&index_rows(&row).unwrap(), &x).unwrap(),
+            int8_project::<1>(&int8_rows(&row).unwrap(), &x).unwrap(),
             [bits(-0.25)]
         );
-        assert!(index_rows(&row[..4095]).is_err());
+        assert!(int8_rows(&row[..4095]).is_err());
         row[2..4].copy_from_slice(&bits(f32::INFINITY).to_le_bytes());
-        assert!(index_rows(&row).is_err());
+        assert!(int8_rows(&row).is_err());
     }
 }

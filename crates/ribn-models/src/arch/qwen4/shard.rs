@@ -24,6 +24,7 @@ const DIGEST: [u8; 32] = [
 #[repr(u32)]
 pub(super) enum Kind {
     F32 = 0,
+    F16 = 1,
     Q8 = 8,
     Q4K = 12,
     Q5K = 13,
@@ -101,6 +102,26 @@ impl Shard {
             file,
             entries: directory(&header)?,
         })
+    }
+
+    /// Read exactly one packed `Q5_K` vocabulary row, without staging the table.
+    pub fn embedding(&mut self, token: u32) -> Result<super::experts::Hidden> {
+        if token >= 248_320 {
+            return Err(RibnError::InvalidArgument(
+                "Qwen4 token outside vocabulary".into(),
+            ));
+        }
+        let e = &self.entries["token_embd.weight"];
+        if e.kind != Kind::Q5K as u32 || e.shape != [2048, 248_320] || e.bytes != 248_320 * 1408 {
+            return Err(RibnError::TensorFormat(
+                "unexpected Qwen4 token table".into(),
+            ));
+        }
+        let mut row = [0; 1408];
+        self.file
+            .seek(SeekFrom::Start(e.start + 1408 * u64::from(token)))?;
+        self.file.read_exact(&mut row)?;
+        super::packed::embedding(&row)
     }
 
     pub(super) fn matrix(

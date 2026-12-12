@@ -22,6 +22,42 @@ pub fn inject(state: &mut Branches, update: &Hidden, weights: [f32; 4]) {
     }
 }
 
+pub(super) fn normalize(state: &Branches, weights: &[f32]) -> Vec<u16> {
+    let mut normalized = Vec::with_capacity(8192);
+    for (branch, weight) in state.iter().zip(weights.as_chunks::<2048>().0) {
+        // Match the grouped RMS reduction before BF16 and Q8 rounding:
+        // eight channels per lane, 32 lanes per warp, then four warp pairs.
+        let mut sums = [0f32; 8];
+        for (warp, chunk) in branch.as_chunks::<256>().0.iter().enumerate() {
+            let mut lanes = [0f32; 32];
+            for (dst, x) in lanes.iter_mut().zip(chunk.as_chunks::<8>().0) {
+                *dst = x.iter().fold(0., |sum, &v| bf(v).mul_add(bf(v), sum));
+            }
+            for width in [16, 8, 4, 2, 1] {
+                for i in 0..width {
+                    lanes[i] += lanes[i + width];
+                }
+            }
+            sums[warp] = lanes[0];
+        }
+        let ss = sums
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| p[0] + p[1])
+            .sum::<f32>();
+        let inv = (ss / 2048. + super::EPS).sqrt().recip();
+        normalized.extend(
+            branch
+                .iter()
+                .zip(weight)
+                .map(|(&x, w)| bits(bf(x) * inv * w)),
+        );
+    }
+
+    normalized
+}
+
 pub struct Mixer {
     norm: Vec<f32>,
     down_inject_q8: Vec<u8>,
@@ -57,37 +93,7 @@ impl Mixer {
     /// Normalize each branch separately. The fused down projection ends with
     /// four injection logits, not additional low-rank hidden channels.
     pub fn mix(&self, state: &Branches) -> Result<(Hidden, [f32; 4])> {
-        let mut normalized = Vec::with_capacity(8192);
-        for (branch, weight) in state.iter().zip(self.norm.as_chunks::<2048>().0) {
-            // Match the grouped RMS reduction before BF16 and Q8 rounding:
-            // eight channels per lane, 32 lanes per warp, then four warp pairs.
-            let mut sums = [0f32; 8];
-            for (warp, chunk) in branch.as_chunks::<256>().0.iter().enumerate() {
-                let mut lanes = [0f32; 32];
-                for (dst, x) in lanes.iter_mut().zip(chunk.as_chunks::<8>().0) {
-                    *dst = x.iter().fold(0., |sum, &v| bf(v).mul_add(bf(v), sum));
-                }
-                for width in [16, 8, 4, 2, 1] {
-                    for i in 0..width {
-                        lanes[i] += lanes[i + width];
-                    }
-                }
-                sums[warp] = lanes[0];
-            }
-            let ss = sums
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|p| p[0] + p[1])
-                .sum::<f32>();
-            let inv = (ss / 2048. + super::EPS).sqrt().recip();
-            normalized.extend(
-                branch
-                    .iter()
-                    .zip(weight)
-                    .map(|(&x, w)| bits(bf(x) * inv * w)),
-            );
-        }
+        let normalized = normalize(state, &self.norm);
         let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
         let inject = std::array::from_fn(|i| 2. * sigmoid(raw[256 + i] * 0.25));
         let lo: Vec<_> = raw[..256]

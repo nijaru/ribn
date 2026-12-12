@@ -270,9 +270,24 @@ It checks that the reference has no intervening branch transformation.
   Q5_K and Q6_K scales in FP16. Matching those conversions, split reductions
   and routed activation rounding removed rank and expert differences.
 
+**From token IDs through block 4.** `from_tokens` starts from each raw ID
+at positions 2050–2053. Rust reads one 1,408-byte Q5_K vocabulary row,
+broadcasts it to four branches and runs blocks 0–4 without substituting
+captured activations. Before block 1, [PLE](../crates/ribn-models/src/arch/qwen4/ple.rs)
+gathers 16 IQ4_NL rows, projects keys and values with row-scaled INT8
+weights, gates each branch and adds a four-tap convolution with dilation
+three. The token suffix comes from the input sequence. Seppia supplies
+initial GDN, sparse and PLE convolution histories once, not a Rust prefill.
+
+All four embedding broadcasts, normalized PLE updates and post-PLE branches
+matched exactly. Across 20 block steps the worst mixed-input relative L2 was
+7.39e-9 (block 1, position 2051). Projected outputs had zero relative L2.
+All 160 ordered expert choices, 2,048 sparse ranks and 20 final BF16 branch
+arrays matched exactly. Worst FP32 recurrent carry relative L2 was 1.44e-7.
+
 These are CPU replay results against a CUDA reference, not Ribn CUDA
-execution. They do not cover the preceding embedding and PLE path, later
-layers, logits, or free-running generation.
+execution. They do not cover blocks 5–39, the output head, prefill or
+free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
@@ -301,8 +316,9 @@ RIBN_EMIT_ROWS=1 cargo test -p ribn-models --test qwen4_decode -- \
   --include-ignored --skip projected_outputs --nocapture
 RIBN_REPLAY=1 forward
 cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
+export RIBN_PLE_SHARD="${MODEL%-00001-of-00002.gguf}-00002-of-00002.gguf"
 RIBN_QWEN4_SHARD="$MODEL" cargo test -p ribn-models --test qwen4_experts -- \
-  --include-ignored --nocapture
+  --include-ignored --nocapture --test-threads=1
 ```
 
 ### Hybrid continuation state
