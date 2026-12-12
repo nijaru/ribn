@@ -442,7 +442,8 @@ async fn anthropic_messages_and_count_tokens() {
     assert!(sse.contains("content_block_delta"));
     assert!(sse.contains("message_stop"));
 
-    // count_tokens: "user: hi\n" is 9 bytes.
+    // Count the exact rendered input used for generation, with no trailing newline.
+    let input_tokens = value["usage"]["input_tokens"].clone();
     let body = json!({
         "model": MODEL,
         "messages": [{ "role": "user", "content": "hi" }],
@@ -450,7 +451,8 @@ async fn anthropic_messages_and_count_tokens() {
     let response = post(&app, "/v1/messages/count_tokens", body).await;
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
-    assert_eq!(value["input_tokens"], 9);
+    assert_eq!(value["input_tokens"], 8);
+    assert_eq!(value["input_tokens"], input_tokens);
 }
 
 #[tokio::test]
@@ -480,6 +482,105 @@ async fn chat_completions_stochastic_sampling_admitted_and_validated() {
             response.status(),
             StatusCode::BAD_REQUEST,
             "expected 400 for {extra}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_post_checks_the_served_model_and_generation_controls() {
+    let (state, _, _) = setup(vec![104, 105], false);
+    let app = build_router(state);
+    for (path, mut body) in [
+        (
+            "/v1/completions",
+            json!({"model":MODEL,"prompt":"hi","max_tokens":1}),
+        ),
+        (
+            "/v1/chat/completions",
+            chat_body(false, json!({"max_tokens":1})),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":MODEL,"input":"hi","max_output_tokens":1}),
+        ),
+        ("/v1/messages", chat_body(false, json!({"max_tokens":1}))),
+        (
+            "/v1/messages/count_tokens",
+            json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}]}),
+        ),
+    ] {
+        body["model"] = json!("other");
+        assert_eq!(
+            post(&app, path, body.clone()).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        if path.ends_with("count_tokens") {
+            continue;
+        }
+        body["model"] = json!(MODEL);
+        let response = post(&app, path, body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+        let usage = &value["usage"];
+        assert_eq!(
+            usage
+                .get("completion_tokens")
+                .unwrap_or(&usage["output_tokens"]),
+            1,
+            "{path}"
+        );
+        if path == "/v1/responses" {
+            assert_eq!(value["status"], "incomplete");
+            assert_eq!(value["incomplete_details"]["reason"], "max_output_tokens");
+        }
+        body["stream"] = json!(true);
+        body["top_p"] = json!(0);
+        assert_eq!(
+            post(&app, path, body).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_conflicting_or_unsupported_options() {
+    let (state, _, _) = setup(vec![104], false);
+    let app = build_router(state);
+    for (path, body) in [
+        (
+            "/v1/completions",
+            json!({"model":MODEL,"prompt":"hi","max_tokens":1,"max_completion_tokens":2}),
+        ),
+        (
+            "/v1/chat/completions",
+            chat_body(false, json!({"max_completion_tokens":1})),
+        ),
+        (
+            "/v1/chat/completions",
+            chat_body(false, json!({"stream_options":{"include_usage":true}})),
+        ),
+        (
+            "/v1/chat/completions",
+            chat_body(false, json!({"response_format":{"type":"json_object"}})),
+        ),
+        (
+            "/v1/responses",
+            json!({"model":MODEL,"input":[{"type":"tool_call","content":"hi"}]}),
+        ),
+        (
+            "/v1/messages",
+            chat_body(
+                false,
+                json!({"messages":[{"role":"user","content":[{"type":"image","text":"hi"}]}]}),
+            ),
+        ),
+    ] {
+        assert_eq!(
+            post(&app, path, body).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{path}"
         );
     }
 }
@@ -704,13 +805,32 @@ async fn chat_completions_logprobs_shape() {
         0
     );
 
-    // Streaming chunks carry delta logprobs.
-    let body = chat_body(true, json!({ "logprobs": true, "top_logprobs": 1 }));
+    // Chat usage follows the finish in a separate frame; logprobs are a choice field.
+    let body = chat_body(
+        true,
+        json!({ "logprobs": true, "top_logprobs": 1,
+        "stream_options": {"include_usage":true} }),
+    );
     let response = post(&app, "/v1/chat/completions", body).await;
     assert_eq!(response.status(), StatusCode::OK);
     let text = String::from_utf8(body_bytes(response).await).unwrap();
-    assert!(text.contains("\"logprobs\""), "streamed logprobs: {text}");
-    assert!(text.contains("\"content\":[{\"token\":\"h\""), "{text}");
+    let frames: Vec<Value> = text
+        .strip_suffix("data: [DONE]\n\n")
+        .unwrap()
+        .split_terminator("\n\n")
+        .map(|frame| serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap())
+        .collect();
+    assert_eq!(frames[0]["choices"][0]["delta"]["role"], "assistant");
+    let choice = &frames[1]["choices"][0];
+    assert_eq!(choice["delta"], json!({"content":"h"}));
+    assert_eq!(choice["logprobs"]["content"][0]["token"], "h");
+    assert_eq!(
+        frames[frames.len() - 2]["choices"][0]["finish_reason"],
+        "stop"
+    );
+    let usage = frames.last().unwrap();
+    assert_eq!(usage["choices"], json!([]));
+    assert_eq!(usage["usage"]["completion_tokens"], 3);
 
     // top_logprobs without logprobs:true → 400.
     let body = chat_body(false, json!({ "top_logprobs": 2 }));
@@ -728,6 +848,34 @@ async fn chat_completions_logprobs_shape() {
     assert_eq!(response.status(), StatusCode::OK);
     let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
     assert!(value["choices"][0].get("logprobs").is_none());
+}
+
+#[tokio::test]
+async fn benchmark_completion_stream_includes_terminal_usage() {
+    let (state, _, _) = setup(vec![104, 105], false);
+    let app = build_router(state);
+    let body = json!({
+        "model": MODEL, "prompt": "hi", "stream": true, "temperature": 0,
+        "max_tokens": 8, "stream_options": {"include_usage": true},
+    });
+    let response = post(&app, "/v1/completions", body).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let wire = String::from_utf8(body_bytes(response).await).unwrap();
+    let finish = wire
+        .strip_suffix("\n\ndata: [DONE]\n\n")
+        .unwrap()
+        .rsplit_once("\n\ndata: ")
+        .unwrap()
+        .1;
+    let frame: Value = serde_json::from_str(finish).unwrap();
+    assert_eq!(frame["object"], "text_completion");
+    assert_eq!(frame["choices"][0]["finish_reason"], "stop");
+    assert_eq!(
+        frame["usage"],
+        json!({
+            "prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5,
+        })
+    );
 }
 
 #[tokio::test]
