@@ -1,0 +1,154 @@
+"""Instrument a disposable pinned Seppia tree for Qwen4 decode comparisons."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+FORWARD_SHA = "f1f5a623788140dadf36605c6f2afbf0a2e8f1703f58d75f362324a4a4c572ee"
+
+# Insert before original line numbers; never replace the upstream computation.
+HELPER = r"""
+#include <cuda_runtime.h>
+#include <fstream>
+#include <cstdlib>
+#include <stdexcept>
+#include <vector>
+namespace {
+int ribn_position(const int64_t* device) {
+    int64_t pos = -1;
+    if (cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(&pos, device, sizeof(pos), cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error("position capture failed");
+    return pos >= 2050 && pos <= 2053 ? int(pos) : -1;
+}
+void ribn_save(int pos, const char* name, const void* ptr, size_t bytes) {
+    std::vector<char> buf(bytes);
+    if (!ptr || cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(buf.data(), ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+        throw std::runtime_error(std::string("capture failed: ") + name);
+    const auto path = "capture/" + std::to_string(pos) + "-" + name;
+    if (std::getenv("RIBN_REPLAY") && std::string(name).find("project") == std::string::npos) {
+        std::ifstream prior(path, std::ios::binary);
+        std::vector<char> expected(bytes);
+        if (!prior.read(expected.data(), bytes) || expected != buf)
+            throw std::runtime_error("forward differs from capture: " + path);
+        return;
+    }
+    std::ofstream file;
+    file.exceptions(std::ios::failbit | std::ios::badbit);
+    file.open(path, std::ios::binary);
+    file.write(buf.data(), bytes);
+    file.close();
+}
+
+// Reuse the live projection weights without feeding the trial output to later layers.
+template<typename Linear>
+void ribn_project(int pos, const std::string& name, void* input, void* output, Linear linear) {
+    if (pos < 0 || !std::getenv("RIBN_REPLAY")) return;
+    std::vector<char> row(4096*2), original(2048*2);
+    std::ifstream file("capture/" + std::to_string(pos) + "-rust-" + name, std::ios::binary);
+    if (!file.read(row.data(),row.size()) || file.peek() != EOF)
+        throw std::runtime_error("invalid replay input");
+    ribn_save(pos, (name+"-project").c_str(), output, original.size());
+    if (cudaMemcpy(original.data(),output,original.size(),cudaMemcpyDeviceToHost)!=cudaSuccess ||
+        cudaMemcpy(input,row.data(),row.size(),cudaMemcpyHostToDevice)!=cudaSuccess)
+        throw std::runtime_error("projection setup failed");
+    linear();
+    ribn_save(pos, (name+"-project-rust").c_str(), output, original.size());
+    if (cudaMemcpy(output,original.data(),original.size(),cudaMemcpyHostToDevice)!=cudaSuccess)
+        throw std::runtime_error("projection restore failed");
+}
+}
+"""
+
+HOOKS = {
+    1: HELPER,
+    878: r"""
+    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && gdn_idx == 0
+        ? ribn_position(state_->dev_pos) : -1;
+    if (capture_gdn >= 0) {
+        if (use_deferred || !lw.gdn.a_is_neg_exp || shape.head_map != kernels::gdn::HeadMap::tiled)
+            throw std::runtime_error("unsupported GDN capture");
+        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_gdn,n,p,bytes);};
+        save("x",qkv_in,8192*2);
+        save("z",z_in,4096*2);
+        save("a",merged_ba ? ba.data+32 : a.data,32*2);
+        save("b",merged_ba ? ba.data : b.data,32*2);
+        save("neg",lw.gdn.a_log,32*4);
+        save("bias",lw.gdn.dt_bias,32*4);
+        save("norm",lw.gdn.norm_w,128*4);
+        save("filter",lw.gdn.conv_w,8192*4*4);
+        save("history",conv_s,8192*3*4);
+        save("state",rec_s,32*128*128*4);
+    }
+""",
+    976: r"""
+    if (capture_gdn >= 0) {
+        ribn_save(capture_gdn,"conv",qkv_conv.data,8192*2);
+        ribn_save(capture_gdn,"carry",rec_s,32*128*128*4);
+        ribn_save(capture_gdn,"gated",core_out.data,4096*2);
+    }
+""",
+    977: r"""
+    ribn_project(capture_gdn,"gated",core_out.data,out.data,[&]{
+        run_linear_bf16(c,lw.gdn.out,core_out,out);
+    });
+""",
+    1128: r"""
+    const int capture_qsa = !c.is_measuring() && !is_prefill && tokens == 1 && full_idx == 0
+        ? ribn_position(state_->dev_pos) : -1;
+    if (capture_qsa >= 0) {
+        if (!use_sparse || deferred || state_->kv_fmt != kv::Format::fp8 || state_->rope_pos_delta)
+            throw std::runtime_error("unsupported QSA capture");
+        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_qsa,n,p,bytes);};
+        save("qg",qg_ptr,8192*2);
+        save("k",k_src_ptr,512*2);
+        save("v",v_src_ptr,512*2);
+        save("iq",idx_src_ptr,512*2);
+        save("ik",merged_idx_qk ? idx_src_ptr+512 : k_idx.data,128*2);
+        save("qw",lw.qsa.q_norm,256*4);
+        save("kw",lw.qsa.k_norm,256*4);
+        save("iqw",lw.qsa.idx_q_norm,128*4);
+        save("ikw",lw.qsa.idx_k_norm,128*4);
+        save("tail",state_->qsa_k_tail[full_idx],512*4);
+    }
+""",
+    1398: r"""
+    ribn_project(capture_qsa,"attention",attn_out.data,out.data,[&]{
+        run_linear_bf16(c,lw.qsa.o,attn_out,out);
+    });
+""",
+    1315: r"""
+            if (capture_qsa >= 0) {
+                const int len = capture_qsa+1;
+                ribn_save(capture_qsa,"pool",state_->qsa_k_pool[full_idx],(len/4)*128);
+                ribn_save(capture_qsa,"blocks",sel_blocks.data,512*4);
+                ribn_save(capture_qsa,"kc",dec.k_cache,len*512);
+                ribn_save(capture_qsa,"vc",dec.v_cache,len*512);
+                ribn_save(capture_qsa,"attention",attn_out.data,4096*2);
+            }
+""",
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="disposable Seppia source root")
+    args = parser.parse_args()
+    path = args.source / "src/models/qwen4/forward.cpp"
+    source = path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
+        parser.error("expected pristine pinned forward.cpp")
+    lines = source.decode().splitlines(keepends=True)
+    for line, hook in sorted(HOOKS.items(), reverse=True):
+        lines.insert(line - 1, hook)
+    (args.source / "capture").mkdir(mode=0o700)
+    ids = [100 + (i * 197 + i // 19) % 30000 for i in range(2055)]
+    with (args.source / "capture/input.json").open("x") as file:
+        json.dump([{"domain": "probe", "token_ids": ids}], file)
+    path.write_text("".join(lines))
+
+
+if __name__ == "__main__":
+    main()

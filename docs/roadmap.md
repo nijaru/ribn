@@ -26,11 +26,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    Qualify those configurations separately. State descriptors and Qwen3.8
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
-   and [component checks](../benchmarks/qwen4-qualification.md#component-comparison)
-   cover real IQ4_NL lookups, one recurrent head and sparse index selection.
-   Next compare layer inputs from a pinned non-speculative forward, including
-   convolution, gates, head mapping and partial-block attention. These
-   component results do not qualify a Ribn CUDA forward or model serving.
+   and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
+   checks the first GDN and sparse attention cores on four real decode
+   positions. Seppia still supplies the projections and the full forward.
+   Next test a coupled layer path where Ribn output feeds the next operation,
+   including residual mixing and expert routing. Check divergence on common
+   histories before timing or choosing a backend.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
