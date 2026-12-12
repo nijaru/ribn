@@ -1,4 +1,9 @@
 //! Single-table second shard of a two-part GGUF v3 archive, not a general GGUF loader.
+/// GGML nonlinear codebook shared by `IQ4_NL` and `IQ4_XS`.
+pub const IQ4_LEVELS: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 use super::{File, HostTable, Path, Read, Result, RibnError, RowSource};
 use crate::dtype::fp16_to_f32;
 
@@ -108,9 +113,6 @@ impl HostTable {
     /// Decode one row using caller-owned packed scratch. Reject malformed
     /// scales before overwriting any output values.
     pub fn read_iq4_nl(&self, row: usize, packed: &mut [u8], dst: &mut [f32]) -> Result<()> {
-        const LEVELS: [i8; 16] = [
-            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-        ];
         if !matches!(self.source, RowSource::Iq4Nl(_)) || dst.len() != self.row_bytes / 18 * 32 {
             return Err(RibnError::InvalidArgument(
                 "expected an IQ4_NL row and exact output width".into(),
@@ -124,8 +126,8 @@ impl HostTable {
         for (block, out) in blocks.zip(dst.as_chunks_mut::<32>().0) {
             let scale = fp16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             for (i, &q) in block[2..].iter().enumerate() {
-                out[i] = scale * f32::from(LEVELS[usize::from(q & 15)]);
-                out[i + 16] = scale * f32::from(LEVELS[usize::from(q >> 4)]);
+                out[i] = scale * f32::from(IQ4_LEVELS[usize::from(q & 15)]);
+                out[i + 16] = scale * f32::from(IQ4_LEVELS[usize::from(q >> 4)]);
             }
         }
         Ok(())

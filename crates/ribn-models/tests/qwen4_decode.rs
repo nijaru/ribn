@@ -24,9 +24,15 @@ impl Capture {
         self.values(name, u16::from_le_bytes)
     }
     fn emit(&self, name: &str, row: &[u16]) {
+        let bytes: Vec<_> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let path = self.0.join(format!("{}-rust-{name}", self.1));
         if std::env::var_os("RIBN_EMIT_ROWS").is_some() {
-            let bytes: Vec<_> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-            std::fs::write(self.0.join(format!("{}-rust-{name}", self.1)), bytes).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        } else if path.try_exists().unwrap() {
+            assert!(
+                std::fs::read(path).unwrap() == bytes,
+                "stale projection input: {name}"
+            );
         }
     }
     fn check(&self, name: &str, actual: impl Iterator<Item = f32>, limit: f64) {

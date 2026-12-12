@@ -176,8 +176,8 @@ continuing. It does **not** propagate Ribn error through later layers.
 | --- | ---: | ---: |
 | GDN FP32 carry, all 32 value heads | 1.16e-7 | 4.18e-7 |
 | Convolution, gated GDN and its output projection | 0 | 0 |
-| Gated sparse attention, 16 query heads | 4.76e-4 | 0.001953125 |
-| Sparse attention after output projection | 1.93e-3 | 0.00390625 |
+| Gated sparse attention, 16 query heads | 1.04e-4 | 0.00048828125 |
+| Sparse attention after output projection | 0 | 0 |
 
 All new FP8 KV rows, pooled keys and ordered 512-block selections matched.
 Relative L2 is the per-step norm of the difference divided by the reference
@@ -187,6 +187,36 @@ differences. Multiplication by a rounded reciprocal in SiLU initially failed
 the carry limit; direct division fixed it. The token IDs test execution,
 not language quality. The capture synchronizes device work and is not a benchmark.
 
+[Coupled replay](../crates/ribn-models/tests/qwen4_experts.rs) takes the
+second-pass projections back into Rust. For blocks 0 and 3 independently,
+it injects the update into four captured residual branches, normalizes and
+mixes them, chooses eight experts, runs their packed IQ4_XS gate/up and
+Q4_K down matrices plus the shared Q8_0 expert, and updates the branches.
+It reads only selected expert slices from the verified first shard.
+Neither block feeds another block. Each position starts from its own
+captured pre-injection branches and attention injection coefficients.
+
+The initial global FP32 softmax passed the isolated attention limits but
+changed the eighth expert at block 3, position 2051. The combined update
+then differed by 31% in relative L2. The pinned cooperative attention path
+uses 32 splits, 16-key tiles and FP16 probabilities for the value product
+but FP32 normalization. Matching this made all eight projected rows exact.
+Direct BF16 activation accumulation for Q4_K down and grouped RMS reduction
+further reduced feed-forward differences.
+
+| Across both blocks, four positions each | Worst error | Limit |
+| --- | ---: | ---: |
+| Router weights on identical inputs, max absolute | 6.41e-7 | 1e-5 |
+| Injected residual, relative L2 | 0 | 1e-2 |
+| Mixed router input, relative L2 | 6.74e-4 | 1e-2 |
+| Coupled router weights, max absolute | 5.49e-5 | 1e-2 |
+| Combined expert update, relative L2 | 7.12e-3 | 2e-2 |
+| Final four branches, relative L2 | 2.96e-3 | 1e-2 |
+
+Both router checks require identical ordered top-eight IDs; all 64 matched
+in each check. The identical-input shared gate logit also matched in BF16.
+This small sample does not establish routing stability across the model.
+
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
 the toolkit. Run from Ribn. The script edits only the pinned forward file
@@ -195,7 +225,8 @@ local: they include checkpoint weights and activations. Delete the disposable
 tree after verification; do not install or serve the instrumented build.
 
 ```sh
-python3 benchmarks/qwen4_capture.py "$SEPPIA"
+uv run --no-project --python 3.13 --with gguf==0.19.0 python -B \
+  benchmarks/qwen4_capture.py "$SEPPIA" --model-dir "$(dirname "$MODEL")"
 export PATH="$CUDA_HOME/bin:$PATH"
 cmake -S "$SEPPIA" -B "$SEPPIA/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=89-real -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15 \
@@ -213,6 +244,8 @@ RIBN_EMIT_ROWS=1 cargo test -p ribn-models --test qwen4_decode -- \
   --include-ignored --skip projected_outputs --nocapture
 RIBN_REPLAY=1 forward
 cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
+RIBN_QWEN4_SHARD="$MODEL" cargo test -p ribn-models --test qwen4_experts -- \
+  --include-ignored --nocapture
 ```
 
 ### Hybrid continuation state

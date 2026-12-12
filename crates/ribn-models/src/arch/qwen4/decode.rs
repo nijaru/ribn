@@ -2,6 +2,7 @@
 //! Shapes and head order are specific to the pinned GGUF, not `SafeTensors`.
 use super::{EPS, IndexTail, delta_step, pack, select_blocks};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits, fp8_e4m3_to_f32};
+use ribn_core::dtype::{f32_to_fp16, fp16_to_f32};
 use ribn_core::{Result, RibnError};
 
 pub type Matrix = [[f32; 128]; 128];
@@ -202,29 +203,86 @@ impl AttentionHistory {
             let (raw, gate) = input.query_gate[h].split_at(256);
             let q = prepare(raw, weights.query, pos).map(bf);
             let group = h / 8;
-            let logits: Vec<_> = positions
-                .iter()
-                .map(|&t| {
-                    let k = &self.keys[t][group];
-                    q.iter()
-                        .zip(k)
-                        .map(|(a, &b)| a * fp8_e4m3_to_f32(b))
-                        .sum::<f32>()
-                        / 16.
-                })
-                .collect();
-            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sums = [0f32; 256];
-            let mut denom = 0.;
-            for (logit, t) in logits.into_iter().zip(&positions) {
-                let p = (logit - max).exp();
-                denom += p;
-                for (acc, &v) in sums.iter_mut().zip(&self.values[*t][group]) {
-                    *acc += p * fp8_e4m3_to_f32(v);
-                }
-            }
+            let (sums, denom) = self.attend(&q, group, &positions);
             *head = std::array::from_fn(|j| bits(sums[j] / denom * sigmoid(bf(gate[j]))));
         }
         Ok(selected)
+    }
+
+    // Match the pinned FP8 cooperative decode path. Each split has its own
+    // running maximum. Only the probability operand of P*V rounds to FP16;
+    // rounding a globally normalized probability gives a different result.
+    fn attend(&self, query: &[f32; 256], group: usize, positions: &[usize]) -> ([f32; 256], f32) {
+        let split_len = positions.len().div_ceil(32).next_multiple_of(16);
+        let mut total = [0.; 256];
+        let mut denom = 0.;
+        let mut global_max = f32::NEG_INFINITY;
+        for split in positions.chunks(split_len) {
+            let mut local = [0.; 256];
+            let mut mass = 0.;
+            let mut peak = f32::NEG_INFINITY;
+            for tile in split.chunks(16) {
+                let mut scores = [f32::NEG_INFINITY; 16];
+                for (&t, score) in tile.iter().zip(&mut scores) {
+                    let parts: [f32; 4] = std::array::from_fn(|i| {
+                        let start = i * 64;
+                        query[start..start + 64]
+                            .iter()
+                            .zip(&self.keys[t][group][start..])
+                            .map(|(q, &k)| q * fp8_e4m3_to_f32(k))
+                            .sum()
+                    });
+                    *score = ((parts[0] + parts[1]) + (parts[2] + parts[3]))
+                        * (std::f32::consts::LOG2_E / 16.);
+                }
+                let next = scores.iter().copied().fold(peak, f32::max);
+                let factor = (peak - next).exp2();
+                peak = next;
+                mass *= factor;
+                for v in &mut local {
+                    *v *= factor;
+                }
+                for (&t, score) in tile.iter().zip(scores) {
+                    let p = (score - peak).exp2();
+                    mass += p;
+                    let half = fp16_to_f32(f32_to_fp16(p));
+                    for (sum, &value) in local.iter_mut().zip(&self.values[t][group]) {
+                        *sum += half * fp8_e4m3_to_f32(value);
+                    }
+                }
+            }
+            let next = global_max.max(peak);
+            let old = (global_max - next).exp2();
+            let new = (peak - next).exp2();
+            global_max = next;
+            denom = denom * old + mass * new;
+            for (acc, v) in total.iter_mut().zip(local) {
+                *acc = *acc * old + v * new;
+            }
+        }
+        (total, denom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attention_rounds_only_local_value_weights() {
+        let mut keys = vec![[[0; 256]; 2]; 17];
+        let mut values = keys.clone();
+        let mut q = [0.; 256];
+        q[0] = 16.;
+        keys[1][0][0] = pack(-1.);
+        values[1][0][0] = pack(1.);
+        keys[16][0][0] = pack(1.);
+        let history =
+            AttentionHistory::restore(keys, values, vec![[0; 128]; 4], &[[0.; 128]]).unwrap();
+        let (sum, mass) = history.attend(&q, 0, &(0..17).collect::<Vec<_>>());
+        // First split: 15 unit weights and exp(-1). Second: a new maximum.
+        let p = (-1f32).exp();
+        assert!((sum[0] - 0.367_919_92 * p).abs() < 1e-7);
+        assert!((mass - (1. + (15. + p) * p)).abs() < 1e-6);
     }
 }

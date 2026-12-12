@@ -58,6 +58,11 @@ fn dtype_conversions_and_quant_formats() {
     }
     assert!(bf16_to_f32(f32_to_bf16(f32::NAN)).is_nan());
     assert!(fp16_to_f32(f32_to_fp16(f32::INFINITY)).is_infinite());
+    // Halfway to the first FP16 subnormal ties to zero, not the whole bin.
+    let midpoint = 2f32.powi(-25);
+    assert_eq!(f32_to_fp16(midpoint), 0);
+    assert_eq!(f32_to_fp16(midpoint.next_up()), 1);
+    assert_eq!(f32_to_fp16(-midpoint.next_up()), 0x8001);
     assert!((fp8_e4m3_to_f32(0x38) - 1.0).abs() < 1e-6); // exp=7, mant=0
     assert!((fp8_e5m2_to_f32(0x3c) - 1.0).abs() < 1e-6); // exp=15, mant=0
 
