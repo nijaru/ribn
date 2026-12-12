@@ -124,17 +124,32 @@ impl Ple {
             *dst = val.map(|v| bits(bf(v) * g));
         }
         let normalized = normalize(&gated, &self.norm_conv);
+        state.apply(next, branches, &gated, &normalized, &self.filter)
+    }
+}
+
+impl PleState {
+    // Publish token and convolution history together, only after checking
+    // every updated branch. A failed row can then be retried at the same ID.
+    fn apply(
+        &mut self,
+        next: PleHistory,
+        branches: &mut Branches,
+        gated: &Branches,
+        normalized: &[u16],
+        filter: &[[f32; 4]],
+    ) -> Result<()> {
         let mut output = *branches;
         for (i, v) in output.as_flattened_mut().iter_mut().enumerate() {
-            let conv = convolve(self.filter[i], &state.history, i, bf(normalized[i]));
+            let conv = convolve(filter[i], &self.history, i, bf(normalized[i]));
             *v = bits(bf(*v) + bf(gated.as_flattened()[i]) + conv);
             if !bf(*v).is_finite() {
                 return Err(RibnError::Execution("non-finite PLE output".into()));
             }
         }
-        state.history.rotate_left(1);
-        state.history[8] = std::array::from_fn(|i| bf(normalized[i]));
-        state.tokens = next;
+        self.history.rotate_left(1);
+        self.history[8] = std::array::from_fn(|i| bf(normalized[i]));
+        self.tokens = next;
         *branches = output;
         Ok(())
     }
@@ -143,6 +158,48 @@ impl Ple {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn restored_ple_retries_without_advancing_either_history() {
+        let mut state = PleState::default();
+        let mut expected = PleHistory::default();
+        let mut filters = vec![[1., 2., 4., 8.]; 8192];
+        let gated = [[bits(1.); 2048]; 4];
+        for step in 1..=12 {
+            if step == 9 {
+                state = PleState::restore(state.tokens, state.history.clone()).unwrap();
+            }
+            // EOS resets the n-gram suffix, not the dilated convolution.
+            let token = if step == 9 { 248_044 } else { step };
+            let mut next = state.tokens;
+            let ids = next.push(token).unwrap();
+            assert_eq!(ids, expected.push(token).unwrap());
+            let normalized = vec![bits(step as f32); 8192];
+            let mut branches = [[0; 2048]; 4];
+            if step == 10 {
+                filters[8191][3] = f32::NAN;
+                assert!(
+                    state
+                        .apply(next, &mut branches, &gated, &normalized, &filters)
+                        .is_err()
+                );
+                assert!(branches.as_flattened().iter().all(|&v| v == 0));
+                let mut retry = state.tokens;
+                assert_eq!(retry.push(token).unwrap(), ids);
+                filters[8191][3] = 8.;
+            }
+            state
+                .apply(next, &mut branches, &gated, &normalized, &filters)
+                .unwrap();
+            let lag = |d| step.saturating_sub(d) as f32;
+            let x = lag(9) + 2. * lag(6) + 4. * lag(3) + 8. * lag(0);
+            let want = bits(1. + x / (1. + (-x).exp()));
+            assert!(branches.as_flattened().iter().all(|&v| v == want));
+            for (i, row) in state.history().iter().enumerate() {
+                assert_eq!(row[0].to_bits(), lag(8 - i as u32).to_bits());
+            }
+        }
+    }
+
     #[test]
     fn dilated_history_and_signed_gate() {
         let mut state = PleState::default();

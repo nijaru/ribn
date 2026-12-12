@@ -459,9 +459,10 @@ cargo test -p ribn-models --test qwen4_prefill -- first_block_moe --ignored --ex
 
 The [diagnostic](../crates/ribn-models/tests/qwen4_prefill.rs) requires
 identical block-zero residuals, mixer outputs and injection coefficients.
-It checks that the eight BF16 down-projection rows and FP32 routing weights
-reconstruct the captured prefill sum exactly. It then changes only the
-reduction from rank order to even/odd partial sums. If the expert sets
+It passes the eight BF16 down-projection rows and FP32 routing weights to
+the Rust `prefill_routed` reference. The result must match the captured
+prefill sum exactly. It then changes only the reduction from rank order
+to even/odd partial sums. If the expert sets
 match, it also aligns the rows by expert ID and applies decode weights and
 order. Compare the remaining difference with the per-expert activation
 errors before attributing it to the down projection. Shared gating and
@@ -472,6 +473,18 @@ prefill and decode. Only synthetic captures have exercised this diagnostic;
 the paired checkpoint run is pending.
 
 ### Hybrid continuation state
+
+Run the CPU checks without model files:
+
+```sh
+cargo test -p ribn-models --locked --lib --test qwen4_decode --test qwen4_prefill
+```
+
+Synthetic rows check GDN decay after a split, PLE history through EOS
+and a failed update, and attention with 255–257 and 2,047–2,049 visible
+tokens. At 2,052 tokens a failed selection must leave the partial block
+available for retry. These checks exercise history and selection rules,
+not CUDA kernel parity.
 
 The inventory's `seppia_fp8_state_model` uses the pinned headers and
 [Seppia's layout](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/arch.h#L79-L149).
