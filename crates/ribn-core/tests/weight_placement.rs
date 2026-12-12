@@ -115,6 +115,7 @@ fn mixed_placement_reads_relative_to_the_tensor_in_an_open_shard() {
         assert_eq!(store.total_bytes(), 8);
         let table = store.host_table("z_table").unwrap();
         let mut row = vec![0; table.row_bytes()];
+        assert!(table.read_iq4_nl(0, &mut row, &mut []).is_err());
         table.read_row(1, &mut row).unwrap();
         assert_eq!(row, data[4..]);
         table.read_row(0, &mut row).unwrap();

@@ -1,5 +1,7 @@
 //! SafeTensors-native weight provider, local Hugging Face snapshot confinement, and `WeightStore`.
 
+mod iq4;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -27,7 +29,7 @@ const REPOSITORY_PREFIX: &str = "models--";
 pub enum ResidencyClass {
     /// Materialize the payload for backend binding (CUDA upload, Metal shared or CPU).
     PinnedDevice,
-    /// Provider-backed dense row lookup, never staged for device upload.
+    /// Host row lookup, never staged for device upload.
     HostLookup,
 }
 
@@ -456,9 +458,16 @@ pub struct StoredWeight {
 /// An immutable row source. Clones retain the opened provider, not a copy of its payload.
 #[derive(Clone)]
 pub struct HostTable {
-    provider: Arc<dyn TensorProvider>,
-    meta: TensorMeta,
+    source: RowSource,
+    name: String,
+    rows: usize,
     row_bytes: usize,
+}
+
+#[derive(Clone)]
+enum RowSource {
+    Dense(Arc<dyn TensorProvider>, DType),
+    Iq4Nl(Arc<iq4::Shard>),
 }
 
 impl HostTable {
@@ -480,15 +489,25 @@ impl HostTable {
             )));
         }
         Ok(Self {
-            provider,
-            meta: meta.clone(),
+            source: RowSource::Dense(provider, dtype),
+            name: meta.name.clone(),
+            rows: *rows,
             row_bytes,
         })
     }
 
     #[must_use]
-    pub const fn meta(&self) -> &TensorMeta {
-        &self.meta
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// None for block-quantized rows.
+    #[must_use]
+    pub const fn dense_dtype(&self) -> Option<DType> {
+        match &self.source {
+            RowSource::Dense(_, dtype) => Some(*dtype),
+            RowSource::Iq4Nl(_) => None,
+        }
     }
 
     #[must_use]
@@ -498,14 +517,17 @@ impl HostTable {
 
     /// Read exactly one encoded row; no implicit conversion or staging.
     pub fn read_row(&self, row: usize, dst: &mut [u8]) -> Result<()> {
-        if row >= self.meta.shape[0] || dst.len() != self.row_bytes {
+        if row >= self.rows || dst.len() != self.row_bytes {
             return Err(RibnError::InvalidArgument(format!(
                 "invalid row or destination for {}",
-                self.meta.name
+                self.name
             )));
         }
-        self.provider
-            .read_range(&self.meta.name, row * self.row_bytes, dst)
+        let offset = row * self.row_bytes;
+        match &self.source {
+            RowSource::Dense(provider, _) => provider.read_range(&self.name, offset, dst),
+            RowSource::Iq4Nl(shard) => shard.read(offset, dst),
+        }
     }
 }
 
@@ -539,6 +561,24 @@ impl WeightStore {
             .checked_add(bytes)
             .ok_or_else(|| RibnError::OutOfMemory("WeightStore byte total overflow".into()))?;
         self.tensors.insert(weight.name.clone(), weight);
+        Ok(())
+    }
+
+    /// Attach a row source without making it available for device binding.
+    pub fn insert_host_table(&mut self, table: HostTable) -> Result<()> {
+        if self.tables.contains_key(&table.name) || self.tensors.contains_key(&table.name) {
+            return Err(RibnError::InvalidArgument(format!(
+                "duplicate weight: {}",
+                table.name
+            )));
+        }
+        let bytes = table.rows * table.row_bytes;
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(bytes)
+            .ok_or_else(|| RibnError::OutOfMemory("weight total overflow".into()))?;
+        self.lookup_bytes += bytes;
+        self.tables.insert(table.name.clone(), table);
         Ok(())
     }
 
@@ -581,23 +621,10 @@ impl WeightStore {
                 ResidencyClass::PinnedDevice => metas.push(meta),
                 ResidencyClass::HostLookup => {
                     let table = HostTable::new(Arc::clone(&provider), meta)?;
-                    if store.tables.insert(meta.name.clone(), table).is_some() {
-                        return Err(RibnError::InvalidArgument(format!(
-                            "duplicate table: {}",
-                            meta.name
-                        )));
-                    }
-                    store.lookup_bytes =
-                        store
-                            .lookup_bytes
-                            .checked_add(meta.byte_len)
-                            .ok_or_else(|| {
-                                RibnError::OutOfMemory("host lookup total overflow".into())
-                            })?;
+                    store.insert_host_table(table)?;
                 }
             }
         }
-        store.total_bytes = store.lookup_bytes;
         let fetch = |meta: &TensorMeta| -> Result<StoredWeight> {
             let data: Arc<[u8]> = if let Some(slice) = provider.mmap_tensor(&meta.name)? {
                 Arc::from(slice)
