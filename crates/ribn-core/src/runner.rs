@@ -268,6 +268,8 @@ pub struct SeqStep {
     pub position_offset: u32,
     /// Flattened physical page table for this sequence's KV blocks.
     pub kv_page_tables: Vec<PageId>,
+    /// Absolute byte-stream page table for compressed index entries.
+    pub index_pages: Vec<PageId>,
     /// Physical pages backing this sequence's recurrent state slots.
     pub recurrent_pages: Vec<PageId>,
     /// Opaque handle for future Multi-LoRA adapter routing.
