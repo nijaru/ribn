@@ -9,9 +9,9 @@ use ribn_core::dtype::{
 };
 use ribn_core::{
     AttnMeta, BufferRef, CpuRefBackend, DType, DeviceSlice, FenceId, FinishReason, GpuOps,
-    GrammarFactory, GrammarMaskHandle, IndexerPool, InsertOutcome, KvBlockPool, MemoryRegionId,
-    MoeRoutingBuf, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId, PrefixNamespace, RadixCache,
-    RecurrentMeta, RecurrentPool, RequestId, RequestSpec, ResidencyClass, RibnError, RopeSpec,
+    GrammarFactory, GrammarMaskHandle, InsertOutcome, KvBlockPool, MemoryRegionId, MoeRoutingBuf,
+    PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId, PrefixNamespace, RadixCache, RecurrentMeta,
+    RecurrentPool, RequestId, RequestSpec, ResidencyClass, RibnError, RopeSpec,
     SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StateSlotId,
     StateSlotSpec, StepEvent, StepOutput, StopMatcher, TensorView, TensorViewMut,
     Utf8StreamDecoder, WeightFormat, WeightStore, WeightView, apply_mask_to_logits, kl_divergence,
@@ -210,9 +210,8 @@ fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
                 prefix_cacheable: true,
             },
             StateSlotSpec::SparseIndexer {
-                num_heads: 4,
-                head_dim: 64,
-                dtype: DType::Fp8E4M3,
+                tokens_per_entry: 4,
+                bytes_per_entry: 1280,
             },
         ],
         32,
@@ -221,20 +220,16 @@ fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
 
     let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_128K, 16).unwrap();
     let kv_pool = KvBlockPool::new(&qwen4_layout, PAGE_SIZE_128K);
-    let idx_pool = IndexerPool::new(&qwen4_layout, PAGE_SIZE_128K);
+    assert_eq!(qwen4_layout.pages_for_sequence(32, PAGE_SIZE_128K), 3);
     let rec_pool = RecurrentPool::new(&qwen4_layout, PAGE_SIZE_128K);
 
     let kv_blk = kv_pool
         .alloc_block(&mut arena, kv_pool.groups()[0].group_id)
         .unwrap();
-    let idx_pages = idx_pool.alloc_block(&mut arena).unwrap();
     let rec_pages = rec_pool.alloc_request(&mut arena).unwrap();
     assert!(arena.in_use_pages() > 0);
 
     kv_pool.free_block(&mut arena, FenceId(1), kv_blk).unwrap();
-    idx_pool
-        .free_block(&mut arena, FenceId(1), idx_pages)
-        .unwrap();
     rec_pool
         .free_request(&mut arena, FenceId(1), rec_pages)
         .unwrap();
@@ -892,6 +887,7 @@ fn host_sampling_keeps_masked_model_distribution_and_bounded_reports() {
         token_ids: vec![1, 2],
         position_offset: 3,
         kv_page_tables: vec![],
+        index_pages: vec![],
         recurrent_pages: vec![],
         adapter_id: None,
         grammar_mask: Some(handle),
@@ -1608,31 +1604,127 @@ fn sliding_window_capacity_counts_full_history_allocation() {
 }
 
 #[test]
-fn scheduler_rejects_sparse_indexer_layouts_until_backed() {
+fn index_growth_uses_compressed_history_not_kv_block_rounding() {
+    let slot = |tokens_per_entry, bytes_per_entry| StateSlotSpec::SparseIndexer {
+        tokens_per_entry,
+        bytes_per_entry,
+    };
+    for slots in [
+        vec![slot(0, 128)],
+        vec![slot(4, 0)],
+        vec![slot(4, 128), slot(1, 128)],
+        vec![slot(4, u32::MAX), slot(4, 1)],
+    ] {
+        assert!(StateLayout::new(slots, 16).is_err());
+    }
+    let layout = StateLayout::new(vec![slot(4, 128); 10], 16).unwrap();
+    // 51 entries fit in a page; the 52nd straddles pages.
+    assert_eq!(layout.pages_for_sequence(204, PAGE_SIZE_64K), 1);
+    assert_eq!(layout.pages_for_sequence(205, PAGE_SIZE_64K), 2);
+    assert_eq!(layout.pages_for_sequence(262_144, PAGE_SIZE_64K), 1280);
+    let mut arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 10).unwrap();
+    arena.alloc_pages(1).unwrap();
+    let config = SchedulerConfig {
+        max_model_len: 205,
+        max_concurrency: 1,
+        ..Default::default()
+    };
+    assert!(Scheduler::new(config, layout, arena).is_err());
+}
+
+#[test]
+fn compressed_index_and_recurrent_state_follow_request_lifetimes() {
+    let index = StateSlotSpec::SparseIndexer {
+        tokens_per_entry: 4,
+        bytes_per_entry: 8192,
+    };
     let layout = StateLayout::new(
         vec![
             StateSlotSpec::KvCache {
-                num_kv_heads: 4,
-                head_dim: 128,
+                num_kv_heads: 8,
+                head_dim: 256,
                 dtype: DType::Bf16,
                 unified_k_as_v: false,
                 window: None,
                 prefix_cacheable: true,
             },
-            StateSlotSpec::SparseIndexer {
-                num_heads: 4,
-                head_dim: 64,
-                dtype: DType::Fp8E4M3,
+            index.clone(),
+            index,
+            StateSlotSpec::Recurrent {
+                bytes_per_request: 64,
+                supports_rollback: false,
             },
         ],
         16,
     )
     .unwrap();
-    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 64).unwrap();
-    let Err(err) = Scheduler::new(SchedulerConfig::default(), layout, arena) else {
-        panic!("sparse-indexer layout must be rejected")
+    assert_eq!(layout.pages_for_sequence(16, PAGE_SIZE_64K), 4);
+    assert_eq!(layout.pages_for_sequence(17, PAGE_SIZE_64K), 7);
+    let cfg = SchedulerConfig {
+        max_model_len: 32,
+        max_concurrency: 2,
+        max_tokens_per_step: 32,
+        ..Default::default()
     };
-    assert!(err.to_string().contains("SparseIndexer"), "{err}");
+    let arena = |n| PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, n).unwrap();
+    assert!(Scheduler::new(cfg.clone(), layout.clone(), arena(13)).is_err());
+    let mut sched = Scheduler::new(cfg, layout, arena(14)).unwrap();
+    let req = |id| RequestSpec {
+        req_id: RequestId(id),
+        namespace: ns(1),
+        prompt: vec![5; 16],
+        sampling: SamplingParams {
+            max_tokens: 3,
+            ..Default::default()
+        },
+        eos_token_ids: vec![],
+        grammar_mask: None,
+    };
+    let output = |step_id, ids: &[u64]| StepOutput {
+        step_id,
+        fence_id: FenceId(step_id),
+        sampled_tokens: ids.iter().map(|&id| (id, vec![4])).collect(),
+        top_logprobs: None,
+    };
+    for id in [1, 2] {
+        sched.enqueue(req(id)).unwrap();
+    }
+    let plan = sched.plan_step().unwrap().unwrap();
+    assert_eq!(sched.arena().in_use_pages(), 8);
+    for row in &plan.seqs {
+        assert_eq!(row.index_pages.len(), 1);
+        assert_eq!(row.recurrent_pages.len(), 1);
+        assert_eq!(row.kv_page_tables.len(), 2);
+    }
+    sched.complete_step(output(plan.step_id, &[1, 2])).unwrap();
+    assert_eq!(sched.radix().node_count(), 0);
+    let next = sched.plan_step().unwrap().unwrap();
+    assert_eq!(sched.arena().free_pages(), 0);
+    let mut seen = std::collections::BTreeSet::new();
+    for (row, prior) in next.seqs.iter().zip(&plan.seqs) {
+        assert_eq!(row.recurrent_pages, prior.recurrent_pages);
+        assert!(row.index_pages.starts_with(&prior.index_pages));
+        assert_eq!(row.index_pages.len(), 2);
+        assert!(row.kv_page_tables.starts_with(&prior.kv_page_tables));
+        for p in row
+            .kv_page_tables
+            .iter()
+            .chain(&row.index_pages)
+            .chain(&row.recurrent_pages)
+        {
+            assert!(seen.insert(*p));
+        }
+    }
+    assert_eq!(seen.len(), 14);
+    sched.cancel_request(RequestId(1)).unwrap();
+    sched.complete_step(output(next.step_id, &[2])).unwrap();
+    sched.enqueue(req(3)).unwrap();
+    let last = sched.plan_step().unwrap().unwrap();
+    assert_eq!(last.seqs[1].position_offset, 0);
+    assert_eq!(last.seqs[1].recurrent_pages, plan.seqs[0].recurrent_pages);
+    sched.complete_step(output(last.step_id, &[2, 3])).unwrap();
+    sched.cancel_request(RequestId(3)).unwrap();
+    assert_eq!(sched.arena().free_pages(), 14);
 }
 
 #[test]

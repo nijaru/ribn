@@ -29,7 +29,7 @@ execution finishes. This is a count bound, not a byte budget for the process.
   dynamic overcommit is assumed.
 - A logical KV block owns one contiguous page run in group order. Free runs
   coalesce only after pages are safe to reclaim. Reuse requires every group
-  to be cacheable and no recurrent state. Pin a matched prefix before pressure
+  to be cacheable and no recurrent or sparse-index state. Pin a matched prefix before pressure
   eviction. Leave at least one prompt token to produce logits. On failed
   admission, release temporary allocations and pins without losing the waiter.
 - The scheduler retains the immutable plan through settlement. Filter rows
@@ -44,6 +44,27 @@ execution finishes. This is a count bound, not a byte budget for the process.
   entries and check full page recovery before reporting success. Observers
   share the terminal result. Drain does not wait for a client to consume
   already delivered output or promise to interrupt a device call.
+
+### Hybrid state and placement
+
+For an indexed layout the scheduler partitions an initially free arena into
+equal per-request address ranges sized for the configured context. It claims
+pages only as planned tokens require them. Recurrent pages have request
+lifetime. The compressed index is an independent byte stream in entry order,
+with slots packed in declaration order inside each entry. A partial entry
+counts; crossing a physical page may split an entry. Its page table, unlike
+the KV table, never rounds each KV block up to a new page. KV blocks remain
+contiguous. New pages for a step are claimed together before exposing any
+table. Cancellation and completion release all three resources. No partial
+state is published to the prefix cache. A page claim is not a GPU mapping
+or evidence that a shipped model implements sparse attention.
+
+Device-bound weights and host row lookups have different owners. Loading a
+host lookup must not copy the entire tensor into a staging store or implicitly
+upload it. The lookup retains its source and charges the logical table size
+separately from device-bound payload. A lookup read is bounded by the caller's
+row buffer. This does not imply GGUF decoding, expert spill or GPU lookup
+kernels.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

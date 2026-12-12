@@ -1,5 +1,5 @@
 //! Decoupled model state layout (`StateSlotId`, `StateSlotSpec`, `StateLayout`) and typed
-//! logical pools (`KvBlockPool`, `IndexerPool`, `RecurrentPool`) over a single shared [`PageArena`].
+//! logical pools (`KvBlockPool`, `RecurrentPool`) over a single shared [`PageArena`].
 
 use serde::{Deserialize, Serialize};
 
@@ -32,9 +32,10 @@ pub enum StateSlotSpec {
     },
     /// Sparse attention indexer cache (e.g., Qwen4 QSA MQA indexer).
     SparseIndexer {
-        num_heads: u32,
-        head_dim: u32,
-        dtype: DType,
+        /// Compressed entries share a cadence across the layout.
+        tokens_per_entry: u32,
+        /// Encoded bytes for this slot, excluding any fixed recurrent tail.
+        bytes_per_entry: u32,
     },
     /// Fixed-size per-request recurrent state (e.g., Qwen4 GDN matrix, Inkling 2 short-convs).
     Recurrent {
@@ -57,22 +58,13 @@ impl StateSlotSpec {
                 ..
             } => {
                 let arrays = if unified_k_as_v { 1 } else { 2 };
-                Some(arrays * (num_kv_heads as usize) * (head_dim as usize) * dtype.byte_size())
+                Some(
+                    (num_kv_heads as usize)
+                        .saturating_mul(head_dim as usize)
+                        .saturating_mul(arrays * dtype.byte_size()),
+                )
             }
             Self::SparseIndexer { .. } | Self::Recurrent { .. } => None,
-        }
-    }
-
-    /// Byte footprint of a single token in a sparse indexer slot (`None` for non-indexer slots).
-    #[must_use]
-    pub const fn indexer_bytes_per_token(&self) -> Option<usize> {
-        match *self {
-            Self::SparseIndexer {
-                num_heads,
-                head_dim,
-                dtype,
-            } => Some((num_heads as usize) * (head_dim as usize) * dtype.byte_size()),
-            Self::KvCache { .. } | Self::Recurrent { .. } => None,
         }
     }
 }
@@ -113,10 +105,12 @@ impl StateLayout {
                 "StateLayout exceeds u16::MAX slots".into(),
             ));
         }
-        Ok(Self {
+        let layout = Self {
             slots,
             kv_block_tokens,
-        })
+        };
+        layout.index_layout()?;
+        Ok(layout)
     }
 
     /// Look up a slot specification by [`StateSlotId`].
@@ -148,7 +142,7 @@ impl StateLayout {
             .enumerate()
             .map(|(idx, (window, prefix_cacheable))| {
                 let mut group_slots = Vec::new();
-                let mut bytes_per_token = 0usize;
+                let mut bytes_per_token = 0_usize;
                 for (slot_idx, spec) in self.slots.iter().enumerate() {
                     if let StateSlotSpec::KvCache {
                         window: w,
@@ -159,10 +153,12 @@ impl StateLayout {
                         && p == prefix_cacheable
                     {
                         group_slots.push(StateSlotId(slot_idx as u16));
-                        bytes_per_token += spec.kv_bytes_per_token().unwrap_or(0);
+                        bytes_per_token = bytes_per_token
+                            .saturating_add(spec.kv_bytes_per_token().expect("KV slot"));
                     }
                 }
-                let logical_block_bytes = bytes_per_token * (self.kv_block_tokens as usize);
+                let logical_block_bytes =
+                    bytes_per_token.saturating_mul(self.kv_block_tokens as usize);
                 let exact_page_multiple =
                     logical_block_bytes > 0 && logical_block_bytes.is_multiple_of(page_size_bytes);
                 let pages_per_block = logical_block_bytes.div_ceil(page_size_bytes).max(1);
@@ -189,18 +185,28 @@ impl StateLayout {
             .sum()
     }
 
-    /// Total physical pages required per logical block across all `SparseIndexer` slots.
-    #[must_use]
-    pub fn indexer_pages_per_block(&self, page_size_bytes: usize) -> usize {
-        let bytes_per_token: usize = self
-            .slots
-            .iter()
-            .filter_map(StateSlotSpec::indexer_bytes_per_token)
-            .sum();
-        if bytes_per_token == 0 {
-            return 0;
+    pub(crate) fn index_layout(&self) -> Result<Option<IndexLayout>> {
+        let mut packed = None;
+        for slot in &self.slots {
+            if let StateSlotSpec::SparseIndexer {
+                tokens_per_entry,
+                bytes_per_entry,
+            } = *slot
+            {
+                let index = packed.get_or_insert(IndexLayout {
+                    tokens: tokens_per_entry,
+                    bytes: 0,
+                });
+                if tokens_per_entry == 0 || bytes_per_entry == 0 || tokens_per_entry != index.tokens
+                {
+                    return Err(RibnError::InvalidConfig("sparse index slots require positive widths and a common positive token stride".into()));
+                }
+                index.bytes = index.bytes.checked_add(bytes_per_entry).ok_or_else(|| {
+                    RibnError::InvalidConfig("sparse index entry exceeds u32".into())
+                })?;
+            }
         }
-        (bytes_per_token * (self.kv_block_tokens as usize)).div_ceil(page_size_bytes)
+        Ok(packed)
     }
 
     /// Total physical pages required per active request across all `Recurrent` slots.
@@ -214,7 +220,7 @@ impl StateLayout {
                 } => Some(bytes_per_request.div_ceil(page_size_bytes).max(1)),
                 _ => None,
             })
-            .sum()
+            .fold(0, usize::saturating_add)
     }
 
     /// Verify that every KV group's logical block packs to an exact integer multiple of
@@ -242,16 +248,6 @@ impl StateLayout {
             .any(|spec| matches!(spec, StateSlotSpec::Recurrent { .. }))
     }
 
-    /// True if any `SparseIndexer` slot exists. No runner path consumes indexer
-    /// pages yet (`SeqStep` carries no indexer page table), so the scheduler
-    /// rejects such layouts instead of charging capacity for unbacked pages.
-    #[must_use]
-    pub fn has_sparse_indexer_slots(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|spec| matches!(spec, StateSlotSpec::SparseIndexer { .. }))
-    }
-
     /// Compute the exact number of physical pages required to hold one full sequence of length
     /// `seq_len` tokens.
     ///
@@ -268,11 +264,17 @@ impl StateLayout {
         let kv_pages: usize = self
             .kv_groups(page_size_bytes)
             .iter()
-            .map(|g| total_blocks * g.pages_per_block)
-            .sum();
-        let indexer_pages = total_blocks * self.indexer_pages_per_block(page_size_bytes);
+            .map(|g| total_blocks.saturating_mul(g.pages_per_block))
+            .fold(0, usize::saturating_add);
+        let indexer_pages = match self.index_layout() {
+            Ok(Some(index)) => index.pages(seq_len, page_size_bytes),
+            Ok(None) => 0,
+            Err(_) => return usize::MAX,
+        };
         let recurrent_pages = self.recurrent_pages_per_request(page_size_bytes);
-        kv_pages + indexer_pages + recurrent_pages
+        kv_pages
+            .saturating_add(indexer_pages)
+            .saturating_add(recurrent_pages)
     }
 }
 
@@ -323,41 +325,17 @@ impl KvBlockPool {
     }
 }
 
-/// Typed sparse-indexer block allocator backed by the shared [`PageArena`].
-#[derive(Debug)]
-pub struct IndexerPool {
-    pages_per_block: usize,
+/// Packed across slots at each compressed position, independent of KV block boundaries.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexLayout {
+    tokens: u32,
+    bytes: u32,
 }
 
-impl IndexerPool {
-    #[must_use]
-    pub fn new(layout: &StateLayout, page_size_bytes: usize) -> Self {
-        Self {
-            pages_per_block: layout.indexer_pages_per_block(page_size_bytes),
-        }
-    }
-
-    #[must_use]
-    pub const fn pages_per_block(&self) -> usize {
-        self.pages_per_block
-    }
-
-    /// Allocate one sparse-indexer block from `arena`.
-    pub fn alloc_block(&self, arena: &mut PageArena) -> Result<Vec<PageId>> {
-        if self.pages_per_block == 0 {
-            return Ok(Vec::new());
-        }
-        arena.alloc_pages(self.pages_per_block)
-    }
-
-    /// Return a sparse-indexer block's pages to `arena` gated by `fence_id`.
-    pub fn free_block(
-        &self,
-        arena: &mut PageArena,
-        fence_id: FenceId,
-        pages: Vec<PageId>,
-    ) -> Result<()> {
-        arena.free_deferred(fence_id, pages)
+impl IndexLayout {
+    pub(crate) fn pages(self, tokens: u32, page_bytes: usize) -> usize {
+        let bytes = u64::from(tokens.div_ceil(self.tokens)) * u64::from(self.bytes);
+        usize::try_from(bytes.div_ceil(page_bytes as u64)).unwrap_or(usize::MAX)
     }
 }
 

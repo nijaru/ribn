@@ -168,17 +168,37 @@ impl PageArena {
                 self.free_count, self.total_pages
             )));
         };
-        let end = start + count as u32;
-        let out: Vec<PageId> = (start..end).map(PageId).collect();
-        for page in &out {
-            self.page_states[page.0 as usize] = PageState::Live;
+        Ok(self.claim(start, limit, start, count as u32))
+    }
+
+    /// Extend a private sequence range without consuming another owner's space.
+    pub(crate) fn alloc_at(&mut self, start: u32, count: usize) -> Result<Vec<PageId>> {
+        if count == 0 {
+            return Ok(Vec::new());
         }
-        self.free_runs.remove(&start);
+        let Some((&lo, &limit)) = self.free_runs.range(..=start).next_back() else {
+            return Err(RibnError::OutOfMemory("sequence range unavailable".into()));
+        };
+        if count > limit.saturating_sub(start) as usize {
+            return Err(RibnError::OutOfMemory(
+                "sequence range already in use".into(),
+            ));
+        }
+        Ok(self.claim(lo, limit, start, count as u32))
+    }
+
+    fn claim(&mut self, lo: u32, limit: u32, start: u32, count: u32) -> Vec<PageId> {
+        let end = start + count;
+        self.page_states[start as usize..end as usize].fill(PageState::Live);
+        self.free_runs.remove(&lo);
+        if lo < start {
+            self.free_runs.insert(lo, start);
+        }
         if end < limit {
             self.free_runs.insert(end, limit);
         }
-        self.free_count -= count;
-        Ok(out)
+        self.free_count -= count as usize;
+        (start..end).map(PageId).collect()
     }
 
     /// Defer reclamation of `pages` until `fence_id` has completed on device.

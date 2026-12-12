@@ -35,8 +35,8 @@ pub use scheduler::{
     CapacityReport, FinishReason, RequestId, RequestSpec, Scheduler, SchedulerConfig, StepEvent,
 };
 pub use state::{
-    IndexerPool, KvBlock, KvBlockPool, KvGroupId, KvGroupLayout, RecurrentPool, StateLayout,
-    StateSlotId, StateSlotSpec,
+    KvBlock, KvBlockPool, KvGroupId, KvGroupLayout, RecurrentPool, StateLayout, StateSlotId,
+    StateSlotSpec,
 };
 pub use text::{
     MAX_STOP_BYTES, MAX_STOP_SEQUENCES, StopMatcher, TokenizerBridge, Utf8StreamDecoder,

@@ -12,7 +12,7 @@ use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, Radi
 use crate::runner::{
     GrammarMaskHandle, SamplingParams, SeqStep, StepOutput, StepPlan, TokenLogprobs,
 };
-use crate::state::{RecurrentPool, StateLayout};
+use crate::state::{IndexLayout, RecurrentPool, StateLayout};
 
 /// Unique request identifier managed by the scheduler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -113,6 +113,8 @@ struct RunningRequest {
     pinned_nodes: Vec<RadixNodeId>,
     /// Uncached KV blocks owned exclusively by this request (covering `[cached_prefix_tokens..]`).
     owned_kv_blocks: VecDeque<Vec<PageId>>,
+    index_pages: Vec<PageId>,
+    lane_start: Option<u32>,
     /// Pages backing this request's recurrent slots.
     recurrent_pages: Vec<PageId>,
 }
@@ -149,6 +151,9 @@ pub struct Scheduler {
     pages_per_block: usize,
     cacheable: bool,
     recurrent_pool: RecurrentPool,
+    index: Option<IndexLayout>,
+    lane_pages: usize,
+    recycled_lanes: Vec<u32>,
     radix: RadixCache,
     waiting: Vec<WaitingRequest>,
     running: Vec<RunningRequest>,
@@ -174,12 +179,10 @@ impl Scheduler {
         if config.max_model_len == 0 {
             return Err(RibnError::InvalidConfig("max_model_len must be > 0".into()));
         }
-        if layout.has_sparse_indexer_slots() {
+        let index = layout.index_layout()?;
+        if index.is_some() && arena.free_pages() != arena.total_pages as usize {
             return Err(RibnError::InvalidConfig(
-                "SparseIndexer slots are not yet backed by the scheduler/runner path \
-                 (SeqStep carries no indexer page table); refusing a layout whose \
-                 capacity envelope charges indexer pages no runner can consume"
-                    .into(),
+                "indexed layouts require an initially free arena".into(),
             ));
         }
 
@@ -209,7 +212,8 @@ impl Scheduler {
         let groups = layout.kv_groups(page_size);
         let pages_per_block = groups.iter().map(|g| g.pages_per_block).sum();
         // A prefix is reusable only if it restores the entire model state.
-        let cacheable = !groups.is_empty()
+        let cacheable = index.is_none()
+            && !groups.is_empty()
             && !layout.has_recurrent_slots()
             && groups.iter().all(|g| g.prefix_cacheable);
         let recurrent_pool = RecurrentPool::new(&layout, page_size);
@@ -222,6 +226,9 @@ impl Scheduler {
             pages_per_block,
             cacheable,
             recurrent_pool,
+            index,
+            lane_pages: report.pages_per_max_seq,
+            recycled_lanes: Vec::new(),
             radix,
             waiting: Vec::new(),
             running: Vec::new(),
@@ -247,7 +254,7 @@ impl Scheduler {
 
         // Binary-search exact maximum feasible model length at concurrency = 1.
         let mut lo = 0u32;
-        let mut hi = 1_048_576u32;
+        let mut hi = u32::MAX;
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
             if layout.pages_for_sequence(mid, page_size) <= total_pages {
@@ -394,13 +401,7 @@ impl Scheduler {
                 continue;
             }
             let req_id = self.running[idx].spec.req_id;
-            let needed_blocks = self.additional_kv_blocks_needed(&self.running[idx], 1);
-            if !self.try_ensure_free_pages(needed_blocks * self.pages_per_block)? {
-                return Err(RibnError::Execution(
-                    "reserved decode capacity unavailable".into(),
-                ));
-            }
-            self.allocate_additional_kv_blocks(idx, needed_blocks)?;
+            self.grow_request(idx, 1)?;
             let req = &self.running[idx];
             let pos = req.computed_tokens as u32;
             let token_id = *req.all_tokens.last().expect("running req has tokens");
@@ -409,6 +410,7 @@ impl Scheduler {
                 token_ids: vec![token_id],
                 position_offset: pos,
                 kv_page_tables: req.flattened_kv_pages(&self.radix),
+                index_pages: req.index_pages.clone(),
                 recurrent_pages: req.recurrent_pages.clone(),
                 adapter_id: req.spec.namespace.adapter_id,
                 grammar_mask: req.spec.grammar_mask,
@@ -443,12 +445,7 @@ impl Scheduler {
                 continue;
             }
             let chunk = uncomputed.min(*remaining_budget);
-            let needed_blocks = self.additional_kv_blocks_needed(&self.running[r_idx], chunk);
-            let pages_needed = needed_blocks * self.pages_per_block;
-            if !self.try_ensure_free_pages(pages_needed)? {
-                continue;
-            }
-            self.allocate_additional_kv_blocks(r_idx, needed_blocks)?;
+            self.grow_request(r_idx, chunk)?;
             let req = &self.running[r_idx];
             let start = req.computed_tokens;
             let end = start + chunk;
@@ -458,6 +455,7 @@ impl Scheduler {
                 token_ids: req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
                 kv_page_tables: req.flattened_kv_pages(&self.radix),
+                index_pages: req.index_pages.clone(),
                 recurrent_pages: req.recurrent_pages.clone(),
                 adapter_id: req.spec.namespace.adapter_id,
                 grammar_mask: req.spec.grammar_mask,
@@ -495,75 +493,46 @@ impl Scheduler {
             let uncached_tokens = candidate.spec.prompt.len() - prefix.matched_tokens;
             let chunk = uncached_tokens.min(*remaining_budget);
             let total_after_chunk = prefix.matched_tokens + chunk;
-            let blocks_needed_total =
-                total_after_chunk.div_ceil(self.layout.kv_block_tokens as usize);
-            let new_blocks = blocks_needed_total.saturating_sub(prefix.nodes.len());
-            let pages_needed =
-                new_blocks * self.pages_per_block + self.recurrent_pool.pages_per_request();
-
-            // Protect the selected prefix before pressure eviction; otherwise
-            // the capacity check can evict the very nodes this plan will use.
+            let lane_start = self.index.map(|_| {
+                self.recycled_lanes
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| (self.running.len() * self.lane_pages) as u32)
+            });
             self.radix.pin_nodes(&prefix.nodes)?;
-            match self.try_ensure_free_pages(pages_needed) {
-                Ok(true) => {}
-                Ok(false) => {
-                    self.radix.unpin_nodes(&prefix.nodes)?;
-                    break;
-                }
-                Err(err) => {
-                    self.radix.unpin_nodes(&prefix.nodes)?;
-                    return Err(err);
-                }
-            }
-
-            // Transactional allocation: the waiting request stays queued and
-            // the prefix stays pinned until every page is reserved, so a
-            // partial allocation failure (e.g. free pages exist in total but
-            // no contiguous run) rolls back cleanly instead of losing the
-            // request and leaking pages/pins.
-            let recurrent_pages = match self.recurrent_pool.alloc_request(&mut self.arena) {
-                Ok(pages) => pages,
-                Err(err) => {
-                    self.radix.unpin_nodes(&prefix.nodes)?;
-                    return Err(err);
-                }
-            };
-            let mut owned_kv_blocks = VecDeque::with_capacity(new_blocks);
-            let mut alloc_err: Option<RibnError> = None;
-            for _ in 0..new_blocks {
-                match self.alloc_logical_kv_block_set() {
-                    Ok(block_set) => owned_kv_blocks.push_back(block_set),
-                    Err(err) => {
-                        alloc_err = Some(err);
-                        break;
-                    }
-                }
-            }
-            if let Some(err) = alloc_err {
-                let fence = self.arena.retired_fence();
-                let _ = self
-                    .recurrent_pool
-                    .free_request(&mut self.arena, fence, recurrent_pages);
-                for block_set in owned_kv_blocks {
-                    self.arena.free_immediate(block_set)?;
-                }
-                self.radix.unpin_nodes(&prefix.nodes)?;
-                return Err(err);
-            }
-            let mut waiting_req = self.waiting.remove(best_wait_idx);
-            let all_tokens = std::mem::take(&mut waiting_req.spec.prompt);
-
-            let running_req = RunningRequest {
-                spec: waiting_req.spec,
-                prompt_len: all_tokens.len(),
-                all_tokens,
+            let WaitingRequest {
+                spec,
+                enqueued_step,
+            } = self.waiting.remove(best_wait_idx);
+            let mut running_req = RunningRequest {
+                spec,
+                all_tokens: Vec::new(),
+                prompt_len: 0,
                 generated_tokens: 0,
                 computed_tokens: prefix.matched_tokens,
                 cached_prefix_tokens: prefix.matched_tokens,
                 pinned_nodes: prefix.nodes,
-                owned_kv_blocks,
-                recurrent_pages,
+                owned_kv_blocks: VecDeque::new(),
+                recurrent_pages: Vec::new(),
+                lane_start,
+                index_pages: Vec::new(),
             };
+            if let Err(err) = self.reserve_state(&mut running_req, total_after_chunk) {
+                self.radix.unpin_nodes(&running_req.pinned_nodes)?;
+                self.waiting.insert(
+                    best_wait_idx,
+                    WaitingRequest {
+                        spec: running_req.spec,
+                        enqueued_step,
+                    },
+                );
+                return Err(err);
+            }
+            if lane_start.is_some() {
+                self.recycled_lanes.pop();
+            }
+            running_req.all_tokens = std::mem::take(&mut running_req.spec.prompt);
+            running_req.prompt_len = running_req.all_tokens.len();
 
             let start = running_req.computed_tokens;
             let end = start + chunk;
@@ -573,6 +542,7 @@ impl Scheduler {
                 token_ids: running_req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
                 kv_page_tables: running_req.flattened_kv_pages(&self.radix),
+                index_pages: running_req.index_pages.clone(),
                 recurrent_pages: running_req.recurrent_pages.clone(),
                 adapter_id: running_req.spec.namespace.adapter_id,
                 grammar_mask: running_req.spec.grammar_mask,
@@ -844,24 +814,98 @@ impl Scheduler {
         self.arena.retire_fence(fence_id)
     }
 
-    fn additional_kv_blocks_needed(&self, req: &RunningRequest, extra_tokens: usize) -> usize {
-        let total_tokens_after = req.computed_tokens + extra_tokens;
-        let required_blocks = total_tokens_after.div_ceil(self.layout.kv_block_tokens as usize);
-        required_blocks.saturating_sub(req.total_kv_blocks_allocated())
+    fn grow_request(&mut self, idx: usize, chunk: usize) -> Result<()> {
+        let end = self.running[idx].computed_tokens + chunk;
+        let req = &self.running[idx];
+        let blocks =
+            end.div_ceil(self.layout.kv_block_tokens as usize) - req.total_kv_blocks_allocated();
+        if let Some(index) = self.index {
+            return Self::extend_indexed(
+                &mut self.arena,
+                &mut self.running[idx],
+                index,
+                end,
+                blocks,
+                self.pages_per_block,
+                0,
+            );
+        }
+        if !self.try_ensure_free_pages(blocks * self.pages_per_block)? {
+            return Err(RibnError::Execution(
+                "reserved step capacity unavailable".into(),
+            ));
+        }
+        for _ in 0..blocks {
+            let pages = self.arena.alloc_pages(self.pages_per_block)?;
+            self.running[idx].owned_kv_blocks.push_back(pages);
+        }
+        Ok(())
     }
 
-    // All KV groups share a lifetime. Allocate their flattened table as
-    // one fixed-width run so eviction always restores a reusable block.
-    fn alloc_logical_kv_block_set(&mut self) -> Result<Vec<PageId>> {
-        self.arena.alloc_pages(self.pages_per_block)
+    fn reserve_state(&mut self, req: &mut RunningRequest, end: usize) -> Result<()> {
+        let blocks =
+            end.div_ceil(self.layout.kv_block_tokens as usize) - req.total_kv_blocks_allocated();
+        let fixed = self.recurrent_pool.pages_per_request();
+        if let Some(index) = self.index {
+            return Self::extend_indexed(
+                &mut self.arena,
+                req,
+                index,
+                end,
+                blocks,
+                self.pages_per_block,
+                fixed,
+            );
+        }
+        if !self.try_ensure_free_pages(blocks * self.pages_per_block + fixed)? {
+            return Err(RibnError::Execution(
+                "reserved admission capacity unavailable".into(),
+            ));
+        }
+        req.recurrent_pages = self.recurrent_pool.alloc_request(&mut self.arena)?;
+        for _ in 0..blocks {
+            match self.arena.alloc_pages(self.pages_per_block) {
+                Ok(pages) => req.owned_kv_blocks.push_back(pages),
+                Err(err) => {
+                    self.arena
+                        .free_immediate(std::mem::take(&mut req.recurrent_pages))?;
+                    for pages in req.owned_kv_blocks.drain(..) {
+                        self.arena.free_immediate(pages)?;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn allocate_additional_kv_blocks(&mut self, running_idx: usize, count: usize) -> Result<()> {
-        for _ in 0..count {
-            let block_set = self.alloc_logical_kv_block_set()?;
-            self.running[running_idx]
-                .owned_kv_blocks
-                .push_back(block_set);
+    // One contiguous claim per extension. Tables, not physical adjacency
+    // across steps, define the order of each resource's logical stream.
+    fn extend_indexed(
+        arena: &mut PageArena,
+        req: &mut RunningRequest,
+        index: IndexLayout,
+        end: usize,
+        blocks: usize,
+        width: usize,
+        fixed: usize,
+    ) -> Result<()> {
+        let extra = index.pages(end as u32, arena.page_size_bytes) - req.index_pages.len();
+        let count = fixed + extra + blocks * width;
+        if count == 0 {
+            return Ok(());
+        }
+        let offset =
+            req.recurrent_pages.len() + req.index_pages.len() + req.owned_kv_blocks.len() * width;
+        let start = req.lane_start.expect("indexed request has a lane") + offset as u32;
+        let pages = arena.alloc_at(start, count)?;
+        req.recurrent_pages.extend_from_slice(&pages[..fixed]);
+        req.index_pages
+            .extend_from_slice(&pages[fixed..fixed + extra]);
+        for block in 0..blocks {
+            let base = fixed + extra + block * width;
+            req.owned_kv_blocks
+                .push_back(pages[base..base + width].to_vec());
         }
         Ok(())
     }
@@ -884,6 +928,10 @@ impl Scheduler {
         }
         for block_set in req.owned_kv_blocks {
             self.arena.free_deferred(fence_id, block_set)?;
+        }
+        if let Some(start) = req.lane_start {
+            self.arena.free_deferred(fence_id, req.index_pages)?;
+            self.recycled_lanes.push(start);
         }
         if !req.recurrent_pages.is_empty() {
             self.recurrent_pool

@@ -967,6 +967,7 @@ fn forward_step_requires_bound_weights() {
             token_ids: vec![1, 2],
             position_offset: 0,
             kv_page_tables: vec![ribn_core::PageId(0); 2],
+            index_pages: Vec::new(),
             recurrent_pages: Vec::new(),
             adapter_id: None,
             grammar_mask: None,
