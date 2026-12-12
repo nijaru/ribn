@@ -210,18 +210,18 @@ fn tied_experts_are_stable_and_shared_gate_is_separate() {
 #[test]
 #[ignore = "requires consecutive block capture and pinned first shard"]
 fn consecutive_blocks() {
-    replay_blocks(3, 5, false, &mut Pointwise::host);
+    replay_blocks(3, 5, Replay::Host, &mut Pointwise::host);
 }
 #[test]
 #[ignore = "requires eight-block capture and both verified shards"]
 fn from_tokens() {
-    replay_blocks(0, 8, false, &mut Pointwise::host);
+    replay_blocks(0, 8, Replay::Host, &mut Pointwise::host);
 }
 
 #[test]
 #[ignore = "requires RIBN_FULL capture and both verified shards"]
 fn token_to_logits() {
-    replay_blocks(0, 40, false, &mut Pointwise::host);
+    replay_blocks(0, 40, Replay::Host, &mut Pointwise::host);
 }
 
 // Keep the device control separate: the host gate must never pick it up
@@ -229,6 +229,23 @@ fn token_to_logits() {
 #[test]
 #[ignore = "requires full capture, both shards and the CUDA pointwise probe"]
 fn cuda_pointwise_token_to_logits() {
+    cuda_replay(Replay::Restored);
+}
+
+#[test]
+#[ignore = "requires --cold capture, both shards and the CUDA pointwise probe"]
+fn cuda_cold_token_to_logits() {
+    cuda_replay(Replay::Cold);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Replay {
+    Host,
+    Restored,
+    Cold,
+}
+
+fn cuda_replay(mode: Replay) {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
@@ -240,7 +257,7 @@ fn cuda_pointwise_token_to_logits() {
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     let mut bytes = Vec::new();
-    replay_blocks(0, 40, true, &mut |op, row| {
+    replay_blocks(0, 40, mode, &mut |op, row| {
         let tag = match op {
             Pointwise::Sigmoid => 0u32,
             Pointwise::Silu => 1,
@@ -353,7 +370,14 @@ fn captured_output_head() {
     for pos in 2050..=2053 {
         let branches = words(&read(pos, "39-after"), u16::from_le_bytes);
         let mut checks = Checks::default();
-        check_head(&head, fixed(rows(&branches)), pos, read, &mut checks);
+        check_head(
+            &head,
+            fixed(rows(&branches)),
+            pos,
+            read,
+            &mut checks,
+            &mut Pointwise::host,
+        );
         checks.finish();
     }
 }
@@ -364,8 +388,9 @@ fn check_head(
     pos: usize,
     read: impl Fn(usize, &str) -> Vec<u8>,
     checks: &mut Checks,
+    math: &mut Math<'_>,
 ) {
-    let hidden = head.mix(state).unwrap();
+    let hidden = head.mix_with(state, math).unwrap();
     let reference = words(&read(pos, "head-mixed"), u16::from_le_bytes);
     let mixed_error = relative(&hidden, &reference);
     let expected = words(&read(pos, "logits"), f32::from_le_bytes);
@@ -393,15 +418,24 @@ fn check_head(
     );
 }
 
-fn restore_attention(sparse_read: impl Fn(usize, &str) -> Vec<u8>) -> AttentionHistory {
+fn load_attention(
+    shard: &mut Shard,
+    layer: usize,
+    initial: Option<impl Fn(usize, &str) -> Vec<u8>>,
+) -> (AttentionProjections, AttentionHistory) {
+    let weights = AttentionProjections::load(shard, layer).unwrap();
+    let Some(sparse_read) = initial else {
+        return (weights, AttentionHistory::default());
+    };
     let kv = |name: &str| rows::<_, 2>(rows::<_, 256>(&sparse_read(2050, name)))[..2050].to_vec();
-    AttentionHistory::restore(
+    let cache = AttentionHistory::restore(
         kv("kc"),
         kv("vc"),
         rows(&sparse_read(2050, "pool")).to_vec(),
         &rows(&words(&sparse_read(2050, "tail"), f32::from_le_bytes))[..2],
     )
-    .unwrap()
+    .unwrap();
+    (weights, cache)
 }
 
 fn sparse_step(
@@ -432,9 +466,18 @@ fn sparse_step(
     checks.require(
         key.as_flattened() == &read(pos, "kc")[pos * 512..]
             && value.as_flattened() == &read(pos, "vc")[pos * 512..]
-            && cache.pool().as_flattened() == read(pos, "pool"),
+            && if pos < 3 {
+                cache.pool().is_empty()
+            } else {
+                cache.pool().as_flattened() == read(pos, "pool")
+            },
         format_args!("{pos} sparse cache"),
     );
+    // Dense decode doesn't run the sparse selector.
+    if pos < 2048 {
+        assert!(selected.into_iter().eq(0..(pos + 1) / 4));
+        return attention.output(&heads).unwrap();
+    }
     let ids = words(&read(pos, "blocks"), u32::from_le_bytes);
     let diff = selected
         .iter()
@@ -460,7 +503,7 @@ use ribn_models::arch::qwen4::{
     PleHistory,
     ple::{Ple, PleState},
 };
-fn restore_ple(shard: &mut Shard, history: &[f32]) -> (Ple, ribn_core::HostTable, PleState) {
+fn load_ple(shard: &mut Shard, history: Option<Vec<f32>>) -> (Ple, ribn_core::HostTable, PleState) {
     let table = ribn_core::HostTable::open_iq4_nl_shard(
         std::env::var_os("RIBN_PLE_SHARD").unwrap().as_ref(),
         "per_layer_token_embd.weight",
@@ -468,11 +511,14 @@ fn restore_ple(shard: &mut Shard, history: &[f32]) -> (Ple, ribn_core::HostTable
         912,
     )
     .unwrap();
+    let Some(history) = history else {
+        return (Ple::load(shard).unwrap(), table, PleState::default());
+    };
     let mut tokens = PleHistory::default();
     for i in 0..2050 {
         tokens.push(token(i)).unwrap();
     }
-    let history = PleState::restore(tokens, rows(history).to_vec()).unwrap();
+    let history = PleState::restore(tokens, rows(&history).to_vec()).unwrap();
     (Ple::load(shard).unwrap(), table, history)
 }
 
@@ -485,16 +531,28 @@ struct GdnReplay {
     prefix: String,
 }
 impl GdnReplay {
-    fn restore(shard: &mut Shard, i: usize, floats: impl Fn(&str) -> Vec<f32>) -> Self {
+    fn load(shard: &mut Shard, i: usize, initial: Option<impl Fn(&str) -> Vec<f32>>) -> Self {
         let prefix = if i == 0 {
             String::new()
         } else {
             format!("{i}-")
         };
+        let (history, carry) = match initial {
+            Some(floats) => (
+                rows(&floats(&format!("{prefix}history"))).to_vec(),
+                rows(rows::<_, 128>(&floats(&format!("{prefix}state")))).to_vec(),
+            ),
+            None => (
+                (0..3).map(|_| std::array::from_fn(|_| 0.)).collect(),
+                (0..32)
+                    .map(|_| std::array::from_fn(|_| [0.; 128]))
+                    .collect(),
+            ),
+        };
         Self {
             gdn: GdnProjections::load(shard, i).unwrap(),
-            history: rows(&floats(&format!("{prefix}history"))).to_vec(),
-            carry: rows(rows::<_, 128>(&floats(&format!("{prefix}state")))).to_vec(),
+            history,
+            carry,
             prefix,
         }
     }
@@ -571,11 +629,12 @@ fn check_ple(
 }
 
 fn initial_states(
+    positions: std::ops::Range<usize>,
     start: usize,
     shard: &mut Shard,
     read: impl Fn(usize, &str) -> Vec<u8>,
 ) -> Vec<Branches> {
-    (2050..=2053)
+    positions
         .map(|pos| {
             if start == 0 {
                 [shard.embedding(token(pos)).unwrap(); 4]
@@ -589,15 +648,20 @@ fn initial_states(
         .collect()
 }
 
-fn replay_blocks(start: usize, end: usize, exact: bool, math: &mut Math<'_>) {
+fn replay_blocks(start: usize, end: usize, mode: Replay, math: &mut Math<'_>) {
+    let exact = mode != Replay::Host;
+    let cold = mode == Replay::Cold;
+    let positions = if cold { 0..5 } else { 2050..2054 };
     let dir = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let read = |pos: usize, name: &str| std::fs::read(dir.join(format!("{pos}-{name}"))).unwrap();
     let floats = |name: &str| words(&read(2050, name), f32::from_le_bytes);
-    let mut ple = (start == 0).then(|| restore_ple(&mut shard, &floats("ple-history")));
-    // Process the four positions in order within each layer. Only one block's
+    let initial = (!cold).then_some(floats);
+    let mut ple =
+        (start == 0).then(|| load_ple(&mut shard, initial.map(|read| read("ple-history"))));
+    // Process the positions in order within each layer. Only one block's
     // matrices and history are resident; branches are never reloaded mid-pass.
-    let mut states = initial_states(start, &mut shard, read);
+    let mut states = initial_states(positions.clone(), start, &mut shard, read);
     let mut checks = Checks {
         exact,
         ..Checks::default()
@@ -614,16 +678,12 @@ fn replay_blocks(start: usize, end: usize, exact: bool, math: &mut Math<'_>) {
                 read(pos, &format!("{layer}-{name}"))
             }
         };
-        let mut attention = (layer % 4 == 3).then(|| {
-            (
-                AttentionProjections::load(&mut shard, layer).unwrap(),
-                restore_attention(sparse_read),
-            )
-        });
+        let mut attention = (layer % 4 == 3)
+            .then(|| load_attention(&mut shard, layer, (!cold).then_some(sparse_read)));
         let mut gdn_state = attention
             .is_none()
-            .then(|| GdnReplay::restore(&mut shard, layer, floats));
-        for (pos, state) in (2050..=2053).zip(&mut states) {
+            .then(|| GdnReplay::load(&mut shard, layer, initial));
+        for (pos, state) in positions.clone().zip(&mut states) {
             let row = |n: &str| words(&read(pos, n), u16::from_le_bytes);
             if layer == 1 {
                 check_ple(ple.as_mut().unwrap(), pos, state, read);
@@ -684,8 +744,8 @@ fn replay_blocks(start: usize, end: usize, exact: bool, math: &mut Math<'_>) {
     }
     if end == 40 {
         let head = OutputHead::load(&mut shard).unwrap();
-        for (pos, state) in (2050..=2053).zip(&states) {
-            check_head(&head, state, pos, read, &mut checks);
+        for (pos, state) in positions.zip(&states) {
+            check_head(&head, state, pos, read, &mut checks, math);
         }
     }
     checks.finish();
