@@ -1,6 +1,7 @@
 //! SafeTensors-native weight provider, local Hugging Face snapshot confinement, and `WeightStore`.
 
 mod iq4;
+pub use iq4::IQ4_LEVELS;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;

@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 FORWARD_SHA = "f1f5a623788140dadf36605c6f2afbf0a2e8f1703f58d75f362324a4a4c572ee"
@@ -22,13 +23,13 @@ int ribn_position(const int64_t* device) {
         throw std::runtime_error("position capture failed");
     return pos >= 2050 && pos <= 2053 ? int(pos) : -1;
 }
-void ribn_save(int pos, const char* name, const void* ptr, size_t bytes) {
+void ribn_save(int pos, const std::string& name, const void* ptr, size_t bytes) {
     std::vector<char> buf(bytes);
     if (!ptr || cudaDeviceSynchronize() != cudaSuccess ||
         cudaMemcpy(buf.data(), ptr, bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
         throw std::runtime_error(std::string("capture failed: ") + name);
     const auto path = "capture/" + std::to_string(pos) + "-" + name;
-    if (std::getenv("RIBN_REPLAY") && std::string(name).find("project") == std::string::npos) {
+    if (std::getenv("RIBN_REPLAY") && name.find("-project-") == std::string::npos && !name.ends_with("-project")) {
         std::ifstream prior(path, std::ios::binary);
         std::vector<char> expected(bytes);
         if (!prior.read(expected.data(), bytes) || expected != buf)
@@ -119,6 +120,45 @@ HOOKS = {
         run_linear_bf16(c,lw.qsa.o,attn_out,out);
     });
 """,
+    1548: r"""
+            if (lw.idx == 0 || lw.idx == 3) {
+                const int pos = tokens == 1 ? ribn_position(state_->dev_pos) : -1;
+                if (pos >= 0) {
+                    if (is_exl3_moe || cache.active() || cvec_dir)
+                        throw std::runtime_error("unsupported MoE capture");
+                    const auto prefix = std::to_string(lw.idx) + "-";
+                    ribn_save(pos,prefix+"ids",top_idx.data,8*4);
+                    ribn_save(pos,prefix+"weights",top_wts.data,8*4);
+                    ribn_save(pos,prefix+"shared-logit",shared_gate.data,2);
+                    ribn_save(pos,prefix+"shared",shared_out.data,2048*2);
+                    ribn_save(pos,prefix+"routed",moe_acc.data,2048*4);
+                }
+            }
+""",
+    1635: r"""
+        if (coupled_pos >= 0) {
+            ribn_save(coupled_pos,coupled_name+"before",hc_state.data,8192*2);
+            ribn_save(coupled_pos,coupled_name+"attn-inject",inj.data,4*4);
+            ribn_save(coupled_pos,coupled_name+"projection",attn_out.data,2048*2);
+        }
+""",
+    1604: r"""
+    const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1 &&
+        (layer_idx == 0 || layer_idx == 3) ? ribn_position(state_->dev_pos) : -1;
+    const auto coupled_name = std::to_string(layer_idx) + "-";
+""",
+    1656: r"""
+        if (coupled_pos >= 0) {
+            ribn_save(coupled_pos,coupled_name+"residual",hc_state.data,8192*2);
+            ribn_save(coupled_pos,coupled_name+"normed",hc_norm.data,8192*2);
+            ribn_save(coupled_pos,coupled_name+"mixed",x.data,2048*2);
+            ribn_save(coupled_pos,coupled_name+"inject",inj.data,4*4);
+        }
+""",
+    1662: r"""
+        if (coupled_pos >= 0)
+            ribn_save(coupled_pos,coupled_name+"after",hc_state.data,8192*2);
+""",
     1315: r"""
             if (capture_qsa >= 0) {
                 const int len = capture_qsa+1;
@@ -135,15 +175,35 @@ HOOKS = {
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
+    parser.add_argument(
+        "--model-dir",
+        type=Path,
+        help="verify shard 1 and index packed expert weights (gguf 0.19.0)",
+    )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
     source = path.read_bytes()
     if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
         parser.error("expected pristine pinned forward.cpp")
+    if args.model_dir:
+        from qwen4_inventory import Directory, directory_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "directory"
+            header.write_bytes(directory_bytes(0, args.model_dir))
+            entries = Directory(header).entries
     lines = source.decode().splitlines(keepends=True)
     for line, hook in sorted(HOOKS.items(), reverse=True):
         lines.insert(line - 1, hook)
     (args.source / "capture").mkdir(mode=0o700)
+    if args.model_dir:
+        manifest = {
+            name: [kind, offset, size]
+            for offset, name, kind, size in entries
+            if name.startswith(("blk.0.", "blk.3."))
+        }
+        with (args.source / "capture/weights.json").open("x") as file:
+            json.dump(manifest, file)
     ids = [100 + (i * 197 + i // 19) % 30000 for i in range(2055)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)

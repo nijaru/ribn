@@ -207,7 +207,7 @@ pub fn f32_to_fp16(value: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7c00; // Overflow to infinity
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign; // Underflow to signed zero
     }
     if unbiased < -14 {

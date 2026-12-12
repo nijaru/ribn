@@ -27,11 +27,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
    and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
-   checks the first GDN and sparse attention cores on four real decode
-   positions. Seppia still supplies the projections and the full forward.
-   Next test a coupled layer path where Ribn output feeds the next operation,
-   including residual mixing and expert routing. Check divergence on common
-   histories before timing or choosing a backend.
+   checks the first GDN and sparse attention cores through residual mixing,
+   routing and expert execution on four real decode positions. Seppia still
+   supplies the attention projections and the full forward. Next replace the
+   projection handoff with Ribn's own packed projections, then check consecutive
+   layers on common histories before timing or choosing a backend.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
