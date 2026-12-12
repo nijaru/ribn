@@ -111,7 +111,11 @@ impl Shard {
         shape: &[usize],
         expert: Option<usize>,
     ) -> Result<Vec<u8>> {
-        let key = format!("blk.{layer}.{name}.weight");
+        let suffix = match name {
+            "ssm_a" | "ssm_dt.bias" => "",
+            _ => ".weight",
+        };
+        let key = format!("blk.{layer}.{name}{suffix}");
         let entry = self
             .entries
             .get(&key)

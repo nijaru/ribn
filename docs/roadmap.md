@@ -27,12 +27,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
    and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
-   checks the first GDN and sparse attention cores through residual mixing,
-   routing and expert execution on four real decode positions. That replay used
-   Seppia's attention projections. [Rust packed projections](../benchmarks/qwen4-qualification.md#packed-projection-cpu-check)
-   have an independent CPU arithmetic check. Next compare both sides of the
-   projection handoff on fresh captures, then check consecutive layers on common
-   histories before timing or choosing a backend.
+   checks native Rust projections and consecutive blocks 3–4 on four real
+   decode positions. Sparse and recurrent histories advance across positions,
+   but Seppia still supplies the input branches at each position. Next close
+   the upstream gap: compare input embeddings, PLE and the first blocks through
+   the block-3 boundary on common histories before timing or choosing a backend.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

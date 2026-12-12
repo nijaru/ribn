@@ -19,6 +19,11 @@ fn scale_min(b: &[u8], g: usize) -> (u8, u8) {
     }
 }
 
+// The pinned S8 tensor-core layout stores expanded K-quant subscales
+// in binary16, even though the scale multiplication itself runs in FP32.
+fn subscale(base: f32, scale: f32) -> f32 {
+    fp16_to_f32(ribn_core::dtype::f32_to_fp16(base * scale))
+}
 fn half(x: &[u8]) -> f32 {
     fp16_to_f32(u16::from_le_bytes([x[0], x[1]]))
 }
@@ -28,6 +33,9 @@ pub(super) struct Activation {
     values: [i32; 32],
 }
 pub(super) fn quantize(x: &[u16]) -> Result<Vec<Activation>> {
+    quantize_with(x, false)
+}
+pub(super) fn quantize_with(x: &[u16], routed: bool) -> Result<Vec<Activation>> {
     if x.iter().any(|&v| !bf(v).is_finite()) {
         return Err(RibnError::Execution("non-finite Q8 activation".into()));
     }
@@ -37,7 +45,13 @@ pub(super) fn quantize(x: &[u16]) -> Result<Vec<Activation>> {
         .iter()
         .map(|b| {
             let max = b.iter().map(|&v| bf(v).abs()).fold(0., f32::max);
-            let inv = if max > 0. { 127. / max } else { 0. };
+            let inv = if max == 0. {
+                0.
+            } else if routed {
+                127. * max.recip()
+            } else {
+                127. / max
+            };
             Activation {
                 scale: max * (1. / 127.),
                 values: b.map(|v| {
@@ -55,89 +69,143 @@ pub(super) fn quantize(x: &[u16]) -> Result<Vec<Activation>> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
-    Q8,
+    Q8(usize),
     Q5K,
     Q6K,
     Iq4Xs,
 }
-impl Format {
-    fn bytes(self) -> usize {
-        match self {
-            Self::Q8 => 34,
-            Self::Q5K => 176,
-            Self::Q6K => 210,
-            Self::Iq4Xs => 136,
-        }
+// Four interleaved accumulators within each split, then a second
+// four-way reduction across splits. Counts are for single-row sm_89.
+fn q8_row(row: &[u8], x: &[Activation], splits: usize) -> f32 {
+    fn reduce(v: [f32; 4]) -> f32 {
+        (v[0] + v[1]) + (v[2] + v[3])
     }
-    fn dot(self, b: &[u8], xs: &[Activation]) -> f32 {
-        if matches!(self, Self::Q8) {
-            let dot: i32 = xs[0]
+    let per = x.len() / splits;
+    let mut partial = [0.; 4];
+    for (s, chunk) in x.chunks_exact(per).enumerate() {
+        let mut lanes = [0.; 4];
+        for (i, a) in chunk.iter().enumerate() {
+            let offset = (s * per + i) * 34;
+            let b = &row[offset..offset + 34];
+            let dot: i32 = a
                 .values
                 .iter()
                 .zip(&b[2..])
                 .map(|(x, &w)| x * i32::from(w.cast_signed()))
                 .sum();
-            return (xs[0].scale * half(b)) * dot as f32;
+            lanes[i % 4] = (a.scale * half(b)).mul_add(dot as f32, lanes[i % 4]);
         }
-        let mut sum = 0.;
-        for (g, x) in xs.iter().enumerate() {
-            let mut dot = 0;
-            let scale = match self {
-                Self::Q8 => unreachable!(),
-                Self::Q5K => {
-                    let (scale, min) = scale_min(b, g);
-                    for (i, &a) in x.values.iter().enumerate() {
-                        let low = (b[48 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
-                        let high = (b[16 + i] >> g) & 1;
-                        dot += a * i32::from(low | (high << 4));
-                    }
-                    sum -= half(&b[2..])
-                        * f32::from(min)
-                        * x.scale
-                        * x.values.iter().sum::<i32>() as f32;
-                    half(b) * f32::from(scale)
-                }
-                Self::Q6K => {
-                    // Two independent 16-element scales per activation group.
-                    for (j, &a) in x.values.iter().enumerate() {
-                        let lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
-                        let hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
-                        dot += a
-                            * (i32::from(lo | hi << 4) - 32)
-                            * i32::from(b[192 + g * 2 + j / 16].cast_signed());
-                    }
-                    half(&b[208..])
-                }
-                Self::Iq4Xs => {
-                    let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
-                    let hi = (b[2 + g / 4] >> (g % 4 * 2)) & 3;
-                    for (j, &a) in x.values.iter().enumerate() {
-                        let code = (b[8 + 16 * g + j % 16] >> (j / 16 * 4)) & 15;
-                        dot += a * i32::from(IQ4_LEVELS[usize::from(code)]);
-                    }
-                    half(b) * (f32::from(lo | hi << 4) - 32.)
-                }
-            };
-            sum += (scale * x.scale) * dot as f32;
+        if splits == 1 {
+            return lanes.into_iter().sum();
         }
-        sum
+        partial[s % 4] += reduce(lanes);
+    }
+    reduce(partial)
+}
+pub(super) fn tree_sum<const N: usize>(mut lanes: [f32; N]) -> f32 {
+    const {
+        assert!(N.is_power_of_two());
+    }
+    let mut width = N / 2;
+    while width > 0 {
+        for i in 0..width {
+            lanes[i] += lanes[i + width];
+        }
+        width /= 2;
+    }
+    lanes[0]
+}
+impl Format {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Q8(_) => 34,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+            Self::Iq4Xs => 136,
+        }
+    }
+    fn dot(self, row: &[u8], x: &[Activation]) -> f32 {
+        if let Self::Q8(splits) = self {
+            return q8_row(row, x, splits);
+        }
+        let mut lanes = [0f32; 32];
+        for (block, (b, xs)) in row
+            .chunks_exact(self.bytes())
+            .zip(x.as_chunks::<8>().0)
+            .enumerate()
+        {
+            for (g, x) in xs.iter().enumerate() {
+                match self {
+                    Self::Q8(_) => unreachable!(),
+                    Self::Q5K => {
+                        let mut dot = 0;
+                        let (scale, min) = scale_min(b, g);
+                        for (i, &a) in x.values.iter().enumerate() {
+                            let low = (b[48 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+                            let high = (b[16 + i] >> g) & 1;
+                            dot += a * i32::from(low | (high << 4));
+                        }
+
+                        let min = subscale(half(&b[2..]), f32::from(min));
+                        let scale = subscale(half(b), f32::from(scale));
+                        let acc = &mut lanes[g % 4];
+                        let y = (-min).mul_add(x.scale * x.values.iter().sum::<i32>() as f32, *acc);
+                        *acc = (scale * x.scale).mul_add(dot as f32, y);
+                    }
+                    Self::Q6K => {
+                        // Two independent 16-element scales per activation group.
+                        let mut dots = [0i32; 2];
+                        for (j, &a) in x.values.iter().enumerate() {
+                            let lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
+                            let hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
+                            dots[j / 16] += a * (i32::from(lo | hi << 4) - 32);
+                        }
+                        let scale = |i: usize| {
+                            subscale(half(&b[208..]), f32::from(b[192 + g * 2 + i].cast_signed()))
+                        };
+                        let pair = scale(0).mul_add(dots[0] as f32, scale(1) * dots[1] as f32);
+
+                        lanes[0] = x.scale.mul_add(pair, lanes[0]);
+                    }
+                    Self::Iq4Xs => {
+                        let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
+                        let hi = (b[2 + g / 4] >> (g % 4 * 2)) & 3;
+                        let scale = half(b) * (f32::from(lo | hi << 4) - 32.);
+                        let mut dots = [0; 2];
+                        for (j, &a) in x.values.iter().enumerate() {
+                            let code = (b[8 + 16 * g + j % 16] >> (j / 16 * 4)) & 15;
+                            dots[j / 8 % 2] += a * i32::from(IQ4_LEVELS[usize::from(code)]);
+                        }
+                        for (i, dot) in dots.into_iter().enumerate() {
+                            let acc = &mut lanes[block * 4 + g % 2 * 2 + i];
+                            *acc = (scale * x.scale).mul_add(dot as f32, *acc);
+                        }
+                    }
+                }
+            }
+        }
+        if matches!(self, Self::Iq4Xs) {
+            tree_sum(lanes)
+        } else {
+            lanes[..4].iter().sum()
+        }
     }
     pub(super) fn project(self, data: &[u8], x: &[Activation], rows: usize) -> Result<Vec<f32>> {
-        let stride = if matches!(self, Self::Q8) { 1 } else { 8 };
+        let stride = if matches!(self, Self::Q8(_)) { 1 } else { 8 };
         let width = x.len() / stride * self.bytes();
-        if width == 0 || !x.len().is_multiple_of(stride) || data.len() != width * rows {
+        if (matches!(self, Self::Iq4Xs) && x.len() > 64)
+            || matches!(self,Self::Q8(n) if !n.is_power_of_two() || !x.len().is_multiple_of(n))
+            || width == 0
+            || !x.len().is_multiple_of(stride)
+            || data.len() != width * rows
+        {
             return Err(RibnError::TensorFormat(
                 "wrong packed Qwen4 matrix size".into(),
             ));
         }
         data.chunks_exact(width)
             .map(|row| {
-                let y = row
-                    .chunks_exact(self.bytes())
-                    .zip(x.chunks_exact(stride))
-                    .map(|(b, xs)| self.dot(b, xs))
-                    .sum();
-                let y = round(y);
+                let y = round(self.dot(row, x));
                 if !y.is_finite() {
                     return Err(RibnError::Execution("non-finite packed projection".into()));
                 }
@@ -213,6 +281,16 @@ mod tests {
     }
 
     #[test]
+    fn expanded_scales_round_before_activation_products() {
+        // Exactly halfway between two FP16 values, ties to even.
+        assert_eq!(
+            subscale(1.000_976_6, 3.).to_bits(),
+            3.003_906_3f32.to_bits()
+        );
+        assert_eq!(tree_sum([1e8, 1., -1e8, 2.]).to_bits(), 3f32.to_bits());
+    }
+
+    #[test]
     fn packed_dot_products() {
         let x: Vec<_> = (0..256)
             .map(|i| {
@@ -227,11 +305,11 @@ mod tests {
         for (format, expected) in [
             (Format::Iq4Xs, -6760.75f32),
             (Format::Q6K, -340_377. / 32.),
-            (Format::Q8, 601.6875),
+            (Format::Q8(1), 601.6875),
             (Format::Q5K, 15948.125),
         ] {
             let b = block(format.bytes());
-            let act = if matches!(format, Format::Q8) {
+            let act = if matches!(format, Format::Q8(_)) {
                 &q[..1]
             } else {
                 &q

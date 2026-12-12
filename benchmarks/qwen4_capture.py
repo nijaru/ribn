@@ -65,12 +65,13 @@ void ribn_project(int pos, const std::string& name, void* input, void* output, L
 HOOKS = {
     1: HELPER,
     878: r"""
-    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && gdn_idx == 0
+    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && (lw.idx == 0 || lw.idx == 4)
         ? ribn_position(state_->dev_pos) : -1;
+    const std::string gdn_prefix = lw.idx == 4 ? "4-" : "";
     if (capture_gdn >= 0) {
         if (use_deferred || !lw.gdn.a_is_neg_exp || shape.head_map != kernels::gdn::HeadMap::tiled)
             throw std::runtime_error("unsupported GDN capture");
-        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_gdn,n,p,bytes);};
+        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_gdn,gdn_prefix+n,p,bytes);};
         save("x",qkv_in,8192*2);
         save("z",z_in,4096*2);
         save("a",merged_ba ? ba.data+32 : a.data,32*2);
@@ -85,13 +86,13 @@ HOOKS = {
 """,
     976: r"""
     if (capture_gdn >= 0) {
-        ribn_save(capture_gdn,"conv",qkv_conv.data,8192*2);
-        ribn_save(capture_gdn,"carry",rec_s,32*128*128*4);
-        ribn_save(capture_gdn,"gated",core_out.data,4096*2);
+        ribn_save(capture_gdn,gdn_prefix+"conv",qkv_conv.data,8192*2);
+        ribn_save(capture_gdn,gdn_prefix+"carry",rec_s,32*128*128*4);
+        ribn_save(capture_gdn,gdn_prefix+"gated",core_out.data,4096*2);
     }
 """,
     977: r"""
-    ribn_project(capture_gdn,"gated",core_out.data,out.data,[&]{
+    if (lw.idx == 0) ribn_project(capture_gdn,"gated",core_out.data,out.data,[&]{
         run_linear_bf16(c,lw.gdn.out,core_out,out);
     });
 """,
@@ -120,7 +121,7 @@ HOOKS = {
     });
 """,
     1548: r"""
-            if (lw.idx == 0 || lw.idx == 3) {
+            if (lw.idx == 0 || lw.idx == 3 || lw.idx == 4) {
                 const int pos = tokens == 1 ? ribn_position(state_->dev_pos) : -1;
                 if (pos >= 0) {
                     if (is_exl3_moe || cache.active() || cvec_dir)
@@ -134,6 +135,10 @@ HOOKS = {
                 }
             }
 """,
+    1629: r"""
+        if (coupled_pos >= 0)
+            ribn_save(coupled_pos,coupled_name+"attn-input",x.data,2048*2);
+""",
     1635: r"""
         if (coupled_pos >= 0) {
             ribn_save(coupled_pos,coupled_name+"before",hc_state.data,8192*2);
@@ -143,7 +148,7 @@ HOOKS = {
 """,
     1604: r"""
     const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1 &&
-        (layer_idx == 0 || layer_idx == 3) ? ribn_position(state_->dev_pos) : -1;
+        (layer_idx == 0 || layer_idx == 3 || layer_idx == 4) ? ribn_position(state_->dev_pos) : -1;
     const auto coupled_name = std::to_string(layer_idx) + "-";
 """,
     1656: r"""

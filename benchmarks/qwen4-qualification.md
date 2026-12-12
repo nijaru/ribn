@@ -163,7 +163,9 @@ and reads one selected expert at a time. It is not a general GGUF loader or
 a substitute for the full payload hashes. The 911 offsets and lengths matched
 `gguf==0.19.0` on the pinned public header.
 
-A separate CPU check used bounded public ranges for nine complete matrices:
+The earlier CPU check at `965c848` used bounded public ranges for nine
+complete matrices. It tested the file encodings before the execution-time
+conversions below, not the current replay arithmetic:
 block 0 Q5_K QKV+gate, Q8_0 beta+alpha and output; block 3 Q8_0 query+gate,
 key, value and output, plus both BF16 index projections. A disposable harness
 remapped their offsets to a compact file; it did not open a full checkpoint.
@@ -176,7 +178,7 @@ cast to FP32 then rounded to BF16. Use zero-based channel `i` and two inputs:
 
 For quantized weights, independently round activations per 32 values:
 `rint(x * (127 / maxabs))` with FP32 scaling and ties to even, then
-multiply by `maxabs * float32(1/127)`. Index projections use BF16 directly.
+multiply by `maxabs * float32(1/127)`. That check used BF16 index projections directly.
 Of 26,304 outputs per input, one query+gate value differed on the first
 input and four QKV+gate values on the second. Worst per-matrix relative L2
 was 6.63e-5 and 3.36e-5 respectively. This checks packed arithmetic, not
@@ -221,7 +223,7 @@ it injects the update into four captured residual branches, normalizes and
 mixes them, chooses eight experts, runs their packed IQ4_XS gate/up and
 Q4_K down matrices plus the shared Q8_0 expert, and updates the branches.
 It reads only selected expert slices from the verified first shard.
-Neither block feeds another block. Each position starts from its own
+In this control each position starts from its own
 captured pre-injection branches and attention injection coefficients.
 
 The initial global FP32 softmax passed the isolated attention limits but
@@ -234,16 +236,43 @@ further reduced feed-forward differences.
 
 | Across both blocks, four positions each | Worst error | Limit |
 | --- | ---: | ---: |
-| Router weights on identical inputs, max absolute | 6.41e-7 | 1e-5 |
+| Router weights on identical inputs, max absolute | 1.50e-8 | 1e-5 |
 | Injected residual, relative L2 | 0 | 1e-2 |
-| Mixed router input, relative L2 | 6.74e-4 | 1e-2 |
-| Coupled router weights, max absolute | 5.49e-5 | 1e-2 |
-| Combined expert update, relative L2 | 7.12e-3 | 2e-2 |
-| Final four branches, relative L2 | 2.96e-3 | 1e-2 |
+| Mixed router input, relative L2 | 0 | 1e-2 |
+| Coupled router weights, max absolute | 1.50e-8 | 1e-2 |
+| Combined expert update, relative L2 | 0 | 2e-2 |
+| Final four branches, relative L2 | 0 | 1e-2 |
 
 Both router checks require identical ordered top-eight IDs; all 64 matched
 in each check. The identical-input shared gate logit also matched in BF16.
 This small sample does not establish routing stability across the model.
+
+**Native projections and consecutive blocks.** On the same four positions,
+`native_inputs` starts from each block's pre-attention branches. All mixed
+inputs and projected GDN and sparse rows matched numerically for blocks 0
+and 3. `native_output_to_experts` replaces the live Seppia output projection
+with Rust on the emitted heads. It reproduced the control table above.
+
+`consecutive_blocks` starts with block 3's captured branches at each position.
+Rust runs sparse attention, residual mixing and experts, then feeds those
+branches directly into recurrent block 4. Both histories start at 2050 and
+advance without reloading. The test reads projections, norms, convolution
+and recurrence parameters, routers and expert weights from shard one.
+It checks that the reference has no intervening branch transformation.
+
+- All 2,048 ordered sparse ranks, new FP8 KV rows and pooled keys matched.
+- Both layers' input mixes and output projections had zero relative L2.
+  All 64 ordered expert IDs and all eight final BF16 branch arrays matched
+  exactly. Worst block-4 FP32 carry relative L2 was 1.44e-7 (limit 1e-4).
+- The file stores BF16 index weights, but the pinned dense INT8 profile
+  converts them to one scale per row at load. Using BF16 directly missed
+  the index-key limit (1.27% versus 1%). The reference also stores expanded
+  Q5_K and Q6_K scales in FP16. Matching those conversions, split reductions
+  and routed activation rounding removed rank and expert differences.
+
+These are CPU replay results against a CUDA reference, not Ribn CUDA
+execution. They do not cover the preceding embedding and PLE path, later
+layers, logits, or free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
@@ -275,14 +304,6 @@ cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 RIBN_QWEN4_SHARD="$MODEL" cargo test -p ribn-models --test qwen4_experts -- \
   --include-ignored --nocapture
 ```
-
-The results above for captured replay used Seppia's projections and the
-original manifest-based weight reads. The current tests read the shard
-directly. Two additional gates are **pending** on fresh captures:
-`native_inputs` compares attention mixing plus Rust input projections to
-the captured per-head inputs; `native_output_to_experts` takes emitted Rust
-heads through Rust output projections and the same coupled expert checks.
-They test each side separately, not a continuous Rust forward.
 
 ### Hybrid continuation state
 
