@@ -1,18 +1,14 @@
 //! Single-token CPU reference for the pinned GGUF feed-forward path.
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
-use super::Activation as Pointwise;
 use super::packed::{Activation, Format, down_q4, quantize, quantize_with, round, tree_sum};
 use super::shard::{Kind, Shard};
+use super::{Math, Pointwise};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_core::{Result, RibnError};
 
 pub type Hidden = [u16; 2048];
 pub type Branches = [Hidden; 4];
-
-fn sigmoid(x: f32) -> f32 {
-    1. / (1. + (-x).exp())
-}
 
 /// Inject the same projected update into four independently weighted branches.
 pub fn inject(state: &mut Branches, update: &Hidden, weights: [f32; 4]) {
@@ -24,8 +20,11 @@ pub fn inject(state: &mut Branches, update: &Hidden, weights: [f32; 4]) {
 }
 
 pub(super) fn normalize(state: &Branches, weights: &[f32]) -> Vec<u16> {
-    let mut normalized = Vec::with_capacity(8192);
-    for (branch, weight) in state.iter().zip(weights.as_chunks::<2048>().0) {
+    normalize_with(state, weights, &mut Pointwise::host)
+}
+
+fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<'_>) -> Vec<u16> {
+    let mut inv = state.each_ref().map(|branch| {
         // Match the grouped RMS reduction before BF16 and Q8 rounding:
         // eight channels per lane, 32 lanes per warp, then four warp pairs.
         let mut sums = [0f32; 8];
@@ -47,7 +46,11 @@ pub(super) fn normalize(state: &Branches, weights: &[f32]) -> Vec<u16> {
             .iter()
             .map(|p| p[0] + p[1])
             .sum::<f32>();
-        let inv = f64::from(ss / 2048. + super::EPS).sqrt().recip() as f32;
+        ss / 2048. + super::EPS
+    });
+    math(Pointwise::Rsqrt, &mut inv);
+    let mut normalized = Vec::with_capacity(8192);
+    for ((branch, weight), inv) in state.iter().zip(weights.as_chunks::<2048>().0).zip(inv) {
         normalized.extend(
             branch
                 .iter()
@@ -94,21 +97,17 @@ impl Mixer {
     /// Normalize each branch separately. The fused down projection ends with
     /// four injection logits, not additional low-rank hidden channels.
     pub fn mix(&self, state: &Branches) -> Result<(Hidden, [f32; 4])> {
-        self.mix_with(state, Pointwise::host)
+        self.mix_with(state, &mut Pointwise::host)
     }
 
-    pub fn mix_with(
-        &self,
-        state: &Branches,
-        mut activate: impl FnMut(Pointwise, &mut [f32]),
-    ) -> Result<(Hidden, [f32; 4])> {
-        let normalized = normalize(state, &self.norm);
+    pub fn mix_with(&self, state: &Branches, math: &mut Math<'_>) -> Result<(Hidden, [f32; 4])> {
+        let normalized = normalize_with(state, &self.norm, math);
         let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
         let mut inject = std::array::from_fn(|i| raw[256 + i] * 0.25);
-        activate(Pointwise::Sigmoid, &mut inject);
+        math(Pointwise::Sigmoid, &mut inject);
         let inject = inject.map(|x| 2. * x);
         Ok((
-            mix_branches(&normalized, &raw, Format::Q6K, &self.up_q6, activate)?,
+            mix_branches(&normalized, &raw, Format::Q6K, &self.up_q6, math)?,
             inject,
         ))
     }
@@ -119,13 +118,13 @@ fn mix_branches(
     raw: &[f32],
     format: Format,
     up: &[u8],
-    mut activate: impl FnMut(Pointwise, &mut [f32]),
+    math: &mut Math<'_>,
 ) -> Result<Hidden> {
     let mut lo: Vec<_> = raw[..256].iter().map(|v| v * 0.25).collect();
-    activate(Pointwise::Silu, &mut lo);
+    math(Pointwise::Silu, &mut lo);
     let lo: Vec<_> = lo.into_iter().map(bits).collect();
     let mut gates = format.project(up, &quantize(&lo)?, 8192)?;
-    activate(Pointwise::Sigmoid, &mut gates);
+    math(Pointwise::Sigmoid, &mut gates);
     let mixed = std::array::from_fn(|j| {
         let v = |branch: usize| {
             let i = j + 2048 * branch;
@@ -164,7 +163,13 @@ impl OutputHead {
     pub fn mix(&self, state: &Branches) -> Result<Hidden> {
         let normalized = normalize(state, &self.norm);
         let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
-        mix_branches(&normalized, &raw, Format::Q8(1), &self.up, Pointwise::host)
+        mix_branches(
+            &normalized,
+            &raw,
+            Format::Q8(1),
+            &self.up,
+            &mut Pointwise::host,
+        )
     }
     pub fn logits(&self, x: &Hidden) -> Result<Vec<f32>> {
         Format::Q6K.project(&self.vocab, &quantize(x)?, 248_320)
@@ -200,17 +205,23 @@ impl Router {
             shared: convert(shard.floats(layer, "ffn_gate_inp_shexp", &[2048])?),
         })
     }
-    pub fn dispatch(&self, x: &Hidden) -> Result<Routing> {
+    pub fn dispatch(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Routing> {
         route(
             x,
             self.weights.as_chunks::<2048>().0.try_into().unwrap(),
             self.shared.as_slice().try_into().unwrap(),
+            math,
         )
     }
 }
 
 /// Scale only the selected logits to unit mass. Shared gating is independent.
-pub fn route(x: &Hidden, router: &[Hidden; 256], shared: &Hidden) -> Result<Routing> {
+pub fn route(
+    x: &Hidden,
+    router: &[Hidden; 256],
+    shared: &Hidden,
+    math: &mut Math<'_>,
+) -> Result<Routing> {
     let dot = |w: &Hidden| {
         x.as_chunks::<256>()
             .0
@@ -232,12 +243,11 @@ pub fn route(x: &Hidden, router: &[Hidden; 256], shared: &Hidden) -> Result<Rout
     scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut experts: [(usize, f32); 8] = scores[..8].try_into().unwrap();
     let best = experts[0].1;
-    for (_, s) in &mut experts {
-        *s = (*s - best).exp();
-    }
-    let inv = tree_sum(experts.map(|p| p.1)).recip();
-    for (_, s) in &mut experts {
-        *s *= inv;
+    let mut mass = experts.map(|(_, score)| score - best);
+    math(Pointwise::Exp, &mut mass);
+    let inv = tree_sum(mass).recip();
+    for ((_, s), value) in experts.iter_mut().zip(mass) {
+        *s = value * inv;
     }
     Ok(Routing {
         experts,
@@ -253,15 +263,22 @@ pub struct Expert {
     pub down: Vec<u8>,
 }
 impl Expert {
-    fn forward(&self, x: &[Activation], shared: bool) -> Result<Vec<f32>> {
+    fn forward(&self, x: &[Activation], shared: bool, math: &mut Math<'_>) -> Result<Vec<f32>> {
         let first = if shared { Format::Q8(8) } else { Format::Iq4Xs };
-        let gate = first.project(&self.gate, x, 512)?;
+        let mut gate = first.project(&self.gate, x, 512)?;
         let up = first.project(&self.up, x, 512)?;
-        let act: Vec<_> = gate
-            .into_iter()
-            .zip(up)
-            .map(|(g, u)| bits(g * sigmoid(g) * u))
-            .collect();
+        // Shared dense SiLU divides directly. Routed SwiGLU rounds the
+        // sigmoid first, then multiplies the gate and up values in order.
+        if shared {
+            math(Pointwise::Silu, &mut gate);
+        } else {
+            let mut sig = gate.clone();
+            math(Pointwise::Sigmoid, &mut sig);
+            for (g, s) in gate.iter_mut().zip(sig) {
+                *g *= s;
+            }
+        }
+        let act: Vec<_> = gate.into_iter().zip(up).map(|(g, u)| bits(g * u)).collect();
         if shared {
             Format::Q8(1).project(&self.down, &quantize(&act)?, 2048)
         } else {
@@ -274,19 +291,20 @@ pub fn combine(
     x: &Hidden,
     routing: &Routing,
     shared: &Expert,
+    math: &mut Math<'_>,
     mut load: impl FnMut(usize) -> Result<Expert>,
 ) -> Result<Hidden> {
     let act = quantize(x)?;
-    let shared = shared.forward(&act, true)?;
+    let shared = shared.forward(&act, true, math)?;
     let act = quantize_with(x, true)?;
     let mut routed = [[0.; 2048]; 2];
     for (rank, (id, weight)) in routing.experts.into_iter().enumerate() {
-        let values = load(id)?.forward(&act, false)?;
+        let values = load(id)?.forward(&act, false, math)?;
         for (dst, v) in routed[rank % 2].iter_mut().zip(values) {
             *dst += weight * v;
         }
     }
-    let gate = sigmoid(routing.shared_logit);
+    let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit);
     let combined =
         std::array::from_fn(|i| bits(gate.mul_add(shared[i], round(routed[0][i] + routed[1][i]))));
     if combined.iter().any(|&v| !bf(v).is_finite()) {

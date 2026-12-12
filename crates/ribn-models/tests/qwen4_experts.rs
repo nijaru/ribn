@@ -1,7 +1,7 @@
 //! Replay isolated projections and consecutive blocks against the same decode histories.
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_models::arch::qwen4::{
-    Activation,
+    Math, Pointwise,
     experts::{Branches, Hidden, Mixer, OutputHead, Router, combine, inject, route},
     projections::{AttentionProjections, GdnProjections},
     shard::Shard,
@@ -120,7 +120,7 @@ fn replay(native: bool) {
             let reference = floats("weights");
             assert_eq!(reference.len(), 8);
             assert!(reference.iter().all(|v| v.is_finite()));
-            let dispatch = |x: &Hidden| router.dispatch(x).unwrap();
+            let dispatch = |x: &Hidden| router.dispatch(x, &mut Pointwise::host).unwrap();
             let check = |routes: &[(usize, f32); 8]| {
                 assert!(routes.iter().all(|p| p.1.is_finite()));
                 let same = routes.iter().map(|p| p.0 as u32).eq(ids.iter().copied());
@@ -161,7 +161,7 @@ fn replay(native: bool) {
             if !ordered {
                 eprintln!("expected {ids:?} got {:?}", routing.experts());
             }
-            let update = combine(&mixed, &routing, &shared, |id| {
+            let update = combine(&mixed, &routing, &shared, &mut Pointwise::host, |id| {
                 weights.expert(layer, Some(id))
             })
             .unwrap();
@@ -195,14 +195,14 @@ fn tied_experts_are_stable_and_shared_gate_is_separate() {
     let mut router = vec![[0; 2048]; 256];
     let mut x = [0; 2048];
     x[0] = bits(1.);
-    let result = route(&x, fixed(&router), &x).unwrap();
+    let result = route(&x, fixed(&router), &x, &mut Pointwise::host).unwrap();
     assert_eq!(result.shared_logit().to_bits(), 1f32.to_bits());
     for (i, (id, w)) in result.experts().iter().copied().enumerate() {
         assert_eq!(id, i);
         assert_eq!(w.to_bits(), 0.125f32.to_bits());
     }
     router[255][0] = bits(f32::NAN);
-    assert!(route(&x, fixed(&router), &x).is_err());
+    assert!(route(&x, fixed(&router), &x, &mut Pointwise::host).is_err());
 }
 
 // Each position starts from the live block-3 branches. Both histories
@@ -210,35 +210,25 @@ fn tied_experts_are_stable_and_shared_gate_is_separate() {
 #[test]
 #[ignore = "requires consecutive block capture and pinned first shard"]
 fn consecutive_blocks() {
-    replay_blocks(3, 5, Activation::host);
+    replay_blocks(3, 5, false, &mut Pointwise::host);
 }
 #[test]
 #[ignore = "requires eight-block capture and both verified shards"]
 fn from_tokens() {
-    replay_blocks(0, 8, Activation::host);
+    replay_blocks(0, 8, false, &mut Pointwise::host);
 }
 
 #[test]
 #[ignore = "requires RIBN_FULL capture and both verified shards"]
 fn token_to_logits() {
-    replay_blocks(0, 40, Activation::host);
+    replay_blocks(0, 40, false, &mut Pointwise::host);
 }
 
 // Keep the device control separate: the host gate must never pick it up
 // from the environment. The helper receives only Rust-computed operands.
 #[test]
 #[ignore = "requires full capture, both shards and the CUDA pointwise probe"]
-fn cuda_activation_prefix() {
-    replay_cuda_activations(10);
-}
-
-#[test]
-#[ignore = "requires full capture, both shards and the CUDA pointwise probe"]
-fn cuda_activation_token_to_logits() {
-    replay_cuda_activations(40);
-}
-
-fn replay_cuda_activations(end: usize) {
+fn cuda_pointwise_token_to_logits() {
     use std::io::{Read, Write};
     use std::process::{Command, Stdio};
 
@@ -250,10 +240,16 @@ fn replay_cuda_activations(end: usize) {
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     let mut bytes = Vec::new();
-    replay_blocks(0, end, |op, row| {
+    replay_blocks(0, 40, true, &mut |op, row| {
         let tag = match op {
-            Activation::Sigmoid => 0u32,
-            Activation::Silu => 1,
+            Pointwise::Sigmoid => 0u32,
+            Pointwise::Silu => 1,
+            Pointwise::Rsqrt => 2,
+            Pointwise::Exp2 => 3,
+            Pointwise::Exp => 4,
+            Pointwise::Softplus => 5,
+            Pointwise::Sin => 6,
+            Pointwise::Cos => 7,
         };
         bytes.clear();
         bytes.extend(tag.to_le_bytes());
@@ -275,6 +271,7 @@ fn replay_cuda_activations(end: usize) {
 // the gate reports final drift. Never substitute a captured row.
 #[derive(Default)]
 struct Checks {
+    exact: bool,
     failures: Vec<String>,
 }
 impl Checks {
@@ -282,6 +279,23 @@ impl Checks {
         if !ok {
             self.failures.push(location.to_string());
         }
+    }
+    fn routing(
+        &mut self,
+        layer: usize,
+        pos: usize,
+        experts: &[(usize, f32); 8],
+        read: impl Fn(usize, &str) -> Vec<u8>,
+    ) -> bool {
+        if self.exact {
+            let weights = words(&read(pos, &format!("{layer}-weights")), f32::from_le_bytes);
+            self.require(
+                experts.iter().map(|p| p.1).eq(weights),
+                format_args!("{layer}/{pos} routing weights"),
+            );
+        }
+        let expected = words(&read(pos, &format!("{layer}-ids")), u32::from_le_bytes);
+        experts.iter().map(|p| p.0 as u32).eq(expected)
     }
     fn finish(self) {
         if let Some(first) = self.failures.first() {
@@ -369,11 +383,14 @@ fn check_head(
         let wanted = top_eight(&expected);
         eprintln!("{pos} {label}: {top:?} vs {wanted:?}");
         checks.require(
-            error < 1e-3 && max < 0.01 && top == wanted,
+            error < 1e-3 && max < 0.01 && top == wanted && (!checks.exact || logits == expected),
             format_args!("{pos} {label} logits"),
         );
     }
-    checks.require(mixed_error < 0.01, format_args!("{pos} output mixer"));
+    checks.require(
+        mixed_error < 0.01 && (!checks.exact || hidden.as_slice() == reference),
+        format_args!("{pos} output mixer"),
+    );
 }
 
 fn restore_attention(sparse_read: impl Fn(usize, &str) -> Vec<u8>) -> AttentionHistory {
@@ -394,6 +411,7 @@ fn sparse_step(
     pos: usize,
     read: impl Fn(usize, &str) -> Vec<u8>,
     checks: &mut Checks,
+    math: &mut Math<'_>,
 ) -> Hidden {
     let mut heads = [[0; 256]; 16];
     let selected = cache
@@ -401,8 +419,15 @@ fn sparse_step(
             &attention.weights(),
             &attention.input(x).unwrap().input(),
             &mut heads,
+            math,
         )
         .unwrap();
+    if checks.exact {
+        checks.require(
+            heads.as_flattened() == words(&read(pos, "attention"), u16::from_le_bytes),
+            format_args!("{pos} sparse heads"),
+        );
+    }
     let (key, value) = cache.last_kv().unwrap();
     checks.require(
         key.as_flattened() == &read(pos, "kc")[pos * 512..]
@@ -479,7 +504,7 @@ impl GdnReplay {
         pos: usize,
         read: impl Fn(usize, &str) -> Vec<u8>,
         checks: &mut Checks,
-        activate: &mut impl FnMut(Activation, &mut [f32]),
+        math: &mut Math<'_>,
     ) -> Hidden {
         let Self {
             gdn,
@@ -495,14 +520,24 @@ impl GdnReplay {
             carry.as_mut_slice().try_into().unwrap(),
             &mut [[0; 128]; 64],
             &mut heads,
-            activate,
+            math,
         );
+        if checks.exact {
+            checks.require(
+                heads.as_flattened()
+                    == words(&read(pos, &format!("{prefix}gated")), u16::from_le_bytes),
+                format_args!("{prefix}{pos} recurrent heads"),
+            );
+        }
         let error = relative_f32(
             carry.as_flattened().as_flattened().iter().copied(),
             words(&read(pos, &format!("{prefix}carry")), f32::from_le_bytes).into_iter(),
         );
         eprintln!("{prefix}{pos} carry relative L2 {error:e}");
-        checks.require(error < 1e-4, format_args!("{prefix}{pos} carry"));
+        checks.require(
+            error < 1e-4 && (!checks.exact || error == 0.),
+            format_args!("{prefix}{pos} carry"),
+        );
         gdn.output(&heads).unwrap()
     }
 }
@@ -535,7 +570,26 @@ fn check_ple(
     );
 }
 
-fn replay_blocks(start: usize, end: usize, mut activate: impl FnMut(Activation, &mut [f32])) {
+fn initial_states(
+    start: usize,
+    shard: &mut Shard,
+    read: impl Fn(usize, &str) -> Vec<u8>,
+) -> Vec<Branches> {
+    (2050..=2053)
+        .map(|pos| {
+            if start == 0 {
+                [shard.embedding(token(pos)).unwrap(); 4]
+            } else {
+                *fixed(rows(&words(
+                    &read(pos, &format!("{start}-before")),
+                    u16::from_le_bytes,
+                )))
+            }
+        })
+        .collect()
+}
+
+fn replay_blocks(start: usize, end: usize, exact: bool, math: &mut Math<'_>) {
     let dir = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let read = |pos: usize, name: &str| std::fs::read(dir.join(format!("{pos}-{name}"))).unwrap();
@@ -543,16 +597,11 @@ fn replay_blocks(start: usize, end: usize, mut activate: impl FnMut(Activation, 
     let mut ple = (start == 0).then(|| restore_ple(&mut shard, &floats("ple-history")));
     // Process the four positions in order within each layer. Only one block's
     // matrices and history are resident; branches are never reloaded mid-pass.
-    let mut states: Vec<Branches> = (2050..=2053)
-        .map(|pos| {
-            if start == 0 {
-                [shard.embedding(token(pos)).unwrap(); 4]
-            } else {
-                *fixed(rows(&words(&read(pos, "3-before"), u16::from_le_bytes)))
-            }
-        })
-        .collect();
-    let mut checks = Checks::default();
+    let mut states = initial_states(start, &mut shard, read);
+    let mut checks = Checks {
+        exact,
+        ..Checks::default()
+    };
     for layer in start..end {
         let attn = Mixer::attention(&mut shard, layer).unwrap();
         let ffn = Mixer::feed_forward(&mut shard, layer).unwrap();
@@ -588,39 +637,47 @@ fn replay_blocks(start: usize, end: usize, mut activate: impl FnMut(Activation, 
                 state.as_flattened() == before,
                 format_args!("{layer}/{pos} branch input"),
             );
-            let (x, coeff) = attn.mix_with(state, &mut activate).unwrap();
+            let (x, coeff) = attn.mix_with(state, math).unwrap();
             let input_err = relative(&x, &row(&format!("{layer}-attn-input")));
             let projected = if let Some((weights, cache)) = &mut attention {
-                sparse_step(cache, weights, &x, pos, sparse_read, &mut checks)
+                sparse_step(cache, weights, &x, pos, sparse_read, &mut checks, math)
             } else {
                 gdn_state
                     .as_mut()
                     .unwrap()
-                    .step(&x, pos, read, &mut checks, &mut activate)
+                    .step(&x, pos, read, &mut checks, math)
             };
             let proj_err = relative(&projected, &row(&format!("{layer}-projection")));
             inject(state, &projected, coeff);
             let residual_err = relative(state.as_flattened(), &row(&format!("{layer}-residual")));
-            let (mixed, add) = ffn.mix_with(state, &mut activate).unwrap();
+            let (mixed, add) = ffn.mix_with(state, math).unwrap();
             let mix_err = relative(&mixed, &row(&format!("{layer}-mixed")));
-            let routing = router.dispatch(&mixed).unwrap();
-            let expected = words(&read(pos, &format!("{layer}-ids")), u32::from_le_bytes);
-            let same = routing.experts().iter().map(|p| p.0 as u32).eq(expected);
-            let update = combine(&mixed, &routing, &shared_expert, |id| {
+            let routing = router.dispatch(&mixed, math).unwrap();
+            let same = checks.routing(layer, pos, routing.experts(), read);
+            let update = combine(&mixed, &routing, &shared_expert, math, |id| {
                 shard.expert(layer, Some(id))
             })
             .unwrap();
             inject(state, &update, add);
-            let after = relative(state.as_flattened(), &row(&format!("{layer}-after")));
+            let expected_after = row(&format!("{layer}-after"));
+            let after = relative(state.as_flattened(), &expected_after);
             eprintln!(
                 "{layer}/{pos}: input {input_err:e}, projected {proj_err:e}, residual {residual_err:e}, mixed {mix_err:e}, ids {same}, after {after:e}"
             );
+            if exact {
+                checks.require(
+                    [input_err, proj_err, residual_err, mix_err]
+                        .iter()
+                        .all(|&e| e == 0.),
+                    format_args!("{layer}/{pos} mixer or projection"),
+                );
+            }
             checks.require(
                 same && input_err < 0.01 && proj_err < 0.01 && after < 0.01,
                 format_args!("{layer}/{pos} routing or projection"),
             );
             checks.require(
-                state.as_flattened() == row(&format!("{layer}-after")),
+                state.as_flattened() == expected_after,
                 format_args!("{layer}/{pos} residual bytes"),
             );
         }

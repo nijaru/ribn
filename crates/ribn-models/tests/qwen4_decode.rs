@@ -99,7 +99,7 @@ fn recurrent_continuation() {
             state.as_mut_slice().try_into().unwrap(),
             &mut conv,
             &mut gated,
-            ribn_models::arch::qwen4::Activation::host,
+            &mut ribn_models::arch::qwen4::Pointwise::host,
         );
         c.check("conv", conv.iter().flatten().copied().map(bf), 0.001);
         c.check("carry", state.iter().flatten().flatten().copied(), 0.0001);
@@ -138,6 +138,7 @@ fn sparse_continuation() {
                     index_key: fixed(&c.bf16("ik")),
                 },
                 &mut out,
+                &mut ribn_models::arch::qwen4::Pointwise::host,
             )
             .unwrap();
         let (k, v) = cache.last_kv().unwrap();
@@ -206,7 +207,7 @@ fn recurrent_uses_tiled_keys_and_shifts_raw_history() {
         state.as_mut_slice().try_into().unwrap(),
         &mut conv,
         &mut out,
-        ribn_models::arch::qwen4::Activation::host,
+        &mut ribn_models::arch::qwen4::Pointwise::host,
     );
     assert_eq!(history[2][128].to_bits(), 1f32.to_bits());
     assert_ne!(conv[1][0], bits(1.));
@@ -239,7 +240,14 @@ fn unpooled_tokens_contribute_without_a_complete_block() {
             value: &values,
             ..x
         };
-        let blocks = cache.step(&w, &x, &mut out).unwrap();
+        let blocks = cache
+            .step(
+                &w,
+                &x,
+                &mut out,
+                &mut ribn_models::arch::qwen4::Pointwise::host,
+            )
+            .unwrap();
         assert_eq!(blocks.len(), step / 4);
         assert_eq!(out[0][0], bits((step + 1) as f32 / 4.));
         assert_eq!(out[15][0], bits((step + 1) as f32 / 2.));

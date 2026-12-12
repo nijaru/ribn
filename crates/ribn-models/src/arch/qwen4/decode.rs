@@ -1,6 +1,6 @@
 //! Single-token CPU oracles between the input and output projections.
 //! Shapes and head order are specific to the pinned GGUF, not `SafeTensors`.
-use super::{EPS, IndexTail, delta_step, pack, select_blocks};
+use super::{EPS, IndexTail, Math, Pointwise, delta_with, pack, select_blocks};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits, fp8_e4m3_to_f32};
 use ribn_core::dtype::{f32_to_fp16, fp16_to_f32};
 use ribn_core::{Result, RibnError};
@@ -22,10 +22,6 @@ pub struct GdnInput<'a> {
     pub b: &'a [u16; 32],
 }
 
-fn sigmoid(x: f32) -> f32 {
-    1. / (1. + (-x).exp())
-}
-
 /// Consume the oldest history row, then append the raw (not convolved) input.
 pub fn recurrent(
     weights: &GdnWeights<'_>,
@@ -34,7 +30,7 @@ pub fn recurrent(
     state: &mut [Matrix; 32],
     conv: &mut [[u16; 128]; 64],
     out: &mut Heads,
-    activate: impl FnOnce(super::Activation, &mut [f32]),
+    math: &mut Math<'_>,
 ) {
     let mut sums = vec![0.; 8192];
     for (i, dst) in sums.iter_mut().enumerate() {
@@ -49,43 +45,77 @@ pub fn recurrent(
         history[1][i] = history[2][i];
         history[2][i] = x;
     }
-    activate(super::Activation::Silu, &mut sums);
+    math(Pointwise::Silu, &mut sums);
     for (dst, value) in conv.as_flattened_mut().iter_mut().zip(sums) {
         *dst = bits(value);
     }
+    let mut rates: [f32; 32] = std::array::from_fn(|h| bf(input.a[h]) + weights.bias[h]);
+    math(Pointwise::Softplus, &mut rates);
+    let mut beta = input.b.map(bf);
+    math(Pointwise::Sigmoid, &mut beta);
+    let mut gates = input.z.map(|z| z.map(bf));
+    math(Pointwise::Sigmoid, gates.as_flattened_mut());
     for h in 0..32 {
-        let a = bf(input.a[h]) + weights.bias[h];
-        let softplus = a.max(0.) + (-a.abs()).exp().ln_1p();
         // The second group of 16 value heads reuses the same 16 Q/K heads.
         let key = h % 16;
-        let y = delta_step(
+        let y = delta_with(
             &mut state[h],
             &conv[key],
             &conv[16 + key],
             &conv[32 + h],
-            weights.negative_rate[h] * softplus,
-            sigmoid(bf(input.b[h])),
+            weights.negative_rate[h] * rates[h],
+            beta[h],
+            math,
         )
         .map(|x| bf(bits(x)));
-        let inv = (super::warp_dot(&y, &y) / 128. + EPS).sqrt().recip();
+        let inv = Pointwise::Rsqrt.scalar(math, super::warp_dot(&y, &y) / 128. + EPS);
         for (i, &v) in y.iter().enumerate() {
-            out[h][i] = bits(v * inv * weights.norm[i] * sigmoid(bf(input.z[h][i])));
+            out[h][i] = bits(v * inv * weights.norm[i] * gates[h][i]);
         }
     }
 }
 
+// All projected heads use the same 32 rotation pairs at this position.
+// Reduce by a split 2π before evaluating the device's fast sine and cosine.
+struct Rotation {
+    sin: [f32; 32],
+    cos: [f32; 32],
+}
+
+impl Rotation {
+    fn new(position: usize, math: &mut Math<'_>) -> Self {
+        let step = (-10_000_000f64.ln() / 32.) as f32;
+        let mut freq: [f32; 32] = std::array::from_fn(|j| j as f32 * step);
+        math(Pointwise::Exp, &mut freq);
+        let mut sin = freq.map(|f| {
+            let angle = position as f32 * f;
+            let turns = -(angle * std::f32::consts::TAU.recip()).round_ties_even();
+            let hi = f32::from_bits(0x40c9_0fda);
+            turns.mul_add(3.019_916e-7, turns.mul_add(hi, angle))
+        });
+        let mut cos = sin;
+        math(Pointwise::Sin, &mut sin);
+        math(Pointwise::Cos, &mut cos);
+        Self { sin, cos }
+    }
+}
+
 /// Unlike the pooled key path, the projected heads round to BF16 before rotation.
-fn prepare<const N: usize>(src: &[u16], weight: &[f32; N], position: usize) -> [u16; N] {
+fn prepare<const N: usize>(
+    src: &[u16],
+    weight: &[f32; N],
+    rotation: &Rotation,
+    math: &mut Math<'_>,
+) -> [u16; N] {
     let mut sums = [0.; 8];
     for (sum, warp) in sums.iter_mut().zip(src.as_chunks::<32>().0) {
         *sum = super::packed::tree_sum(warp.map(|v| bf(v) * bf(v)));
     }
     let ss = super::packed::tree_sum(sums);
-    let inv = (ss / N as f32 + EPS).sqrt().recip();
+    let inv = Pointwise::Rsqrt.scalar(math, ss / N as f32 + EPS);
     let mut dst = std::array::from_fn(|j| bits(bf(src[j]) * inv * weight[j]));
-    let step = (-10_000_000f64.ln() / 32.) as f32;
     for j in 0..32 {
-        let (s, c) = (position as f32 * (j as f32 * step).exp()).sin_cos();
+        let (s, c) = (rotation.sin[j], rotation.cos[j]);
         let (x, y) = (bf(dst[j]), bf(dst[j + 32]));
         dst[j] = bits(x.mul_add(c, -y * s));
         dst[j + 32] = bits(x.mul_add(s, y * c));
@@ -192,6 +222,7 @@ impl AttentionHistory {
         weights: &AttentionWeights<'_>,
         input: &AttentionInput<'_>,
         out: &mut AttentionHeads,
+        math: &mut Math<'_>,
     ) -> Result<Vec<usize>> {
         let pos = self.keys.len();
         if pos >= 262_144 {
@@ -199,6 +230,7 @@ impl AttentionHistory {
                 "QSA reference context exceeded".into(),
             ));
         }
+        let rotation = Rotation::new(pos, math);
         let mut tail = self.tail.clone();
         if let Some(block) = tail.push(input.index_key, weights.index_key) {
             self.pool.push(block);
@@ -207,7 +239,7 @@ impl AttentionHistory {
         let selected: Vec<usize> = if n > 2048 {
             let q = input
                 .index_query
-                .map(|head| prepare(&head, weights.index_query, pos));
+                .map(|head| prepare(&head, weights.index_query, &rotation, math));
             match select_blocks(&q, &self.pool, n) {
                 Ok(scores) => scores.into_iter().map(|pair| pair.0).collect(),
                 Err(e) => {
@@ -222,7 +254,7 @@ impl AttentionHistory {
         self.keys.push(
             input
                 .key
-                .map(|head| prepare(&head, weights.key, pos).map(|k| pack(bf(k)))),
+                .map(|head| prepare(&head, weights.key, &rotation, math).map(|k| pack(bf(k)))),
         );
         self.values
             .push(input.value.map(|head| head.map(|v| pack(bf(v)))));
@@ -233,10 +265,14 @@ impl AttentionHistory {
             .collect();
         for (h, head) in out.iter_mut().enumerate() {
             let (raw, gate) = input.query_gate[h].split_at(256);
-            let q = prepare(raw, weights.query, pos).map(bf);
+            let q = prepare(raw, weights.query, &rotation, math).map(bf);
             let group = h / 8;
-            let (sums, denom) = self.attend(&q, group, &positions);
-            *head = std::array::from_fn(|j| bits(sums[j] * denom.recip() * sigmoid(bf(gate[j]))));
+            let (sums, denom) = self.attend(&q, group, &positions, math);
+            // Sparse attention uses a base-2 fast sigmoid, unlike the mixers.
+            let mut exp: [f32; 256] =
+                std::array::from_fn(|j| -bf(gate[j]) * std::f32::consts::LOG2_E);
+            math(Pointwise::Exp2, &mut exp);
+            *head = std::array::from_fn(|j| bits(sums[j] * denom.recip() * (1. + exp[j]).recip()));
         }
         Ok(selected)
     }
@@ -244,7 +280,13 @@ impl AttentionHistory {
     // Match the pinned FP8 cooperative decode path. Each split has its own
     // running maximum. Only the probability operand of P*V rounds to FP16;
     // rounding a globally normalized probability gives a different result.
-    fn attend(&self, query: &[f32; 256], group: usize, positions: &[usize]) -> ([f32; 256], f32) {
+    fn attend(
+        &self,
+        query: &[f32; 256],
+        group: usize,
+        positions: &[usize],
+        math: &mut Math<'_>,
+    ) -> ([f32; 256], f32) {
         let split_len = positions.len().div_ceil(32).next_multiple_of(16);
         let mut total = [0.; 256];
         let mut denom = 0.;
@@ -271,9 +313,13 @@ impl AttentionHistory {
                         * (std::f32::consts::LOG2_E / 16.);
                 }
                 let next = scores.iter().copied().fold(peak, f32::max);
-                let factor = (peak - next).exp2();
+                let mut factors = [0.; 17];
+                factors[0] = peak - next;
                 peak = next;
-                let probabilities = scores.map(|s| (s - peak).exp2());
+                factors[1..].copy_from_slice(&scores.map(|s| s - peak));
+                math(Pointwise::Exp2, &mut factors);
+                let factor = factors[0];
+                let probabilities: [f32; 16] = factors[1..].try_into().unwrap();
                 mass = mass.mul_add(factor, super::packed::tree_sum(probabilities));
                 let half = probabilities.map(|p| fp16_to_f32(f32_to_fp16(p)));
                 for (j, v) in local.iter_mut().enumerate() {
@@ -297,7 +343,7 @@ impl AttentionHistory {
             .map(|p| p.0)
             .fold(f32::NEG_INFINITY, f32::max);
         for (peak, mass, local) in partials {
-            let weight = (peak - global_max).exp2();
+            let weight = Pointwise::Exp2.scalar(math, peak - global_max);
             denom = mass.mul_add(weight, denom);
             for (acc, v) in total.iter_mut().zip(local) {
                 *acc = weight.mul_add(v, *acc);
@@ -332,7 +378,7 @@ mod tests {
         keys[16][0][0] = pack(1.);
         let history =
             AttentionHistory::restore(keys, values, vec![[0; 128]; 4], &[[0.; 128]]).unwrap();
-        let (sum, mass) = history.attend(&q, 0, &(0..17).collect::<Vec<_>>());
+        let (sum, mass) = history.attend(&q, 0, &(0..17).collect::<Vec<_>>(), &mut Pointwise::host);
         // First split: 15 unit weights and exp(-1). Second: a new maximum.
         let p = (-1f32).exp();
         assert!((sum[0] - 0.367_919_92 * p).abs() < 1e-7);

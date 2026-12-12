@@ -27,15 +27,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
    and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
-   matches token lookup, PLE and block outputs 0–7 at four decode positions.
-   The isolated output head matches, but the 40-block replay fails: residuals
-   first differ in block 8, ordered experts in block 10, and propagated
-   logit relative L2 reaches 2.70%. Evaluating mixer and convolution
-   activations on CUDA moves the first residual mismatch to block 10,
-   position 2052. Trace its feed-forward mixer on identical post-attention
-   branches before timing or choosing a backend. Neither full replay passes.
-   Seppia supplies the initial histories; prefill from empty state remains
-   a separate gate.
+   matches all 40 block outputs and 993,280 logits at four positions when
+   Rust uses CUDA for pointwise math. The CPU-only control diverges at
+   block 8 (worst logit relative L2 2.70%). Seppia supplies the initial
+   histories. Use the exact replay as a numerical control for a device
+   implementation, not as a serving or throughput result. Verify prefill
+   from empty state and continued decode before claiming model support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
