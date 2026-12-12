@@ -26,7 +26,9 @@ affected tests during iteration and the host gate before delivery:
 ```sh
 python3 tools/check-boundaries.py
 cargo fmt --all -- --check
-cargo test --workspace --locked
+cargo test --workspace --locked --exclude ribn-metal
+cargo test -p ribn-metal --lib --locked
+cargo test --workspace --locked --no-run
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
@@ -41,11 +43,12 @@ For Metal runner changes on macOS (the `ribn-metal` crate is macOS-targeted;
 
 ```sh
 cargo clippy -p ribn-metal -p ribn-cli --all-targets --locked -- -D warnings
-cargo test -p ribn-metal --release --test metal_parity -- --ignored --test-threads=1
+cargo test -p ribn-metal --locked --release --test metal_parity -- --test-threads=1
 ```
 
-The ignored Metal gate is release-only; a missing device is a permitted skip,
-a kernel or executor failure is not. For other affected device paths, use the
+The Metal parity integration tests are **not ignored** and use the GPU on
+macOS. Run them only for device verification. The host gate above compiles
+them without executing them. A device skip is not qualification. For other affected device paths, use the
 [runtime qualification commands](../benchmarks/runtime-contract.md). Host tests and
 feature compilation are not numerical or lifecycle device evidence.
 

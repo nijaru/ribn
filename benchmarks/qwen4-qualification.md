@@ -16,7 +16,7 @@ owns acceptance.
 
 The [released config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json)
 is `qwen4_moe` (`qwen4_moe_text`), not the `qwen35` GGUF architecture
-accepted by [Ribn's current Qwen loader](../crates/qwen/src/gguf/config.rs).
+accepted by the retired Qwen loader. The current server has no Qwen loader.
 The model combines 30 Gated DeltaNet layers and 10 sparse-attention layers,
 256 routed experts (8 selected per token, plus a shared expert), four residual
 branches, and a bigram/trigram per-layer embedding (PLE) at layer 2. The

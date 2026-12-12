@@ -1,13 +1,61 @@
 # Resource, submission and snapshot protocol
 
-Status: accepted execution contract, revised 2026-11-05. Implemented behavior and
-qualification limits are identified below; targets do not retroactively qualify source.
-AR preparation control is host-qualified. Dynamic Qwen growth, bounded overlap,
-non-AR application lifecycle and snapshot replacement remain unimplemented. Accepted text
-allocation/options retention is host-qualified; CUDA physical-accounting gaps remain open. The
-[roadmap](roadmap.md) owns delivery order and acceptance gates.
-
 ## Current boundary
+
+The [six-crate runtime](architecture.md) runs one synchronous step at a time.
+These rules govern current code; the older protocols below are design records.
+
+### Admission and delivery
+
+The transport owns a connection until completion, disconnection or deadline.
+Generation separately acquires a nonblocking admission permit before blocking
+preparation. Preparation, worker state and the response stream share the
+lease; cancelling a caller cannot release capacity still held by a blocking
+job. Publication and drain are serialized. A prepared request that loses the
+race to drain cannot enter the worker.
+
+The execution thread owns the scheduler, runner and active streams. It services
+a bounded number of commands between steps. Each mailbox allows 64 ordinary
+events and reserves two slots for final output and termination. A closed
+receiver or exhausted ordinary capacity cancels the request rather than
+blocking the worker. Retaining an unread stream holds admission even after
+execution finishes. This is a count bound, not a byte budget for the process.
+
+### State and settlement
+
+- Validate unique live IDs, sampling controls and the entire requested context
+  before enqueue. Size capacity conservatively for every running sequence at
+  maximum length. Physical pages are acquired as needed. No preemption or
+  dynamic overcommit is assumed.
+- A logical KV block owns one contiguous page run in group order. Free runs
+  coalesce only after pages are safe to reclaim. Reuse requires every group
+  to be cacheable and no recurrent state. Pin a matched prefix before pressure
+  eviction. Leave at least one prompt token to produce logits. On failed
+  admission, release temporary allocations and pins without losing the waiter.
+- The scheduler retains the immutable plan through settlement. Filter rows
+  cancelled before execution; abandon an entirely cancelled, unexecuted plan
+  explicitly. Never submit a cancelled row after its storage can be reused.
+- Successful runner return is synchronous completion. Validate step identity,
+  one sampled token per surviving emitter and requested logprob reports before
+  advancing state. Retire the completion fence, publish eligible full blocks
+  and release finished state. Fence IDs do not authorize overlapping steps.
+  On execution or settlement failure stop the owner, not just the affected row.
+- Drain closes admission and waits for worker teardown. Flush unpinned cache
+  entries and check full page recovery before reporting success. Observers
+  share the terminal result. Drain does not wait for a client to consume
+  already delivered output or promise to interrupt a device call.
+
+Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
+[engine contracts](../crates/ribn-server/tests/server_contract.rs) and
+[transport tests](../crates/ribn-server/src/router.rs).
+
+## Historical protocols and future requirements
+
+**Scope break:** the remainder records the pre-rewrite architecture and
+proposals. References to current code, accepted APIs and qualification below
+apply only to their original revisions. In particular, the six-crate runtime
+does not implement the old driver, snapshot replacement, encoder lifecycle,
+distributed submission or overlapping execution.
 
 `GenerationExecutor` combines admission, aggregate preparation, submission and completion. Since roadmap 4a,
 Qwen reserves the continuation capacity its own request can reach instead of the

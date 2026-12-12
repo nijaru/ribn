@@ -5,6 +5,11 @@ Status: accepted target, revised 2026-11-05; selected model-wide GPU execution r
 [roadmap](roadmap.md) owns delivery order, open implementation choices and gates;
 [architecture](architecture.md) maps current source. Public v0 interfaces are unstable.
 
+The six-crate runtime implements a synchronous text serving subset. Treat
+older source references below as design context, not current APIs. For the
+implemented boundary see [source owners](architecture.md#source-owners) and
+[current resource ownership](resource-protocol.md#current-boundary).
+
 ## Scope and success criterion
 
 Ribn targets a state-of-the-art, idiomatic Rust, **server-first** inference engine,
