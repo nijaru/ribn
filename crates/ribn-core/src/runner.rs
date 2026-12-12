@@ -106,18 +106,17 @@ fn softcap_value(v: f32, softcap: Option<f32>) -> f32 {
 
 /// Candidate `(token_id, softcapped_logit)` pairs for one row: mask filter
 /// applied, non-finite logits excluded (matching `masked_greedy_argmax`).
-fn sampling_candidates(
-    logits: &[f32],
+fn sampling_candidates<'a>(
+    logits: &'a [f32],
     softcap: Option<f32>,
-    mask: Option<&SimpleVob>,
-) -> Vec<(u32, f32)> {
+    mask: Option<&'a SimpleVob>,
+) -> impl Iterator<Item = (u32, f32)> + 'a {
     logits
         .iter()
         .enumerate()
-        .filter(|(id, _)| mask.is_none_or(|m| m.is_allowed(*id as u32)))
-        .map(|(id, &raw)| (id as u32, softcap_value(raw, softcap)))
+        .filter(move |(id, _)| mask.is_none_or(|m| m.is_allowed(*id as u32)))
+        .map(move |(id, &raw)| (id as u32, softcap_value(raw, softcap)))
         .filter(|(_, v)| v.is_finite())
-        .collect()
 }
 
 /// Sample one token from a logit row.
@@ -136,40 +135,35 @@ pub fn sample_from_logits(
     params: &SamplingParams,
     uniform: f32,
 ) -> Option<u32> {
-    let mut candidates = sampling_candidates(logits, softcap, mask);
-    if candidates.is_empty() {
-        return None;
-    }
+    pick(sampling_candidates(logits, softcap, mask), params, uniform)
+}
+
+fn pick(
+    candidates: impl Iterator<Item = (u32, f32)>,
+    params: &SamplingParams,
+    uniform: f32,
+) -> Option<u32> {
     if params.temperature <= 0.0 {
-        // Greedy: highest softcapped logit, lowest id on ties (scan order
-        // is ascending id, strictly-greater comparison keeps the first).
-        let mut best = candidates[0];
-        for cand in &candidates[1..] {
-            if cand.1 > best.1 {
-                best = *cand;
-            }
-        }
-        return Some(best.0);
+        // Ascending IDs: retain the first candidate on a tie, including signed zero.
+        return candidates
+            .reduce(|a, b| if b.1 > a.1 { b } else { a })
+            .map(|(id, _)| id);
     }
-    // Stochastic: softmax over temperature-scaled logits in f64 (tiny
-    // positive temperatures must not overflow), sorted by (-prob, id).
     let temperature = f64::from(params.temperature);
-    let scaled: Vec<(u32, f64)> = candidates
-        .drain(..)
+    let mut probs: Vec<_> = candidates
         .map(|(id, v)| (id, f64::from(v) / temperature))
         .collect();
-    let max = scaled
-        .iter()
-        .map(|(_, v)| *v)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let mut probs: Vec<(u32, f64)> = scaled
-        .into_iter()
-        .map(|(id, v)| (id, (v - max).exp()))
-        .collect();
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if params.top_k > 0 && usize::try_from(params.top_k).unwrap_or(usize::MAX) < probs.len() {
-        probs.truncate(params.top_k as usize);
+    let max = probs.iter().map(|(_, v)| *v).reduce(f64::max)?;
+    for (_, v) in &mut probs {
+        *v = (*v - max).exp();
     }
+    let rank = |a: &(u32, f64), b: &(u32, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let k = params.top_k as usize;
+    if k > 0 && k < probs.len() {
+        probs.select_nth_unstable_by(k, rank);
+        probs.truncate(k);
+    }
+    probs.sort_unstable_by(rank);
     if params.top_p < 1.0 {
         // Nucleus filter on normalised probabilities: keep the smallest
         // descending prefix whose cumulative mass reaches `top_p`
@@ -213,23 +207,36 @@ pub fn top_logprobs_for_row(
     if k == 0 {
         return Vec::new();
     }
-    let candidates = sampling_candidates(logits, softcap, mask);
-    if candidates.is_empty() {
-        return Vec::new();
-    }
+    let mut candidates: Vec<_> = sampling_candidates(logits, softcap, mask).collect();
+    normalize(&mut candidates);
+    ranked(candidates, k)
+}
+
+// Preserve vocabulary order for the sum, before any partial selection.
+fn normalize(candidates: &mut [(u32, f32)]) {
     let max = candidates
         .iter()
         .map(|(_, v)| *v)
         .fold(f32::NEG_INFINITY, f32::max);
-    let sum: f32 = candidates.iter().map(|(_, v)| (v - max).exp()).sum();
+    let sum: f32 = candidates.iter().map(|(_, v)| (*v - max).exp()).sum();
     let log_denom = max + sum.ln();
-    let mut entries: Vec<(u32, f32)> = candidates
-        .into_iter()
-        .map(|(id, v)| (id, v - log_denom))
-        .collect();
-    entries.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    entries.truncate(k);
-    entries
+    for (_, v) in candidates {
+        *v -= log_denom;
+    }
+}
+
+fn ranked(mut entries: Vec<(u32, f32)>, k: usize) -> Vec<(u32, f32)> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let rank = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if k < entries.len() {
+        entries.select_nth_unstable_by(k, rank);
+        entries.truncate(k);
+    }
+    entries.sort_unstable_by(rank);
+    // Do not retain a vocabulary-sized buffer in the delivery queue.
+    entries.into_boxed_slice().into_vec()
 }
 
 /// Log-softmax logprob of one specific token within the softcapped,
@@ -243,20 +250,12 @@ pub fn logprob_of_token(
     mask: Option<&SimpleVob>,
     token_id: u32,
 ) -> Option<f32> {
-    let candidates = sampling_candidates(logits, softcap, mask);
-    let max = candidates
-        .iter()
-        .map(|(_, v)| *v)
-        .fold(f32::NEG_INFINITY, f32::max);
-    if !max.is_finite() {
-        return None;
-    }
-    let sum: f32 = candidates.iter().map(|(_, v)| (v - max).exp()).sum();
-    let log_denom = max + sum.ln();
+    let mut candidates: Vec<_> = sampling_candidates(logits, softcap, mask).collect();
+    normalize(&mut candidates);
     candidates
-        .iter()
+        .into_iter()
         .find(|(id, _)| *id == token_id)
-        .map(|(_, v)| v - log_denom)
+        .map(|(_, lp)| lp)
 }
 
 /// Per-sequence ragged execution descriptor within a [`StepPlan`].
@@ -279,6 +278,53 @@ pub struct SeqStep {
     pub sampling: SamplingParams,
     /// True if this step should emit a sampled token (false for intermediate chunked prefill).
     pub emit_token: bool,
+}
+
+impl SeqStep {
+    /// Sample one compact emitting row on the host. Grammar, absolute position
+    /// and untempered logprob semantics must agree across all runners.
+    pub fn sample_host(
+        &self,
+        logits: &[f32],
+        softcap: Option<f32>,
+        registry: Option<&crate::grammar::GrammarMaskRegistry>,
+    ) -> Result<(u32, Option<TokenLogprobs>)> {
+        let mask = self
+            .grammar_mask
+            .map(|handle| {
+                registry.and_then(|r| r.get(handle)).ok_or_else(|| {
+                    RibnError::Execution(format!(
+                        "no grammar mask published for handle {}",
+                        handle.0
+                    ))
+                })
+            })
+            .transpose()?;
+        let position = self.position_offset + self.token_ids.len() as u32;
+        let uniform = sampling_uniform(self.sampling.seed, position);
+        let candidates = sampling_candidates(logits, softcap, mask.as_deref());
+        let empty = || RibnError::Execution("no finite logit available to sample".into());
+        let Some(k) = self.sampling.top_logprobs else {
+            return Ok((
+                pick(candidates, &self.sampling, uniform).ok_or_else(empty)?,
+                None,
+            ));
+        };
+        let mut entries: Vec<_> = candidates.collect();
+        let token = pick(entries.iter().copied(), &self.sampling, uniform).ok_or_else(empty)?;
+        normalize(&mut entries);
+        let index = entries
+            .binary_search_by_key(&token, |(id, _)| *id)
+            .expect("pick returns a candidate");
+        let sampled_logprob = entries[index].1;
+        Ok((
+            token,
+            Some(TokenLogprobs {
+                sampled_logprob,
+                top: ranked(entries, usize::from(k)),
+            }),
+        ))
+    }
 }
 
 /// One ragged execution batch, independent of physical lowering.

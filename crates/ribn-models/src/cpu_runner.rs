@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use ribn_core::{
     CpuRefBackend, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry, ModelRunner, Result,
-    RibnError, SamplingParams, StateLayout, StepOutput, StepPlan, TokenLogprobs, WeightStore,
-    WeightView, logprob_of_token, sample_from_logits, sampling_uniform, top_logprobs_for_row,
+    RibnError, StateLayout, StepOutput, StepPlan, WeightStore, WeightView,
 };
 
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan};
@@ -132,33 +131,12 @@ impl CpuRefModelRunner {
                         "model emitted fewer logit rows than the step planned".into(),
                     ));
                 }
-                let mask = match seq.grammar_mask {
-                    Some(handle) => {
-                        let registry = self.grammar_masks.as_ref().ok_or_else(|| {
-                            RibnError::Execution(
-                                "grammar-constrained sequences require an installed GrammarMaskRegistry"
-                                    .into(),
-                            )
-                        })?;
-                        Some(registry.get(handle).ok_or_else(|| {
-                            RibnError::Execution(format!(
-                                "no grammar mask published for handle {}",
-                                handle.0
-                            ))
-                        })?)
-                    }
-                    None => None,
-                };
-                let (token, top) = sample_row(
-                    &all[emit_row * vocab..emit_row * vocab + vocab],
-                    softcap,
-                    mask.as_deref(),
-                    &seq.sampling,
-                    seq.position_offset + seq.token_ids.len() as u32,
-                )?;
+                let row = &all[emit_row * vocab..(emit_row + 1) * vocab];
+                let (token, report) =
+                    seq.sample_host(row, softcap, self.grammar_masks.as_deref())?;
                 sampled_tokens.push((seq.req_id, vec![token]));
-                if let Some(top) = top {
-                    top_logprobs.push((seq.req_id, top));
+                if let Some(report) = report {
+                    top_logprobs.push((seq.req_id, report));
                 }
                 emit_row += 1;
             }
@@ -183,40 +161,6 @@ impl CpuRefModelRunner {
     }
 }
 
-/// Sampled token plus optional logprob report for one row.
-type SampledRow = (u32, Option<TokenLogprobs>);
-
-/// Sample one row via the shared core sampling (softcap, mask, temperature/
-/// top-k/top-p, seeded uniform at the absolute emission position) and
-/// attach top-k logprobs when the request asked for them.
-fn sample_row(
-    logits: &[f32],
-    softcap: Option<f32>,
-    mask: Option<&llguidance::toktrie::SimpleVob>,
-    params: &SamplingParams,
-    position: u32,
-) -> Result<SampledRow> {
-    if logits.is_empty() {
-        return Err(RibnError::InvalidArgument(
-            "cannot sample from an empty logit row".into(),
-        ));
-    }
-    let uniform = sampling_uniform(params.seed, position);
-    let token = sample_from_logits(logits, softcap, mask, params, uniform)
-        .ok_or_else(|| RibnError::Execution("no finite logit available to sample".into()))?;
-    let report = match params.top_logprobs {
-        Some(k) => {
-            let sampled_logprob = logprob_of_token(logits, softcap, mask, token)
-                .ok_or_else(|| RibnError::Execution("sampled token has no logprob".into()))?;
-            Some(TokenLogprobs {
-                sampled_logprob,
-                top: top_logprobs_for_row(logits, softcap, mask, usize::from(k)),
-            })
-        }
-        None => None,
-    };
-    Ok((token, report))
-}
 impl ModelRunner for CpuRefModelRunner {
     fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
         self.grammar_masks = Some(masks);

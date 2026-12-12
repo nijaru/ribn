@@ -1056,7 +1056,6 @@ dependencies = [
 name = "ribn-models"
 version = "0.0.0"
 dependencies = [
- "llguidance",
  "ribn-core",
  "serde",
  "serde_json",
