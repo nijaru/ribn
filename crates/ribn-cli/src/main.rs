@@ -53,6 +53,7 @@ struct ServeArgs {
 
 #[derive(Clone, Debug, PartialEq)]
 enum CliCommand {
+    Help,
     Serve(ServeArgs),
     Verify,
     Doctor,
@@ -84,6 +85,10 @@ fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
     };
     let rest = &args[1..];
     match command.as_str() {
+        "--help" | "-h" if rest.is_empty() => Ok(CliCommand::Help),
+        "serve" if matches!(rest, [flag] if flag == "--help" || flag == "-h") => {
+            Ok(CliCommand::Help)
+        }
         "serve" => parse_serve(rest).map(CliCommand::Serve),
         "verify" if rest.is_empty() => Ok(CliCommand::Verify),
         "doctor" if rest.is_empty() => Ok(CliCommand::Doctor),
@@ -415,17 +420,17 @@ fn run_doctor() {
         .map_or_else(|_| "unknown".to_owned(), |n| n.get().to_string());
     println!("cpu_cores: {cores}");
 
-    // CUDA: probe for nvidia-smi (device qualification itself is Milestone 2+).
+    // Inventory only: nvidia-smi cannot establish runtime or kernel support.
     match Command::new("nvidia-smi").arg("--query-gpu=name").output() {
         Ok(output) if output.status.success() => {
             let names = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            println!("cuda: available ({names})");
+            println!("nvidia-smi: detected ({names})");
         }
         _ => println!("cuda: not detected (nvidia-smi unavailable)"),
     }
 
     if std::env::consts::OS == "macos" {
-        println!("metal: host is macOS; Metal runtime probing pending Milestone 2");
+        println!("metal: macOS build; runtime not probed");
     } else {
         println!("metal: not applicable on {}", std::env::consts::OS);
     }
@@ -681,7 +686,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
             engine,
             tokenizer,
             model_name: model_name.clone(),
-            default_max_tokens: args.max_output_tokens.unwrap_or(64),
+            default_max_tokens: args.max_output_tokens.unwrap_or(64).min(64),
         });
         let bind = resolve_bind(&args.bind).await?;
         eprintln!("ribn: serving model {model_name} on {bind} (kv_pages={kv_pages})");
@@ -705,6 +710,28 @@ fn main() -> ExitCode {
         }
     };
     let result = match command {
+        CliCommand::Help => {
+            println!(
+                "Usage: ribn <serve|verify|doctor>
+  verify   Fixed synthetic host checks (not a benchmark)
+  doctor   Host inventory, not device qualification
+  serve    Gemma 4 text checkpoint directory (Linux CUDA or macOS Metal)
+
+ribn serve PATH [options]  (or --model PATH)
+  --model-name NAME             API model ID (default: directory name)
+  --bind HOST:PORT              Loopback only (127.0.0.1:8080)
+  --max-connections N           HTTP connections (256)
+  --connection-deadline-secs N  Absolute connection lifetime (300)
+  --max-requests N              Admitted through delivery (256)
+  --max-concurrency N           Running sequences (4)
+  --max-model-len N             Prompt plus generation (8192)
+  --max-output-tokens N         Optional generation ceiling
+  --max-tokens-per-step N       Combined token budget (1024)
+  --prefill-cap-when-decoding N Optional mixed-step prefill limit
+  --quantize-fp8                Experimental CUDA only; changes accuracy"
+            );
+            return ExitCode::SUCCESS;
+        }
         CliCommand::Serve(args) => run_serve(&args),
         CliCommand::Verify => run_verify(),
         CliCommand::Doctor => {
