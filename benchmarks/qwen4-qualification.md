@@ -1,7 +1,8 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
-This records artifact and component checks, not a full inference run. The first target is bounded,
+This records artifact checks and layer replay from a Seppia forward, not
+end-to-end inference by Ribn. The first target is bounded,
 text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
@@ -151,6 +152,67 @@ nvcc -ccbin g++-15 -std=c++20 -O2 -arch=sm_89 -I"$SEPPIA/src" -I"$SEPPIA/include
 RIBN_QWEN4_ORACLE="$work/oracle" RIBN_PLE_SHARD="$RIBN_PLE_SHARD" \
   cargo test -p ribn-models --test qwen4_reference -- --include-ignored --nocapture
 rm "$work/reference" "$work/oracle" && rmdir "$work"
+```
+
+### Captured decode replay
+
+The [capture tool](qwen4_capture.py) instruments a disposable copy of
+Seppia at the revision above. On an RTX 4090 (CUDA 13.3.73, sm_89), the
+verified Unsloth pair ran a teacher-forced forward with 2,055 deterministic
+raw token IDs, no drafter, 512-token prefill chunks and FP8 KV. Seppia
+reported a 10.73 GiB pinned host PLE table with GPU gather. This is not
+Ribn's file-backed CPU lookup path or a peak memory measurement.
+
+[Host replay](../crates/ribn-models/tests/qwen4_decode.rs) starts at
+zero-based position 2050 with the captured history. It advances four
+steps without reloading state, using Seppia's per-step input projections
+for the first GDN and first sparse attention layer. This crosses from two
+raw index keys to a complete block and then a new partial block. The
+second pass checks the original captures byte for byte, projects the Rust
+results with Seppia's live weights and restores the original output before
+continuing. It does **not** propagate Ribn error through later layers.
+
+| Compared across positions 2050–2053 | Worst relative L2 | Max absolute error |
+| --- | ---: | ---: |
+| GDN FP32 carry, all 32 value heads | 1.16e-7 | 4.18e-7 |
+| Convolution, gated GDN and its output projection | 0 | 0 |
+| Gated sparse attention, 16 query heads | 4.76e-4 | 0.001953125 |
+| Sparse attention after output projection | 1.93e-3 | 0.00390625 |
+
+All new FP8 KV rows, pooled keys and ordered 512-block selections matched.
+Relative L2 is the per-step norm of the difference divided by the reference
+norm. The test limits are 1e-4 for FP32 carry, 1e-3 for convolution and
+1e-2 for BF16 gated and projected outputs, allowing reduction and rounding
+differences. Multiplication by a rounded reciprocal in SiLU initially failed
+the carry limit; direct division fixed it. The token IDs test execution,
+not language quality. The capture synchronizes device work and is not a benchmark.
+
+To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
+source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
+the toolkit. Run from Ribn. The script edits only the pinned forward file
+and creates a private capture directory in that tree. Keep the captures
+local: they include checkpoint weights and activations. Delete the disposable
+tree after verification; do not install or serve the instrumented build.
+
+```sh
+python3 benchmarks/qwen4_capture.py "$SEPPIA"
+export PATH="$CUDA_HOME/bin:$PATH"
+cmake -S "$SEPPIA" -B "$SEPPIA/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=89-real -DCMAKE_CUDA_HOST_COMPILER=/usr/bin/g++-15 \
+  -DCMAKE_CXX_COMPILER=/usr/bin/g++-15 -DSEPPIA_BUILD_TESTS=OFF
+cmake --build "$SEPPIA/build" -j 12
+forward() (
+  cd "$SEPPIA" || exit 1
+  XDG_CACHE_HOME="$PWD/cache" build/seppia ppl "$MODEL" --ctx 4096 --window 4096 \
+    --prefill-tail 5 --corpus capture/input.json --drafter none --embed-host on \
+    --quant kv=int8 --kv-disk off --no-qcache --no-cuda-graphs --prefill-chunk 512
+)
+export RIBN_QWEN4_CAPTURE="$SEPPIA/capture"
+forward
+RIBN_EMIT_ROWS=1 cargo test -p ribn-models --test qwen4_decode -- \
+  --include-ignored --skip projected_outputs --nocapture
+RIBN_REPLAY=1 forward
+cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 ```
 
 ### Hybrid continuation state
