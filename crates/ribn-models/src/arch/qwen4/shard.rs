@@ -137,9 +137,23 @@ impl Shard {
             _ => ".weight",
         };
         let key = format!("blk.{layer}.{name}{suffix}");
+        self.read_matrix(&key, kind, shape, expert)
+    }
+
+    pub(super) fn output(&mut self, key: &str, kind: Kind, shape: &[usize]) -> Result<Vec<u8>> {
+        self.read_matrix(key, kind, shape, None)
+    }
+
+    fn read_matrix(
+        &mut self,
+        key: &str,
+        kind: Kind,
+        shape: &[usize],
+        expert: Option<usize>,
+    ) -> Result<Vec<u8>> {
         let entry = self
             .entries
-            .get(&key)
+            .get(key)
             .ok_or_else(|| RibnError::TensorFormat(format!("missing {key}")))?;
         if entry.kind != kind as u32
             || entry.shape != shape

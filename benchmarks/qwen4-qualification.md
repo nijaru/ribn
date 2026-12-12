@@ -184,6 +184,28 @@ input and four QKV+gate values on the second. Worst per-matrix relative L2
 was 6.63e-5 and 3.36e-5 respectively. This checks packed arithmetic, not
 agreement with CUDA on live activations.
 
+### Output head CPU check
+
+`packed_output_head` uses the actual two Q8_0 mixer matrices, FP32 norm
+and Q6_K vocabulary matrix. Unlike the block mixer there are no injection
+rows. The pinned S8 path rounds all 248,320 logits to BF16 even though
+it writes an FP32 buffer. The vocabulary GEMV accumulates 32-channel groups
+across four warps; the short Q6_K mixer uses one. The deterministic input at
+flattened branch index `i` is BF16-rounded
+`((17*i)%253 - 126) * (1 + (i//32)%19) / 512`.
+
+An independent check used the authenticated directory and bounded payload
+ranges for these four tensors, `gguf==0.19.0` dequantization and float64
+products. Apply grouped RMS, Q8 activation rounding and BF16 intermediate
+rounding as in the block mixer. All 2,048 mixed values matched. On the
+same mixed vector, a single-accumulator CPU control **before final BF16
+rounding** with direct Q6_K dequantization gave logit relative L2
+1.98e-4. Rounding the expanded 16-element subscales to FP16 before
+multiplying by the signed codes reduced this to 1.51e-7 (maximum absolute
+error 1.30e-6). Both unrounded comparisons preserved the ordered top eight. Final BF16
+rounding tied ranks seven and eight; break ties by ascending token ID.
+This synthetic input isolates the head; it does not qualify a decode.
+
 ### Captured decode replay
 
 The [capture tool](qwen4_capture.py) instruments a disposable copy of
@@ -270,24 +292,50 @@ It checks that the reference has no intervening branch transformation.
   Q5_K and Q6_K scales in FP16. Matching those conversions, split reductions
   and routed activation rounding removed rank and expert differences.
 
-**From token IDs through block 4.** `from_tokens` starts from each raw ID
+**From token IDs through block 7.** `from_tokens` starts from each raw ID
 at positions 2050–2053. Rust reads one 1,408-byte Q5_K vocabulary row,
-broadcasts it to four branches and runs blocks 0–4 without substituting
+broadcasts it to four branches and runs blocks 0–7 without substituting
 captured activations. Before block 1, [PLE](../crates/ribn-models/src/arch/qwen4/ple.rs)
 gathers 16 IQ4_NL rows, projects keys and values with row-scaled INT8
 weights, gates each branch and adds a four-tap convolution with dilation
 three. The token suffix comes from the input sequence. Seppia supplies
 initial GDN, sparse and PLE convolution histories once, not a Rust prefill.
 
-All four embedding broadcasts, normalized PLE updates and post-PLE branches
-matched exactly. Across 20 block steps the worst mixed-input relative L2 was
-7.39e-9 (block 1, position 2051). Projected outputs had zero relative L2.
-All 160 ordered expert choices, 2,048 sparse ranks and 20 final BF16 branch
-arrays matched exactly. Worst FP32 recurrent carry relative L2 was 1.44e-7.
+On the RTX 4090 with CUDA 13.4.92 and GCC 16.2, both full-file hashes
+matched. All four embedding broadcasts, normalized PLE updates and post-PLE
+branches matched exactly. Across 32 block steps the worst mixed-input
+relative L2 was 7.39e-9 (block 1, position 2051). Projected outputs had
+zero relative L2. All 256 ordered expert choices, 4,096 sparse ranks and
+32 final BF16 branch arrays matched exactly. Worst FP32 recurrent carry
+relative L2 was 1.36e-7. Matching warp reductions fixed block 6; block 7
+also needed single-rounding reciprocal RMS and closer simulation of tensor
+core accumulation. The CPU eight-product alignment model is an approximation,
+not a hardware guarantee.
 
-These are CPU replay results against a CUDA reference, not Ribn CUDA
-execution. They do not cover blocks 5–39, the output head, prefill or
-free-running generation.
+**Full decode gate: failed.** `RIBN_FULL=1` adds the remaining base blocks
+and output head (not the optional prediction block). The replay advances
+four positions per layer so it only needs one layer's weights and history
+at a time. It records numerical failures but continues on the same input
+IDs without resetting branches, carry, KV or selected experts.
+
+- `captured_output_head` passed: starting from captured block-39 branches,
+  both the final mixer and all 993,280 logits matched numerically. Using
+  the captured mixed row directly also matched. Unrounded FP32 scores
+  initially missed by up to 0.0303 at position 2050.
+- `token_to_logits` first missed exact residuals at block 8, position
+  2051 (relative L2 5.30e-5). The projected update matched; replaying the
+  feed-forward mixer on identical residuals found one differing BF16
+  channel. At position 2053 the block-8 projection itself differed.
+  The first ordered expert mismatch was at block 10, position 2053.
+  Overall 74 of 160 ordered expert lists differed.
+- Propagated logit relative L2 was 0.02295, 0.02699, 0.01825 and 0.02540;
+  worst absolute error was 0.375. Top one matched at every position, but
+  no ordered top eight matched. Require relative L2 below 1e-3, maximum
+  absolute error below 0.01 and exact ordered top eight, in addition to
+  the intermediate checks. Top-one agreement is not a pass.
+
+This is CPU replay against a CUDA reference, not Ribn CUDA execution,
+prefill from empty state or free-running generation.
 
 To reproduce on Linux, set `SEPPIA` to an **absolute, disposable, pristine**
 source root, `MODEL` to the absolute first shard path and `CUDA_HOME` to
@@ -310,15 +358,18 @@ forward() (
     --prefill-tail 5 --corpus capture/input.json --drafter none --embed-host on \
     --quant kv=int8 --kv-disk off --no-qcache --no-cuda-graphs --prefill-chunk 512
 )
-export RIBN_QWEN4_CAPTURE="$SEPPIA/capture"
+export RIBN_QWEN4_CAPTURE="$SEPPIA/capture" RIBN_FULL=1
 forward
-RIBN_EMIT_ROWS=1 cargo test -p ribn-models --test qwen4_decode -- \
+RIBN_EMIT_ROWS=1 cargo test --release -p ribn-models --test qwen4_decode -- \
   --include-ignored --skip projected_outputs --nocapture
 RIBN_REPLAY=1 forward
-cargo test -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
+cargo test --release -p ribn-models --test qwen4_decode -- --include-ignored --nocapture
 export RIBN_PLE_SHARD="${MODEL%-00001-of-00002.gguf}-00002-of-00002.gguf"
-RIBN_QWEN4_SHARD="$MODEL" cargo test -p ribn-models --test qwen4_experts -- \
-  --include-ignored --nocapture --test-threads=1
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
+  --include-ignored --nocapture --test-threads=1 --skip token_to_logits
+# Unresolved full gate, run separately:
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_experts -- \
+  token_to_logits --ignored --nocapture
 ```
 
 ### Hybrid continuation state

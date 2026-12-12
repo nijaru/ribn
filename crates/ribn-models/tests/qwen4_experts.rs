@@ -1,7 +1,7 @@
 //! Replay isolated projections and consecutive blocks against the same decode histories.
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_models::arch::qwen4::{
-    experts::{Branches, Hidden, Mixer, Router, combine, inject, route},
+    experts::{Branches, Hidden, Mixer, OutputHead, Router, combine, inject, route},
     projections::{AttentionProjections, GdnProjections},
     shard::Shard,
 };
@@ -209,12 +209,123 @@ fn tied_experts_are_stable_and_shared_gate_is_separate() {
 #[test]
 #[ignore = "requires consecutive block capture and pinned first shard"]
 fn consecutive_blocks() {
-    replay_blocks(3);
+    replay_blocks(3, 5);
 }
 #[test]
-#[ignore = "requires token-to-block capture and both verified shards"]
+#[ignore = "requires eight-block capture and both verified shards"]
 fn from_tokens() {
-    replay_blocks(0);
+    replay_blocks(0, 8);
+}
+
+#[test]
+#[ignore = "requires RIBN_FULL capture and both verified shards"]
+fn token_to_logits() {
+    replay_blocks(0, 40);
+}
+
+// Continue on the same teacher-forced tokens after numerical failures so
+// the gate reports final drift. Never substitute a captured row.
+#[derive(Default)]
+struct Checks {
+    failures: Vec<String>,
+}
+impl Checks {
+    fn require(&mut self, ok: bool, location: impl std::fmt::Display) {
+        if !ok {
+            self.failures.push(location.to_string());
+        }
+    }
+    fn finish(self) {
+        if let Some(first) = self.failures.first() {
+            panic!(
+                "{} replay checks failed; first: {first}",
+                self.failures.len()
+            );
+        }
+    }
+}
+
+fn top_eight(x: &[f32]) -> [usize; 8] {
+    let mut ids: Vec<_> = (0..x.len()).collect();
+    ids.select_nth_unstable_by(8, |&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+    ids[..8].sort_unstable_by(|&a, &b| x[b].total_cmp(&x[a]).then(a.cmp(&b)));
+    ids[..8].try_into().unwrap()
+}
+
+// Independent dequantization and float64 products; see qwen4-qualification.md.
+#[test]
+#[ignore = "requires the pinned first shard"]
+fn packed_output_head() {
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let head = OutputHead::load(&mut shard).unwrap();
+    let mut state = [[0; 2048]; 4];
+    for (i, v) in state.as_flattened_mut().iter_mut().enumerate() {
+        *v = bits(((i * 17 % 253) as f32 - 126.) * ((i / 32 % 19 + 1) as f32) / 512.);
+    }
+    let logits = head.logits(&head.mix(&state).unwrap()).unwrap();
+    assert_eq!(logits.len(), 248_320);
+    assert_eq!(
+        top_eight(&logits),
+        [
+            17_181, 40_712, 147_739, 48_746, 60_132, 146_383, 36_304, 44_413
+        ]
+    );
+    for (i, want) in [
+        (0, 0.051_144_35),
+        (1, -0.741_423_6),
+        (257, -0.865_569_1),
+        (12345, -0.137_547_72),
+        (248_319, 0.408_498_56),
+    ] {
+        assert_eq!(logits[i].to_bits(), bf(bits(want)).to_bits());
+    }
+}
+
+#[test]
+#[ignore = "requires RIBN_FULL capture and verified first shard"]
+fn captured_output_head() {
+    let dir = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let head = OutputHead::load(&mut shard).unwrap();
+    let read = |pos: usize, name: &str| std::fs::read(dir.join(format!("{pos}-{name}"))).unwrap();
+    for pos in 2050..=2053 {
+        let branches = words(&read(pos, "39-after"), u16::from_le_bytes);
+        let mut checks = Checks::default();
+        check_head(&head, fixed(rows(&branches)), pos, read, &mut checks);
+        checks.finish();
+    }
+}
+
+fn check_head(
+    head: &OutputHead,
+    state: &Branches,
+    pos: usize,
+    read: impl Fn(usize, &str) -> Vec<u8>,
+    checks: &mut Checks,
+) {
+    let hidden = head.mix(state).unwrap();
+    let reference = words(&read(pos, "head-mixed"), u16::from_le_bytes);
+    let mixed_error = relative(&hidden, &reference);
+    let expected = words(&read(pos, "logits"), f32::from_le_bytes);
+    assert_eq!(expected.len(), 248_320);
+    for (label, x) in [("isolated", fixed(&reference)), ("propagated", &hidden)] {
+        let logits = head.logits(x).unwrap();
+        let error = relative_f32(logits.iter().copied(), expected.iter().copied());
+        let max = logits
+            .iter()
+            .zip(&expected)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        eprintln!("{pos} {label}: mixed {mixed_error:e}, logits {error:e}, max {max:e}");
+        let top = top_eight(&logits);
+        let wanted = top_eight(&expected);
+        eprintln!("{pos} {label}: {top:?} vs {wanted:?}");
+        checks.require(
+            error < 1e-3 && max < 0.01 && top == wanted,
+            format_args!("{pos} {label} logits"),
+        );
+    }
+    checks.require(mixed_error < 0.01, format_args!("{pos} output mixer"));
 }
 
 fn sparse_step(
@@ -223,6 +334,7 @@ fn sparse_step(
     x: &Hidden,
     pos: usize,
     read: impl Fn(usize, &str) -> Vec<u8>,
+    checks: &mut Checks,
 ) -> Hidden {
     let mut heads = [[0; 256]; 16];
     let selected = cache
@@ -233,9 +345,12 @@ fn sparse_step(
         )
         .unwrap();
     let (key, value) = cache.last_kv().unwrap();
-    assert_eq!(key.as_flattened(), &read(pos, "kc")[pos * 512..]);
-    assert_eq!(value.as_flattened(), &read(pos, "vc")[pos * 512..]);
-    assert_eq!(cache.pool().as_flattened(), read(pos, "pool"));
+    checks.require(
+        key.as_flattened() == &read(pos, "kc")[pos * 512..]
+            && value.as_flattened() == &read(pos, "vc")[pos * 512..]
+            && cache.pool().as_flattened() == read(pos, "pool"),
+        format_args!("{pos} sparse cache"),
+    );
     let ids = words(&read(pos, "blocks"), u32::from_le_bytes);
     let diff = selected
         .iter()
@@ -249,7 +364,7 @@ fn sparse_step(
         .count();
     eprintln!("{pos} block ranks differ: {diff}, replacements: {missing}");
     assert_eq!(selected.len(), ids.len());
-    assert_eq!(diff, 0);
+    checks.require(diff == 0, format_args!("{pos} sparse ranks"));
     attention.output(&heads).unwrap()
 }
 
@@ -299,7 +414,13 @@ impl GdnReplay {
             prefix,
         }
     }
-    fn step(&mut self, x: &Hidden, pos: usize, read: impl Fn(usize, &str) -> Vec<u8>) -> Hidden {
+    fn step(
+        &mut self,
+        x: &Hidden,
+        pos: usize,
+        read: impl Fn(usize, &str) -> Vec<u8>,
+        checks: &mut Checks,
+    ) -> Hidden {
         let Self {
             gdn,
             history,
@@ -320,7 +441,7 @@ impl GdnReplay {
             words(&read(pos, &format!("{prefix}carry")), f32::from_le_bytes).into_iter(),
         );
         eprintln!("{prefix}{pos} carry relative L2 {error:e}");
-        assert!(error < 1e-4);
+        checks.require(error < 1e-4, format_args!("{prefix}{pos} carry"));
         gdn.output(&heads).unwrap()
     }
 }
@@ -353,81 +474,107 @@ fn check_ple(
     );
 }
 
-fn replay_blocks(start: usize) {
+fn replay_blocks(start: usize, end: usize) {
     let dir = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let read = |pos: usize, name: &str| std::fs::read(dir.join(format!("{pos}-{name}"))).unwrap();
     let floats = |name: &str| words(&read(2050, name), f32::from_le_bytes);
-    let kv = |name: &str| rows::<_, 2>(rows::<_, 256>(&read(2050, name)))[..2050].to_vec();
-    let mut cache = AttentionHistory::restore(
-        kv("kc"),
-        kv("vc"),
-        rows(&read(2050, "pool")).to_vec(),
-        &rows(&floats("tail"))[..2],
-    )
-    .unwrap();
     let mut ple = (start == 0).then(|| restore_ple(&mut shard, &floats("ple-history")));
-    let attention = AttentionProjections::load(&mut shard, 3).unwrap();
-    let mut blocks: Vec<_> = (start..=4)
-        .map(|i| {
-            let recurrent = (i != 3).then(|| GdnReplay::restore(&mut shard, i, floats));
-            (
-                Mixer::attention(&mut shard, i).unwrap(),
-                Mixer::feed_forward(&mut shard, i).unwrap(),
-                Router::load(&mut shard, i).unwrap(),
-                shard.expert(i, None).unwrap(),
-                recurrent,
-            )
+    // Process the four positions in order within each layer. Only one block's
+    // matrices and history are resident; branches are never reloaded mid-pass.
+    let mut states: Vec<Branches> = (2050..=2053)
+        .map(|pos| {
+            if start == 0 {
+                [shard.embedding(token(pos)).unwrap(); 4]
+            } else {
+                *fixed(rows(&words(&read(pos, "3-before"), u16::from_le_bytes)))
+            }
         })
         .collect();
-    let mut ok = true;
-    for pos in 2050..=2053 {
-        let row = |n: &str| words(&read(pos, n), u16::from_le_bytes);
-        assert_eq!(row("3-after"), row("4-before"));
-        let mut state: Branches = if start == 0 {
-            [shard.embedding(token(pos)).unwrap(); 4]
-        } else {
-            *fixed(rows(&row("3-before")))
+    let mut checks = Checks::default();
+    for layer in start..end {
+        let attn = Mixer::attention(&mut shard, layer).unwrap();
+        let ffn = Mixer::feed_forward(&mut shard, layer).unwrap();
+        let router = Router::load(&mut shard, layer).unwrap();
+        let shared_expert = shard.expert(layer, None).unwrap();
+        let sparse_read = |pos: usize, name: &str| {
+            if layer == 3 {
+                read(pos, name)
+            } else {
+                read(pos, &format!("{layer}-{name}"))
+            }
         };
-        for (layer, (attn, ffn, router, shared, gdn_state)) in (start..=4).zip(&mut blocks) {
+        let mut attention = (layer % 4 == 3).then(|| {
+            let kv = |name: &str| {
+                rows::<_, 2>(rows::<_, 256>(&sparse_read(2050, name)))[..2050].to_vec()
+            };
+            let cache = AttentionHistory::restore(
+                kv("kc"),
+                kv("vc"),
+                rows(&sparse_read(2050, "pool")).to_vec(),
+                &rows(&words(&sparse_read(2050, "tail"), f32::from_le_bytes))[..2],
+            )
+            .unwrap();
+
+            (
+                AttentionProjections::load(&mut shard, layer).unwrap(),
+                cache,
+            )
+        });
+        let mut gdn_state = attention
+            .is_none()
+            .then(|| GdnReplay::restore(&mut shard, layer, floats));
+        for (pos, state) in (2050..=2053).zip(&mut states) {
+            let row = |n: &str| words(&read(pos, n), u16::from_le_bytes);
             if layer == 1 {
-                check_ple(ple.as_mut().unwrap(), pos, &mut state, read);
+                check_ple(ple.as_mut().unwrap(), pos, state, read);
             }
             let before = row(&format!("{layer}-before"));
             eprintln!(
                 "{layer}/{pos}: before {:e}",
                 relative(state.as_flattened(), &before)
             );
-            assert!(
+            checks.require(
                 state.as_flattened() == before,
-                "{layer}/{pos} branch input mismatch"
+                format_args!("{layer}/{pos} branch input"),
             );
-            let (x, coeff) = attn.mix(&state).unwrap();
+            let (x, coeff) = attn.mix(state).unwrap();
             let input_err = relative(&x, &row(&format!("{layer}-attn-input")));
-            let projected = if layer == 3 {
-                sparse_step(&mut cache, &attention, &x, pos, read)
+            let projected = if let Some((weights, cache)) = &mut attention {
+                sparse_step(cache, weights, &x, pos, sparse_read, &mut checks)
             } else {
-                gdn_state.as_mut().unwrap().step(&x, pos, read)
+                gdn_state.as_mut().unwrap().step(&x, pos, read, &mut checks)
             };
             let proj_err = relative(&projected, &row(&format!("{layer}-projection")));
-            inject(&mut state, &projected, coeff);
-            let (mixed, add) = ffn.mix(&state).unwrap();
+            inject(state, &projected, coeff);
+            let (mixed, add) = ffn.mix(state).unwrap();
             let routing = router.dispatch(&mixed).unwrap();
             let expected = words(&read(pos, &format!("{layer}-ids")), u32::from_le_bytes);
             let same = routing.experts().iter().map(|p| p.0 as u32).eq(expected);
-            let update =
-                combine(&mixed, &routing, shared, |id| shard.expert(layer, Some(id))).unwrap();
-            inject(&mut state, &update, add);
+            let update = combine(&mixed, &routing, &shared_expert, |id| {
+                shard.expert(layer, Some(id))
+            })
+            .unwrap();
+            inject(state, &update, add);
             let after = relative(state.as_flattened(), &row(&format!("{layer}-after")));
             eprintln!(
                 "{layer}/{pos}: input {input_err:e}, projected {proj_err:e}, ids {same}, after {after:e}"
             );
-            ok &= same && input_err < 0.01 && proj_err < 0.01 && after < 0.01;
-            assert!(
+            checks.require(
+                same && input_err < 0.01 && proj_err < 0.01 && after < 0.01,
+                format_args!("{layer}/{pos} routing or projection"),
+            );
+            checks.require(
                 state.as_flattened() == row(&format!("{layer}-after")),
-                "{layer}/{pos} residual bytes changed"
+                format_args!("{layer}/{pos} residual bytes"),
             );
         }
     }
-    assert!(ok);
+    if end == 40 {
+        let head = OutputHead::load(&mut shard).unwrap();
+        for (pos, state) in (2050..=2053).zip(&states) {
+            check_head(&head, state, pos, read, &mut checks);
+        }
+    }
+    checks.finish();
 }

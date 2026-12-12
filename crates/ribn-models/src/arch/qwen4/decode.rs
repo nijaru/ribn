@@ -63,7 +63,7 @@ pub fn recurrent(
             sigmoid(bf(input.b[h])),
         )
         .map(|x| bf(bits(x)));
-        let inv = (super::dot(&y, &y) / 128. + EPS).sqrt().recip();
+        let inv = (super::warp_dot(&y, &y) / 128. + EPS).sqrt().recip();
         for (i, &v) in y.iter().enumerate() {
             out[h][i] = bits(v * inv * weights.norm[i] * sigmoid(bf(input.z[h][i])));
         }
@@ -72,7 +72,11 @@ pub fn recurrent(
 
 /// Unlike the pooled key path, the projected heads round to BF16 before rotation.
 fn prepare<const N: usize>(src: &[u16], weight: &[f32; N], position: usize) -> [u16; N] {
-    let ss = src.iter().map(|&x| bf(x) * bf(x)).sum::<f32>();
+    let mut sums = [0.; 8];
+    for (sum, warp) in sums.iter_mut().zip(src.as_chunks::<32>().0) {
+        *sum = super::packed::tree_sum(warp.map(|v| bf(v) * bf(v)));
+    }
+    let ss = super::packed::tree_sum(sums);
     let inv = (ss / N as f32 + EPS).sqrt().recip();
     let mut dst = std::array::from_fn(|j| bits(bf(src[j]) * inv * weight[j]));
     let step = (-10_000_000f64.ln() / 32.) as f32;
@@ -111,6 +115,30 @@ pub struct AttentionHistory {
     tail: IndexTail,
 }
 
+// Model the warp MMA's eight-product groups: align to a shared exponent,
+// truncate shifted mantissas and normalize the sum toward zero.
+fn mma8(acc: f32, products: [f32; 8]) -> f32 {
+    if !acc.is_finite() || products.iter().any(|p| !p.is_finite()) {
+        return f32::NAN;
+    }
+    let max = products.iter().map(|p| p.abs()).fold(acc.abs(), f32::max);
+    if max == 0. {
+        return 0.;
+    }
+    let unit = f64::from_bits((u64::from(max.to_bits() >> 23) + 1023 - 127 - 24) << 52);
+    let sum = products
+        .iter()
+        .chain([&acc])
+        .map(|&p| (f64::from(p) / unit) as i64)
+        .sum::<i64>() as f64
+        * unit;
+    let rounded = sum as f32;
+    if f64::from(rounded).abs() > sum.abs() {
+        f32::from_bits(rounded.to_bits() - 1)
+    } else {
+        rounded
+    }
+}
 impl AttentionHistory {
     /// Restore only complete keys and the unpooled raw suffix, oldest first.
     pub fn restore(
@@ -204,7 +232,7 @@ impl AttentionHistory {
             let q = prepare(raw, weights.query, pos).map(bf);
             let group = h / 8;
             let (sums, denom) = self.attend(&q, group, &positions);
-            *head = std::array::from_fn(|j| bits(sums[j] / denom * sigmoid(bf(gate[j]))));
+            *head = std::array::from_fn(|j| bits(sums[j] * denom.recip() * sigmoid(bf(gate[j]))));
         }
         Ok(selected)
     }
@@ -216,21 +244,24 @@ impl AttentionHistory {
         let split_len = positions.len().div_ceil(32).next_multiple_of(16);
         let mut total = [0.; 256];
         let mut denom = 0.;
-        let mut global_max = f32::NEG_INFINITY;
+        let mut partials = Vec::with_capacity(32);
         for split in positions.chunks(split_len) {
             let mut local = [0.; 256];
-            let mut mass = 0.;
+            let mut mass = 0f32;
             let mut peak = f32::NEG_INFINITY;
             for tile in split.chunks(16) {
                 let mut scores = [f32::NEG_INFINITY; 16];
                 for (&t, score) in tile.iter().zip(&mut scores) {
                     let parts: [f32; 4] = std::array::from_fn(|i| {
                         let start = i * 64;
-                        query[start..start + 64]
-                            .iter()
-                            .zip(&self.keys[t][group][start..])
-                            .map(|(q, &k)| q * fp8_e4m3_to_f32(k))
-                            .sum()
+                        (start..start + 64).step_by(8).fold(0., |acc, j| {
+                            mma8(
+                                acc,
+                                std::array::from_fn(|k| {
+                                    query[j + k] * fp8_e4m3_to_f32(self.keys[t][group][j + k])
+                                }),
+                            )
+                        })
                     });
                     *score = ((parts[0] + parts[1]) + (parts[2] + parts[3]))
                         * (std::f32::consts::LOG2_E / 16.);
@@ -238,26 +269,34 @@ impl AttentionHistory {
                 let next = scores.iter().copied().fold(peak, f32::max);
                 let factor = (peak - next).exp2();
                 peak = next;
-                mass *= factor;
-                for v in &mut local {
+                let probabilities = scores.map(|s| (s - peak).exp2());
+                mass = mass.mul_add(factor, super::packed::tree_sum(probabilities));
+                let half = probabilities.map(|p| fp16_to_f32(f32_to_fp16(p)));
+                for (j, v) in local.iter_mut().enumerate() {
                     *v *= factor;
-                }
-                for (&t, score) in tile.iter().zip(scores) {
-                    let p = (score - peak).exp2();
-                    mass += p;
-                    let half = fp16_to_f32(f32_to_fp16(p));
-                    for (sum, &value) in local.iter_mut().zip(&self.values[t][group]) {
-                        *sum += half * fp8_e4m3_to_f32(value);
+                    for base in [0, 8] {
+                        *v = mma8(
+                            *v,
+                            std::array::from_fn(|k| {
+                                tile.get(base + k).map_or(0., |&t| {
+                                    half[base + k] * fp8_e4m3_to_f32(self.values[t][group][j])
+                                })
+                            }),
+                        );
                     }
                 }
             }
-            let next = global_max.max(peak);
-            let old = (global_max - next).exp2();
-            let new = (peak - next).exp2();
-            global_max = next;
-            denom = denom * old + mass * new;
+            partials.push((peak, mass, local));
+        }
+        let global_max = partials
+            .iter()
+            .map(|p| p.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        for (peak, mass, local) in partials {
+            let weight = (peak - global_max).exp2();
+            denom = mass.mul_add(weight, denom);
             for (acc, v) in total.iter_mut().zip(local) {
-                *acc = *acc * old + v * new;
+                *acc = weight.mul_add(v, *acc);
             }
         }
         (total, denom)
@@ -267,6 +306,16 @@ impl AttentionHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aligned_products_truncate_before_and_after_accumulation() {
+        let tiny = 2f32.powi(-25);
+        assert_eq!(mma8(1., [tiny; 8]).to_bits(), 1f32.to_bits());
+        let mut terms = [0.; 8];
+        terms[0] = -3. * tiny;
+        assert_eq!(mma8(-1., terms).to_bits(), (-1f32).to_bits());
+        assert!(mma8(f32::NAN, [0.; 8]).is_nan());
+    }
 
     #[test]
     fn attention_rounds_only_local_value_weights() {

@@ -27,11 +27,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
    and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
-   checks token lookup, PLE and blocks 0–4 from raw IDs at four decode
-   positions. Seppia supplies the initial histories, not intermediate
-   activations. Next extend same-history replay through the remaining base
-   blocks and output head. Check logits before timing or choosing a backend;
-   prefill from empty state remains a separate gate.
+   matches token lookup, PLE and block outputs 0–7 at four decode positions.
+   The isolated output head matches, but the 40-block replay fails: residuals
+   first differ in block 8, ordered experts in block 10, and propagated
+   logit relative L2 reaches 2.70%. Resolve the block-8 mixer and recurrent
+   projection differences on identical inputs before timing or choosing a
+   backend. Seppia supplies the initial histories; prefill from empty state
+   remains a separate gate.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

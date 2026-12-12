@@ -46,7 +46,7 @@ pub(super) fn normalize(state: &Branches, weights: &[f32]) -> Vec<u16> {
             .iter()
             .map(|p| p[0] + p[1])
             .sum::<f32>();
-        let inv = (ss / 2048. + super::EPS).sqrt().recip();
+        let inv = f64::from(ss / 2048. + super::EPS).sqrt().recip() as f32;
         normalized.extend(
             branch
                 .iter()
@@ -96,22 +96,64 @@ impl Mixer {
         let normalized = normalize(state, &self.norm);
         let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
         let inject = std::array::from_fn(|i| 2. * sigmoid(raw[256 + i] * 0.25));
-        let lo: Vec<_> = raw[..256]
-            .iter()
-            .map(|v| {
-                let x = v * 0.25;
-                bits(x / (1. + (-x).exp()))
-            })
-            .collect();
-        let gates = Format::Q6K.project(&self.up_q6, &quantize(&lo)?, 8192)?;
-        let mixed = std::array::from_fn(|j| {
-            let v = |branch: usize| {
-                let i = j + 2048 * branch;
-                bf(normalized[i]) * sigmoid(gates[i])
-            };
-            bits(((v(0) + v(1)) + (v(2) + v(3))) * 0.25)
-        });
-        Ok((mixed, inject))
+        Ok((
+            mix_branches(&normalized, &raw, Format::Q6K, &self.up_q6)?,
+            inject,
+        ))
+    }
+}
+
+fn mix_branches(normalized: &[u16], raw: &[f32], format: Format, up: &[u8]) -> Result<Hidden> {
+    let lo: Vec<_> = raw[..256]
+        .iter()
+        .map(|v| {
+            let x = v * 0.25;
+            bits(x / (1. + (-x).exp()))
+        })
+        .collect();
+    let gates = format.project(up, &quantize(&lo)?, 8192)?;
+    let mixed = std::array::from_fn(|j| {
+        let v = |branch: usize| {
+            let i = j + 2048 * branch;
+            bf(normalized[i]) * sigmoid(gates[i])
+        };
+        bits(((v(0) + v(1)) + (v(2) + v(3))) * 0.25)
+    });
+
+    Ok(mixed)
+}
+
+/// The final mixer has no injection logits. Both low-rank matrices are Q8,
+/// and the vocabulary projection widens BF16-rounded scores into FP32.
+pub struct OutputHead {
+    norm: Vec<f32>,
+    down: Vec<u8>,
+    up: Vec<u8>,
+    vocab: Vec<u8>,
+}
+impl OutputHead {
+    pub fn load(shard: &mut Shard) -> Result<Self> {
+        Ok(Self {
+            norm: shard
+                .output("output_hc_norm.weight", Kind::F32, &[8192])?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect(),
+            down: shard.output("output_hc_down.weight", Kind::Q8, &[8192, 256])?,
+            up: shard.output("output_hc_up.weight", Kind::Q8, &[256, 8192])?,
+            vocab: shard.output("output.weight", Kind::Q6K, &[2048, 248_320])?,
+        })
+    }
+    pub fn mix(&self, state: &Branches) -> Result<Hidden> {
+        let normalized = normalize(state, &self.norm);
+        let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
+        mix_branches(&normalized, &raw, Format::Q8(1), &self.up)
+    }
+    pub fn logits(&self, x: &Hidden) -> Result<Vec<f32>> {
+        Format::Q6K.project(&self.vocab, &quantize(x)?, 248_320)
     }
 }
 
