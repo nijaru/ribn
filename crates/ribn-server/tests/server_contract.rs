@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::body::{Body, HttpBody as _};
 use axum::http::{Request, StatusCode};
+use futures_util::StreamExt;
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use ribn_core::{
     DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, ParallelConfig,
@@ -34,6 +35,7 @@ struct MockRunner {
     fence: u64,
     masks: Option<Arc<GrammarMaskRegistry>>,
     mask_seen: Arc<AtomicBool>,
+    fail: bool,
 }
 
 impl MockRunner {
@@ -45,6 +47,7 @@ impl MockRunner {
             fence: 0,
             masks: None,
             mask_seen,
+            fail: false,
         }
     }
 }
@@ -59,6 +62,11 @@ impl ModelRunner for MockRunner {
     }
 
     fn execute_step(&mut self, plans: &[RankStepPlan]) -> Result<StepOutput> {
+        if self.fail {
+            return Err(ribn_core::RibnError::Execution(
+                "injected runner failure".into(),
+            ));
+        }
         self.fence += 1;
         let mut sampled = Vec::new();
         let mut logprob_rows: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
@@ -207,10 +215,21 @@ fn setup(
     output: Vec<u32>,
     grammar: bool,
 ) -> (Arc<AppState>, Arc<AtomicBool>, Arc<GrammarMaskRegistry>) {
+    setup_with(output, grammar, 256, false)
+}
+
+fn setup_with(
+    output: Vec<u32>,
+    grammar: bool,
+    max_requests: usize,
+    fail: bool,
+) -> (Arc<AppState>, Arc<AtomicBool>, Arc<GrammarMaskRegistry>) {
     let mask_seen = Arc::new(AtomicBool::new(false));
     let grammar_masks = Arc::new(GrammarMaskRegistry::default());
     let engine = ServingEngine::new(
         EngineOptions {
+            max_requests,
+            max_output_tokens: None,
             scheduler_config: scheduler_config(),
             arena: test_arena(),
             tokenizer: Arc::new(ByteTokenizer),
@@ -219,7 +238,10 @@ fn setup(
             model_name: MODEL.to_owned(),
             model_fingerprint: 0,
         },
-        Box::new(MockRunner::new(output, Arc::clone(&mask_seen))),
+        Box::new(MockRunner {
+            fail,
+            ..MockRunner::new(output, Arc::clone(&mask_seen))
+        }),
     )
     .expect("engine spawns");
     (
@@ -273,6 +295,102 @@ fn chat_body(stream: bool, extra: Value) -> Value {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
+    let (state, _, _) = setup_with(vec![97; 64], false, 1, false);
+    let app = build_router(state.clone());
+    let stream = state
+        .engine
+        .submit(ribn_server::EngineRequest {
+            prompt: "hi".into(),
+            prompt_tokens: None,
+            sampling: ribn_core::SamplingParams::default(),
+            stop: vec!["ab".into()],
+            response_schema: None,
+        })
+        .await
+        .unwrap();
+    // Stop matching withholds one 'a' until finish. Both tail and terminal must
+    // survive even when all 64 ordinary slots are occupied.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while state.engine.metrics().itl_count.load(Ordering::Relaxed) < 63 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let blocked = post(&app, "/v1/chat/completions", chat_body(false, json!({}))).await;
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let events = stream.collect::<Vec<_>>().await;
+    assert_eq!(events.len(), 66);
+    assert!(matches!(
+        events.last(),
+        Some(ribn_server::StreamEvent::Finished {
+            prompt_tokens: 2,
+            completion_tokens: 64,
+            ..
+        })
+    ));
+    let good = post(&app, "/v1/chat/completions", chat_body(false, json!({}))).await;
+    assert_eq!(good.status(), StatusCode::OK);
+    let (first, second) = tokio::join!(state.engine.drain(), state.engine.drain());
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    assert_eq!(first, state.engine.drain().await.unwrap());
+    assert_eq!(first.completed_requests, 2);
+}
+
+#[tokio::test]
+async fn failed_execution_closes_readiness_and_admission() {
+    let (state, _, _) = setup_with(vec![], false, 1, true);
+    let app = build_router(state.clone());
+    let result = post(&app, "/v1/chat/completions", chat_body(false, json!({}))).await;
+    assert_eq!(result.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let ready = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.engine.drain().await.is_err());
+    assert_eq!(
+        post(&app, "/v1/chat/completions", chat_body(false, json!({})))
+            .await
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn invalid_input_rejects_before_sse_and_stop_preserves_usage() {
+    let (state, _, _) = setup_with(vec![97, 98, 99], false, 1, false);
+    let app = build_router(state.clone());
+    for (ids, cap) in [(vec![1], 0), (vec![257], 1), (vec![1; 1024], 1)] {
+        let response = post(
+            &app,
+            "/v1/completions",
+            json!({"model":MODEL,"prompt":ids,"max_tokens":cap,"stream":true}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let result = post(
+        &app,
+        "/v1/completions",
+        json!({"model":MODEL,"prompt":"abc","max_tokens":4,"stop":"bc"}),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body_bytes(result).await).unwrap();
+    assert_eq!(body["usage"]["prompt_tokens"], 3);
+    assert_eq!(body["choices"][0]["text"], "a");
+    assert_eq!(state.engine.drain().await.unwrap().completed_requests, 1);
+}
 
 #[tokio::test]
 async fn health_and_ready_and_metrics() {

@@ -147,6 +147,11 @@ impl StopMatcher {
             return Ok(None);
         }
         validate_stop_sequences(&sequences)?;
+        // Do not retain arbitrary caller-provided spare capacity with a live request.
+        let sequences = sequences
+            .into_iter()
+            .map(|s| s.into_boxed_str().into_string())
+            .collect();
         Ok(Some(Self {
             sequences,
             held: String::new(),

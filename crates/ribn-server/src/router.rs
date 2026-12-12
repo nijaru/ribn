@@ -51,8 +51,8 @@ async fn healthz() -> Response {
 }
 
 async fn readyz(State(state): State<Arc<AppState>>) -> Response {
-    if state.engine.is_draining() {
-        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "draining\n").into_response();
+    if !state.engine.is_ready() {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "not ready\n").into_response();
     }
     "ok\n".into_response()
 }

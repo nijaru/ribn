@@ -1,19 +1,16 @@
-//! Single-worker serving engine: one tokio background task owns the [`Scheduler`] and
-//! `Box<dyn ModelRunner>`, dispatching admitted requests over bounded per-request channels.
-//!
-//! Every admitted request carries a [`RequestGuard`] whose `Drop` cancels the request's
-//! `llguidance` matcher and pushes a cancel command to the worker so
-//! [`Scheduler::cancel_request`] reclaims pages immediately (fence-gated) with zero leaks.
+//! One synchronous execution owner. A shared admission lease spans preparation,
+//! queued work, execution and the response mailbox. Receiver closure is the
+//! cancellation signal: it cannot be blocked behind a full command channel.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures_util::Stream;
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use ribn_core::{
     CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
@@ -22,7 +19,12 @@ use ribn_core::{
     StepEvent, StopMatcher, TokenLogprobs, TokenizerBridge, Utf8StreamDecoder,
 };
 
-/// Capacity of each per-request event channel.
+/// Two additional slots are reserved for decoder tail and terminal event.
+/// The worker is the sole producer, so checking space before a send is sufficient.
+const TERMINAL_SLOTS: usize = 2;
+const MAX_PROMPT_BYTES: usize = 256 * 1024;
+const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+const MAX_TOKEN_BYTES: usize = 4096;
 const REQUEST_CHANNEL_CAPACITY: usize = 64;
 /// Capacity of the worker command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 256;
@@ -198,10 +200,49 @@ struct RequestGrammar {
     handle: GrammarMaskHandle,
 }
 
+impl RequestGrammar {
+    fn compile(factory: Option<&GrammarFactory>, schema: &str, id: RequestId) -> Result<Self> {
+        let factory =
+            factory.ok_or_else(|| {
+                RibnError::InvalidArgument(
+            "server was started without a grammar factory; structured output is unavailable".into())
+            })?;
+        let value = serde_json::from_str(schema)
+            .map_err(|err| RibnError::InvalidArgument(err.to_string()))?;
+        let grammar = factory
+            .compile_json_schema(value)
+            .map_err(|err| RibnError::InvalidArgument(err.to_string()))?;
+        Ok(Self {
+            cancel: grammar.cancel_handle(),
+            grammar,
+            handle: GrammarMaskHandle(id.0),
+        })
+    }
+}
+
+struct Delivery {
+    tx: mpsc::Sender<StreamEvent>,
+    _lease: Arc<OwnedSemaphorePermit>,
+    prompt_tokens: usize,
+}
+
+impl Delivery {
+    fn token(&self, event: StreamEvent) -> bool {
+        self.tx.capacity() > TERMINAL_SLOTS && self.tx.try_send(event).is_ok()
+    }
+
+    fn terminal(&self, event: StreamEvent) {
+        // A disconnected receiver has relinquished delivery, not device ownership.
+        if let Err(err) = self.tx.try_send(event) {
+            debug_assert!(matches!(err, mpsc::error::TrySendError::Closed(_)));
+        }
+    }
+}
+
 struct SubmitMsg {
     req_id: RequestId,
     spec: RequestSpec,
-    tx: mpsc::Sender<StreamEvent>,
+    delivery: Delivery,
     grammar: Option<RequestGrammar>,
     stop: Option<StopMatcher>,
     enqueued: Instant,
@@ -209,9 +250,8 @@ struct SubmitMsg {
 
 enum EngineCommand {
     Submit(Box<SubmitMsg>),
-    Cancel { req_id: RequestId },
     Flush(oneshot::Sender<ArenaStats>),
-    Drain(oneshot::Sender<DrainReport>),
+    Drain,
 }
 
 /// Physical arena accounting returned by drain/flush verification.
@@ -232,75 +272,29 @@ pub struct DrainReport {
     pub arena: ArenaStats,
 }
 
-/// Drop guard binding a live stream to its request: cancels the grammar matcher and enqueues a
-/// scheduler cancel so pages are reclaimed even if the client vanishes mid-stream.
-pub struct RequestGuard {
+/// Retain the permit until both execution and the consumer have released it.
+/// Keeping the receiver private prevents splitting it from its memory charge.
+pub struct RequestStream {
     req_id: RequestId,
+    rx: mpsc::Receiver<StreamEvent>,
     grammar_cancel: Option<GrammarCancelHandle>,
-    cmd_tx: mpsc::Sender<EngineCommand>,
+    _lease: Arc<OwnedSemaphorePermit>,
+    terminal: bool,
 }
 
-impl RequestGuard {
-    fn new(
-        req_id: RequestId,
-        grammar_cancel: Option<GrammarCancelHandle>,
-        cmd_tx: mpsc::Sender<EngineCommand>,
-    ) -> Self {
-        Self {
-            req_id,
-            grammar_cancel,
-            cmd_tx,
-        }
-    }
-
-    /// Scheduler request id owned by this guard.
+impl RequestStream {
     #[must_use]
     pub const fn req_id(&self) -> RequestId {
         self.req_id
     }
 }
 
-impl Drop for RequestGuard {
+impl Drop for RequestStream {
     fn drop(&mut self) {
+        self.rx.close();
         if let Some(cancel) = &self.grammar_cancel {
             cancel.cancel();
         }
-        let cmd = EngineCommand::Cancel {
-            req_id: self.req_id,
-        };
-        if let Err(retry) = self.cmd_tx.try_send(cmd) {
-            // Channel full: retry without blocking this thread; a closed channel discards
-            // the cancel because the worker already exited.
-            let tx = self.cmd_tx.clone();
-            tokio::spawn(async move {
-                let _ = tx.send(retry.into_inner()).await;
-            });
-        }
-    }
-}
-
-/// Live stream of [`StreamEvent`]s for one admitted request. Dropping the stream cancels the
-/// request (via the embedded [`RequestGuard`]).
-pub struct RequestStream {
-    rx: mpsc::Receiver<StreamEvent>,
-    guard: RequestGuard,
-}
-
-impl RequestStream {
-    fn new(rx: mpsc::Receiver<StreamEvent>, guard: RequestGuard) -> Self {
-        Self { rx, guard }
-    }
-
-    /// Scheduler request id serving this stream.
-    #[must_use]
-    pub const fn req_id(&self) -> RequestId {
-        self.guard.req_id()
-    }
-
-    /// Split into the raw receiver and the guard (the guard must outlive the receiver).
-    #[must_use]
-    pub fn into_parts(self) -> (mpsc::Receiver<StreamEvent>, RequestGuard) {
-        (self.rx, self.guard)
     }
 }
 
@@ -311,23 +305,37 @@ impl Stream for RequestStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
+        use std::task::Poll;
+        if self.terminal {
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(event) => {
+                self.terminal = !matches!(event, Some(StreamEvent::Token { .. }));
+                Poll::Ready(Some(event.unwrap_or_else(|| StreamEvent::Failed {
+                    message: "execution worker exited before completion".into(),
+                })))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
 struct ActiveRequest {
-    tx: mpsc::Sender<StreamEvent>,
+    delivery: Delivery,
     grammar: Option<RequestGrammar>,
     stop: Option<StopMatcher>,
     decoder: Utf8StreamDecoder,
     enqueued: Instant,
-    first_token: Option<Instant>,
     last_token: Option<Instant>,
     generated: usize,
 }
 
 /// Engine construction options (scheduler sizing, arena, tokenizer, optional grammar factory).
 pub struct EngineOptions {
+    /// Includes requests preparing, waiting, executing or retaining a response.
+    pub max_requests: usize,
+    pub max_output_tokens: Option<u32>,
     pub scheduler_config: SchedulerConfig,
     pub arena: PageArena,
     pub tokenizer: Arc<dyn TokenizerBridge>,
@@ -364,11 +372,16 @@ pub struct ServingEngine {
     grammar_factory: Option<Arc<GrammarFactory>>,
     model_id: u64,
     next_req_id: AtomicU64,
-    draining: AtomicBool,
+    max_model_len: u32,
+    max_output_tokens: Option<u32>,
+    admission: Arc<Semaphore>,
+    // Linearize final publication with drain; never held during preparation or await.
+    publication: Mutex<()>,
+    drained: watch::Receiver<Option<DrainReport>>,
 }
 
 impl ServingEngine {
-    /// Spawn the worker task with fresh internal metrics. Requires an active tokio runtime.
+    /// Start the synchronous execution thread with fresh metrics.
     ///
     /// # Errors
     /// Returns an error if the scheduler fails capacity validation against the arena.
@@ -387,6 +400,8 @@ impl ServingEngine {
         metrics: Arc<ServerMetrics>,
     ) -> Result<Self> {
         let EngineOptions {
+            max_requests,
+            max_output_tokens,
             scheduler_config,
             arena,
             tokenizer,
@@ -395,6 +410,15 @@ impl ServingEngine {
             model_name,
             model_fingerprint,
         } = options;
+        if !(1..=Semaphore::MAX_PERMITS).contains(&max_requests) {
+            return Err(RibnError::InvalidConfig("invalid max_requests".into()));
+        }
+        if max_output_tokens == Some(0) {
+            return Err(RibnError::InvalidConfig(
+                "max_output_tokens must be positive".into(),
+            ));
+        }
+        let max_model_len = scheduler_config.max_model_len;
         let layout: StateLayout = runner.state_layout().clone();
         let scheduler = Scheduler::new(scheduler_config, layout, arena)?;
         let grammar_masks = grammar_masks.unwrap_or_default();
@@ -404,13 +428,18 @@ impl ServingEngine {
         let model_id = model_id_of(&model_name, model_fingerprint);
         let worker_tokenizer = Arc::clone(&tokenizer);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (report, drained) = watch::channel(None);
         let engine = Self {
             cmd_tx,
             tokenizer,
             grammar_factory,
             model_id,
             next_req_id: AtomicU64::new(1),
-            draining: AtomicBool::new(false),
+            max_model_len,
+            max_output_tokens,
+            admission: Arc::new(Semaphore::new(max_requests)),
+            publication: Mutex::new(()),
+            drained,
             metrics,
         };
         let worker_metrics = Arc::clone(&engine.metrics);
@@ -418,14 +447,29 @@ impl ServingEngine {
             .metrics
             .arena_total_pages
             .store(u64::from(scheduler.arena().total_pages), Ordering::Relaxed);
-        tokio::spawn(run_worker(
-            scheduler,
-            runner,
-            worker_tokenizer,
-            cmd_rx,
-            worker_metrics,
-            grammar_masks,
-        ));
+        std::thread::Builder::new()
+            .name("ribn-execution".into())
+            .spawn(move || {
+                let mut worker = Worker::new(
+                    scheduler,
+                    runner,
+                    worker_tokenizer,
+                    cmd_rx,
+                    worker_metrics,
+                    grammar_masks,
+                );
+                let result = worker.run();
+                // A successful drain includes runner teardown, not just logical completion.
+                if let Err(err) = &result {
+                    worker.cmd_rx.close();
+                    worker.fail_all(&err.to_string());
+                    eprintln!("ribn: execution owner failed: {err}");
+                }
+                drop(worker);
+                if let Ok(Some(receipt)) = result {
+                    report.send_replace(Some(receipt));
+                }
+            })?;
         Ok(engine)
     }
 
@@ -438,72 +482,94 @@ impl ServingEngine {
     /// True once [`ServingEngine::drain`] has been requested.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::Acquire)
+        self.admission.is_closed()
     }
 
-    /// Admit a request, returning its bounded event stream.
-    ///
-    /// # Errors
-    /// Returns an error for empty prompts, unsupported grammars, invalid stop sequences, or a
-    /// draining/shutdown server.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        !self.is_draining() && !self.cmd_tx.is_closed()
+    }
+
+    fn reserve_request(&self) -> Result<Arc<OwnedSemaphorePermit>> {
+        if !self.is_ready() {
+            return Err(RibnError::CapacityExceeded(
+                "execution owner unavailable".into(),
+            ));
+        }
+        let lease = Arc::new(
+            self.admission
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| RibnError::CapacityExceeded("request slots exhausted".into()))?,
+        );
+        Ok(lease)
+    }
+
+    /// Nonblocking admission. Reject excess work before tokenization or grammar compilation.
     pub async fn submit(&self, request: EngineRequest) -> Result<RequestStream> {
-        if self.draining.load(Ordering::Acquire) {
-            return Err(RibnError::Execution(
-                "server is draining; refusing new requests".into(),
-            ));
-        }
-        // Sampling ranges are validated here; runners implement greedy
-        // (device argmax), stochastic (host-side temperature/top-k/top-p,
-        // logprobs), and grammar-masked decoding.
-        let sampling = &request.sampling;
-        if !sampling.temperature.is_finite() || sampling.temperature < 0.0 {
-            return Err(RibnError::InvalidArgument(format!(
-                "temperature must be finite and >= 0, got {}",
-                sampling.temperature
-            )));
-        }
-        if !(0.0 < sampling.top_p && sampling.top_p <= 1.0) {
-            return Err(RibnError::InvalidArgument(format!(
-                "top_p must be in (0, 1], got {}",
-                sampling.top_p
-            )));
-        }
-        if sampling.top_logprobs.is_some_and(|k| k > 20) {
-            return Err(RibnError::InvalidArgument(
-                "top_logprobs must be at most 20".into(),
-            ));
-        }
-        let tokens = match request.prompt_tokens.as_deref() {
-            Some(ids) => ids.to_vec(),
-            None => self.tokenizer.encode(&request.prompt, true)?,
-        };
-        if tokens.is_empty() {
-            return Err(RibnError::InvalidArgument(
-                "prompt encoded to zero tokens".into(),
-            ));
-        }
+        let enqueued = Instant::now();
+        let lease = self.reserve_request()?;
         let req_id = RequestId(self.next_req_id.fetch_add(1, Ordering::Relaxed));
-        let grammar = match (&request.response_schema, &self.grammar_factory) {
-            (Some(schema), Some(factory)) => {
-                let cancellable = factory.compile_json_schema(schema.clone())?;
-                let cancel = cancellable.cancel_handle();
-                Some(RequestGrammar {
-                    grammar: cancellable,
-                    cancel,
-                    handle: GrammarMaskHandle(req_id.0),
-                })
-            }
-            (Some(_), None) => {
+        let EngineRequest {
+            prompt,
+            prompt_tokens,
+            sampling,
+            stop,
+            response_schema,
+        } = request;
+        if self
+            .max_output_tokens
+            .is_some_and(|cap| sampling.max_tokens > cap)
+        {
+            return Err(RibnError::InvalidArgument(
+                "max_tokens exceeds server limit".into(),
+            ));
+        }
+        let max_model_len = self.max_model_len;
+        if prompt.len() > MAX_PROMPT_BYTES
+            || prompt_tokens
+                .as_ref()
+                .is_some_and(|ids| ids.len() > max_model_len as usize)
+        {
+            return Err(RibnError::InvalidArgument(
+                "prompt exceeds input limit".into(),
+            ));
+        }
+        let stop = StopMatcher::new(stop)?;
+        let prompt = prompt.into_boxed_str();
+        let prompt_tokens = prompt_tokens.map(Vec::into_boxed_slice);
+        let schema = response_schema.map(|value| value.to_string());
+        if schema.as_ref().is_some_and(|s| s.len() > MAX_SCHEMA_BYTES) {
+            return Err(RibnError::InvalidArgument("schema exceeds 64 KiB".into()));
+        }
+        let tokenizer = self.tokenizer.clone();
+        let factory = self.grammar_factory.clone();
+        let (lease, tokens, grammar, sampling) = tokio::task::spawn_blocking(move || {
+            let tokens = match prompt_tokens {
+                Some(ids) => ids.into_vec(),
+                None => tokenizer.encode(&prompt, true)?,
+            };
+            sampling.validate(tokens.len(), max_model_len)?;
+            let vocab = tokenizer.vocab_size();
+            if tokens.iter().any(|&id| id as usize >= vocab) {
                 return Err(RibnError::InvalidArgument(
-                    "server was started without a grammar factory; structured output is unavailable"
-                        .into(),
+                    "prompt token outside vocabulary".into(),
                 ));
             }
-            (None, _) => None,
-        };
-        let stop = StopMatcher::new(request.stop.clone())?;
+            let grammar = schema
+                .map(|s| RequestGrammar::compile(factory.as_deref(), &s, req_id))
+                .transpose()?;
+            Ok((lease, tokens, grammar, sampling))
+        })
+        .await
+        .map_err(|err| RibnError::Execution(format!("preparation failed: {err}")))??;
         let grammar_cancel = grammar.as_ref().map(|g| g.cancel.clone());
-        let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY + TERMINAL_SLOTS);
+        let delivery = Delivery {
+            tx,
+            prompt_tokens: tokens.len(),
+            _lease: lease.clone(),
+        };
         let spec = RequestSpec {
             req_id,
             namespace: PrefixNamespace {
@@ -511,44 +577,60 @@ impl ServingEngine {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            inputs: vec![InputSpan::Tokens(tokens)],
-            sampling: request.sampling,
+            inputs: vec![InputSpan::Tokens(tokens.into_boxed_slice().into_vec())],
+            sampling,
             eos_token_ids: self.tokenizer.eos_token_ids().to_vec(),
             grammar_mask: grammar.as_ref().map(|g| g.handle),
         };
         let msg = Box::new(SubmitMsg {
             req_id,
             spec,
-            tx,
+            delivery,
             grammar,
             stop,
-            enqueued: Instant::now(),
+            enqueued,
         });
-        self.cmd_tx
-            .send(EngineCommand::Submit(msg))
-            .await
-            .map_err(|_| RibnError::Execution("serving engine worker is not running".into()))?;
-        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
-        Ok(RequestStream::new(
+        self.publish(msg)?;
+        Ok(RequestStream {
+            req_id,
             rx,
-            RequestGuard::new(req_id, grammar_cancel, self.cmd_tx.clone()),
-        ))
+            grammar_cancel,
+            _lease: lease,
+            terminal: false,
+        })
     }
 
-    /// Graceful shutdown: stop admitting, let active requests finish, flush the prefix cache,
-    /// and return the final arena accounting.
-    ///
-    /// # Errors
-    /// Returns an error if the worker exited unexpectedly.
-    pub async fn drain(&self) -> Result<DrainReport> {
-        self.draining.store(true, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
+    fn publish(&self, msg: Box<SubmitMsg>) -> Result<()> {
+        let _guard = self.publication.lock().expect("publication lock");
+        if self.is_draining() {
+            return Err(RibnError::CapacityExceeded("server draining".into()));
+        }
         self.cmd_tx
-            .send(EngineCommand::Drain(tx))
+            .try_send(EngineCommand::Submit(msg))
+            .map_err(|_| RibnError::CapacityExceeded("execution queue unavailable".into()))?;
+        self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A cancelled waiter cannot lose the drain command. Every waiter, including
+    /// a later caller after worker exit, observes the same final report.
+    pub async fn drain(&self) -> Result<DrainReport> {
+        let mut rx = self.drained.clone();
+        if !self.is_draining() {
+            let permit = self.cmd_tx.reserve().await;
+            let _guard = self.publication.lock().expect("publication lock");
+            if !self.is_draining() {
+                let permit = permit
+                    .map_err(|_| RibnError::Execution("worker exited before drain".into()))?;
+                self.admission.close();
+                permit.send(EngineCommand::Drain);
+            }
+        }
+        let report = rx
+            .wait_for(Option::is_some)
             .await
-            .map_err(|_| RibnError::Execution("serving engine worker is not running".into()))?;
-        rx.await
-            .map_err(|_| RibnError::Execution("worker exited before drain report".into()))
+            .map_err(|_| RibnError::Execution("worker exited before drain report".into()))?;
+        Ok(report.expect("checked report"))
     }
 
     /// Flush unpinned prefix-cache pages and return exact arena accounting (verification hook).
@@ -556,6 +638,9 @@ impl ServingEngine {
     /// # Errors
     /// Returns an error if the worker exited unexpectedly.
     pub async fn flush_and_arena_stats(&self) -> Result<ArenaStats> {
+        if self.is_draining() {
+            return Ok(self.drain().await?.arena);
+        }
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(EngineCommand::Flush(tx))
@@ -576,7 +661,6 @@ struct Worker {
     grammar_masks: Arc<GrammarMaskRegistry>,
     active: HashMap<RequestId, ActiveRequest>,
     draining: bool,
-    drain_tx: Option<oneshot::Sender<DrainReport>>,
     completed_total: u64,
     cancelled_total: u64,
 }
@@ -599,62 +683,52 @@ impl Worker {
             grammar_masks,
             active: HashMap::new(),
             draining: false,
-            drain_tx: None,
             completed_total: 0,
             cancelled_total: 0,
         }
     }
 
-    fn handle_command(&mut self, cmd: EngineCommand) {
+    fn handle_command(&mut self, cmd: EngineCommand) -> Result<()> {
         match cmd {
             EngineCommand::Submit(msg) => {
-                if self.draining {
-                    let _ = msg.tx.try_send(StreamEvent::Failed {
-                        message: "server is draining".into(),
-                    });
-                    return;
-                }
                 let SubmitMsg {
                     req_id,
                     spec,
-                    tx,
+                    delivery,
                     grammar,
                     stop,
                     enqueued,
                 } = *msg;
+                if delivery.tx.is_closed() {
+                    self.cancelled_total += 1;
+                    return Ok(());
+                }
                 if let Err(err) = self.scheduler.enqueue(spec) {
-                    let _ = tx.try_send(StreamEvent::Failed {
+                    delivery.terminal(StreamEvent::Failed {
                         message: err.to_string(),
                     });
-                    self.metrics.requests_total.fetch_sub(1, Ordering::Relaxed);
-                    return;
+                    return Ok(());
                 }
                 self.active.insert(
                     req_id,
                     ActiveRequest {
-                        tx,
+                        delivery,
                         grammar,
                         stop,
                         decoder: Utf8StreamDecoder::new(),
                         enqueued,
-                        first_token: None,
                         last_token: None,
                         generated: 0,
                     },
                 );
             }
-            EngineCommand::Cancel { req_id } => {
-                self.finish_cancelled(req_id);
-            }
             EngineCommand::Flush(tx) => {
-                let _ = self.scheduler.flush_unpinned_prefix_cache();
+                self.scheduler.flush_unpinned_prefix_cache()?;
                 let _ = tx.send(self.arena_stats());
             }
-            EngineCommand::Drain(tx) => {
-                self.draining = true;
-                self.drain_tx = Some(tx);
-            }
+            EngineCommand::Drain => self.draining = true,
         }
+        Ok(())
     }
 
     fn arena_stats(&self) -> ArenaStats {
@@ -675,27 +749,26 @@ impl Worker {
         }
     }
 
-    /// Cancel a request (its grammar was already cancelled by the guard) and reclaim pages.
-    fn finish_cancelled(&mut self, req_id: RequestId) {
+    /// Never reclaim pages while the synchronous runner is executing.
+    fn finish_cancelled(&mut self, req_id: RequestId) -> Result<()> {
         if let Some(ar) = self.active.remove(&req_id) {
             Self::drop_grammar_mask(&ar, &self.grammar_masks);
-            let _ = self.scheduler.cancel_request(req_id);
-            let _ = ar.tx.try_send(StreamEvent::Finished {
+            self.scheduler.cancel_request(req_id)?;
+            ar.delivery.terminal(StreamEvent::Finished {
                 reason: FinishReason::Cancelled,
-                prompt_tokens: 0,
+                prompt_tokens: ar.delivery.prompt_tokens,
                 completion_tokens: ar.generated,
             });
             self.cancelled_total += 1;
-        } else if matches!(self.scheduler.cancel_request(req_id), Ok(Some(_))) {
-            self.cancelled_total += 1;
         }
+        Ok(())
     }
 
     fn update_metrics(&mut self) {
         let arena = self.scheduler.arena();
         self.metrics
             .active_requests
-            .store(self.active.len() as u64, Ordering::Relaxed);
+            .store(self.scheduler.running_len() as u64, Ordering::Relaxed);
         self.metrics
             .waiting_requests
             .store(self.scheduler.waiting_len() as u64, Ordering::Relaxed);
@@ -721,35 +794,18 @@ impl Worker {
             && self.scheduler.running_len() == 0
     }
 
-    fn idle(&self) -> bool {
-        self.active.is_empty() && self.scheduler.waiting_len() == 0 && !self.draining
-    }
-
-    /// Run one scheduler step (no-op when idle). Returns `None` on fatal engine errors.
-    fn run_step(&mut self) -> Option<bool> {
-        if self.active.is_empty() {
-            return Some(true);
-        }
-        let plan = match self.scheduler.plan_step() {
-            Ok(Some(plan)) => plan,
-            Ok(None) => return Some(false),
-            Err(err) => {
-                self.fail_all(&err.to_string());
-                return None;
-            }
-        };
+    fn run_step(&mut self) -> Result<()> {
+        let plan = self.scheduler.plan_step()?.ok_or_else(|| {
+            RibnError::Execution("no progress despite reserved synchronous capacity".into())
+        })?;
 
         // Pre-step grammar validation: a cancelled matcher aborts the request immediately.
-        let cancelled = self.validate_step_grammars(&plan);
+        let cancelled = self.validate_step_grammars(&plan)?;
         if !cancelled.is_empty() && cancelled.len() == plan.seqs.len() {
             // Every sequence was cancelled pre-step: settle the planned step
             // without executing it, so the scheduler is not left wedged on an
             // in-flight plan that will never complete.
-            if let Err(err) = self.scheduler.abandon_in_flight_step() {
-                self.fail_all(&err.to_string());
-                return None;
-            }
-            return Some(true);
+            return self.scheduler.abandon_in_flight_step();
         }
         // Partial cancellation: execute only the surviving sequences. The
         // scheduler still holds the full plan; `complete_step` treats rows
@@ -768,30 +824,18 @@ impl Worker {
             }
         };
 
-        let output = match self.runner.execute_step(&[exec_plan]) {
-            Ok(output) => output,
-            Err(err) => {
-                self.fail_all(&err.to_string());
-                return None;
-            }
-        };
-        let events = match self.scheduler.complete_step(output) {
-            Ok(events) => events,
-            Err(err) => {
-                self.fail_all(&err.to_string());
-                return None;
-            }
-        };
+        let output = self.runner.execute_step(&[exec_plan])?;
+        let events = self.scheduler.complete_step(output)?;
         for event in events {
-            self.dispatch_event(&event);
+            self.dispatch_event(event)?;
         }
-        Some(true)
+        Ok(())
     }
 
     /// Validate grammar matchers for every planned sequence, publishing each
     /// sequence's current mask for the runner and cancelling aborted requests.
     /// Returns the cancelled request ids (their scheduler state is already reclaimed).
-    fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> Vec<RequestId> {
+    fn validate_step_grammars(&mut self, plan: &ribn_core::RankStepPlan) -> Result<Vec<RequestId>> {
         let mut cancelled: Vec<RequestId> = Vec::new();
         for seq in &plan.seqs {
             let Some(handle) = seq.grammar_mask else {
@@ -810,19 +854,19 @@ impl Worker {
             }
         }
         for id in &cancelled {
-            self.finish_cancelled(*id);
+            self.finish_cancelled(*id)?;
         }
-        cancelled
+        Ok(cancelled)
     }
 
-    fn dispatch_event(&mut self, event: &StepEvent) {
+    fn dispatch_event(&mut self, event: StepEvent) -> Result<()> {
         match event {
             StepEvent::Token {
                 req_id,
                 token_id,
                 logprobs,
             } => {
-                self.dispatch_token(*req_id, *token_id, logprobs.clone());
+                self.dispatch_token(req_id, token_id, logprobs)?;
             }
             StepEvent::Finished {
                 req_id,
@@ -830,8 +874,8 @@ impl Worker {
                 prompt_tokens,
                 generated_tokens,
             } => {
-                let Some(mut ar) = self.active.remove(req_id) else {
-                    return;
+                let Some(mut ar) = self.active.remove(&req_id) else {
+                    return Ok(());
                 };
                 Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 let tail = ar.decoder.finish();
@@ -839,25 +883,22 @@ impl Worker {
                     Some(stop) => format!("{}{}", stop.finish(), tail),
                     None => tail,
                 };
-                // Best-effort terminal delivery: the request is already
-                // settled in the scheduler, so a saturated mailbox must not
-                // stall the execution owner; the channel closing on drop
-                // still terminates the client's stream.
                 if !tail.is_empty() {
-                    let _ = ar.tx.try_send(StreamEvent::Token {
+                    ar.delivery.terminal(StreamEvent::Token {
                         token_id: u32::MAX,
                         text: tail,
                         logprobs: None,
                     });
                 }
-                let _ = ar.tx.try_send(StreamEvent::Finished {
-                    reason: *reason,
-                    prompt_tokens: *prompt_tokens,
-                    completion_tokens: *generated_tokens,
+                ar.delivery.terminal(StreamEvent::Finished {
+                    reason,
+                    prompt_tokens,
+                    completion_tokens: generated_tokens,
                 });
                 self.completed_total += 1;
             }
         }
+        Ok(())
     }
 
     /// Deliver one sampled token: grammar advance, decoding, stop matching, timings, and
@@ -867,9 +908,9 @@ impl Worker {
         req_id: RequestId,
         token_id: u32,
         logprobs: Option<TokenLogprobs>,
-    ) {
+    ) -> Result<()> {
         if !self.active.contains_key(&req_id) {
-            return;
+            return Ok(());
         }
         // Advance the grammar matcher; violations and cancellations abort the request.
         // EOS terminates generation and is not constrained by the grammar.
@@ -881,14 +922,25 @@ impl Worker {
                 .and_then(|ar| ar.grammar.as_mut())
                 .is_some_and(|g| g.grammar.consume_token(token_id).is_err());
         if grammar_failed {
-            self.finish_cancelled(req_id);
-            return;
+            self.finish_cancelled(req_id)?;
+            return Ok(());
         }
         // The EOS terminator is not content: never attach a logprobs entry
         // to it (clients see logprobs for generated content tokens only).
         let logprobs = if is_eos { None } else { logprobs };
 
-        let bytes = self.tokenizer.token_bytes(token_id).unwrap_or_default();
+        let bytes = match self.tokenizer.token_bytes(token_id) {
+            Ok(bytes) if bytes.len() <= MAX_TOKEN_BYTES => bytes,
+            _ => {
+                let ar = self.active.remove(&req_id).expect("presence checked");
+                Self::drop_grammar_mask(&ar, &self.grammar_masks);
+                self.scheduler.cancel_request(req_id)?;
+                ar.delivery.terminal(StreamEvent::Failed {
+                    message: "invalid or oversized token piece".into(),
+                });
+                return Ok(());
+            }
+        };
         let mut stop_hit = false;
         let text = {
             let ar = self.active.get_mut(&req_id).expect("presence checked");
@@ -907,7 +959,7 @@ impl Worker {
             // Publish only the safe prefix, then finish with a `Stop` reason.
             if !text.is_empty() {
                 let ar = self.active.get_mut(&req_id).expect("presence checked");
-                let _ = ar.tx.try_send(StreamEvent::Token {
+                ar.delivery.terminal(StreamEvent::Token {
                     token_id,
                     text,
                     logprobs,
@@ -915,64 +967,45 @@ impl Worker {
             }
             if let Some(ar) = self.active.remove(&req_id) {
                 Self::drop_grammar_mask(&ar, &self.grammar_masks);
-                let _ = self.scheduler.cancel_request(req_id);
-                let _ = ar.tx.try_send(StreamEvent::Finished {
+                self.scheduler.cancel_request(req_id)?;
+                ar.delivery.terminal(StreamEvent::Finished {
                     reason: FinishReason::Stop,
-                    prompt_tokens: 0,
+                    prompt_tokens: ar.delivery.prompt_tokens,
                     completion_tokens: ar.generated + 1,
                 });
                 self.completed_total += 1;
             }
-            return;
+            return Ok(());
         }
 
-        let now = Instant::now();
-        let ttft_sample;
-        let itl_sample;
-        {
-            let ar = self.active.get_mut(&req_id).expect("presence checked");
-            if ar.first_token.is_none() {
-                ar.first_token = Some(now);
-                ttft_sample = Some(instant_ms(ar.enqueued));
-                itl_sample = None;
-            } else {
-                ttft_sample = None;
-                itl_sample = ar.last_token.map(instant_ms);
-                ar.last_token = Some(now);
-            }
-            ar.generated += 1;
-        }
-        if let Some(ms) = ttft_sample {
-            self.metrics.ttft_ms_sum.fetch_add(ms, Ordering::Relaxed);
+        let ar = self.active.get_mut(&req_id).expect("presence checked");
+        if let Some(previous) = ar.last_token.replace(Instant::now()) {
+            self.metrics
+                .itl_ms_sum
+                .fetch_add(instant_ms(previous), Ordering::Relaxed);
+            self.metrics.itl_count.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics
+                .ttft_ms_sum
+                .fetch_add(instant_ms(ar.enqueued), Ordering::Relaxed);
             self.metrics.ttft_count.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(ms) = itl_sample {
-            self.metrics.itl_ms_sum.fetch_add(ms, Ordering::Relaxed);
-            self.metrics.itl_count.fetch_add(1, Ordering::Relaxed);
-        }
-
-        // A failed or full mailbox means the client dropped or stopped
-        // draining; cancel so pages are reclaimed instead of letting one
-        // slow client stall the execution owner for every other request.
-        let send_failed = {
-            let ar = self.active.get_mut(&req_id).expect("presence checked");
-            ar.tx
-                .try_send(StreamEvent::Token {
-                    token_id,
-                    text,
-                    logprobs,
-                })
-                .is_err()
-        };
+        ar.generated += 1;
+        let send_failed = !ar.delivery.token(StreamEvent::Token {
+            token_id,
+            text,
+            logprobs,
+        });
         if send_failed {
-            self.finish_cancelled(req_id);
+            self.finish_cancelled(req_id)?;
         }
+        Ok(())
     }
 
     fn fail_all(&mut self, message: &str) {
         for (_, ar) in self.active.drain() {
             Self::drop_grammar_mask(&ar, &self.grammar_masks);
-            let _ = ar.tx.try_send(StreamEvent::Failed {
+            ar.delivery.terminal(StreamEvent::Failed {
                 message: message.to_owned(),
             });
         }
@@ -980,69 +1013,58 @@ impl Worker {
     }
 }
 
-async fn run_worker(
-    scheduler: Scheduler,
-    runner: Box<dyn ModelRunner>,
-    tokenizer: Arc<dyn TokenizerBridge>,
-    cmd_rx: mpsc::Receiver<EngineCommand>,
-    metrics: Arc<ServerMetrics>,
-    grammar_masks: Arc<GrammarMaskRegistry>,
-) {
-    let mut worker = Worker::new(scheduler, runner, tokenizer, cmd_rx, metrics, grammar_masks);
-    let mut drained = false;
-    loop {
-        // Pump every queued command first: cancels must never wait behind a step.
-        while let Ok(cmd) = worker.cmd_rx.try_recv() {
-            worker.handle_command(cmd);
-        }
-
-        if drained {
-            // Post-drain: park and serve final verification commands (e.g. flush stats)
-            // until every engine handle is dropped.
-            match worker.cmd_rx.recv().await {
-                Some(cmd) => worker.handle_command(cmd),
-                None => break,
+impl Worker {
+    fn run(&mut self) -> Result<Option<DrainReport>> {
+        let mut abandoned = Vec::new();
+        loop {
+            if self.active.is_empty() && !self.draining {
+                let Some(cmd) = self.cmd_rx.blocking_recv() else {
+                    break;
+                };
+                self.handle_command(cmd)?;
             }
-            continue;
-        }
-
-        let Some(executed) = worker.run_step() else {
-            break;
-        };
-        worker.update_metrics();
-
-        if worker.drain_ready() {
-            let _ = worker.scheduler.flush_unpinned_prefix_cache();
-            let report = DrainReport {
-                completed_requests: worker.completed_total,
-                cancelled_requests: worker.cancelled_total,
-                arena: worker.arena_stats(),
-            };
-            worker.update_metrics();
-            if let Some(tx) = worker.drain_tx.take() {
-                let _ = tx.send(report);
+            // A producer that continuously refills the channel cannot starve a step.
+            for _ in 0..COMMAND_CHANNEL_CAPACITY {
+                let Ok(cmd) = self.cmd_rx.try_recv() else {
+                    break;
+                };
+                self.handle_command(cmd)?;
             }
-            drained = true;
-            continue;
-        }
-
-        if worker.idle() {
-            // Park until the next command when nothing is in flight.
-            match worker.cmd_rx.recv().await {
-                Some(cmd) => worker.handle_command(cmd),
-                None => break,
+            abandoned.extend(self.active.iter().filter_map(|(&id, ar)| {
+                (ar.delivery.tx.is_closed() || ar.delivery.tx.capacity() <= TERMINAL_SLOTS)
+                    .then_some(id)
+            }));
+            for id in abandoned.drain(..) {
+                self.finish_cancelled(id)?;
             }
-        } else if executed {
-            tokio::task::yield_now().await;
-        } else {
-            // Scheduler could not make progress (e.g., memory pressure): back off briefly.
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            if !self.active.is_empty() {
+                self.run_step()?;
+            }
+            self.update_metrics();
+            if self.drain_ready() {
+                self.scheduler.flush_unpinned_prefix_cache()?;
+                self.update_metrics();
+                let arena = self.arena_stats();
+                if arena.free_pages != arena.total_pages {
+                    return Err(RibnError::Execution("drain left live pages".into()));
+                }
+                return Ok(Some(DrainReport {
+                    completed_requests: self.completed_total,
+                    cancelled_requests: self.cancelled_total,
+                    arena,
+                }));
+            }
         }
+        Ok(None)
     }
+}
 
-    worker.fail_all("serving engine worker exited");
-    worker.metrics.active_requests.store(0, Ordering::Relaxed);
-    worker.metrics.waiting_requests.store(0, Ordering::Relaxed);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cmd_rx.close();
+        self.fail_all("serving engine worker exited");
+        self.metrics.waiting_requests.store(0, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
