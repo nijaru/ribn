@@ -1300,11 +1300,6 @@ impl GpuOps for MetalGpuOps {
         self.embed(table, ids, out)
     }
 
-    fn all_reduce_sum(&mut self, _buf: &TensorViewMut) -> Result<()> {
-        // Single-rank Milestone 1: no collective to run.
-        Ok(())
-    }
-
     fn sample_greedy(
         &mut self,
         logits: &TensorView,
