@@ -93,6 +93,16 @@ fn dot(x: &[f32; DIM], y: &[f32; DIM]) -> f32 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
 }
 
+// One warp per row, with four contiguous elements per lane.
+fn warp_dot(x: &[f32; DIM], y: &[f32; DIM]) -> f32 {
+    let lanes: [f32; 32] = std::array::from_fn(|lane| {
+        (lane * 4..lane * 4 + 4)
+            .rev()
+            .fold(0., |s, i| x[i].mul_add(y[i], s))
+    });
+    packed::tree_sum(lanes)
+}
+
 /// One value head after convolution and gate computation. BF16 inputs are
 /// bit patterns; state is FP32 in [value, key] order. Output precedes gating.
 pub fn delta_step(
@@ -104,7 +114,7 @@ pub fn delta_step(
     beta: f32,
 ) -> [f32; DIM] {
     let normalize = |x: [f32; DIM], gain: f32| {
-        let scale = gain / (dot(&x, &x) + EPS).sqrt();
+        let scale = gain * (warp_dot(&x, &x) + EPS).sqrt().recip();
         x.map(|a| a * scale)
     };
     let q = normalize(q.map(bf16_to_f32), SCALE);
@@ -115,11 +125,11 @@ pub fn delta_step(
         for x in &mut *row {
             *x *= decay;
         }
-        let correction = beta * (bf16_to_f32(v[j]) - dot(row, &k));
+        let correction = beta * (bf16_to_f32(v[j]) - warp_dot(row, &k));
         for (x, key) in row.iter_mut().zip(k) {
             *x = key.mul_add(correction, *x);
         }
-        dot(row, &q)
+        warp_dot(row, &q)
     })
 }
 
@@ -236,7 +246,7 @@ pub fn select_blocks(
         let key = packed.map(fp8_e4m3_to_f32);
         let mut score = 0.;
         for head in &q {
-            let d = dot(head, &key);
+            let d = warp_dot(head, &key);
             if !d.is_finite() {
                 return Err(RibnError::Execution("non-finite QSA dot product".into()));
             }

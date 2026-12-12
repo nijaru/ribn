@@ -15,6 +15,7 @@ HELPER = r"""
 #include <stdexcept>
 #include <vector>
 namespace {
+bool ribn_full() { return std::getenv("RIBN_FULL") != nullptr; }
 int ribn_position(const int64_t* device) {
     int64_t pos = -1;
     if (cudaDeviceSynchronize() != cudaSuccess ||
@@ -83,7 +84,7 @@ HOOKS = {
         }
 """,
     878: r"""
-    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && (lw.idx <= 2 || lw.idx == 4)
+    const int capture_gdn = !c.is_measuring() && !is_prefill && tokens == 1 && (lw.idx <= 7 || ribn_full())
         ? ribn_position(state_->dev_pos) : -1;
     const std::string gdn_prefix = lw.idx == 0 ? "" : std::to_string(lw.idx) + "-";
     if (capture_gdn >= 0) {
@@ -115,12 +116,13 @@ HOOKS = {
     });
 """,
     1128: r"""
-    const int capture_qsa = !c.is_measuring() && !is_prefill && tokens == 1 && full_idx == 0
+    const std::string qsa_prefix = full_idx == 0 ? "" : std::to_string(lw.idx) + "-";
+    const int capture_qsa = !c.is_measuring() && !is_prefill && tokens == 1 && (full_idx <= 1 || ribn_full())
         ? ribn_position(state_->dev_pos) : -1;
     if (capture_qsa >= 0) {
         if (!use_sparse || deferred || state_->kv_fmt != kv::Format::fp8 || state_->rope_pos_delta)
             throw std::runtime_error("unsupported QSA capture");
-        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_qsa,n,p,bytes);};
+        auto save = [&](const char* n, const void* p, size_t bytes){ribn_save(capture_qsa,qsa_prefix+n,p,bytes);};
         save("qg",qg_ptr,8192*2);
         save("k",k_src_ptr,512*2);
         save("v",v_src_ptr,512*2);
@@ -134,12 +136,12 @@ HOOKS = {
     }
 """,
     1398: r"""
-    ribn_project(capture_qsa,"attention",attn_out.data,out.data,[&]{
+    if (full_idx == 0) ribn_project(capture_qsa,"attention",attn_out.data,out.data,[&]{
         run_linear_bf16(c,lw.qsa.o,attn_out,out);
     });
 """,
     1548: r"""
-            if (lw.idx <= 4) {
+            if (lw.idx <= 7 || ribn_full()) {
                 const int pos = tokens == 1 ? ribn_position(state_->dev_pos) : -1;
                 if (pos >= 0) {
                     if (is_exl3_moe || cache.active() || cvec_dir)
@@ -166,7 +168,7 @@ HOOKS = {
 """,
     1604: r"""
     const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1 &&
-        layer_idx <= 4 ? ribn_position(state_->dev_pos) : -1;
+        (layer_idx <= 7 || ribn_full()) ? ribn_position(state_->dev_pos) : -1;
     const auto coupled_name = std::to_string(layer_idx) + "-";
 """,
     1656: r"""
@@ -181,14 +183,24 @@ HOOKS = {
         if (coupled_pos >= 0)
             ribn_save(coupled_pos,coupled_name+"after",hc_state.data,8192*2);
 """,
+    1739: r"""
+    const int head_pos = !c.is_measuring() && m == 1 && ribn_full()
+        ? ribn_position(state_->dev_pos) : -1;
+""",
+    1788: r"""
+        if (head_pos >= 0) {
+            ribn_save(head_pos,"head-mixed",final_h.data,2048*2);
+            ribn_save(head_pos,"logits",state_->dev_logits,model_.vocab_size*4);
+        }
+""",
     1315: r"""
             if (capture_qsa >= 0) {
                 const int len = capture_qsa+1;
-                ribn_save(capture_qsa,"pool",state_->qsa_k_pool[full_idx],(len/4)*128);
-                ribn_save(capture_qsa,"blocks",sel_blocks.data,512*4);
-                ribn_save(capture_qsa,"kc",dec.k_cache,len*512);
-                ribn_save(capture_qsa,"vc",dec.v_cache,len*512);
-                ribn_save(capture_qsa,"attention",attn_out.data,4096*2);
+                ribn_save(capture_qsa,qsa_prefix+"pool",state_->qsa_k_pool[full_idx],(len/4)*128);
+                ribn_save(capture_qsa,qsa_prefix+"blocks",sel_blocks.data,512*4);
+                ribn_save(capture_qsa,qsa_prefix+"kc",dec.k_cache,len*512);
+                ribn_save(capture_qsa,qsa_prefix+"vc",dec.v_cache,len*512);
+                ribn_save(capture_qsa,qsa_prefix+"attention",attn_out.data,4096*2);
             }
 """,
 }

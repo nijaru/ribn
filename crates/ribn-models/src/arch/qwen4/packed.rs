@@ -157,6 +157,7 @@ impl Format {
         if let Self::Q8(splits) = self {
             return q8_row(row, x, splits);
         }
+        let x_len = x.len();
         let mut lanes = [0f32; 32];
         for (block, (b, xs)) in row
             .chunks_exact(self.bytes())
@@ -192,7 +193,10 @@ impl Format {
                         };
                         let pair = scale(0).mul_add(dots[0] as f32, scale(1) * dots[1] as f32);
 
-                        lanes[0] = x.scale.mul_add(pair, lanes[0]);
+                        // The short mixer uses one warp. The vocabulary GEMV
+                        // interleaves 32-channel groups over four warps.
+                        let lane = if x_len <= 8 { 0 } else { g % 4 };
+                        lanes[lane] = x.scale.mul_add(pair, lanes[lane]);
                     }
                     Self::Iq4Xs => {
                         let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
