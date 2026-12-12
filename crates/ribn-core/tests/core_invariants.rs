@@ -156,6 +156,8 @@ fn page_arena_fence_gated_reclamation_and_conservation() {
     assert_eq!(arena.free_pages(), 8);
     assert!(PageArena::from_bytes(MemoryRegionId(0), 0, PAGE_SIZE_64K).is_err());
 }
+
+#[test]
 fn state_layout_supports_hybrid_2026_models_and_exact_page_packing() {
     // Gemma 4 style: 5 SWA slots + 1 Global slot with V = K, exact 64 KiB page packing!
     // Each SWA slot: 2 kv_heads * 256 head_dim * 2 bytes (BF16) * 2 (K+V) = 2048 B/tok
@@ -449,113 +451,6 @@ fn scheduler_chunked_prefill_lpm_aging_and_sync_barrier() {
             ..
         }
     )));
-}
-
-fn scheduler_stress_1000_requests_with_prefix_eviction_and_cancellations_leaks_zero_pages() {
-    let layout = simple_kv_layout(4, 2, 64);
-    let total_pages = 16u32;
-    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, total_pages).unwrap();
-    let cfg = SchedulerConfig {
-        max_tokens_per_step: 16,
-        max_concurrency: 4,
-        max_model_len: 16,
-        max_wait_steps: 4,
-        prefill_cap_when_decoding: 0,
-        sync_step: true,
-    };
-    let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
-
-    let mut next_id = 1u64;
-    let mut fence = 1u64;
-    let mut rng_state = 0x1234_5678_9abc_def0_u64;
-    let mut next_rand = || {
-        rng_state ^= rng_state << 13;
-        rng_state ^= rng_state >> 7;
-        rng_state ^= rng_state << 17;
-        rng_state
-    };
-
-    for batch in 0..250 {
-        for _ in 0..4 {
-            let tenant = (next_rand() % 3) + 1;
-            let prompt_len = 4 + ((next_rand() % 5) as usize);
-            let mut prompt = vec![100, 101, 102, 103];
-            for j in 4..prompt_len {
-                prompt.push(((next_rand() % 20) as u32) + (j as u32));
-            }
-            sched
-                .enqueue(RequestSpec {
-                    req_id: RequestId(next_id),
-                    namespace: ns(tenant),
-                    inputs: vec![InputSpan::Tokens(prompt)],
-                    sampling: SamplingParams {
-                        max_tokens: 4,
-                        ..SamplingParams::default()
-                    },
-                    eos_token_ids: vec![999],
-                    grammar_mask: if next_id.is_multiple_of(5) {
-                        Some(GrammarMaskHandle(next_id))
-                    } else {
-                        None
-                    },
-                })
-                .unwrap();
-            next_id += 1;
-        }
-
-        // Run a few steps and randomly cancel a mid-stream request
-        for step_round in 0..3 {
-            if let Some(plan) = sched.plan_step().unwrap() {
-                assert!(plan.total_tokens() <= 16);
-                let sampled: Vec<(u64, Vec<u32>)> = plan
-                    .seqs
-                    .iter()
-                    .filter(|s| s.emit_token)
-                    .map(|s| (s.req_id, vec![(batch as u32 % 50) + 1]))
-                    .collect();
-                sched
-                    .complete_step(StepOutput {
-                        step_id: plan.step_id,
-                        fence_id: FenceId(fence),
-                        sampled_tokens: sampled,
-                        top_logprobs: None,
-                    })
-                    .unwrap();
-                fence += 1;
-                if step_round == 1 && !plan.seqs.is_empty() {
-                    let victim = RequestId(plan.seqs[0].req_id);
-                    let _ = sched.cancel_request(victim).unwrap();
-                }
-            }
-        }
-    }
-
-    // Drain all remaining waiting/running requests
-    while let Some(plan) = sched.plan_step().unwrap() {
-        let sampled: Vec<(u64, Vec<u32>)> = plan
-            .seqs
-            .iter()
-            .filter(|s| s.emit_token)
-            .map(|s| (s.req_id, vec![999])) // EOS
-            .collect();
-        sched
-            .complete_step(StepOutput {
-                step_id: plan.step_id,
-                fence_id: FenceId(fence),
-                sampled_tokens: sampled,
-                top_logprobs: None,
-            })
-            .unwrap();
-        fence += 1;
-    }
-
-    assert_eq!(sched.running_len(), 0);
-    assert_eq!(sched.waiting_len(), 0);
-    sched.flush_unpinned_prefix_cache().unwrap();
-    sched.retire_fence(FenceId(fence + 1));
-    assert_eq!(sched.arena().free_pages(), total_pages as usize);
-    assert_eq!(sched.arena().in_use_pages(), 0);
-    assert_eq!(sched.arena().pending_free_pages(), 0);
 }
 
 #[test]
