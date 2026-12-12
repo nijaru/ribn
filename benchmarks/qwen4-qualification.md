@@ -34,10 +34,33 @@ for [vLLM](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) and
 [SGLang](https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B)
 are compatibility leads, not verified like-for-like 4090 configurations.
 
+## Local quantized reference
+
+Start the 24 GiB investigation with the two-shard
+[Unsloth UD-IQ4_XS GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-IQ4_XS)
+and [Seppia](https://github.com/sfumato-ai/seppia/tree/cc104b51f6cabe5180c8434df74a84635dafb7df).
+This is a different artifact and execution strategy from the ggml-org Q4_K_M
+above. Neither the Q4_K_M file size nor the BF16/FP8 weight footprint settles
+whether this configuration fits.
+
+- Record both shard hashes, the tensor-type histogram by component, tokenizer
+  revision, exact runner build and effective settings. Verify where the n-gram
+  tables and embeddings reside. Measure peak host RAM and VRAM during loading,
+  prefill and decode, and record KV growth rather than extrapolating from a
+  configured context limit.
+- First compare one active request at short context, with host embeddings,
+  elastic FP8 KV and no drafter. Check that speculation is actually disabled.
+  If the reference cannot run that way, record the limitation; use a compatible
+  non-speculative reference for token-level comparisons.
+- Measure [DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+  separately as a user-facing baseline. Distinguish queued arrivals from
+  parallel decode. A single-active-request result is not a batched throughput
+  result, and an IQ4 result does not establish BF16 datacenter parity.
+
 ## First qualification slice
 
-1. **Pin an executable reference before making a backend choice.** Check llama.cpp
-   support at a pinned revision and record the GGUF hash, lazy PLE/offload settings,
+1. **Pin an executable reference before making a backend choice.** Check the local reference above or llama.cpp
+   at a pinned revision and record the GGUF hash, lazy PLE/offload settings,
    bounded context and slot count, and measured host/device peaks, including load.
    Start with text-only at short context and no MTP; retain unsupported startup or
    capacity failures. Recheck what can actually run before adding vLLM/SGLang arms.
