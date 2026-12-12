@@ -5,6 +5,7 @@
 //! `ribn-core`, the scheduler, or the serving adapter.
 
 pub mod gemma4;
+pub mod qwen4;
 
 pub use gemma4::{
     AttentionKind, DEFAULT_KV_BLOCK_TOKENS, DEFAULT_MAX_POSITION_EMBEDDINGS, Gemma4Architecture,
