@@ -5,8 +5,11 @@
 
 use std::fmt;
 use std::process::{Command, ExitCode};
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 use std::time::Instant;
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 mod tokenizer;
 
 use ribn_core::{
@@ -42,7 +45,6 @@ struct ServeArgs {
     max_output_tokens: Option<u32>,
     connection_deadline_secs: Option<u64>,
     max_model_len: Option<u32>,
-    sync_step: bool,
     /// Opt-in runtime FP8 weight quantization (CUDA backend only):
     /// bf16 `linear` weights are quantized to FP8 e4m3 on first use and
     /// served through the cuBLASLt scaled-matmul path. Accuracy-changing.
@@ -119,7 +121,6 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
         max_output_tokens: None,
         connection_deadline_secs: None,
         max_model_len: None,
-        sync_step: false,
         quantize_fp8: false,
     };
     let mut index = 0;
@@ -173,10 +174,6 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 parsed.max_model_len = Some(parse_u32(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
-            "--sync-step" => {
-                parsed.sync_step = true;
-                index += 1;
-            }
             "--quantize-fp8" => {
                 parsed.quantize_fp8 = true;
                 index += 1;
@@ -196,6 +193,9 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                 )));
             }
         }
+    }
+    if parsed.max_output_tokens == Some(0) || parsed.max_model_len == Some(0) {
+        return Err(CliError("token and context limits must be positive".into()));
     }
     if parsed.model.is_empty() {
         return Err(CliError(
@@ -455,6 +455,7 @@ fn run_serve(args: &ServeArgs) -> std::result::Result<(), CliError> {
 }
 
 /// Resolve a `HOST:PORT` bind string (hostname or IP) to a socket address.
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, CliError> {
     if let Ok(addr) = bind.parse::<std::net::SocketAddr>() {
         return Ok(addr);
@@ -472,6 +473,8 @@ async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, C
         .next()
         .ok_or_else(|| CliError(format!("--bind host '{host}' resolves to no addresses")))
 }
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 struct PhaseTimer {
     enabled: bool,
     last: Instant,
@@ -530,6 +533,8 @@ fn model_snapshot_fingerprint(model_dir: &std::path::Path) -> u64 {
     }
     hasher.finish()
 }
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn build_runner(
     prepared: &ribn_models::PreparedModel,
     provider: &ribn_core::SafeTensorsProvider,
@@ -553,7 +558,7 @@ fn build_runner(
     let runner = {
         use ribn_core::{ResidencyClass, WeightStore};
         if quantize_fp8 {
-            eprintln!("ribn: warning: --quantize-fp8 requires the CUDA backend; ignoring");
+            return Err(CliError("--quantize-fp8 requires CUDA".into()));
         }
         let store = cli(WeightStore::load_from_provider_filtered(
             provider,
@@ -572,6 +577,8 @@ fn build_runner(
     timer.mark("runner bind + H2D");
     Ok(Box::new(runner))
 }
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 
@@ -610,8 +617,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         // 2048 showed no further gain). Scratch is sized from this value.
         max_tokens_per_step: args.max_tokens_per_step.unwrap_or(1024),
         prefill_cap_when_decoding: args.prefill_cap_when_decoding.unwrap_or(0),
-        // `--max-requests` (Gate 0 harness spelling) aliases `--max-concurrency`.
-        max_concurrency: args.max_requests.or(args.max_concurrency).unwrap_or(4),
+        max_concurrency: args.max_concurrency.unwrap_or(4),
         max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
         ..defaults
     };
@@ -640,9 +646,6 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
             .file_name()
             .map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
     });
-    // Harness-compat flags accepted but not yet enforced (listener limits pending).
-    let _ = (args.max_connections, args.connection_deadline_secs);
-
     // Structured output: build the llguidance factory from the loaded
     // tokenizer. Failure only disables JSON-schema requests (explicit
     // 400 at submit), never plain generation.
@@ -663,6 +666,8 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     runtime.block_on(async move {
         let engine = cli(ServingEngine::new(
             EngineOptions {
+                max_requests: args.max_requests.unwrap_or(256),
+                max_output_tokens: args.max_output_tokens,
                 scheduler_config,
                 arena,
                 tokenizer: Arc::clone(&tokenizer),
@@ -681,7 +686,13 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         });
         let bind = resolve_bind(&args.bind).await?;
         eprintln!("ribn: serving model {model_name} on {bind} (kv_pages={kv_pages})");
-        cli(ribn_server::serve_tcp(state, bind).await)
+        cli(ribn_server::serve_tcp(
+            state,
+            bind,
+            args.max_connections.unwrap_or(256),
+            std::time::Duration::from_secs(args.connection_deadline_secs.unwrap_or(300)),
+        )
+        .await)
     })
 }
 
@@ -749,7 +760,6 @@ mod tests {
             "32",
             "--max-model-len",
             "4096",
-            "--sync-step",
         ]))
         .expect("valid serve");
         assert_eq!(
@@ -766,7 +776,6 @@ mod tests {
                 max_output_tokens: None,
                 connection_deadline_secs: None,
                 max_model_len: Some(4096),
-                sync_step: true,
                 quantize_fp8: false,
             })
         );
