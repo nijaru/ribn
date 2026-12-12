@@ -26,10 +26,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    Qualify those configurations separately. State descriptors and Qwen3.8
    results do not establish Qwen4 support. The host scheduler can own
    [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
-   and [host probes](../benchmarks/qwen4-qualification.md#host-prerequisites)
-   cover IQ4_NL rows and synthetic hybrid histories. Next compare real PLE
-   row selection, recurrent updates and sparse scores with a pinned reference
-   on identical histories, including partial blocks and lane reuse.
+   and [component checks](../benchmarks/qwen4-qualification.md#component-comparison)
+   cover real IQ4_NL lookups, one recurrent head and sparse index selection.
+   Next compare layer inputs from a pinned non-speculative forward, including
+   convolution, gates, head mapping and partial-block attention. These
+   component results do not qualify a Ribn CUDA forward or model serving.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

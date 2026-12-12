@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
-This records a directory inspection and a preflight plan, not an inference run. The first target is bounded,
+This records artifact and component checks, not a full inference run. The first target is bounded,
 text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
@@ -73,7 +73,8 @@ uv run --python 3.13 benchmarks/qwen4_inventory.py --local /path/to/UD-IQ4_XS
 The public headers identify **qwen4exp**, not the SafeTensors config name.
 The two directories contain 912 tensors. Packed block sizes and offsets
 reconcile exactly with the published file sizes (32,036,540,704 bytes total).
-No local payload verification or runtime measurement is implied.
+Both local shard SHA-256 hashes also matched the pinned LFS records
+(`sha256sum` on the two files). File integrity does not establish runtime fit.
 
 | Mutually exclusive storage | Packed bytes | Representation |
 | --- | ---: | --- |
@@ -111,6 +112,47 @@ after cancellation. The CPU recurrence is `0.9 * state + input`; pooling
 and selection are test operations, not Qwen4 GDN or sparse attention.
 Neither test verifies checkpoint payloads, logits or device execution.
 
+### Component comparison
+
+[Model-local Rust reference](../crates/ribn-models/src/arch/qwen4.rs) vs
+[Seppia](https://github.com/sfumato-ai/seppia/tree/cc104b51f6cabe5180c8434df74a84635dafb7df)
+on an RTX 4090, CUDA 13.3.73, sm_89. Only the **upstream kernels** ran on
+the GPU. The [test](../crates/ribn-models/tests/qwen4_reference.rs) ran on
+the host. No Ribn device path, full forward, serving or throughput is implied.
+
+- **PLE:** shard 1 supplies the head boundaries and multipliers. Seppia's
+  `hash_tokens` on IDs `42 101 248046 7 248044 7 101` selected 112 rows.
+  The Rust gather matched FNV-1a over all 14,336 little-endian FP32 values
+  decoded independently from shard 2 (binary16 scale × IQ4_NL levels).
+  Only 248044 cuts PLE history. This checks lookup, not PLE projection.
+- **GDN:** one 128-wide value head, 17 synthetic BF16 steps with supplied
+  log decay and beta. Maximum absolute errors vs `recurrent_step` were
+  3.90e-9 over the outputs and 2.98e-8 over the final FP32 matrix. The
+  1e-5 absolute limit allows FP32 reduction reordering on this bounded input.
+- **Sparse index:** append synthetic keys through lengths 2047, 2048, 2049,
+  2052. At the last two cuts all pooled FP8 bytes, 512 selected IDs in
+  order and their scores matched exactly. Using host power functions for
+  rotary frequencies initially changed three bytes at 2049. The reference
+  now pins the 32 sm_89 fast-exponential frequencies. No claim of bit
+  equality for other inputs or architectures. The queries are supplied
+  after normalization and rotation; attention values are not computed.
+
+To reproduce, set `SEPPIA` to the pinned source root and `RIBN_PLE_SHARD`
+to the absolute path of the verified second shard. The generator reads
+the pinned selector's scratch score layout; recheck it before changing revisions.
+
+```sh
+work=$(mktemp -d)
+nvcc -ccbin g++-15 -std=c++20 -O2 -arch=sm_89 -I"$SEPPIA/src" -I"$SEPPIA/include" \
+  -Xcompiler=-ffunction-sections -Xlinker=--gc-sections benchmarks/qwen4_reference.cu \
+  "$SEPPIA/src/kernels/gdn/recurrent.cu" "$SEPPIA/src/kernels/attn/qsa_indexer.cu" \
+  -o "$work/reference"
+"$work/reference" > "$work/oracle"
+RIBN_QWEN4_ORACLE="$work/oracle" RIBN_PLE_SHARD="$RIBN_PLE_SHARD" \
+  cargo test -p ribn-models --test qwen4_reference -- --include-ignored --nocapture
+rm "$work/reference" "$work/oracle" && rmdir "$work"
+```
+
 ### Hybrid continuation state
 
 The inventory's `seppia_fp8_state_model` uses the pinned headers and
@@ -132,8 +174,10 @@ not measured placement, peak VRAM or a Ribn admission policy.
   starts at up to 16,384 tokens and advances in 8,192-token steps.
 - **Read budget:** [selection](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/forward.cpp#L995-L1014)
   uses a 2,048-token budget, or 512 four-token blocks. This limits reads,
-  not storage. Compare 2,048 vs 2,049 processed tokens and a prefill chunk
-  that crosses that boundary. Separately test 16,384 vs 16,385 for growth.
+  not storage. Sparse execution starts at 2,049, but the selector only
+  scores **complete** blocks. At 2,049 the partial block is raw tail;
+  candidate 513 appears at 2,052. A capacity reservation
+  rounded up to a whole entry is not permission to score it. Separately test 16,384 vs 16,385 for growth.
 
 | Processed tokens | Growth target | KV + index pool (MiB) | Including fixed state and checkpoint (MiB) |
 | ---: | ---: | ---: | ---: |
