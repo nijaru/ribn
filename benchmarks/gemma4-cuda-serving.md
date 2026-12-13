@@ -280,6 +280,47 @@ distribution agreement and QA score. In particular, isolate the loaded
 stop decisions on `56bebbbf` and `57273c19` before changing sampling:
 neither reproduced as a Ribn loss in isolation.
 
+### Missed stops under load (2026-12-12)
+
+**Changing only the prefill projection row count restored both stops.**
+An instrumented [arrival sweep](#reproduce-the-sweep) at `b84855b`
+reproduced both archived Ribn answers exactly. The two requests reused
+the first 16 tokens of the same 187-token warmup prompt. After 10 and
+seven generated tokens respectively, Ribn chose a comma (236764) instead
+of end-of-turn (106). The trace is a correctness control, not a timing run.
+
+| SQuAD ID prefix | Offers/s | Prefill rows, target / batch | Decision rows / emitters | Comma minus stop, loaded → target width | Raw KL vs CPU, loaded → target width |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `56bebbbf` | 32 | 192 / 200 | 218 / 9 | +0.06087 → −0.02979 | 0.002863 → 0.000460 |
+| `57273c19` | 64 | 222 / 468 | 318 / 18 | +0.18564 → −0.23946 | 0.026989 → 0.000208 |
+
+For each step record the ordered token slices, absolute positions, emission
+flags, KV block locations and sampled IDs. Save the target's full raw row
+after sampling. With direct launches, rebuild the warmup prefix, then
+replay the target prompt suffix and common output history. Preserve the
+other sequences' positions and lengths during decode. Substituting token
+107 on disjoint pages for their inputs reproduced all 262,144 target logits
+in each case. Resetting their positions to zero preserved the two choices
+but **not** the logits.
+
+For the prefill control, place the target first and replace the rest of
+that batch with one non-emitting sequence of 8 or 246 tokens on disjoint
+pages. This still matched both served rows bit for bit. Apply the
+[fixed-prefix GEMM control](#fixed-prefix-projection-control-2026-12-12)
+only to the 217 owner-stage projections of this prefill. Repeat each
+`cublasGemmEx` with the same pointers, cast inputs and leading dimensions,
+changing only `n`. Repeating the loaded width preserved both rows exactly;
+overwriting the first 192 or 222 rows matched running the target prefill
+alone, also bit for bit. Subsequent decode plans were unchanged.
+
+Isolating decode while keeping the loaded prefill still produced commas.
+The narrower prefill restored both stops even with solo decode, but
+`57273c19` then had KL 0.006697. Nor was the effect monotonic: with
+loaded decode, widths 224, 225 and 256 chose stop, comma and stop for
+that question. These controls identify a prefill shape effect, not a
+general padding rule or a reason to change EOS sampling. Keep the full
+quality and goodput gates.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
