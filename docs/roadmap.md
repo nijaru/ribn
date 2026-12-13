@@ -29,10 +29,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    affect stops. [Matched projection inputs](../benchmarks/gemma4-cuda-serving.md#projection-rounding-versus-accumulation-2026-12-13)
    show larger local error from BF16 rounding than accumulation, but
    CPU-order FP32 projections still missed both prefill-only KL gates.
-   With that control fixed, trace the first attention block before and
-   after KV quantization. Swap matched CPU and CUDA K/V on the same
-   queries to separate cache rounding from attention arithmetic before
-   another precision policy or serving trial.
+   [First-layer KV swaps](../benchmarks/gemma4-cuda-serving.md#first-layer-kv-rounding-and-attention-2026-12-13)
+   restored both decisions below the KL limit on this control. Cache
+   bytes were correct. Trace the differing BF16 elements back through
+   input RMS normalization, K/V projection, head normalization and RoPE
+   with matched inputs. Test any correction on production GEMM and
+   additional histories, not just the sequential projection control.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step

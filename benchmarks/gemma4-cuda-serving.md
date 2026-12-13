@@ -488,6 +488,59 @@ accumulation on the rounded path can therefore flip a decision. Neither
 a local error ranking nor matching CPU projection arithmetic justifies
 a precision policy. These diagnostic overwrites are not timing results.
 
+### First-layer KV rounding and attention (2026-12-13)
+
+**Replacing just the first layer's K and V restored both CPU decisions
+below the KL limit.** This was a diagnostic substitution, not a cache
+fix. At `1b21a50`, retain the [sequential FP32 CUDA projection
+control](#projection-rounding-versus-accumulation-2026-12-13) for all 217
+projections. Use cold direct launches and compare every prompt position,
+not just the emitting row. CPU and CUDA both store BF16 KV.
+
+Capture K and V before scatter, Q at attention entry and the attention
+result before the output projection. Read the actual cache back by position and check it
+against independent round-to-nearest-even conversion of the supplied
+inputs. All 24 owner layers matched on both prompts. The first layer's
+pre-scatter K and V differed from CPU by less than 0.000001 relative L2,
+but some values fell on opposite sides of BF16 rounding boundaries.
+
+| First layer | `56f88690` | `571cc881` |
+| --- | ---: | ---: |
+| Different stored K elements | 58 / 94,720 | 52 / 87,552 |
+| Different stored V elements | 39 / 94,720 | 40 / 87,552 |
+| CPU-order attention difference before KV rounding | 0.00000120 | 0.00000121 |
+| CPU-order attention difference after KV rounding | 0.00005518 | 0.00005182 |
+| CUDA vs CPU attention, identical CPU Q/K/V | 0.00000103 | 0.00000105 |
+
+For the middle two comparisons, run the same scalar CPU attention on
+each backend's captured inputs. Compare the two outputs by relative L2,
+first without rounding either backend's KV, then rounding both. The CPU
+replay with rounding reproduced the original CPU attention output exactly.
+With identical CPU inputs at every layer, the largest CUDA attention
+error across the 84 layer comparisons was 0.00000351 or less. Read split
+attention after the final reduction.
+
+For the full-model intervention, copy CPU tensors on the execution stream,
+synchronize and verify each replacement before use. Change only the named
+first-layer inputs; let every later layer compute its own state. Both
+unmodified controls reproduced the previous sequential CUDA logits exactly
+before and after the swaps.
+
+| First-layer substitution | Raw KL, `56f88690` | Raw KL, `571cc881` |
+| --- | ---: | ---: |
+| None | 0.007948 | 0.001223 |
+| Q only | 0.004301 | 0.000186 |
+| K only | 0.001268 | 0.000513 |
+| V only | 0.016198 | 0.000102 |
+| K and V | 0.000086 | 0.00000070 |
+| Q, K and V | 0.000253 | 0.000177 |
+
+K alone and V alone each changed the first prompt's winner from 236775
+to 221656. Substituting both retained 236775. The test shows sensitivity
+to differences **before** cache storage, not incorrect BF16 conversion
+or a general benefit from higher-precision KV. It does not qualify
+production projections, graph execution or endpoint performance.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
