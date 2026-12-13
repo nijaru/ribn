@@ -352,18 +352,6 @@ fn request(req_id: u64, prompt: &[u32], max_tokens: u32) -> RequestSpec {
     }
 }
 
-/// Index into the returned logits for a single-sequence plan. Logits are
-/// compacted to emitting rows (last row of each emitting segment), so the
-/// emitting row is row 0 regardless of the segment's absolute position.
-fn emitting_row_index(plan: &StepPlan) -> usize {
-    for seq in &plan.seqs {
-        if seq.emit_token && !seq.token_ids.is_empty() {
-            return 0;
-        }
-    }
-    panic!("plan has no emitting sequence");
-}
-
 /// One completed request: its greedy tokens plus the token count of its first scheduled step.
 struct Turn {
     tokens: Vec<u32>,
@@ -394,23 +382,18 @@ fn run_turn(
         if first_step_tokens == 0 {
             first_step_tokens = plan.total_tokens();
         }
-        let row = if logits.is_none() {
-            Some(emitting_row_index(&plan))
-        } else {
-            None
-        };
         let (output, tensor) = fixture
             .runner
             .execute_step_with_logits(&plan)
             .expect("step executes");
-        if let Some(row) = row {
+        if logits.is_none() && tensor.view.shape[0] > 0 {
             let all = fixture
                 .runner
                 .backend()
                 .read_tensor_f32(&tensor.view)
                 .expect("logits read back");
-            let vocab = fixture.config.vocab_size;
-            *logits = Some(all[row * vocab..(row + 1) * vocab].to_vec());
+            assert_eq!(all.len(), fixture.config.vocab_size);
+            *logits = Some(all);
         }
         let events = scheduler.complete_step(output).expect("step commits");
         for event in events {
@@ -686,6 +669,60 @@ fn mixed_sampling_reports_follow_compact_gemma_rows() {
     }
     scheduler.complete_step(output).unwrap();
     assert_eq!(scheduler.running_len(), 0);
+}
+
+#[test]
+fn shared_tail_preserves_emitter_order_and_positions_across_prompt_chunks() {
+    let mut ple = dense_hybrid_json();
+    ple["hidden_size_per_layer_input"] = json!(8);
+    ple["num_hidden_layers"] = json!(4);
+    ple["num_kv_shared_layers"] = json!(2);
+    ple["layer_types"] = json!([
+        "sliding_attention",
+        "full_attention",
+        "sliding_attention",
+        "full_attention"
+    ]);
+    for value in [ple, moe_kv_shared_json()] {
+        let mut batch = fixture(&value);
+        let mut scheduler = scheduler_for(batch.runner.state_layout());
+        for (id, prompt) in [
+            (1, &[2, 7, 6, 3, 9][..]),
+            (2, &[4, 5][..]),
+            (3, &[8, 1, 2][..]),
+        ] {
+            scheduler.enqueue(request(id, prompt, 1)).unwrap();
+        }
+        let mut plan = (*scheduler.plan_step().unwrap().unwrap()).clone();
+        plan.seqs[1].emit_token = false;
+        let (_, logits) = batch.runner.execute_step_with_logits(&plan).unwrap();
+        let actual = batch
+            .runner
+            .backend_mut()
+            .read_tensor_f32(&logits.view)
+            .unwrap();
+        let mut expected = Vec::new();
+        for seq in plan.seqs.iter().filter(|seq| seq.emit_token) {
+            // A single token per step never permutes rows. Intermediate chunks
+            // still have to populate all owner pages for the final token.
+            let mut single = fixture(&value);
+            let mut serial = Scheduler::new(
+                SchedulerConfig {
+                    max_tokens_per_step: 1,
+                    max_concurrency: 1,
+                    max_model_len: 64,
+                    ..SchedulerConfig::default()
+                },
+                single.runner.state_layout().clone(),
+                PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 512).unwrap(),
+            )
+            .unwrap();
+            let mut row = None;
+            run_turn(&mut single, &mut serial, 1, &seq.token_ids, 1, &mut row);
+            expected.extend(row.unwrap());
+        }
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]

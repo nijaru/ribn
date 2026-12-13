@@ -100,7 +100,7 @@ impl Gemma4Instance {
         for layer in &self.layers {
             if let FfnRuntime::Moe(block) = &layer.ffn {
                 block.alloc_buffers(
-                    rows,
+                    if layer.spec.is_kv_owner { rows } else { emit },
                     self.config.expert_intermediate_size,
                     ACTIVATION_DTYPE,
                     &mut reserve,

@@ -1249,6 +1249,8 @@ type GroupedPages = Vec<Vec<PageId>>;
 /// scratch arena.
 struct StepDescriptors {
     rows: usize,
+    /// Emitting tokens occupy the first rows, in plan order.
+    emit: usize,
     tokens: Vec<u32>,
     positions: Vec<u32>,
     seq_indices: Vec<u32>,
@@ -1271,8 +1273,6 @@ struct StepBuffers {
     k: ScratchSlice,
     v: ScratchSlice,
     logits: ScratchSlice,
-    /// Compact gather target for the `lm_head`: `[emitting_rows, hidden]`.
-    emit_hidden: ScratchSlice,
     /// Packed per-layer identity embeddings `[rows, layers*ple]` (PLE only).
     ple_identity: Option<ScratchSlice>,
     /// Packed per-layer model projection `[rows, layers*ple]` (PLE only).
@@ -1294,6 +1294,7 @@ impl Gemma4Instance {
         let rows = plan.total_tokens();
         let groups = self.num_kv_groups.max(1);
         let block_tokens = self.state_layout.kv_block_tokens;
+        let mut emit = 0;
         let mut tokens = Vec::with_capacity(rows);
         let mut positions = Vec::with_capacity(rows);
         let mut seq_indices = Vec::with_capacity(rows);
@@ -1348,9 +1349,20 @@ impl Gemma4Instance {
                 positions.push(seq.position_offset + offset as u32);
                 seq_indices.push(seq_idx as u32);
             }
+            // KV scatter precedes attention, and both use absolute positions,
+            // not row order. Move emitters up front before embedding so hidden
+            // states, RoPE positions and both PLE inputs need no device gather.
+            if seq.emit_token && !seq.token_ids.is_empty() {
+                let last = tokens.len() - 1;
+                tokens.swap(emit, last);
+                positions.swap(emit, last);
+                seq_indices.swap(emit, last);
+                emit += 1;
+            }
         }
         Ok(StepDescriptors {
             rows,
+            emit,
             tokens,
             positions,
             seq_indices,
@@ -1406,7 +1418,6 @@ impl Gemma4Instance {
             k: alloc(bytes(rows, self.max_kv_width)?)?,
             v: alloc(bytes(rows, self.max_kv_width)?)?,
             logits: alloc(bytes(emit, self.config.vocab_size)?)?,
-            emit_hidden: alloc(bytes(emit, hidden)?)?,
             ple_identity: (ple > 0).then(|| alloc(bytes(rows, packed)?)).transpose()?,
             ple_projection: (ple > 0).then(|| alloc(bytes(rows, packed)?)).transpose()?,
             ple_a: (ple > 0).then(|| alloc(bytes(rows, ple)?)).transpose()?,
@@ -1476,8 +1487,14 @@ impl Gemma4Instance {
     }
 
     /// Diagnostic readback: when `RIBN_DUMP_HIDDEN_PREFIX` is set, dump the
-    /// last row of `view` as little-endian f32 to `{prefix}-{stage}.bin`.
-    fn dump_row(ctx: &mut LayerCtx<'_>, view: &TensorView, stage: &str) -> Result<()> {
+    /// last logical row as little-endian f32 to `{prefix}-{stage}.bin`.
+    fn dump_row(
+        meta: &AttnMeta,
+        ctx: &mut LayerCtx<'_>,
+        view: &TensorView,
+        index: usize,
+        stage: &str,
+    ) -> Result<()> {
         let Some(prefix) = std::env::var_os("RIBN_DUMP_HIDDEN_PREFIX") else {
             return Ok(());
         };
@@ -1486,9 +1503,18 @@ impl Gemma4Instance {
             return Ok(());
         }
         let all = ctx.ops().read_tensor_f32(view)?;
-        let start = all.len().saturating_sub(cols);
-        let bytes: Vec<u8> = all[start..].iter().flat_map(|x| x.to_le_bytes()).collect();
-        let path = format!("{}-{stage}.bin", prefix.to_string_lossy());
+        let row = meta
+            .token_seq_indices
+            .iter()
+            .zip(&meta.token_positions)
+            .enumerate()
+            .max_by_key(|(_, key)| *key)
+            .map_or(0, |(i, _)| i);
+        let bytes: Vec<u8> = all[row * cols..][..cols]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let path = format!("{}-L{index}-{stage}.bin", prefix.to_string_lossy());
         std::fs::write(path, bytes)
             .map_err(|e| RibnError::Execution(format!("hidden dump write failed: {e}")))
     }
@@ -1506,6 +1532,9 @@ impl Gemma4Instance {
         index: usize,
     ) -> Result<()> {
         let bindings = ctx.weights();
+        let dump = |ctx: &mut LayerCtx<'_>, v: &TensorView, stage: &str| {
+            Self::dump_row(meta, ctx, v, index, stage)
+        };
         let layer = &self.layers[index];
         let spec = layer.spec;
         let dtype = ACTIVATION_DTYPE;
@@ -1526,42 +1555,34 @@ impl Gemma4Instance {
             &hidden_view,
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
         )?;
-        Self::dump_row(ctx, &tmp_view, &format!("L{index}-inputnorm"))?;
+        dump(ctx, &tmp_view, "inputnorm")?;
         ctx.ops()
             .linear(&tmp_view, bindings.get(&layer.q_proj)?, &q_mut)?;
         layer.q_norm.apply(ctx, &q_view, &q_mut)?;
-        Self::dump_row(ctx, &q_view, &format!("L{index}-qnorm"))?;
+        dump(ctx, &q_view, "qnorm")?;
         layer.rope.apply(ctx, &q_mut, positions)?;
-        Self::dump_row(ctx, &q_view, &format!("L{index}-q"))?;
+        dump(ctx, &q_view, "q")?;
 
         if spec.is_kv_owner {
             self.write_kv(ctx, index, buffers, positions, meta)?;
             let kv_w = spec.num_kv_heads as usize * spec.head_dim as usize;
-            Self::dump_row(
-                ctx,
-                &view(buffers.k, dtype, vec![rows, kv_w]),
-                &format!("L{index}-k"),
-            )?;
-            Self::dump_row(
-                ctx,
-                &view(buffers.v, dtype, vec![rows, kv_w]),
-                &format!("L{index}-v"),
-            )?;
+            dump(ctx, &view(buffers.k, dtype, vec![rows, kv_w]), "k")?;
+            dump(ctx, &view(buffers.v, dtype, vec![rows, kv_w]), "v")?;
         }
 
         let attn_out = view_mut(buffers.attn, dtype, vec![rows, q_width]);
         layer.attention.attend(ctx, &q_view, meta, &attn_out)?;
-        Self::dump_row(
+        dump(
             ctx,
             &view(buffers.attn, dtype, vec![rows, q_width]),
-            &format!("L{index}-attncat"),
+            "attncat",
         )?;
         ctx.ops().linear(
             &view(buffers.attn, dtype, vec![rows, q_width]),
             bindings.get(&layer.o_proj)?,
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
         )?;
-        Self::dump_row(ctx, &tmp_view, &format!("L{index}-attnout"))?;
+        dump(ctx, &tmp_view, "attnout")?;
         layer.post_attn_norm.apply(
             ctx,
             &tmp_view,
@@ -1596,7 +1617,7 @@ impl Gemma4Instance {
             }
             FfnRuntime::Moe(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
         }
-        Self::dump_row(ctx, &ffn_view, &format!("L{index}-ffn"))?;
+        dump(ctx, &ffn_view, "ffn")?;
         layer.post_ffn_norm.apply(ctx, &ffn_view, &ffn_out)?;
         ctx.ops().residual_add(
             &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
@@ -1607,7 +1628,7 @@ impl Gemma4Instance {
             self.ple_tail(ctx, buffers, ple, index, rows)?;
         }
         self.apply_layer_scalar(ctx, buffers, index, rows)?;
-        Self::dump_row(ctx, &hidden_view, &format!("L{index}-hidden"))
+        dump(ctx, &hidden_view, "hidden")
     }
 
     /// Multiply the residual stream by this layer's checkpoint scalar.
@@ -1835,18 +1856,7 @@ impl ModelInstance for Gemma4Instance {
                 "StepPlan carries no tokens".into(),
             ));
         }
-        let mut emit_rows: Vec<u32> = Vec::new();
-        {
-            let mut start = 0u32;
-            for seq in &plan.seqs {
-                let end = start + seq.token_ids.len() as u32;
-                if seq.emit_token && !seq.token_ids.is_empty() {
-                    emit_rows.push(end - 1);
-                }
-                start = end;
-            }
-        }
-        let buffers = self.alloc_buffers(desc.rows, emit_rows.len(), |bytes| {
+        let buffers = self.alloc_buffers(desc.rows, desc.emit, |bytes| {
             ops.scratch().alloc_range(bytes)
         })?;
         let (ids, positions) = Self::write_inputs(ops, &desc, &buffers)?;
@@ -1856,7 +1866,7 @@ impl ModelInstance for Gemma4Instance {
                 *chunk = 1.0f32.to_le_bytes();
             }
         }
-        let metas = self.slot_metas(&desc)?;
+        let mut metas = self.slot_metas(&desc)?;
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
 
@@ -1901,79 +1911,42 @@ impl ModelInstance for Gemma4Instance {
             )?;
         }
 
-        for index in 0..self.layers.len() {
-            let slot = usize::from(self.layers[index].attention.slot().0);
+        // Once every KV owner has written its pages, no later layer
+        // can affect a future step except through this step's logits.
+        let mut positions = positions;
+        for (index, layer) in self.layers.iter().enumerate() {
+            if !layer.spec.is_kv_owner && desc.emit < positions.len {
+                if desc.emit == 0 {
+                    break;
+                }
+                positions.len = desc.emit;
+                for meta in metas.iter_mut().flatten() {
+                    meta.token_positions.truncate(desc.emit);
+                    meta.token_seq_indices.truncate(desc.emit);
+                }
+            }
+            let slot = usize::from(layer.attention.slot().0);
             let meta = metas[slot].as_ref().ok_or_else(|| {
                 RibnError::Execution(format!("layer {index} has no attention metadata"))
             })?;
             self.run_layer(&mut ctx, &buffers, positions, meta, index)?;
         }
 
-        self.final_norm.apply(
-            &mut ctx,
-            &hidden_view,
-            &view_mut(buffers.tmp, dtype, vec![desc.rows, hidden]),
-        )?;
-        self.apply_lm_head(&mut ctx, &buffers, &emit_rows, desc.rows)
-    }
-}
-
-impl Gemma4Instance {
-    /// Project the normed hidden states (`buffers.tmp`) to logits for emitting
-    /// rows only: only the last row of each emitting segment is ever sampled,
-    /// so a `[rows, vocab]` projection over a prefill chunk mostly computes
-    /// logits nobody reads. Returns `[emit_count, vocab]` f32 logits.
-    ///
-    /// # Errors
-    /// Propagates op failures (gather, projection).
-    fn apply_lm_head(
-        &self,
-        ctx: &mut LayerCtx<'_>,
-        buffers: &StepBuffers,
-        emit_rows: &[u32],
-        rows: usize,
-    ) -> Result<DeviceTensor> {
-        let dtype = ACTIVATION_DTYPE;
-        let hidden = self.config.hidden_size;
-        let vocab = self.config.vocab_size;
-        let emit_count = emit_rows.len();
-        let lm_head = ctx.weights().get(&self.lm_head_name)?;
-        if emit_count == rows {
-            // Identity gather (pure decode): norm output is already compact.
-            ctx.ops().linear(
-                &view(buffers.tmp, dtype, vec![rows, hidden]),
-                lm_head,
-                &view_mut(buffers.logits, dtype, vec![rows, vocab]),
+        let shape = vec![desc.emit, self.config.vocab_size];
+        if desc.emit > 0 {
+            self.final_norm.apply(
+                &mut ctx,
+                &view(buffers.hidden, dtype, vec![desc.emit, hidden]),
+                &view_mut(buffers.tmp, dtype, vec![desc.emit, hidden]),
             )?;
-        } else if emit_count > 0 {
-            let row_bytes = hidden * ACTIVATION_DTYPE.byte_size();
-            for (i, &r) in emit_rows.iter().enumerate() {
-                let src = view(
-                    ScratchSlice {
-                        offset: buffers.tmp.offset + r as usize * row_bytes,
-                        len: row_bytes,
-                    },
-                    dtype,
-                    vec![1, hidden],
-                );
-                let dst = view_mut(
-                    ScratchSlice {
-                        offset: buffers.emit_hidden.offset + i * row_bytes,
-                        len: row_bytes,
-                    },
-                    dtype,
-                    vec![1, hidden],
-                );
-                ctx.ops().narrow_copy(&src, 0, 1.0, &dst)?;
-            }
             ctx.ops().linear(
-                &view(buffers.emit_hidden, dtype, vec![emit_count, hidden]),
-                lm_head,
-                &view_mut(buffers.logits, dtype, vec![emit_count, vocab]),
+                &view(buffers.tmp, dtype, vec![desc.emit, hidden]),
+                bindings.get(&self.lm_head_name)?,
+                &view_mut(buffers.logits, dtype, shape.clone()),
             )?;
         }
         Ok(DeviceTensor {
-            view: view(buffers.logits, dtype, vec![emit_count, vocab]),
+            view: view(buffers.logits, dtype, shape),
         })
     }
 }
