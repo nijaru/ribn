@@ -70,9 +70,55 @@ pass one and 144 on passes two and three. The remaining prefill shrank from
 143 to 15 rows, crossing the cuBLAS/GEMV dispatch boundary. The first
 generated ID changed from 34717 to 166759. All 238 raw logit rows matched
 between the two warm passes, but three answers differed from fully cold
-execution. This isolates a repeatable cache-dependent difference, not its
-numerical cause: both the cached state and the remaining computation can
-differ.
+execution. The fixed-prefix control below separates those effects.
+
+### Fixed-prefix projection control (2026-12-12)
+
+**Changing the cuBLAS row count alone could flip the first token.** Neither
+rounding the 15-row GEMV inputs to BF16 nor forcing those rows through
+cuBLAS recovered the 143-row result. A single precision switch at 16 rows
+would not make this prompt independent of batch shape.
+
+To reproduce the diagnostic at `4aef020`, use direct CUDA launches, BF16 KV,
+16-token blocks and one greedy output token. Prime the scheduler with SQuAD
+`56f85e71a6d7ea1400e175c3`, then submit `572915e43f37b31900478005` twice.
+Check the offsets (0, 16, 144) and the 159-token target length. Both target
+logit rows matched the earlier serving trace bit for bit. Before completing
+the final step, rerun it on the same pages. Compare all 126 prefix pages
+(8,257,536 bytes) before and after each run; none changed. The original
+15-row path also reproduced its logits exactly after the overrides.
+
+| Projection for the 15 remaining tokens | Logit 34717 | Logit 166759 | Winner |
+| --- | ---: | ---: | ---: |
+| Default FP32-input GEMV | 49.265 | 49.512 | 166759 |
+| Same GEMV, round inputs to BF16 first | 49.264 | 49.485 | 166759 |
+| BF16 cuBLAS, 15 rows | 49.241 | 49.781 | 166759 |
+| BF16 cuBLAS, 143 rows | 49.290 | 49.145 | 34717 |
+
+For the last row, append a non-emitting 128-token sequence with disjoint
+pages. The target occupies the first 15 rows. This recovered **all 262,144
+logits** of the original offset-16 run, without recomputing the target's
+cached prefix.
+
+To separate projection shape from other batch effects, keep that same
+143-row plan. At each of the 217 owner-stage projections, run the original
+`cublasGemmEx`, then overwrite just the first `n` output rows by calling it
+again with the same pointers, already cast inputs and leading dimensions.
+Change only the GEMM `n` argument. At 15, 17, 64, 65 and 128 rows the winner
+was 166759; at 31, 32 and 143 it was 34717. The 143-row repeat was bit-exact.
+This shows sensitivity within cuBLAS, not which internal algorithm it used.
+It does not explain every QA loss.
+
+The FP32 CPU reference on the full 159-token prompt chose **166759**
+(49.303 vs 49.420 in table order). Compare the raw first-step distributions
+over the entire vocabulary using KL(CPU ‖ CUDA), accumulated in FP64.
+Both production shapes exceeded the eight-step fixture's 0.001 threshold
+on this additional prompt: **0.00857** at offset 16 and **0.00207** at
+offset 144, despite the latter matching the greedy token. Forcing BF16
+cuBLAS on the 15-row suffix worsened KL to 0.02176. In a separate control
+at offset 16, running all 143 rows through FP32-input batched GEMV in
+chunks of at most 32 matched the CPU token with KL 0.000011. This is a
+numerical control, not a throughput-qualified replacement for prefill.
 
 ## Planned arrivals (2026-12-12)
 
