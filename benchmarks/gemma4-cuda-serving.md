@@ -120,6 +120,62 @@ at offset 16, running all 143 rows through FP32-input batched GEMV in
 chunks of at most 32 matched the CPU token with KL 0.000011. This is a
 numerical control, not a throughput-qualified replacement for prefill.
 
+### Two-part BF16 prefill (2026-12-12)
+
+Neither candidate cleared the 0.001 KL gate across batch shapes. Both
+matched the CPU token in all ten cases **when they built their own prefix**.
+The cases are different executions of one prompt, not ten independent
+questions.
+
+In a diagnostic build of `de5b783`, split each FP32 activation into
+`hi = bf16(x)` and `lo = bf16(x - fp32(hi))`, rounding to nearest even.
+Use the existing BF16 weights and FP32 output. For the two-call variant,
+run `W × hi` then add `W × lo` with GEMM beta one. For the stacked variant,
+concatenate the two row sets, call GEMM once and sum the paired FP32 rows
+in a kernel. Use two calls if the stacked output exceeds 16 MiB. Leave
+single-row and small-batch dispatch unchanged. The GEMV control instead
+uses FP32 inputs in batches of at most 32 for all larger projections.
+
+| Path | Median step, ms | CPU token matches | KL < 0.001 | Worst KL |
+| --- | ---: | ---: | ---: | ---: |
+| Production | 18.19 | 5/10 | 2/10 | 0.02839 |
+| Two calls | 24.90 | 10/10 | 8/10 | 0.001118 |
+| Stacked | 22.63 | 10/10 | 4/10 | 0.001723 |
+| FP32-input GEMV | 106.96 | 10/10 | 10/10 | 0.000304 |
+
+For accuracy, rebuild the preceding control's prefix per path. Test the
+159-token prompt at offsets 0, 16 and 144, then append a non-emitting
+sequence to the 15-token suffix for totals of 17, 31, 32, 64, 65, 128 and
+143 rows. The two-call misses were at 65 and 128 rows. For timing only,
+keep the same production-built 16-token prefix and interleave 12 runs per
+path after one warmup each, rotating the starting path. Time the 143-row
+direct CUDA step through greedy token readback, excluding diagnostic logit
+and KV reads. Prefix bytes and per-path repeat logits matched exactly.
+With that production prefix the two-call path still chose 34717 (KL
+0.00209), while the stacked path chose 166759 (KL 0.000027). Changing
+only the suffix is not equivalent to rebuilding the cache.
+
+The more accurate two-call variant also lost serving goodput. Run the
+[planned-arrival sweep](#reproduce-the-sweep) once per setting in fresh
+servers, two calls first, then production dispatch, with the same diagnostic
+binary and cubin. Exclude warmup. Each rate offers 480 questions.
+
+| Offers/s | Production good/s | Two calls good/s | Client refusals, production / two calls |
+| ---: | ---: | ---: | ---: |
+| 16 | 15.93 | 15.93 | 0 / 0 |
+| 32 | 30.99 | 29.87 | 0 / 0 |
+| 48 | 42.57 | 18.69 | 0 / 52 |
+| 64 | 52.91 | 16.07 | 11 / 151 |
+
+At 48/s, p95 mean ITL rose from 28.52 to 64.62 ms. Only 199 offers met
+all objectives versus 462 with production dispatch. Of 1,709 questions
+completed by both settings and the archived vLLM run, two calls lost EM
+or token F1 on 12 versus 14 for production relative to vLLM. Directly
+against production, two calls lost one and gained two across 1,712 shared
+completions. These small differences on a subset do not establish a quality
+win. Neither variant is enabled; the stacked variant stopped at the
+numerical screen without an endpoint run.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
