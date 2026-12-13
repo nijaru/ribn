@@ -166,7 +166,7 @@ impl OutputHead {
     pub fn mix_with(&self, state: &Branches, math: &mut Math<'_>) -> Result<Hidden> {
         let normalized = normalize_with(state, &self.norm, math);
         let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
-        mix_branches(&normalized, &raw, Format::Q8(1), &self.up, math)
+        mix_branches(&normalized, &raw, Format::Q8GatedMix, &self.up, math)
     }
     pub fn logits(&self, x: &Hidden) -> Result<Vec<f32>> {
         Format::Q6K.project(&self.vocab, &quantize(x)?, 248_320)
@@ -279,8 +279,13 @@ impl Expert {
         if shared {
             Format::Q8(1).project(&self.down, &quantize(&act)?, 2048)
         } else {
-            down_q4(&self.down, &act)
+            self.routed_down(&act)
         }
+    }
+
+    /// Decode a routed expert's BF16 activation with the direct `Q4_K` kernel arithmetic.
+    pub fn routed_down(&self, activation: &[u16]) -> Result<Vec<f32>> {
+        down_q4(&self.down, activation)
     }
 }
 
