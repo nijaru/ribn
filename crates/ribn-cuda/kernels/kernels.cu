@@ -1134,7 +1134,9 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
       }
       score = dot * m->scale;
     }
-    float chunk_max = block_max(score, red, tid, 128u);
+    // Keep the max separate: the sum can start writing red before all
+    // threads read the max. Its barriers precede reuse of wsh for weights.
+    float chunk_max = block_max(score, wsh, tid, 128u);
     float new_max = fmaxf(running_max, chunk_max);
     float rescale = __expf(running_max - new_max);
     float w = valid ? __expf(score - new_max) : 0.0f;
