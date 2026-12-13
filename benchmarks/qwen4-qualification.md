@@ -492,11 +492,15 @@ selects `wgemm_q8_kernel<ExpertFormat::q4_k>` after `quantize_q8_kernel` in
 [`wgemm.cu`](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/kernels/moe/wgemm.cu)
 (Q8-quantized activations with a single sequential FP32 accumulator and
 FP32 block scales), whereas decode `down.cu` consumes BF16 activations
-directly. Rust now models that path in `Expert::prefill_routed_down`
-(covered by synthetic host tests) and `first_block_moe` asserts it
-against the captured prefill rows; checkpoint verification on a fresh
-paired capture is pending GPU access. This isolates block zero on one
-token and does not establish full prefill parity.
+directly.
+
+**Checkpoint verification passed at `3141a46`.** On a fresh paired RTX 4090
+capture with both shard hashes verified, `Expert::prefill_routed_down`
+recomputed all 16,384 values across eight expert rows exactly from the
+captured activations and shard weights. Reducing those computed rows with
+the captured prefill weights matched all 2,048 routed channels exactly.
+This isolates block zero on one token. It does not test end-to-end prefill
+or decode after prefill.
 
 ### Hybrid continuation state
 

@@ -31,9 +31,10 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    1,241,600 logits at five positions from reset. Both require CUDA
    pointwise math; the restored CPU-only control diverges at block 8
    (worst logit relative L2 2.70%). These are numerical controls, not
-   serving or throughput results. Next match the routed down projection
-   in [one-token prefill](../benchmarks/qwen4-qualification.md#isolate-one-token-prefill-from-decode),
-   then verify longer prefill and continued decode before claiming support.
+   serving or throughput results. The [one-token prefill control](../benchmarks/qwen4-qualification.md#isolate-one-token-prefill-from-decode)
+   now matches all eight block-zero down projections and their routed sum
+   from captured activations. Next verify end-to-end prefill, longer prompts
+   and continued decode before claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
