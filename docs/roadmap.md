@@ -22,11 +22,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    matched all 2,048 prompts, but two matched vLLM arrival runs differed
    on 25 answers. On the [seven shared losses](../benchmarks/gemma4-cuda-serving.md#cpu-decisions-on-the-seven-shared-losses-2026-12-12),
    CPU favored Ribn's archived decision on five. Both [missed stops under load](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12)
-   flipped back by changing only prefill GEMM `n`. Test whether a fixed
-   reduction order can keep target rows stable across batch sizes without
-   giving up vendor throughput. Check full logits with mixed and solo
-   decode before the QA and goodput gates. Do not tune EOS or choose
-   padding widths from these two questions.
+   flipped back by changing only prefill GEMM `n`. [Fixed cuBLASLt algorithms](../benchmarks/gemma4-cuda-serving.md#fixed-cublaslt-algorithms-2026-12-12)
+   stabilized prefill across the five tested groups, but no policy passed
+   all CPU checks. Separate the effect of prior KV from the current
+   decode projection on `57273c19` with the 128-row reference policy.
+   Check held-out histories before another endpoint trial. Do not tune
+   EOS or choose padding widths from these questions.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
