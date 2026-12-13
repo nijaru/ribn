@@ -7,14 +7,16 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-1. Investigate the 15 per-question losses against vLLM in the
-   [Gemma 4 E4B planned-arrival sweep](../benchmarks/gemma4-cuda-serving.md).
-   The smaller c32 backlog screen missed them. Two same-binary serial replays
-   after concurrent probes differed on seven of these 15. Start with cold
-   single-request repeats and cache-on/off controls. Compare served prompt IDs,
-   then first-divergence logits on a common history, including the change
-   from FP32-activation GEMV to BF16 cuBLAS above 16 rows. Separate numerical
-   errors from near-tie changes. Do not relax the quality gate.
+1. Resolve remaining per-question losses against vLLM. The
+   [clean-cache replay](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
+   verified the input IDs at the Ribn runner and isolated a paged-attention
+   reduction race. Separate max and sum storage restored exact repeated logits
+   on all 15 selected questions, but 11 still scored below the original vLLM
+   answers in isolation. First reproduce the 159-token prompt at offsets
+   16 and 144: changing prefix reuse flips its first token while equal warm
+   runs match exactly. Hold KV fixed to separate cached-state differences
+   from the FP32 GEMV / BF16 cuBLAS dispatch boundary. Verify the incumbent's
+   served IDs and compare logits on common histories. Keep the quality gate.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step

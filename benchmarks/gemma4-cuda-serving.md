@@ -1,5 +1,79 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Clean-cache replay (2026-12-12)
+
+The [original sweep](#planned-arrivals-2026-12-12) exposed 15 questions
+where Ribn lost exact match or token F1 against vLLM. On those prompts,
+**the old CUDA kernel could change the very first logits even with a cold
+prefix cache and no concurrent requests**. For SQuAD question
+`5726b879708984140094cf01` (215 input tokens), the first two runs swapped
+the greedy winner. Raw logits for IDs 61943 and 48308 changed from
+47.747 / 46.165 to 46.385 / 46.707.
+
+Paged attention reduced the maximum and sum into the same shared array.
+The last barrier in the max reduction made the result visible but did not
+ensure every warp had read it before thread zero began the sum. CUDA and
+Metal now use the not-yet-live attention weight array for the max. The sum
+uses separate storage and its barriers finish before the weight writes.
+This preserves reduction order without adding shared memory. The old and
+new tiny CUDA parity probes both reported zero Compute Sanitizer racecheck
+hazards; the evidence for the fix comes from the code and real-model A/B,
+not a sanitizer finding. The original variability was observed on CUDA,
+not established on Metal.
+
+On the RTX 4090, run three serial passes per kernel in a fresh server per
+variant. Use the original loss IDs in rate order, sorted within each rate.
+In a diagnostic build, set each request's prefix namespace salt to its
+unique request ID. Record the runner's token IDs, absolute starting offset,
+sampled ID and raw FP32 logits for each emitting step. Verify full prefill
+from position zero and matching input IDs. Compare each repeat with pass
+one through the first changed token, never comparing unrelated histories.
+The runner executable was identical; the loaded `sm_89` cubin differed.
+
+| Kernel | Repeat | Different logit rows / comparable rows | Changed answers / 15 |
+| --- | ---: | ---: | ---: |
+| Original | 2 | 199 / 199 | 4 |
+| Original | 3 | 238 / 238 | 2 |
+| Separate scratch | 2 | 0 / 211 | 0 |
+| Separate scratch | 3 | 0 / 211 | 0 |
+
+All 422 repeat comparisons at `4b4b092` matched bit for bit. Of the 15
+selected prompts, four now returned the same text as the archived vLLM
+answers; the other 11 still had an exact-match or token-F1 loss on all
+three passes. This is not a fresh comparison of both engines at concurrency
+one: the vLLM answers came from the earlier arrival sweep.
+
+The [cold-start gate](../crates/ribn-cuda/tests/cold_start_parity.rs) also
+reproduced the old defect with a synthetic 192-token input on real weights:
+the short fixture passed, but the first logit of the longer prefill changed
+from −5.27587 to −5.25341. This smaller regression does not depend on the
+original QA answers. Stable repeats alone do not establish CPU parity or
+agreement with another engine.
+
+### Production recheck
+
+The uninstrumented release server at `4b4b092` reran the same schedules
+against the archived vLLM ledger. Goodput was 15.94, 31.00, 42.50 and
+52.88/s at 16, 32, 48 and 64 offers/s. At 64/s the client refused 11
+arrivals. This is a correctness fix, not evidence of a speedup. The strict
+quality check still failed: 3, 3, 6 and 3 losses on 480, 480, 480 and 466
+paired responses. Eleven of the 15 losses also appeared before the fix.
+
+After the sweep, three serial passes through the 15 original prompts with
+normal prefix reuse changed two answers between passes one and two. Passes
+two and three agreed. Cold-cache repeatability is not cache equivalence.
+
+In a separate fresh process with the runner trace enabled and ordinary
+prefix reuse, the first pass reused 16 tokens on 14 prompts. For question
+`572915e43f37b31900478005`, the 159-token prompt started at offset 16 on
+pass one and 144 on passes two and three. The remaining prefill shrank from
+143 to 15 rows, crossing the cuBLAS/GEMV dispatch boundary. The first
+generated ID changed from 34717 to 166759. All 238 raw logit rows matched
+between the two warm passes, but three answers differed from fully cold
+execution. This isolates a repeatable cache-dependent difference, not its
+numerical cause: both the cached state and the remaining computation can
+differ.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
@@ -29,10 +103,9 @@ process after a decode test reproduced Ribn's original text for 10 and
 vLLM's text for five. A second run of the **same binary** with the same
 sequence of probes returned different text on seven of the 15 compared
 with the first serial replay. The preceding concurrent waves need not have
-produced identical step layouts or cache state. These selected cases are
-not a population estimate. Reproduce from a clean cache, verify prompt IDs
-and compare first-divergence logits on a common history before attributing
-the differences to batching or to a particular kernel.
+produced identical step layouts or cache state. The [clean-cache control](#clean-cache-replay-2026-12-12)
+above removes both confounders. These selected cases are not a population
+estimate.
 
 [The open-loop client](gemma4_arrivals.py) offers a new question on a fixed
 clock, even when all 32 client slots are busy. It records a refusal instead

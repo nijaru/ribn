@@ -24,6 +24,13 @@ cargo test --locked --release -p ribn-metal --test metal_parity -- --test-thread
 cargo test --locked --release -p ribn-metal --test real_model_parity -- --ignored --test-threads=1
 ```
 
+The CUDA cold test must check the immediate short continuation **before**
+any diagnostic readback. It then rebuilds the scheduler for three identical
+192-token prompts and checks bitwise repeatability of every raw logit at
+prefill and the next two decode steps. Keep this distinct from the separate
+eight-step CPU KL gate: stable logits can still be wrong. See the
+[clean-cache replay](gemma4-cuda-serving.md#clean-cache-replay-2026-12-12).
+
 A skipped probe or zero selected tests is not a pass. Record the revision,
 toolchain, device, snapshot hash, effective limits and actual test counts.
 Parity is necessary but does not exercise the complete CLI loading and
