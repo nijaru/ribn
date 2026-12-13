@@ -15,10 +15,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    answers in isolation. The [fixed-prefix control](../benchmarks/gemma4-cuda-serving.md#fixed-prefix-projection-control-2026-12-12)
    reproduced the first-token flip by changing only the cuBLAS row count.
    Both production shapes exceeded 0.001 KL against CPU on that prompt.
-   Use the 143-row FP32-input GEMV result as a numerical control for a
-   faster prefill candidate. Verify the incumbent's served IDs and compare
-   common histories across batch sizes. Require the existing quality gate
-   and measured goodput before changing projection defaults.
+   [Two-part BF16 prefill](../benchmarks/gemma4-cuda-serving.md#two-part-bf16-prefill-2026-12-12)
+   recovered the CPU token but still missed KL on mixed batches and cost
+   goodput. Keep FP32-input GEMV as the numerical control, not the default
+   for large batches. Verify the incumbent's served IDs and compare logits
+   on common histories before trading more throughput for precision. Require
+   the existing quality gate and measured goodput for any dispatch change.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
