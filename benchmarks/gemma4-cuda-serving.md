@@ -321,6 +321,64 @@ that question. These controls identify a prefill shape effect, not a
 general padding rule or a reason to change EOS sampling. Keep the full
 quality and goodput gates.
 
+### Fixed cuBLASLt algorithms (2026-12-12)
+
+**Fixing the algorithm eliminated prefill-width drift on these controls,
+but did not establish CPU accuracy.** No dispatch change qualified.
+
+At `d08da09` on the same 4090 (cuBLASLt 13.8.0.4), keep the production
+FP32-to-BF16 activation cast, FP32 accumulation and output, and small-row
+GEMV path. In a disposable build, replace mixed-input `cublasGemmEx` calls
+with `cublasLtMatmul`. For each output/input feature pair, request up to
+32 heuristic results at one reference row count. Cache the first successful
+zero-workspace configuration without split-K. Reuse it at the **actual**
+row count after `cublasLtMatmulAlgoCheck`; fail rather than fall back.
+The reference width selects an algorithm, not a padded batch. All 12
+feature pairs reported split count 1 for each policy.
+
+Repeat the two [stop controls](#missed-stops-under-load-2026-12-12) with
+mixed versus isolated prefill, holding decode fixed, then repeat with solo
+decode. These are four groups. Also run both loaded cases without prefix
+reuse. For a fifth group, prime `572915e4` as in the [fixed-prefix
+control](#fixed-prefix-projection-control-2026-12-12) and vary the total
+prefill rows across 143, 144, 192, 271 and 468. Compare entire FP32 rows
+bit for bit within each group. Score all 15 configurations against the
+three CPU rows, including repeated histories; these are not independent QA
+samples.
+
+| Selection | Bit-identical groups / 5 | CPU winner / 15 | Raw KL < 0.001 / 15 |
+| --- | ---: | ---: | ---: |
+| Production | 0 | 7 | 6 |
+| Fixed 64 | 5 | 7 | 2 |
+| Fixed 128 | 5 | 15 | 13 |
+| Fixed 192 | 5 | 10 | 8 |
+| Fixed 256 | 5 | 10 | 5 |
+| Fixed 512 | 5 | 12 | 10 |
+
+Fixed 128 missed KL on both solo-decode replays of `57273c19` (0.004484).
+Fixed 256 restored both stops but consistently chose 34717 instead of
+166759 on `572915e4` (KL 0.017437). Prefill invariance does not imply
+invariance across the GEMV/GEMM boundary during decode.
+
+For the [arrival sweep](#reproduce-the-sweep), choose 256 before examining
+these results. Run it first, then the default dispatch in the same binary
+with a fresh server. Verify the endpoint selected the same 12 algorithm
+IDs, tiles and split counts as the direct probe. Excluding warmup:
+
+| Offers/s | Default passes / 480 | Fixed 256 passes / 480 | Default → fixed good/s |
+| ---: | ---: | ---: | ---: |
+| 16 | 479 | 479 | 15.93 → 15.93 |
+| 32 | 477 | 475 | 31.00 → 30.85 |
+| 48 | 461 | 460 | 42.47 → 42.37 |
+| 64 | 449 | 419 | 53.18 → 49.37 |
+
+At 64/s the client refused 30 offers with fixed selection versus nine
+with default dispatch. Across 1,885 shared completions, fixed selection
+lost EM or token F1 on three questions and gained on two. Against the
+original vLLM run it lost on 16 of 1,888 pairs; against the repeat, 11 of
+1,885. This single pair of sweeps failed the quality gate and showed no
+goodput gain. It does not measure endpoint performance for fixed 128.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
