@@ -115,6 +115,7 @@ path strings.
 - [Loader memory](loader-memory/README.md) — sharded BERT host-loading peak and bit preservation.
 - [Gemma 4 reference](gemma4-reference/README.md) — pinned E4B CPU numerical inputs/tensors
   and staged native decoder qualification.
+- [Gemma 4 CUDA serving](gemma4-cuda-serving.md) — matched planned arrivals, joint latency objectives and paired answer checks against vLLM and SGLang.
 - [Gemma 4 CUDA baseline](gemma4-cuda-baseline.md) — same-artifact native/stock/prepared
   direct-call and bounded loopback serving diagnostics; not quality-equivalent competitive
   acceptance or a task-quality result.
