@@ -12,11 +12,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    verified the input IDs at the Ribn runner and isolated a paged-attention
    reduction race. Separate max and sum storage restored exact repeated logits
    on all 15 selected questions, but 11 still scored below the original vLLM
-   answers in isolation. First reproduce the 159-token prompt at offsets
-   16 and 144: changing prefix reuse flips its first token while equal warm
-   runs match exactly. Hold KV fixed to separate cached-state differences
-   from the FP32 GEMV / BF16 cuBLAS dispatch boundary. Verify the incumbent's
-   served IDs and compare logits on common histories. Keep the quality gate.
+   answers in isolation. The [fixed-prefix control](../benchmarks/gemma4-cuda-serving.md#fixed-prefix-projection-control-2026-12-12)
+   reproduced the first-token flip by changing only the cuBLAS row count.
+   Both production shapes exceeded 0.001 KL against CPU on that prompt.
+   Use the 143-row FP32-input GEMV result as a numerical control for a
+   faster prefill candidate. Verify the incumbent's served IDs and compare
+   common histories across batch sizes. Require the existing quality gate
+   and measured goodput before changing projection defaults.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
