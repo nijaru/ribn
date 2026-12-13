@@ -28,9 +28,12 @@ The HTTP runtime never drives device work directly.
    prefix depth with an age override. It owns allocation and pinning, not kernels.
 4. A [StepPlan](../crates/ribn-core/src/runner.rs) describes ragged token
    ranges, page tables, sampling controls and emitting rows. The runner lowers
-   one batch. Gemma computes logits only for emitters; intermediate prompt
-   chunks still update state. The scheduler validates the receipt before
-   committing tokens, publishing blocks or retiring pages.
+   one batch. Gemma puts emitting tokens first, in plan order, before
+   embedding. KV writers process every row using its sequence and absolute
+   position. The KV-sharing tail, final norm and output projection see only
+   the emitting rows. Intermediate prompt chunks thus populate KV without
+   running the tail. The scheduler validates the receipt before committing
+   tokens, publishing blocks or retiring pages.
 5. The worker handles grammar progress, detokenization, stops and bounded
    delivery. Disconnects and slow consumers do not block other sequences.
 
