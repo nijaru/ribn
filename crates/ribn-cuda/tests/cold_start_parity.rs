@@ -23,8 +23,10 @@
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
+
+mod e4b;
+use e4b::{EXPECTED_FIRST_TOKENS, PROMPT, snapshot_dir};
 
 use ribn_core::{
     DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
@@ -36,28 +38,6 @@ use ribn_models::{Gemma4Architecture, ModelArchitecture};
 const BLOCK_TOKENS: u32 = 16;
 const KV_PAGES: u32 = 28672;
 const SCRATCH_BYTES: usize = 512 * 1024 * 1024;
-/// Greedy continuation of the fixed prompt below, verified against the CPU
-/// oracle by `real_model_parity` (same prompt ids).
-const EXPECTED_FIRST_TOKENS: [u32; 3] = [9001, 31_337, 262];
-
-fn snapshot_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("RIBN_GEMMA4_E4B") {
-        return PathBuf::from(path);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/nick".to_owned());
-    let base =
-        PathBuf::from(home).join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", base.display()))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    entries.sort();
-    entries
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no snapshot under {}", base.display()))
-}
 
 #[test]
 #[ignore = "requires local Gemma 4 E4B snapshot and a CUDA device"]
@@ -104,9 +84,6 @@ fn cold_first_step_matches_oracle() {
         arena,
     )
     .expect("scheduler");
-    let prompt: Vec<u32> = vec![
-        2, 106, 1645, 1088, 776, 1234, 2345, 1187, 392, 512, 777, 42, 9001, 31_337, 262, 7,
-    ];
     scheduler
         .enqueue(RequestSpec {
             req_id: RequestId(0),
@@ -115,7 +92,7 @@ fn cold_first_step_matches_oracle() {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            prompt,
+            prompt: PROMPT.to_vec(),
             sampling: SamplingParams {
                 temperature: 0.0,
                 max_tokens: 8,

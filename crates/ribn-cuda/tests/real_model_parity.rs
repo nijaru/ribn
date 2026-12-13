@@ -6,8 +6,10 @@
 
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 
-use std::path::PathBuf;
 use std::sync::Arc;
+
+mod e4b;
+use e4b::{EXPECTED_FIRST_TOKENS, PROMPT, snapshot_dir};
 
 use ribn_core::{
     DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
@@ -21,25 +23,6 @@ const KV_PAGES: u32 = 512;
 const SCRATCH_BYTES: usize = 256 * 1024 * 1024;
 const KL_LIMIT: f32 = 1e-3;
 const MAX_TOKENS: u32 = 8;
-
-fn snapshot_dir() -> PathBuf {
-    if let Ok(path) = std::env::var("RIBN_GEMMA4_E4B") {
-        return PathBuf::from(path);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/nick".to_owned());
-    let base =
-        PathBuf::from(home).join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", base.display()))
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    entries.sort();
-    entries
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("no snapshot under {}", base.display()))
-}
 
 fn kl_divergence(p: &[f32], q: &[f32]) -> f32 {
     let cpu_max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -118,9 +101,6 @@ fn e4b_cuda_matches_cpu_greedy() {
         arena,
     )
     .expect("scheduler");
-    let prompt: Vec<u32> = vec![
-        2, 106, 1645, 1088, 776, 1234, 2345, 1187, 392, 512, 777, 42, 9001, 31_337, 262, 7,
-    ];
     scheduler
         .enqueue(RequestSpec {
             req_id: RequestId(0),
@@ -129,7 +109,7 @@ fn e4b_cuda_matches_cpu_greedy() {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            prompt,
+            prompt: PROMPT.to_vec(),
             sampling: SamplingParams {
                 temperature: 0.0,
                 max_tokens: MAX_TOKENS,
@@ -141,10 +121,15 @@ fn e4b_cuda_matches_cpu_greedy() {
         .expect("enqueue");
 
     let mut step = 0usize;
+    let full_model = std::env::var_os("RIBN_TRUNCATE_LAYERS").is_none();
     while let Some(step_plan) = scheduler.plan_step().expect("plan step") {
         step += 1;
         let row = emitting_row_index(&step_plan);
         let (cpu_out, cpu_tensor) = cpu.execute_step_with_logits(&step_plan).expect("cpu step");
+        if full_model && let Some(&expected) = EXPECTED_FIRST_TOKENS.get(step - 1) {
+            let tokens = &cpu_out.sampled_tokens[0].1;
+            assert_eq!(tokens, &[expected], "stale cold fixture");
+        }
         let (cuda_out, cuda_tensor) = cuda
             .execute_step_with_logits(&step_plan)
             .expect("cuda step");
