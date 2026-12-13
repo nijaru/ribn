@@ -176,6 +176,61 @@ completions. These small differences on a subset do not establish a quality
 win. Neither variant is enabled; the stacked variant stopped at the
 numerical screen without an endpoint run.
 
+### Served IDs and first disagreements (2026-12-12)
+
+**Prompt tokenization matched.** With prefix caching disabled on vLLM
+0.34.0, the worker processed all 424,318 expected input IDs across the 128
+warmup and 1,920 measured prompts. Ten prefills crossed worker steps.
+This witnesses a fresh run, not the inputs of the archived sweep.
+
+For this check use the same BF16 server settings below, adding
+`--no-enable-prefix-caching`. Send the frozen text completions with 16
+clients, not a timed arrival schedule. In the GPU runner's sampling step,
+record `input_ids`, positions, request IDs and `query_start_loc` before
+sampling. Remove padding, join each request's slices by absolute position
+and match the complete prompt against `tokenizer.json` with added specials
+disabled. Require a one-to-one match to all expected prompts. Do not infer
+ID equality from the API's usage counts.
+
+Separately, submit the 15 original loss cases serially without prefix reuse
+on either engine. Ribn at `2bf5629` reproduced all 211 raw logit rows from
+the fixed attention replay. Capture vLLM's BF16 vocabulary rows before and
+after its `30 × tanh(logit / 30)` softcap and the actual sampler output.
+Check identical input IDs and positions through the first changed token;
+stop at that token or the end of the completion, excluding work after EOS.
+The engines agreed on **141 of 146** comparisons. Ten answers matched in
+full. The five differences all lost EM or token F1 for Ribn.
+
+| SQuAD ID prefix | Output step (zero-based) | Ribn | vLLM | vLLM maximum |
+| --- | ---: | ---: | ---: | --- |
+| `56f85e71` | 0 | 65831 | 7650 | Tie after softcap only |
+| `572fdc34` | 14 | 236764 | 106 | Unique |
+| `5725dc16` | 11 | 236764 | 106 | Tied before and after softcap |
+| `571cc881` | 0 | 15370 | 495 | Tie after softcap only |
+| `572915e4` | 0 | 34717 | 166759 | Unique |
+
+Only the first case changed the raw argmax under vLLM's softcap. Its BF16
+scores for 65831 and 7650 were 47.5 and 47.0, both rounded to 27.5 after
+softcapping. In the last case, vLLM agreed with the CPU token but its raw
+KL(CPU ‖ vLLM) was 0.01782, versus 0.01145 for Ribn. Neither passed 0.001.
+A matching token is not a numerical oracle.
+
+Of the 11 serial Ribn losses against the archived vLLM answers, six were
+also losses for serial vLLM itself. On those six the two fresh engines
+returned identical text. This comparison changed scheduling and prefix
+reuse together; it does not isolate either effect.
+
+To check reference variability, reinstall the unmodified vLLM wheel,
+restore normal prefix reuse and repeat the original planned arrivals.
+Excluding warmup, vLLM changed text on 25 of 1,911 shared completions,
+with 15 losses and seven gains against its earlier run. At 48/s it again
+met all objectives on 477/480 (44.76 good/s). On the 1,902 questions
+completed by both vLLM runs and the post-fix Ribn production recheck,
+Ribn lost on 15 against the earlier reference and 11 against the repeat.
+Seven losses were common to both comparisons. Use those seven to pick
+common-history controls, not to replace the full quality gate. Neither
+reference comparison passes.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
