@@ -291,9 +291,10 @@ impl AttentionHistory {
         math: &mut Math<'_>,
     ) -> ([f32; 256], f32) {
         let mut peaks = [f32::NEG_INFINITY; 4];
-        let mut masses = [0f32; 4];
-        let mut sums = [[0f32; 256]; 4];
-        for (t, (keys, values)) in self.keys.iter().zip(&self.values).enumerate() {
+        // Running peaks depend only on scores. Batch the independent exp2
+        // operands before accumulating values in the original warp order.
+        let mut factors = Vec::with_capacity(self.keys.len());
+        for (t, keys) in self.keys.iter().enumerate() {
             let w = t % 4;
             let lanes: [f32; 32] = std::array::from_fn(|lane| {
                 [0, 128].into_iter().fold(0., |acc, offset| {
@@ -305,10 +306,14 @@ impl AttentionHistory {
             });
             let score = super::packed::tree_sum(lanes) * (std::f32::consts::LOG2_E / 16.);
             let peak = peaks[w].max(score);
-            let mut factors = [peaks[w] - peak, score - peak];
-            math(Pointwise::Exp2, &mut factors);
-            let [scale, p] = factors;
+            factors.push([peaks[w] - peak, score - peak]);
             peaks[w] = peak;
+        }
+        math(Pointwise::Exp2, factors.as_flattened_mut());
+        let mut masses = [0f32; 4];
+        let mut sums = [[0f32; 256]; 4];
+        for (t, ([scale, p], values)) in factors.into_iter().zip(&self.values).enumerate() {
+            let w = t % 4;
             masses[w] = scale.mul_add(masses[w], p);
             for (dst, &v) in sums[w].iter_mut().zip(&values[group]) {
                 *dst = scale.mul_add(*dst, p * fp8_e4m3_to_f32(v));
@@ -339,12 +344,11 @@ impl AttentionHistory {
         math: &mut Math<'_>,
     ) -> ([f32; 256], f32) {
         let split_len = positions.len().div_ceil(32).next_multiple_of(16);
-        let mut total = [0.; 256];
-        let mut denom = 0.;
-        let mut partials = Vec::with_capacity(32);
+        // Save 17 exponents per tile instead of a 256-channel partial
+        // output per split. The pointwise probe needs only two round trips.
+        let mut factors = Vec::with_capacity(positions.len().div_ceil(16));
+        let mut peaks = Vec::with_capacity(32);
         for split in positions.chunks(split_len) {
-            let mut local = [0.; 256];
-            let mut mass = 0f32;
             let mut peak = f32::NEG_INFINITY;
             for tile in split.chunks(16) {
                 let mut scores = [f32::NEG_INFINITY; 16];
@@ -364,13 +368,34 @@ impl AttentionHistory {
                         * (std::f32::consts::LOG2_E / 16.);
                 }
                 let next = scores.iter().copied().fold(peak, f32::max);
-                let mut factors = [0.; 17];
-                factors[0] = peak - next;
+                let mut row = [0.; 17];
+                row[0] = peak - next;
                 peak = next;
-                factors[1..].copy_from_slice(&scores.map(|s| s - peak));
-                math(Pointwise::Exp2, &mut factors);
-                let factor = factors[0];
-                let probabilities: [f32; 16] = factors[1..].try_into().unwrap();
+                row[1..].copy_from_slice(&scores.map(|s| s - peak));
+                factors.push(row);
+            }
+            peaks.push(peak);
+        }
+        math(Pointwise::Exp2, factors.as_flattened_mut());
+        let global_max = peaks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for peak in &mut peaks {
+            *peak -= global_max;
+        }
+        math(Pointwise::Exp2, &mut peaks);
+
+        let mut total = [0.; 256];
+        let mut denom = 0.;
+        let tiles_per_split = split_len / 16;
+        for ((split, rows), weight) in positions
+            .chunks(split_len)
+            .zip(factors.chunks(tiles_per_split))
+            .zip(peaks)
+        {
+            let mut local = [0.; 256];
+            let mut mass = 0f32;
+            for (tile, row) in split.chunks(16).zip(rows) {
+                let factor = row[0];
+                let probabilities: [f32; 16] = row[1..].try_into().unwrap();
                 mass = mass.mul_add(factor, super::packed::tree_sum(probabilities));
                 let half = probabilities.map(|p| fp16_to_f32(f32_to_fp16(p)));
                 for (j, v) in local.iter_mut().enumerate() {
@@ -387,14 +412,6 @@ impl AttentionHistory {
                     }
                 }
             }
-            partials.push((peak, mass, local));
-        }
-        let global_max = partials
-            .iter()
-            .map(|p| p.0)
-            .fold(f32::NEG_INFINITY, f32::max);
-        for (peak, mass, local) in partials {
-            let weight = Pointwise::Exp2.scalar(math, peak - global_max);
             denom = mass.mul_add(weight, denom);
             for (acc, v) in total.iter_mut().zip(local) {
                 *acc = weight.mul_add(v, *acc);
@@ -435,6 +452,34 @@ mod tests {
         assert!((sum[0] - p).abs() < 1e-7);
         assert!((sum[1] - p).abs() < 1e-7);
         assert!((mass - (1. + 4. * p)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn batched_factors_preserve_running_peaks_and_partial_tiles() {
+        // 513 positions give 16 two-tile splits and one trailing token.
+        let mut keys = vec![[[0; 256]; 2]; 513];
+        let mut values = keys.clone();
+        let mut q = [0.; 256];
+        q[0] = 16.;
+        keys[16][0][0] = pack(1.);
+        keys[512][0][0] = pack(2.);
+        for (t, j) in [(0, 0), (16, 1), (32, 2), (512, 3)] {
+            values[t][0][j] = pack(1.);
+        }
+        let history =
+            AttentionHistory::restore(keys, values, vec![[0; 128]; 128], &[[0.; 128]]).unwrap();
+        let mut batches = Vec::new();
+        let (sum, mass) = history.attend(&q, 0, &(0..513).collect::<Vec<_>>(), &mut |op, row| {
+            assert!(matches!(op, Pointwise::Exp2));
+            batches.push(row.len());
+            op.host(row);
+        });
+        assert_eq!(batches, [33 * 17, 17]);
+        let p = (-1f32).exp();
+        for (got, want) in sum.into_iter().zip([p * p, p, p * p, 1.]) {
+            assert!((got - want).abs() < 1e-6);
+        }
+        assert!((mass - (511. * p * p + p + 1.)).abs() < 1e-4);
     }
 
     #[test]
