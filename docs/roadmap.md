@@ -7,18 +7,22 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-1. Requalify the consolidated host runtime on the actual device paths.
-   Start with cold and warm Gemma 4 E4B BF16 parity, then check the served
-   prompt IDs, common-history logits, answers, cancellation and memory recovery.
-   Test both direct launch and graph reuse. Host tests do not renew device evidence.
-2. Reproduce matched latency-objective goodput against contemporaneous
-   incumbents. The earlier paired c32 runs measured 41.69–43.20 req/s vs
-   vLLM 59.90, median ITL 44–45 vs 30.1 ms. Passing the synthetic SLO16
-   cases did not close that gap. Resolve SGLang input-ID differences first.
-3. Use profiles to choose between reducing discarded Gemma prompt work after
-   the last KV owner, selective sampling readback and cost-aware scheduling.
-   Keep a change only if correctness and end-to-end goodput survive. Neither
-   the rejected prefill cap nor accuracy-changing FP8 is a new default.
+1. Move from the [Gemma 4 E4B c32 backlog screen](../benchmarks/gemma4-cuda-serving.md)
+   to matched offered-arrival sweeps against vLLM and SGLang. Separate
+   first exposure from prefix reuse and control JIT warmup. At `b61ff10`,
+   Ribn met all three latency objectives on 117/128 first-pass requests
+   (50.41 good requests/s) vs vLLM's 123/128 (58.18). The SGLang tokenizer
+   now reproduces the frozen IDs without adding a second BOS.
+2. Profile the remaining decode gap (median ITL 33.29 vs 29.59 ms on
+   first exposure). Skipping non-emitting rows after the last KV writer
+   raised first-pass throughput from 42.70 to 54.47 requests/s. Measure
+   selective readback and cost-aware scheduling before changing defaults;
+   neither the rejected prefill cap nor accuracy-changing FP8 is a default.
+3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
+   green. CUDA direct and graph-enabled cold starts and eight-step parity
+   passed, as did Metal parity. Extend common-history checks to longer and
+   mixed batches, verify served IDs, and stress cancellation and memory
+   recovery under load. The one-GPU backlog test does not cover these.
 4. Use Qwen4-35B-A3B as the lead integration workload. Start the
    [quantized reference preflight](../benchmarks/qwen4-qualification.md#local-quantized-reference)
    alongside Gemma regression work. The 24 GiB 4090 cannot hold BF16 or FP8
