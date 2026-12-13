@@ -108,6 +108,30 @@ fn complete_blocks_only_and_stable_ties() {
 }
 
 #[test]
+fn sparse_cutoff_keeps_earliest_ids_among_equal_scores() {
+    let mut q = [[0; 128]; 4];
+    q[0][0] = f32_to_bf16(1.);
+    let mut keys = vec![[0; 128]; 4096];
+    for (i, key) in keys.iter_mut().enumerate() {
+        // Interleave 256 high scores, 768 tied candidates, and zeros.
+        key[0] = match i % 16 {
+            15 => 0x40,         // 2
+            3 | 7 | 11 => 0x38, // 1
+            _ => 0,
+        };
+    }
+    let selected = select_blocks(&q, &keys, keys.len() * 4).unwrap();
+    let scale = 1. / 128f32.sqrt();
+    let high = (15..4096).step_by(16).map(|i| (i, 2. * scale));
+    let tied = (3..4096)
+        .step_by(4)
+        .filter(|i| i % 16 != 15)
+        .take(256)
+        .map(|i| (i, scale));
+    assert!(selected.into_iter().eq(high.chain(tied)));
+}
+
+#[test]
 fn one_head_carries_the_delta_across_steps() {
     let mut state: Box<[[f32; 128]; 128]> =
         vec![[0.; 128]; 128].into_boxed_slice().try_into().unwrap();
