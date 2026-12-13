@@ -231,6 +231,55 @@ Seven losses were common to both comparisons. Use those seven to pick
 common-history controls, not to replace the full quality gate. Neither
 reference comparison passes.
 
+### CPU decisions on the seven shared losses (2026-12-12)
+
+At the first differing token, the CPU reference favored the archived Ribn
+answer on five questions and the two archived vLLM answers on two. On both
+of those, CPU chose end-of-turn (106) where the loaded Ribn server kept
+generating. **Cold serial Ribn chose the CPU token on all seven.** This is
+a first-decision check, not a CPU score for the full answers.
+
+| SQuAD ID prefix | Shared output tokens | Archived Ribn / vLLM ID | CPU margin, Ribn minus vLLM |
+| --- | ---: | ---: | ---: |
+| `56bebbbf` | 10 | 236764 / 106 | −0.091 |
+| `56e763e8` | 3 | 528 / 106 | +0.240 |
+| `56f88690` | 0 | 236775 / 221656 | +0.097 |
+| `571cc881` | 0 | 15370 / 495 | +0.676 |
+| `5725dc16` | 11 | 236764 / 106 | +0.094 |
+| `57273c19` | 7 | 236764 / 106 | −0.281 |
+| `5729789b` | 12 | 1183 / 106 | +0.169 |
+
+Reconstruct the archived completions with the pinned tokenizer, without
+added special tokens. Require identical vLLM answers, exact text round trips,
+stop finishes and matching usage counts including 106. These are reconstructed
+IDs, not traces of the historical batches. Append only the common output
+prefix to each prompt and verify the combined IDs again. Compare full
+262,144-element raw logit rows before softcapping.
+
+The CPU diagnostic at `67c3241` parallelized independent columns and rows
+while retaining sequential FP32 accumulation within each dot product. Its
+159-token control matched the earlier scalar CPU logits bit for bit. For
+all five nonempty output prefixes, processing the last input token
+separately after a non-emitting prefill produced the same CPU logits as
+one combined prefill, also bit for bit.
+
+Repeat the worker traces with fresh prefix namespaces on Ribn and prefix
+caching disabled on vLLM. Both engines generated the reconstructed shared
+tokens in every case. At the decision point, serial Ribn matched CPU on
+7/7 tokens and met raw KL(CPU ‖ GPU) < 0.001 on 5/7 rows; serial vLLM
+matched 3/7 tokens and met that threshold on 1/7. The four fresh answer
+differences all had tied vLLM maxima after softcapping. Two were already
+tied before the cap. None of those four changed the lowest-ID argmax
+relative to the raw vLLM row, so copying the softcap alone would not
+explain the differences.
+
+A second replay submitted the prompt plus common output as one prefill.
+It gave the same greedy decisions, but only 3/7 Ribn and 0/7 vLLM rows
+passed the raw KL check. Preserve the distinction between token agreement,
+distribution agreement and QA score. In particular, isolate the loaded
+stop decisions on `56bebbbf` and `57273c19` before changing sampling:
+neither reproduced as a Ribn loss in isolation.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
