@@ -31,10 +31,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    CPU-order FP32 projections still missed both prefill-only KL gates.
    [First-layer KV swaps](../benchmarks/gemma4-cuda-serving.md#first-layer-kv-rounding-and-attention-2026-12-13)
    restored both decisions below the KL limit on this control. Cache
-   bytes were correct. Trace the differing BF16 elements back through
-   input RMS normalization, K/V projection, head normalization and RoPE
-   with matched inputs. Test any correction on production GEMM and
-   additional histories, not just the sequential projection control.
+   bytes were correct. [CPU-order normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)
+   explained most of those differences only with sequential projections.
+   With production GEMM it lost two CPU tokens. Keep the numerical and
+   per-question gates open; use the captured mixed steps to check any
+   performance change for new flips. Do not tune isolated reductions to
+   individual answers.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step

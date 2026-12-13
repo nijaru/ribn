@@ -541,6 +541,63 @@ to differences **before** cache storage, not incorrect BF16 conversion
 or a general benefit from higher-precision KV. It does not qualify
 production projections, graph execution or endpoint performance.
 
+### First-layer normalization and RoPE (2026-12-13)
+
+**Matching CPU normalization explains most first-layer KV differences in
+one diagnostic path, but makes production token agreement worse.** At
+`7495aa4`, repeat the [first-layer controls](#first-layer-kv-rounding-and-attention-2026-12-13)
+with direct launches. Capture all rows before and after the input RMS
+norm, Q/K/V head norms and rotary embedding. Compare K after RoPE and V
+after normalization, rounded to BF16. For the CPU-order RMS intervention,
+sum squares sequentially in FP32, divide by width, add epsilon, take the
+square root and reciprocal separately, and multiply by the gain last.
+Leave the per-layer embedding norm unchanged.
+
+| Projection path and first-layer RMS change | `56f88690` K / V differences | `571cc881` K / V differences |
+| --- | ---: | ---: |
+| Sequential FP32, none | 58 / 39 | 52 / 40 |
+| Sequential FP32, input only | 2 / 1 | 5 / 0 |
+| Sequential FP32, heads only | 57 / 39 | 53 / 39 |
+| Sequential FP32, input and heads | 0 / 0 | 3 / 0 |
+| Production GEMM, none | 26,456 / 34,790 | 24,745 / 31,903 |
+| Production GEMM, input and heads | 26,431 / 34,831 | 24,773 / 31,893 |
+
+With sequential projections and CPU-order input RMS, all three projection
+outputs matched CPU exactly. Feeding the CPU projection outputs directly
+to CUDA head norms gave the same BF16 mismatch counts. Matching the head
+norms too left bit-identical K before RoPE; CUDA RoPE alone moved three K
+elements across BF16 boundaries on `571cc881`.
+
+For each norm independently, evaluate the same FP32 inputs, gains and
+epsilon in FP64. CUDA had lower relative L2 error on all eight comparisons.
+For input RMS, CUDA error was 5.05–5.20 × 10⁻⁸ versus 1.72–1.76 × 10⁻⁶
+for CPU. Agreement with sequential FP32 is not a local accuracy ranking.
+
+For the [seven CPU decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12),
+prefill each prompt and its common history together from cold. CPU and
+both production CUDA passes reproduced their respective archived logits
+bit for bit. Only the first layer's input and Q/K/V head norms change
+between columns. The sequential control replaces all 217 mixed-input
+projections, not single-row tail operations.
+
+| Projection path | Default RMS: CPU token / KL passes | CPU-order RMS: CPU token / KL passes |
+| --- | ---: | ---: |
+| Production | 7 / 3 | 5 / 1 |
+| Sequential FP32 for first Q/K/V only | 5 / 3 | 6 / 3 |
+| Sequential FP32 for all 217 | 7 / 5 | 7 / 6 |
+
+Each count is out of seven. The last row restored both prefill-only KL
+passes but lost `56e763e8` (0.001600). Reject the normalization change.
+
+As a sensitivity check, recompute the CPU's first input norm in FP64,
+rounding only its output to FP32. That alone changed `56f88690` from
+236775 to 221656 and left only four of seven rows below 0.001 KL against
+the original CPU. Applying the same intervention to **every standalone
+RMS norm** instead preserved all seven winners and passed all seven KL
+checks (worst 0.000346). Neither run is a full FP64 model. Keep the
+original CPU gate: these results show why correcting one local difference
+does not necessarily improve the final decision.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
