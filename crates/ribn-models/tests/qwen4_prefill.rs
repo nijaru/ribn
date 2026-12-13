@@ -1,6 +1,7 @@
-//! CPU-only isolation of block zero in paired Seppia captures. No model weights.
+//! CPU-only isolation of block zero in paired Seppia captures. The optional
+//! shard-one check holds the activation fixed across down projections.
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
-use ribn_models::arch::qwen4::experts::prefill_routed;
+use ribn_models::arch::qwen4::{experts::prefill_routed, shard::Shard};
 use std::path::PathBuf;
 
 // Seppia route.cu combine_vec_top8_kernel accumulates in rank order. The
@@ -127,6 +128,9 @@ fn first_block_moe() {
     }
     let act = pre("activation", 8 * 512, false);
     let other_act = dec("activation", 8 * 512, false);
+    let mut shard = std::env::var_os("RIBN_QWEN4_SHARD").map(|path| Shard::open(path).unwrap());
+    let mut on_prefill = Vec::new();
+    let mut on_decode = Vec::new();
     let mut aligned = Vec::with_capacity(down.len());
     let mut aligned_weights = Vec::with_capacity(8);
     for (j, id) in other.into_iter().enumerate() {
@@ -134,13 +138,28 @@ fn first_block_moe() {
             eprintln!("different expert sets; cannot isolate down projection");
             return;
         };
+        // For one token Seppia groups gate/up pairs by ascending expert
+        // ID. Only the down kernel scatters back to the router's slots.
+        let pair = ids.iter().filter(|&&other_id| other_id < id).count();
         aligned_weights.push(weights[i]);
-        compare(
-            &format!("expert {id} activation"),
-            &act[i * 512..][..512],
-            &other_act[j * 512..][..512],
-        );
-        aligned.extend_from_slice(&down[i * 2048..][..2048]);
+        let pre_act = &act[pair * 512..][..512];
+        let dec_act = &other_act[j * 512..][..512];
+        let slot = &down[i * 2048..][..2048];
+        compare(&format!("expert {id} activation"), pre_act, dec_act);
+        aligned.extend_from_slice(slot);
+        if let Some(shard) = &mut shard {
+            let expert = shard.expert(0, Some(id as usize)).unwrap();
+            let project = |x: &[f32]| {
+                let row: [u16; 512] = std::array::from_fn(|k| bits(x[k]));
+                expert.routed_down(&row).unwrap()
+            };
+            let a = project(pre_act);
+            let b = project(dec_act);
+            compare(&format!("expert {id} down only"), slot, &a);
+            compare(&format!("expert {id} activation effect"), &a, &b);
+            on_prefill.extend(a);
+            on_decode.extend(b);
+        }
     }
     let decode_weights = dec("weights", 8, true);
     compare("weights by expert", &aligned_weights, &decode_weights);
@@ -151,4 +170,13 @@ fn first_block_moe() {
         &routed,
     );
     compare("remaining expert difference", &reweighted, &decoded);
+    if shard.is_some() {
+        assert!(
+            decode_sum(&on_decode, &decode_weights) == decoded,
+            "decode down control mismatch"
+        );
+        let projected = decode_sum(&on_prefill, &decode_weights);
+        compare("down projection only", &reweighted, &projected);
+        compare("activation effect on routed sum", &projected, &decoded);
+    }
 }

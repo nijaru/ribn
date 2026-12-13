@@ -411,20 +411,25 @@ RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_exper
   token_to_logits --ignored --exact --nocapture
 ```
 
-### Decode from reset (gate open)
+### Decode from reset
 
 The cold control uses the same two shards and five teacher-forced tokens
 at positions 0–4. Rust starts with empty KV and index state, zero GDN and
 PLE convolution histories, zero recurrent matrices and the default PLE
 token history. Captures supply comparisons, not initial state.
 
-In a pilot, the first mismatch was block 3, position 1. Seppia's short
-FP8 decode path uses four independent FP32 online softmax accumulators
-through 256 tokens, not the half-rounded probabilities of the sparse path.
-After matching that arithmetic, all 200 block outputs and 1,241,600 logits
-matched. **The exact gate still failed**: the final mixed row at position 3
-had relative L2 error 8.39e-6. The output mixer now uses the same pointwise
-callback as the blocks. Rerun both exact gates before claiming parity.
+**Passed with CUDA pointwise math** on the same RTX 4090 and pinned
+shards. All 200 block outputs, five final mixed rows and 1,241,600 logits
+matched exactly. The restored control also passed again at 2050–2053.
+
+Two arithmetic details mattered. Through 256 tokens the short FP8 path
+uses four independent FP32 online softmax accumulators rather than the
+sparse path's half-rounded probabilities. After fixing that, every logit
+matched but the position-3 output mixer still missed channel 158
+(BF16 `0x3e7b` instead of `0x3e7a`). The final Q8 up projection in
+[`s8tc_gated_mix_kernel`](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/kernels/dense/s8tc.cu#L1116-L1134)
+accumulates eight 32-column tiles in order, not in four interleaved sums.
+Changing only this projection closed the strict gate.
 
 This tests decode, not prefill. With normal one-token prefill, the first
 block's mixed MoE input matched but its output already differed (relative
@@ -450,11 +455,13 @@ RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_exper
 After the cold capture, use the **same instrumented build and input** in a
 fresh process. Leave `RIBN_REPLAY` unset. The second pass writes only
 `0-prefill-*` files, preserving the decode rows. The analysis needs neither
-GPU access nor checkpoint files.
+GPU access nor checkpoint files for the basic comparison. Set
+`RIBN_QWEN4_SHARD` to include the down-projection control.
 
 ```sh
 RIBN_PREFILL=1 forward
-cargo test -p ribn-models --test qwen4_prefill -- first_block_moe --ignored --exact --nocapture
+RIBN_QWEN4_SHARD="$MODEL" cargo test --release -p ribn-models --test qwen4_prefill -- \
+  first_block_moe --ignored --exact --nocapture
 ```
 
 The [diagnostic](../crates/ribn-models/tests/qwen4_prefill.rs) requires
@@ -462,15 +469,25 @@ identical block-zero residuals, mixer outputs and injection coefficients.
 It passes the eight BF16 down-projection rows and FP32 routing weights to
 the Rust `prefill_routed` reference. The result must match the captured
 prefill sum exactly. It then changes only the reduction from rank order
-to even/odd partial sums. If the expert sets
-match, it also aligns the rows by expert ID and applies decode weights and
-order. Compare the remaining difference with the per-expert activation
-errors before attributing it to the down projection. Shared gating and
-shared outputs are reported separately.
+to even/odd partial sums. For this one-token input, prefill activation
+rows follow ascending expert ID, but the down projection scatters its
+outputs back to router rank. Compare activations by ID before applying
+decode weights and reduction order to the prefill down rows.
 
-A passing diagnostic validates the comparison, **not** equality between
-prefill and decode. Only synthetic captures have exercised this diagnostic;
-the paired checkpoint run is pending.
+**Paired checkpoint result:** the shared gate, shared output and all eight
+expert IDs matched. All eight routing weights differed (maximum absolute
+error 1.04e-7), but substituting decode weights and reduction order changed
+none of the 2,048 BF16 routed channels. Only one of 4,096 activation values
+differed (expert 127, absolute error 1.19e-7).
+
+With shard one, the Rust decode `Q4_K` down projection reproduced the
+captured decode routed sum exactly. Feeding it the prefill activations
+changed none of its eight output rows. Holding those activations, weights
+and reduction fixed and switching from prefill to decode down projection
+accounted for all 1,730 differing routed channels (maximum absolute error
+0.001220703125). After injection, 3,489 of 8,192 branch values differed.
+This isolates the projection for block zero on one token; it does not
+establish prefill parity or identify the first differing kernel operation.
 
 ### Hybrid continuation state
 

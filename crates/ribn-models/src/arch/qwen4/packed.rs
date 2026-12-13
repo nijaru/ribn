@@ -99,10 +99,21 @@ pub(super) fn quantize_with(x: &[u16], routed: bool) -> Result<Vec<Activation>> 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
     Q8(usize),
+    Q8GatedMix,
     Q5K,
     Q6K,
     Iq4Xs,
 }
+fn q8_accumulate(acc: f32, b: &[u8], a: &Activation) -> f32 {
+    let dot: i32 = a
+        .values
+        .iter()
+        .zip(&b[2..])
+        .map(|(x, &w)| x * i32::from(w.cast_signed()))
+        .sum();
+    (a.scale * half(b)).mul_add(dot as f32, acc)
+}
+
 // Four interleaved accumulators within each split, then a second
 // four-way reduction across splits. Counts are for single-row sm_89.
 fn q8_row(row: &[u8], x: &[Activation], splits: usize) -> f32 {
@@ -116,13 +127,7 @@ fn q8_row(row: &[u8], x: &[Activation], splits: usize) -> f32 {
         for (i, a) in chunk.iter().enumerate() {
             let offset = (s * per + i) * 34;
             let b = &row[offset..offset + 34];
-            let dot: i32 = a
-                .values
-                .iter()
-                .zip(&b[2..])
-                .map(|(x, &w)| x * i32::from(w.cast_signed()))
-                .sum();
-            lanes[i % 4] = (a.scale * half(b)).mul_add(dot as f32, lanes[i % 4]);
+            lanes[i % 4] = q8_accumulate(lanes[i % 4], b, a);
         }
         if splits == 1 {
             return lanes.into_iter().sum();
@@ -147,7 +152,7 @@ pub(super) fn tree_sum<const N: usize>(mut lanes: [f32; N]) -> f32 {
 impl Format {
     fn bytes(self) -> usize {
         match self {
-            Self::Q8(_) => 34,
+            Self::Q8(_) | Self::Q8GatedMix => 34,
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Iq4Xs => 136,
@@ -156,6 +161,16 @@ impl Format {
     fn dot(self, row: &[u8], x: &[Activation]) -> f32 {
         if let Self::Q8(splits) = self {
             return q8_row(row, x, splits);
+        }
+        if let Self::Q8GatedMix = self {
+            // s8tc_gated_mix_kernel feeds all eight 32-column tiles into
+            // one FP32 accumulator, unlike the general Q8 projection.
+            return row
+                .as_chunks::<34>()
+                .0
+                .iter()
+                .zip(x)
+                .fold(0., |acc, (b, a)| q8_accumulate(acc, b, a));
         }
         let x_len = x.len();
         let mut lanes = [0f32; 32];
@@ -166,7 +181,7 @@ impl Format {
         {
             for (g, x) in xs.iter().enumerate() {
                 match self {
-                    Self::Q8(_) => unreachable!(),
+                    Self::Q8(_) | Self::Q8GatedMix => unreachable!(),
                     Self::Q5K => {
                         let mut dot = 0;
                         let (scale, min) = scale_min(b, g);
@@ -222,10 +237,15 @@ impl Format {
         }
     }
     pub(super) fn project(self, data: &[u8], x: &[Activation], rows: usize) -> Result<Vec<f32>> {
-        let stride = if matches!(self, Self::Q8(_)) { 1 } else { 8 };
+        let stride = if matches!(self, Self::Q8(_) | Self::Q8GatedMix) {
+            1
+        } else {
+            8
+        };
         let width = x.len() / stride * self.bytes();
         if (matches!(self, Self::Iq4Xs) && x.len() > 64)
             || matches!(self,Self::Q8(n) if !n.is_power_of_two() || !x.len().is_multiple_of(n))
+            || (matches!(self, Self::Q8GatedMix) && x.len() != 8)
             || width == 0
             || !x.len().is_multiple_of(stride)
             || data.len() != width * rows
@@ -337,6 +357,25 @@ mod tests {
             3.003_906_3f32.to_bits()
         );
         assert_eq!(tree_sum([1e8, 1., -1e8, 2.]).to_bits(), 3f32.to_bits());
+    }
+
+    #[test]
+    fn output_gate_accumulates_q8_tiles_in_order() {
+        let mut row = [0; 8 * 34];
+        let x = [1., 1., 0., 0., 1., 0., 0., 0.].map(|scale| Activation {
+            scale,
+            values: [1; 32],
+        });
+        // 1 + 2^-24 rounds back to 1 before tile four cancels it.
+        for (i, scale) in [(0, 0x3c00u16), (1, 1), (4, 0xbc00)] {
+            row[i * 34..][..2].copy_from_slice(&scale.to_le_bytes());
+            row[i * 34 + 2] = 1;
+        }
+        assert_eq!(Format::Q8GatedMix.dot(&row, &x).to_bits(), 0);
+        assert_eq!(
+            Format::Q8(1).dot(&row, &x).to_bits(),
+            2f32.powi(-24).to_bits()
+        );
     }
 
     #[test]
