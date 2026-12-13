@@ -309,7 +309,12 @@ pub fn select_blocks(
         }
         scores.push((id, score * SCALE));
     }
-    scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    scores.truncate(512);
+    // Break ties by block ID during partitioning too, including at the cutoff.
+    let rank = |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if scores.len() > 512 {
+        scores.select_nth_unstable_by(512, rank);
+        scores.truncate(512);
+    }
+    scores.sort_unstable_by(rank);
     Ok(scores)
 }
