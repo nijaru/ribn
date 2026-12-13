@@ -684,7 +684,7 @@ pub struct CudaGpuOps {
     blas_act_scales: CudaSlice<u8>,
     /// Device `1.0f32` used as both scalar scales of the FP8 matmul
     /// (per-channel/per-row scales are applied by the post-scale kernel;
-    /// scalar mode measured far faster than `OUTER_VEC_32F` on sm_89).
+    /// scalar mode measured far faster than `OUTER_VEC_32F` on `sm_89`).
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     blas_fp8_one: CudaSlice<u8>,
     /// Lazily quantized FP8 weight copies keyed by the original
@@ -1756,6 +1756,12 @@ impl CudaGpuOps {
         // are same-type pairs, plus f32 activations cast to bf16 into staging
         // when weights are bf16 (the production case).
         let needs_cast = x_dtype == DType::Fp32 && w_dtype == DType::Bf16;
+        // Keep the b2..b16 GEMV buckets on FP32 activations. Rounding a
+        // 16-row E4B prompt to BF16 here perturbs cached state enough to
+        // exceed the CPU KL limit on the next single-row decode step.
+        if needs_cast && rows <= 16 {
+            return Ok(false);
+        }
         if x_dtype != w_dtype && !needs_cast {
             return Ok(false);
         }
@@ -2201,7 +2207,7 @@ impl CudaGpuOps {
     /// Execute one queued FP8 scaled matmul: `out[rows, N]` (`f32`) =
     /// dequant(`x_fp8`, `act_scales`) x dequant(`w_fp8`, `w_scales`)^T.
     /// The cuBLASLt call runs with scalar unit scales (measured far
-    /// faster than `OUTER_VEC_32F` modes on sm_89, which also return
+    /// faster than `OUTER_VEC_32F` modes on `sm_89`, which also return
     /// `INVALID_VALUE` for these layouts in the standalone bench); the
     /// per-channel/per-row scales are applied by the `fp8_post_scale`
     /// epilogue kernel launched immediately after on the same stream.
@@ -2328,6 +2334,28 @@ impl CudaGpuOps {
         Ok(true)
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn make_lt_layout(
+        slot: &mut cudarc::cublaslt::sys::cublasLtMatrixLayout_t,
+        ty: cudarc::cublaslt::sys::cudaDataType_t,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        use cudarc::cublaslt::sys as ltsys;
+        let (r, c, ld) = (u64::from(rows), u64::from(cols), i64::from(rows));
+        // SAFETY: out-param slot points to a live local; layouts are
+        // destroyed below on the error path (null slots tolerated).
+        let st =
+            unsafe { ltsys::cublasLtMatrixLayoutCreate(std::ptr::from_mut(slot), ty, r, c, ld) };
+        if st == ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            Ok(())
+        } else {
+            Err(RibnError::Execution(format!(
+                "cuBLASLt layout create failed: {st:?}"
+            )))
+        }
+    }
+
     /// Create one cuBLASLt desc + operand layouts for an FP8 shape with
     /// scalar unit scales on both operands (per-channel/per-row scales
     /// are applied by the post-scale epilogue kernel, not the GEMM).
@@ -2395,46 +2423,9 @@ impl CudaGpuOps {
             // Output [N, rows] column-major is row-major [rows, N].
             let e4m3 = ltsys::cudaDataType_t::CUDA_R_8F_E4M3;
             let f32t = ltsys::cudaDataType_t::CUDA_R_32F;
-            let make_layout = |slot: &mut ltsys::cublasLtMatrixLayout_t,
-                               ty: ltsys::cudaDataType_t,
-                               r: u64,
-                               c: u64,
-                               ld: i64|
-             -> Result<()> {
-                // SAFETY: out-param slot points to a live local; layouts are
-                // destroyed below on the error path (null slots tolerated).
-                let st = unsafe {
-                    ltsys::cublasLtMatrixLayoutCreate(std::ptr::from_mut(slot), ty, r, c, ld)
-                };
-                if st == ltsys::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
-                    Ok(())
-                } else {
-                    Err(RibnError::Execution(format!(
-                        "cuBLASLt layout create failed: {st:?}"
-                    )))
-                }
-            };
-            make_layout(
-                &mut lay_a,
-                e4m3,
-                u64::from(in_features),
-                u64::from(out_features),
-                i64::from(in_features),
-            )?;
-            make_layout(
-                &mut lay_b,
-                e4m3,
-                u64::from(in_features),
-                u64::from(rows),
-                i64::from(in_features),
-            )?;
-            make_layout(
-                &mut lay_c,
-                f32t,
-                u64::from(out_features),
-                u64::from(rows),
-                i64::from(out_features),
-            )?;
+            Self::make_lt_layout(&mut lay_a, e4m3, in_features, out_features)?;
+            Self::make_lt_layout(&mut lay_b, e4m3, in_features, rows)?;
+            Self::make_lt_layout(&mut lay_c, f32t, out_features, rows)?;
             Ok(LtCached {
                 desc: desc as usize,
                 lay_a: lay_a as usize,
@@ -3259,9 +3250,8 @@ impl GpuOps for CudaGpuOps {
             // decode batches need the batched kernel to scale
             // sub-linearly with concurrency. Rows 33..=64 run as two
             // chunks instead of falling off the batched cliff into GEMM.
-            // Rows 16..=64 prefer cuBLAS when available: the register-
-            // templated b16/b32 kernels run at ~500/~240 GB/s effective
-            // (occupancy-bound) vs cuBLAS ~850 GB/s on the 4090.
+            // Larger buckets prefer cuBLAS when available: the b32 kernel
+            // measured ~240 GB/s effective vs cuBLAS ~850 GB/s on the 4090.
             self.push_batched_linear(
                 x_pair,
                 x_elem,
