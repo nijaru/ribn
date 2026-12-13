@@ -486,8 +486,17 @@ changed none of its eight output rows. Holding those activations, weights
 and reduction fixed and switching from prefill to decode down projection
 accounted for all 1,730 differing routed channels (maximum absolute error
 0.001220703125). After injection, 3,489 of 8,192 branch values differed.
-This isolates the projection for block zero on one token; it does not
-establish prefill parity or identify the first differing kernel operation.
+Source inspection of pinned Seppia explains why:
+[`MoE::prefill`](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/nn/moe.cpp)
+selects `wgemm_q8_kernel<ExpertFormat::q4_k>` after `quantize_q8_kernel` in
+[`wgemm.cu`](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/kernels/moe/wgemm.cu)
+(Q8-quantized activations with a single sequential FP32 accumulator and
+FP32 block scales), whereas decode `down.cu` consumes BF16 activations
+directly. Rust now models that path in `Expert::prefill_routed_down`
+(covered by synthetic host tests) and `first_block_moe` asserts it
+against the captured prefill rows; checkpoint verification on a fresh
+paired capture is pending GPU access. This isolates block zero on one
+token and does not establish full prefill parity.
 
 ### Hybrid continuation state
 

@@ -89,7 +89,7 @@ pub(super) fn quantize_with(x: &[u16], routed: bool) -> Result<Vec<Activation>> 
                     } else {
                         bf(v) / max * 127.
                     };
-                    scaled.round_ties_even() as i32
+                    (scaled.round_ties_even() as i32).clamp(-127, 127)
                 }),
             }
         })
@@ -316,6 +316,45 @@ pub(super) fn down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
         .collect()
 }
 
+// Prefill routes Q4_K down through quantize_q8_kernel + wgemm_q8_kernel
+// (single sequential FP32 accumulator across groups, FP32 block scales without
+// binary16 subscale rounding), whereas decode down_q4 consumes BF16 directly.
+pub(super) fn prefill_down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
+    if data.len() != 2048 * 288 || x.len() != 512 {
+        return Err(RibnError::TensorFormat("wrong Q4_K down size".into()));
+    }
+    let q = quantize(x)?;
+    data.as_chunks::<288>()
+        .0
+        .iter()
+        .map(|row| {
+            let mut acc = 0f32;
+            for (b, xs) in row.as_chunks::<144>().0.iter().zip(q.as_chunks::<8>().0) {
+                for (g, a) in xs.iter().enumerate() {
+                    let (sc, mv) = scale_min(b, g);
+                    let dw = half(b) * f32::from(sc);
+                    let mw = half(&b[2..]) * f32::from(mv);
+                    let mut dot = 0i32;
+                    for (i, &v) in a.values.iter().enumerate() {
+                        let q4 = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+                        dot += v * i32::from(q4);
+                    }
+                    let ar_y = a.scale * a.values.iter().sum::<i32>() as f32;
+                    acc = (-ar_y).mul_add(mw, acc);
+                    acc = (dot as f32).mul_add(dw * a.scale, acc);
+                }
+            }
+            let value = round(acc);
+            if !value.is_finite() {
+                return Err(RibnError::Execution(
+                    "non-finite prefill Q4_K projection".into(),
+                ));
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,5 +460,54 @@ mod tests {
         assert!(down_q4(&b, &x).is_err());
         let y = down_q4(&b.repeat(4096), &x).unwrap();
         assert!(y.iter().all(|&v| bits(v) == bits(108.375)));
+    }
+
+    #[test]
+    fn prefill_q4_down_quantizes_activations_and_accumulates_in_order() {
+        let mut b = [0u8; 144];
+        b[..4].copy_from_slice(&[0, 0x3c, 0, 0x38]); // d=1, dmin=0.5
+        b[4] = 2; // group 0 scale 2
+        b[8] = 3; // group 0 min 3
+        b[16] = 5; // group 0 element 0 = 5
+        b[17..32].fill(15); // group 0 elements 1..16 = 15
+
+        let mut x = [0u16; 512];
+        x[0] = bits(127.);
+        x[1..16].fill(bits(0.6)); // direct BF16 keeps 0.6015625; Q8 rounds to 1 (scale 1.0)
+        assert!(prefill_down_q4(&b, &x).is_err());
+        assert!(prefill_down_q4(&b.repeat(4096), &x[..256]).is_err());
+
+        let weights = b.repeat(4096);
+        let prefill = prefill_down_q4(&weights, &x).unwrap();
+        let decode = down_q4(&weights, &x).unwrap();
+        // Q8: q = [127, 1 x 15, 0..], scale = 1.0, sum_q = 142, dot = 127*5 + 15*15 = 860.
+        // acc = -142 * (0.5 * 3) + 860 * (1 * 2) = -213 + 1720 = 1507 -> BF16 1504.
+        assert!(prefill.iter().all(|&v| bits(v) == bits(1504.)));
+        assert_ne!(bits(prefill[0]), bits(decode[0]));
+
+        // Group 0 (+33_292_288) absorbs group 2 (~1) before group 4 cancels it
+        // in wgemm_q8_kernel's single sequential accumulator, unlike down_q4's
+        // tree reduction across partial lanes.
+        let mut order = [0u8; 144];
+        order[..2].copy_from_slice(&[0, 0x3c]); // d=1, dmin=0
+        order[4] = 2; // g0 scale 2
+        order[6] = 1; // g2 scale 1
+        order[12] = 2; // g4 scale 2
+        order[16] = 1; // g0[0] = 1
+        order[48] = 1; // g2[0] = 1
+        order[80] = 1; // g4[0] = 1
+        let mut ox = [0u16; 512];
+        ox[0] = bits(127. * 131_072.);
+        ox[64] = bits(127. / 128.);
+        ox[128] = bits(-127. * 131_072.);
+        let order_weights = order.repeat(4096);
+        assert_eq!(bits(prefill_down_q4(&order_weights, &ox).unwrap()[0]), 0);
+        assert_eq!(
+            bits(down_q4(&order_weights, &ox).unwrap()[0]),
+            bits(127. / 128.)
+        );
+
+        ox[0] = bits(f32::NAN);
+        assert!(prefill_down_q4(&weights, &ox).is_err());
     }
 }

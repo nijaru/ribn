@@ -1,7 +1,9 @@
 //! Single-token CPU reference for the pinned GGUF feed-forward path.
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
-use super::packed::{Activation, Format, down_q4, quantize, quantize_with, round, tree_sum};
+use super::packed::{
+    Activation, Format, down_q4, prefill_down_q4, quantize, quantize_with, round, tree_sum,
+};
 use super::shard::{Kind, Shard};
 use super::{Math, Pointwise};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
@@ -286,6 +288,11 @@ impl Expert {
     /// Decode a routed expert's BF16 activation with the direct `Q4_K` kernel arithmetic.
     pub fn routed_down(&self, activation: &[u16]) -> Result<Vec<f32>> {
         down_q4(&self.down, activation)
+    }
+
+    /// Prefill a routed expert's BF16 activation with the Q8-quantized `Q4_K` kernel arithmetic.
+    pub fn prefill_routed_down(&self, activation: &[u16]) -> Result<Vec<f32>> {
+        prefill_down_q4(&self.down, activation)
     }
 }
 
