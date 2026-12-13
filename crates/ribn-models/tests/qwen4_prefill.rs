@@ -75,6 +75,69 @@ fn compare(label: &str, a: &[f32], b: &[f32]) {
     eprintln!("{label}: {changed}/{} differ, max abs {max:e}", a.len());
 }
 
+struct DownControl {
+    shard: Shard,
+    on_prefill: Vec<f32>,
+    on_decode: Vec<f32>,
+    prefill_slots: Vec<[u16; 2048]>,
+    prefill_exact: bool,
+}
+
+impl DownControl {
+    fn open() -> Option<Self> {
+        std::env::var_os("RIBN_QWEN4_SHARD").map(|path| Self {
+            shard: Shard::open(path).unwrap(),
+            on_prefill: Vec::new(),
+            on_decode: Vec::new(),
+            prefill_slots: vec![[0; 2048]; 8],
+            prefill_exact: true,
+        })
+    }
+
+    fn record(&mut self, id: u32, rank: usize, slot: &[f32], pre_act: &[f32], dec_act: &[f32]) {
+        let expert = self.shard.expert(0, Some(id as usize)).unwrap();
+        let to_bf16 = |x: &[f32]| -> [u16; 512] { std::array::from_fn(|k| bits(x[k])) };
+        let pre_row = to_bf16(pre_act);
+        let dec_row = to_bf16(dec_act);
+        let p = expert.prefill_routed_down(&pre_row).unwrap();
+        let a = expert.routed_down(&pre_row).unwrap();
+        let b = expert.routed_down(&dec_row).unwrap();
+        compare(&format!("expert {id} prefill Q8-Q4_K down"), slot, &p);
+        compare(&format!("expert {id} decode Q4_K down only"), slot, &a);
+        compare(&format!("expert {id} activation effect"), &a, &b);
+        self.prefill_exact &= p == slot;
+        self.prefill_slots[rank] = std::array::from_fn(|k| bits(p[k]));
+        self.on_prefill.extend(a);
+        self.on_decode.extend(b);
+    }
+
+    fn verify(
+        self,
+        weights: &[f32],
+        decode_weights: &[f32],
+        reweighted: &[f32],
+        routed: &[f32],
+        decoded: &[f32],
+    ) {
+        assert!(
+            decode_sum(&self.on_decode, decode_weights) == decoded,
+            "decode down control mismatch"
+        );
+        let projected = decode_sum(&self.on_prefill, decode_weights);
+        compare("down projection only", reweighted, &projected);
+        compare("activation effect on routed sum", &projected, decoded);
+        let slots: &[[u16; 2048]; 8] = self.prefill_slots.as_slice().try_into().unwrap();
+        let prefill_sum: Vec<_> = prefill_routed(slots, weights.try_into().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(bf)
+            .collect();
+        compare("prefill Q8-Q4_K routed sum", &prefill_sum, routed);
+        assert!(self.prefill_exact, "prefill Q8-Q4_K down mismatch");
+        assert!(prefill_sum == routed, "prefill Q8-Q4_K routed sum mismatch");
+    }
+}
+
 #[test]
 #[ignore = "requires paired --cold and RIBN_PREFILL=1 captures"]
 fn first_block_moe() {
@@ -128,9 +191,7 @@ fn first_block_moe() {
     }
     let act = pre("activation", 8 * 512, false);
     let other_act = dec("activation", 8 * 512, false);
-    let mut shard = std::env::var_os("RIBN_QWEN4_SHARD").map(|path| Shard::open(path).unwrap());
-    let mut on_prefill = Vec::new();
-    let mut on_decode = Vec::new();
+    let mut control = DownControl::open();
     let mut aligned = Vec::with_capacity(down.len());
     let mut aligned_weights = Vec::with_capacity(8);
     for (j, id) in other.into_iter().enumerate() {
@@ -147,18 +208,8 @@ fn first_block_moe() {
         let slot = &down[i * 2048..][..2048];
         compare(&format!("expert {id} activation"), pre_act, dec_act);
         aligned.extend_from_slice(slot);
-        if let Some(shard) = &mut shard {
-            let expert = shard.expert(0, Some(id as usize)).unwrap();
-            let project = |x: &[f32]| {
-                let row: [u16; 512] = std::array::from_fn(|k| bits(x[k]));
-                expert.routed_down(&row).unwrap()
-            };
-            let a = project(pre_act);
-            let b = project(dec_act);
-            compare(&format!("expert {id} down only"), slot, &a);
-            compare(&format!("expert {id} activation effect"), &a, &b);
-            on_prefill.extend(a);
-            on_decode.extend(b);
+        if let Some(control) = &mut control {
+            control.record(id, i, slot, pre_act, dec_act);
         }
     }
     let decode_weights = dec("weights", 8, true);
@@ -170,13 +221,7 @@ fn first_block_moe() {
         &routed,
     );
     compare("remaining expert difference", &reweighted, &decoded);
-    if shard.is_some() {
-        assert!(
-            decode_sum(&on_decode, &decode_weights) == decoded,
-            "decode down control mismatch"
-        );
-        let projected = decode_sum(&on_prefill, &decode_weights);
-        compare("down projection only", &reweighted, &projected);
-        compare("activation effect on routed sum", &projected, &decoded);
+    if let Some(control) = control {
+        control.verify(&weights, &decode_weights, &reweighted, &routed, &decoded);
     }
 }
