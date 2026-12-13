@@ -24,10 +24,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    CPU favored Ribn's archived decision on five. Both [missed stops under load](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12)
    flipped back by changing only prefill GEMM `n`. [Fixed cuBLASLt algorithms](../benchmarks/gemma4-cuda-serving.md#fixed-cublaslt-algorithms-2026-12-12)
    stabilized prefill across the five tested groups, but no policy passed
-   all CPU checks. Separate the effect of prior KV from the current
-   decode projection on `57273c19` with the 128-row reference policy.
-   Check held-out histories before another endpoint trial. Do not tune
-   EOS or choose padding widths from these questions.
+   all CPU checks. [Decode controls](../benchmarks/gemma4-cuda-serving.md#decode-history-and-the-16-row-boundary-2026-12-13)
+   reject fixed 128: both earlier KV and the final projection switch
+   affect stops. Before another serving trial, localize the first material
+   CPU deviation on the two prefill-only histories (`56f88690`, `571cc881`).
+   Compare identical projection inputs before and after BF16 rounding
+   rather than tuning EOS, padding or the GEMV cutoff.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step

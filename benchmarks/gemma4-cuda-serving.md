@@ -379,6 +379,60 @@ original vLLM run it lost on 16 of 1,888 pairs; against the repeat, 11 of
 1,885. This single pair of sweeps failed the quality gate and showed no
 goodput gain. It does not measure endpoint performance for fixed 128.
 
+### Decode history and the 16-row boundary (2026-12-13)
+
+**Both prior KV and the final projection dispatch matter.** At `2daec62`,
+repeat the fixed-128 direct CUDA probe for `57273c19` with the same cached
+prefix and 468-row mixed prefill. Supply the seven common generated IDs.
+For each of the six decode steps before the stop decision, independently
+select the captured batch or the target alone. These 64 combinations are
+counterfactual histories, not 64 observed schedules.
+
+For each resulting KV history, repeat the decision at position 244,
+overwriting that position without advancing the target. The middle case
+below keeps all 318 input rows but emits only for the target. Each column
+compares against the same CPU decision, end-of-turn (106).
+
+| Final step: total rows / emitters | CPU token / 64 | Raw KL < 0.001 / 64 |
+| --- | ---: | ---: |
+| 1 / 1 | 64 | 0 |
+| 318 / 1 | 64 | 11 |
+| 318 / 18 | 63 | 32 |
+
+With all earlier steps solo, changing only the final step from 1/1 to
+318/18 reduced KL from 0.004484 to 0.000072. But with only the third and
+fourth earlier decode steps mixed, 318/18 chose a comma (KL 0.010181).
+The all-solo and all-mixed endpoints alone missed that failure.
+
+To isolate dispatch, put the target first and use disjoint token-107
+fillers. At exactly 16 rows, switch only mixed-input projections from
+FP32-input GEMV to BF16-cast fixed-128 GEMM. Test 217 owner projections
+at 16/1 and 127 emitter projections at 18/16 and 318/16. For each of the
+three histories above (none, all, or just steps three and four mixed),
+the forced result matched all 262,144 logits at the corresponding normal
+17-row width (17/1, 18/17 or 318/17). At 318/16 with just steps three
+and four mixed, the switch alone moved comma minus stop from −0.022762
+to +0.006142. This implicates the projection path, not activation rounding
+in isolation. A different cutoff does not fix every history.
+
+**Additional histories.** Use the five remaining [CPU-adjudicated
+questions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12), outside
+the three-prompt algorithm screen. Start cold and append either zero or
+17 disjoint one-token emitters at every step. Both paths generated every
+token of the supplied common histories. All seven production solo controls
+also reproduced the archived raw rows bit for bit.
+
+| Five additional questions | CPU token / 5 | Raw KL < 0.001 / 5 |
+| --- | ---: | ---: |
+| Production, solo | 5 | 4 |
+| Fixed 128, solo | 5 | 2 |
+| Production, 18 emitters | 4 | 0 |
+| Fixed 128, 18 emitters | 4 | 1 |
+
+At 18 emitters fixed 128 corrected `56f88690` but changed `5729789b`
+from the CPU choice 1183 to 106. Reject fixed 128 without an endpoint
+trial. These are numerical controls, not serving or throughput results.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
