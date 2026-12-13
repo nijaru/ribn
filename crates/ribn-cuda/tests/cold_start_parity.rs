@@ -1,4 +1,4 @@
-//! Cold-start direct-launch regression gate.
+//! Cold-start and clean-cache repeatability gate.
 //!
 //! The first forward step after construction used to corrupt when the arena
 //! was primed with a full high-water-mark copy through the legacy default
@@ -30,7 +30,7 @@ use e4b::{EXPECTED_FIRST_TOKENS, PROMPT, snapshot_dir};
 
 use ribn_core::{
     DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
-    SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig,
+    SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, StateLayout,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{Gemma4Architecture, ModelArchitecture};
@@ -73,6 +73,33 @@ fn cold_first_step_matches_oracle() {
     )
     .expect("cuda runner");
 
+    let tokens = run_prompt(&mut cuda, &plan.state_layout, PROMPT.to_vec(), None);
+    println!("cold first tokens: {tokens:?}");
+    assert_eq!(
+        tokens, EXPECTED_FIRST_TOKENS,
+        "cold first step diverged from the CPU oracle"
+    );
+
+    // Cross the 128-position attention chunk boundary with the real E4B head
+    // widths. A fresh scheduler forces full prefill instead of a prefix hit.
+    // Check every logit: unstable attention can leave the greedy winner intact.
+    let mut reference = Vec::new();
+    for _ in 0..3 {
+        run_prompt(
+            &mut cuda,
+            &plan.state_layout,
+            PROMPT.repeat(12),
+            Some(&mut reference),
+        );
+    }
+}
+
+fn run_prompt(
+    cuda: &mut CudaModelRunner,
+    layout: &StateLayout,
+    prompt: Vec<u32>,
+    mut reference: Option<&mut Vec<Vec<f32>>>,
+) -> Vec<u32> {
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, KV_PAGES).expect("arena");
     let mut scheduler = Scheduler::new(
         SchedulerConfig {
@@ -80,7 +107,7 @@ fn cold_first_step_matches_oracle() {
             max_concurrency: 4,
             ..SchedulerConfig::default()
         },
-        plan.state_layout.clone(),
+        layout.clone(),
         arena,
     )
     .expect("scheduler");
@@ -92,10 +119,10 @@ fn cold_first_step_matches_oracle() {
                 adapter_id: None,
                 tenant_salt: 0,
             },
-            prompt: PROMPT.to_vec(),
+            prompt,
             sampling: SamplingParams {
                 temperature: 0.0,
-                max_tokens: 8,
+                max_tokens: 3,
                 ..SamplingParams::default()
             },
             eos_token_ids: vec![u32::MAX],
@@ -105,21 +132,34 @@ fn cold_first_step_matches_oracle() {
 
     let mut tokens = Vec::new();
     while let Some(step_plan) = scheduler.plan_step().expect("plan step") {
-        let (out, _tensor) = cuda
+        let (out, tensor) = cuda
             .execute_step_with_logits(&step_plan)
             .expect("cuda step");
+        if let Some(rows) = reference.as_deref_mut() {
+            let logits = cuda.backend().read_f32(&tensor.view).expect("read logits");
+            let step = tokens.len();
+            if let Some(expected) = rows.get(step) {
+                assert_eq!(logits.len(), expected.len());
+                if let Some(i) = logits
+                    .iter()
+                    .zip(expected)
+                    .position(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    panic!(
+                        "step {step} logit {i} changed: {} vs {}",
+                        expected[i], logits[i]
+                    );
+                }
+            } else {
+                assert!(!logits.is_empty() && logits.iter().all(|x| x.is_finite()));
+                rows.push(logits);
+            }
+        }
         for (_req, ids) in &out.sampled_tokens {
             tokens.extend(ids.iter().copied());
         }
         scheduler.complete_step(out).expect("complete step");
-        if tokens.len() >= EXPECTED_FIRST_TOKENS.len() {
-            break;
-        }
     }
-    println!("cold first tokens: {tokens:?}");
-    assert_eq!(
-        &tokens[..EXPECTED_FIRST_TOKENS.len()],
-        &EXPECTED_FIRST_TOKENS,
-        "cold first step diverged from the CPU oracle"
-    );
+    assert_eq!(tokens.len(), EXPECTED_FIRST_TOKENS.len());
+    tokens
 }
