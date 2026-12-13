@@ -433,6 +433,61 @@ At 18 emitters fixed 128 corrected `56f88690` but changed `5729789b`
 from the CPU choice 1183 to 106. Reject fixed 128 without an endpoint
 trial. These are numerical controls, not serving or throughput results.
 
+### Projection rounding versus accumulation (2026-12-13)
+
+**BF16 input rounding dominated local projection error. Removing it did
+not recover end-to-end CPU parity.** At `81c3741`, run the two cold,
+prefill-only [CPU decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12)
+on the 4090 with direct launches: `56f88690` (185 tokens) and `571cc881`
+(171). Both CPU and unmodified CUDA controls reproduced their respective
+archived raw rows bit for bit, including a second CUDA pass after the
+interventions.
+
+At each of the 217 mixed-input projections per prompt, capture the emitting
+row's FP32 input, the staged BF16 input and the cuBLAS output. Verify every
+staged element against round-to-nearest-even. With the same weights, compute
+two FP64 dot products per channel, one per input, and convert both results
+to FP32. Measure the relative L2 change between them (cast), then compare
+cuBLAS with the rounded-input reference (vendor). These comparisons use
+the same incoming CUDA state, not independently evolved CPU activations.
+
+| Prompt | Median cast error | Median vendor error | Rows with larger cast error |
+| --- | ---: | ---: | ---: |
+| `56f88690` | 0.001137 | 0.00000128 | 217/217 |
+| `571cc881` | 0.001130 | 0.00000124 | 217/217 |
+
+The first per-layer embedding projection had identical CPU and CUDA
+inputs. Sequential FP32 multiply and add on the original input reproduced
+the CPU output exactly; production differed by 0.000462 relative L2.
+The first attention output projection already received inputs differing
+from CPU by 0.001593 and 0.001399 respectively. Local errors cannot be
+added to predict final KL.
+
+For the end-to-end intervention, overwrite **all token rows** of the
+specified projections after the normal GEMM, before their consumers.
+Use separate round-to-nearest FP32 multiplies and adds in increasing
+channel order. Keep attention, KV storage and single-row tail dispatch
+unchanged. CPU controls instead round inputs before the usual CPU dot
+products. Values below are raw KL(CPU ‖ candidate).
+
+| Intervention | `56f88690` | `571cc881` |
+| --- | ---: | ---: |
+| Production CUDA | 0.000117 | 0.003747 |
+| CUDA sequential, original inputs, all 217 | 0.007948 | 0.001223 |
+| CUDA sequential, BF16 inputs, all 217 | 0.027467 | 0.013728 |
+| CUDA sequential, original inputs, first only | 0.071063 | 0.028344 |
+| CUDA sequential, original inputs, remaining 216 only | 0.003153 | 0.000240 |
+| CPU round first only | 0.000059 | 0.000014 |
+| CPU round remaining 216 only | 0.035573 | 0.000589 |
+| CPU round all 217 | 0.026338 | 0.000183 |
+
+On `56f88690`, sequential CUDA with all inputs rounded or with only
+the remaining 216 projections recomputed from FP32 chose 221656 instead
+of 236775. All other rows retained the CPU winner. Even changing only
+accumulation on the rounded path can therefore flip a decision. Neither
+a local error ranking nor matching CPU projection arithmetic justifies
+a precision policy. These diagnostic overwrites are not timing results.
+
 ## Planned arrivals (2026-12-12)
 
 Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus

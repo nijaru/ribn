@@ -26,10 +26,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    stabilized prefill across the five tested groups, but no policy passed
    all CPU checks. [Decode controls](../benchmarks/gemma4-cuda-serving.md#decode-history-and-the-16-row-boundary-2026-12-13)
    reject fixed 128: both earlier KV and the final projection switch
-   affect stops. Before another serving trial, localize the first material
-   CPU deviation on the two prefill-only histories (`56f88690`, `571cc881`).
-   Compare identical projection inputs before and after BF16 rounding
-   rather than tuning EOS, padding or the GEMV cutoff.
+   affect stops. [Matched projection inputs](../benchmarks/gemma4-cuda-serving.md#projection-rounding-versus-accumulation-2026-12-13)
+   show larger local error from BF16 rounding than accumulation, but
+   CPU-order FP32 projections still missed both prefill-only KL gates.
+   With that control fixed, trace the first attention block before and
+   after KV quantization. Swap matched CPU and CUDA K/V on the same
+   queries to separate cache rounding from attention arithmetic before
+   another precision policy or serving trial.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
