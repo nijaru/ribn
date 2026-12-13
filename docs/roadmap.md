@@ -7,17 +7,20 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-1. Move from the [Gemma 4 E4B c32 backlog screen](../benchmarks/gemma4-cuda-serving.md)
-   to matched offered-arrival sweeps against vLLM and SGLang. Separate
-   first exposure from prefix reuse and control JIT warmup. At `b61ff10`,
-   Ribn met all three latency objectives on 117/128 first-pass requests
-   (50.41 good requests/s) vs vLLM's 123/128 (58.18). The SGLang tokenizer
-   now reproduces the frozen IDs without adding a second BOS.
-2. Profile the remaining decode gap (median ITL 33.29 vs 29.59 ms on
-   first exposure). Skipping non-emitting rows after the last KV writer
-   raised first-pass throughput from 42.70 to 54.47 requests/s. Measure
-   selective readback and cost-aware scheduling before changing defaults;
-   neither the rejected prefill cap nor accuracy-changing FP8 is a default.
+1. Investigate the 15 per-question losses against vLLM in the
+   [Gemma 4 E4B planned-arrival sweep](../benchmarks/gemma4-cuda-serving.md).
+   The smaller c32 backlog screen missed them. Two same-binary serial replays
+   after concurrent probes differed on seven of these 15. Start with cold
+   single-request repeats and cache-on/off controls. Compare served prompt IDs,
+   then first-divergence logits on a common history, including the change
+   from FP32-activation GEMV to BF16 cuBLAS above 16 rows. Separate numerical
+   errors from near-tie changes. Do not relax the quality gate.
+2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
+   three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
+   the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
+   costs before changing scheduler defaults. Follow the finite sweep with
+   longer runs at fixed rates and independent repeats; neither the rejected
+   prefill cap nor accuracy-changing FP8 is a default.
 3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
    green. CUDA direct and graph-enabled cold starts and eight-step parity
    passed, as did Metal parity. Extend common-history checks to longer and

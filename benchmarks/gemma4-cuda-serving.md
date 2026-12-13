@@ -1,6 +1,111 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
-## Results (2026-12-12)
+## Planned arrivals (2026-12-12)
+
+Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
+44.75 for vLLM and 15.90 for SGLang. Ribn and vLLM completed all 480
+requests at that rate. All 19 Ribn misses crossed the last-content deadline;
+none missed TTFT or mean ITL. The p95 TTFTs were close (62.9 vs 61.7 ms),
+but Ribn's p95 ITL was 28.4 vs 17.9 ms. At 64/s every engine hit the client
+cap. No measured phase had a transport or server failure.
+
+| Offers/s | Ribn good/s | vLLM 0.34.0 good/s | SGLang 1.0.0 good/s | Passed / 480 (R / V / S) | Client refusals (R / V / S) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 15.94 | 15.97 | 15.93 | 479 / 480 / 479 | 0 / 0 / 0 |
+| 32 | 31.00 | 31.28 | 30.40 | 477 / 478 / 467 | 0 / 0 / 0 |
+| 48 | 42.52 | 44.75 | 15.90 | 461 / 477 / 171 | 0 / 0 / 58 |
+| 64 | 53.24 | 56.50 | 17.93 | 449 / 465 / 148 | 10 / 4 / 132 |
+
+**Neither challenger passed the per-question quality gate at any rate.**
+Compared with vLLM, Ribn lost on 5, 2, 6 and 2 questions respectively and
+gained on 2, 4, 5 and 6. The last cohort had only 467 paired answers. SGLang
+lost on 3, 1, 5 and 1 out of 480, 480, 422 and 344 pairs. These comparisons
+exclude warmup. Gains do not offset losses. The smaller backlog sample's
+zero losses did not generalize. Treat the rates as timing diagnostics, not
+quality-qualified wins.
+
+Replaying just the 15 losses one request at a time on a separate Ribn
+process after a decode test reproduced Ribn's original text for 10 and
+vLLM's text for five. A second run of the **same binary** with the same
+sequence of probes returned different text on seven of the 15 compared
+with the first serial replay. The preceding concurrent waves need not have
+produced identical step layouts or cache state. These selected cases are
+not a population estimate. Reproduce from a clean cache, verify prompt IDs
+and compare first-divergence logits on a common history before attributing
+the differences to batching or to a particular kernel.
+
+[The open-loop client](gemma4_arrivals.py) offers a new question on a fixed
+clock, even when all 32 client slots are busy. It records a refusal instead
+of delaying the arrival or substituting another question. Goodput counts
+requests meeting **all** three objectives: first content within 500 ms and
+last content within 1,000 ms of the planned arrival, and mean ITL ≤50 ms.
+ITL divides the first-to-last content interval by server-reported output
+count minus one. A one-token reply has no ITL and cannot pass. The window
+runs from the first planned arrival through final retirement, including
+failed requests and drain. This differs from the backlog clocks below.
+
+### Decode attribution
+
+A separate `RIBN_STEP_TIMING=1` run on `023319a` measured 19.05 ms/step
+in cumulative CUDA events after 128 steps. cuBLAS linears accounted for
+12.94 ms, paged attention 2.10 ms, RMS normalization 1.40 ms, residual
+adds 0.51 ms and greedy selection 0.038 ms. Event timing forces direct
+launches. This includes ramp-up and prefill; it is not an uninstrumented
+serving rate or a profile of the open-loop mix.
+
+The probe issued 32 simultaneous greedy completions, each capped at 128
+tokens. Use the normal single-turn template with `List every integer from
+N through 1000 in order, one per line. Do not skip any.` for N = 1…32.
+All generated 128 tokens. For the uninstrumented comparison, run five
+waves at concurrency 8 (N = 1…8), then five at 32, in a fresh process per
+build. Exclude the first wave at each width and take the median of the
+four remaining per-wave median ITLs. These are repeated prompts.
+
+| Launch order | c8 ITL ms | c32 ITL ms |
+| --- | ---: | ---: |
+| Original | 16.275 | 17.573 |
+| Fused residual + pre-FFN RMS norm | 16.250 | 17.446 |
+| Original again | 16.283 | 17.518 |
+
+The trial replaced the attention residual add and following normalization
+with `pre_ffn_norm.apply_residual`. All timed counting answers matched,
+but the serial QA control varied even without the change. The speedup was
+under 1% here, with no demonstrated mixed-load goodput win. The fusion
+was not promoted or put through device qualification.
+
+### Reproduce the sweep
+
+Use the [server commands below](#reproduce-the-c32-screen), including the
+SGLang tokenizer override. Start each engine fresh, issue the same unrelated
+Paris smoke request, then run the client once per process with a new output
+directory. Use Python 3.12 with `tokenizers==0.23.3` and the original pinned
+checkpoint's `tokenizer.json` for every engine.
+
+```sh
+# Run from benchmarks/; set ENGINE to ribn, vllm or sglang for collection.
+python gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" "$OUT/$ENGINE" \
+  --capture-port 18000
+# Reaudit both raw ledgers offline, including every planned question.
+python gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" "$OUT/ribn" \
+  --baseline "$OUT/vllm"
+```
+
+The client verifies the SQuAD v1.1 dev and tokenizer hashes, takes the first
+question per paragraph, orders by SHA-256 of the question ID and skips
+prompts over 960 tokens. It offers 128 warmup questions at 48/s, then four
+separate cohorts of 480 at 16, 32, 48 and 64/s in that order, draining each
+before the next. No paragraph is selected twice. Engines may still reuse a
+common instruction prefix. Greedy completions stop at EOS or 64 tokens.
+
+Compare engines **within** each cohort. Prompt and answer lengths vary
+between rates; these 7.5–30 second schedules do not establish sustainable
+capacity. The client verifies returned prompt counts, not the token IDs the
+server ran. It scores whole answers against human aliases. A quality pass
+requires complete paired coverage and no individual exact-match or token-F1
+loss. A comparison over just the common completions cannot pass if either
+engine missed a request.
+
+## Backlog results (2026-12-12)
 
 On the first pass through 128 frozen questions, moving the KV-sharing tail
 from all prompt rows to just emitters raised Ribn throughput from 42.70 to
