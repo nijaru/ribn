@@ -20,10 +20,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    goodput. Keep FP32-input GEMV as the numerical control, not the default
    for large batches. The [vLLM worker trace](../benchmarks/gemma4-cuda-serving.md#served-ids-and-first-disagreements-2026-12-12)
    matched all 2,048 prompts, but two matched vLLM arrival runs differed
-   on 25 answers. Start with the seven Ribn losses shared by both references:
-   compare CPU logits at the first changed token on identical histories and
-   separate softcap ties from projection drift. Require the full quality
-   gate and measured goodput for any dispatch change.
+   on 25 answers. On the [seven shared losses](../benchmarks/gemma4-cuda-serving.md#cpu-decisions-on-the-seven-shared-losses-2026-12-12),
+   CPU favored Ribn's archived decision on five. Reproduce the two missed
+   stops (`56bebbbf`, `57273c19`) under load. Record actual prefill offsets,
+   mixed step shapes and stop margins, then replay on common histories
+   before changing sampling or projection defaults. Keep the full quality
+   and goodput gates.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
