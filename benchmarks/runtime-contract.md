@@ -10,7 +10,14 @@ directory, unset `RIBN_TRUNCATE_LAYERS`, and run tests serially.
 ```sh
 # Linux CUDA with nvcc
 cargo test --locked --release -p ribn-cuda --features cuda --test cuda_parity -- --test-threads=1
-cargo test --locked --release -p ribn-cuda --features cuda --test real_model_parity -- --ignored --test-threads=1
+# Each cold test must start in a fresh process, before any CPU reference pass.
+for mode in direct graph; do
+  if [ "$mode" = direct ]; then export RIBN_NO_CUDA_GRAPHS=1; else unset RIBN_NO_CUDA_GRAPHS; fi
+  for test in cold_start_parity real_model_parity; do
+    cargo test --locked --release -p ribn-cuda --features cuda --test "$test" -- \
+      --ignored --test-threads=1 --nocapture || exit 1
+  done
+done
 
 # macOS Metal
 cargo test --locked --release -p ribn-metal --test metal_parity -- --test-threads=1
