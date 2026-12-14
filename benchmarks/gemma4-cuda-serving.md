@@ -835,6 +835,40 @@ the runner timer. All matched. Mean summed mixed time fell from 9.940 to
 had averaged 0.316 ms with midpoint events. Reuse missed the 3% screen;
 no endpoint, CPU parity or recovery qualification followed.
 
+### Joint gate and up projection (2026-12-13)
+
+At `7556f65`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+on the RTX 4090. In each of the 24 KV-owner layers, replace the two
+2,560 → 10,240 projections with one 2,560 → 20,480 cuBLAS call. Stack
+the BF16 weights gate first, cast the shared input once and feed the
+packed FP32 rows to the existing GeGLU kernel. Write its result into the
+original gate buffer. Keep the down projection, sharing layers and
+decode-only dispatch unchanged. The disposable probe retained the original
+weights, adding 2,400 MiB of packed weights and a 50 MiB output buffer.
+Packing occurred on the excluded warmup plan.
+
+Run separate, joint, joint, separate in fresh processes with normal
+dispatch. Sum runner times through greedy readback over the 359 mixed
+steps and average each pair. Download all logits outside the timer.
+Repeat that order separately with direct CUDA events for attribution.
+
+| Path | Mixed runner total, s | Gate/up incl. cast, ms/step | GeGLU, ms/step |
+| --- | ---: | ---: | ---: |
+| Separate | 9.951 | 5.593 | 0.372 |
+| Joint | 9.946 | 5.492 | 0.409 |
+
+The measured 0.05% runner reduction was smaller than the repeat spreads
+(0.14% and 0.17%) and missed the 3% screen. The extra GeGLU time offset
+part of the projection saving. Event deltas are not wall-time savings.
+
+Both original runs matched the archived full rows. The joint runs matched
+each other but changed 4,896 of 5,089 rows versus the original. One greedy
+decision changed: at step 3047, request 1552 chose 13581 instead of
+end-of-turn (106). The replay kept the recorded history, so this measures
+neither free-running answer quality nor the effect of the final step alone.
+Do not promote. No live endpoint, CPU parity or recovery gates were run
+for this candidate.
+
 ### Reproduce the sweep
 
 Use the [server commands below](#reproduce-the-c32-screen), including the
