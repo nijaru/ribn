@@ -42,9 +42,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. [Mixed replay](../benchmarks/gemma4-cuda-serving.md#mixed-step-replay-at-48-offers-per-second-2026-12-13)
    put 4,462 of 4,609 decode decisions in mixed steps. Separating the
    subsets cost 58% more runner time; the [GEMV shuffle](../benchmarks/gemma4-cuda-serving.md#batched-gemv-shuffle-screen-2026-12-13)
-   failed the live quality gate. Break down the 5.38 ms of mixed paged
-   attention by KV owners versus sharing layers and decode versus prefill
-   queries before changing dispatch. Follow the finite sweep with longer
+   failed the live quality gate. [Joint paged attention](../benchmarks/gemma4-cuda-serving.md#mixed-paged-attention-2026-12-13)
+   took 5.37 ms (4.29 ms in KV owners); separate query launches cost
+   50% more. Neither block remapping nor trimming the BF16 value loop
+   saved 0.5% of mixed time. Next separate owner projection casts from
+   cuBLAS time by feature shape. Follow the finite sweep with longer
    runs and independent repeats; neither the rejected prefill cap nor
    accuracy-changing FP8 is a default.
 3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
