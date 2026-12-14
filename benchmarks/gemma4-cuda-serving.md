@@ -793,6 +793,48 @@ the timer on every step. All rows matched the event control exactly.
 Neither change advanced to endpoint, CPU parity or recovery qualification.
 Keep the joint grid and original dispatch.
 
+### Owner projection casts and cuBLAS (2026-12-13)
+
+At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+with direct CUDA event timing. On all 359 mixed steps, verify the first
+217 projections against the model's ordered shapes: one packed per-layer
+embedding projection, then nine projections per KV owner. Each used one
+FP32-to-BF16 activation tile and one successful `cublasGemmEx` call. Run
+two passes with a midpoint event immediately after each cast, bracketed by
+two control passes timing each cast and GEMM together. Check every sampled
+ID and all 5,089 full logit rows against the preceding attention replay.
+All matched exactly.
+
+| Input → output features | Calls/step | Control ms | Cast ms | GEMM ms |
+| --- | ---: | ---: | ---: | ---: |
+| 2,560 → 10,240 (gate and up) | 48 | 5.595 | 0.216 | 5.432 |
+| 10,240 → 2,560 (down) | 24 | 2.896 | 0.190 | 2.734 |
+| 2,560 → 2,048 | 20 | 0.640 | 0.084 | 0.581 |
+| 2,560 → 512 | 40 | 0.615 | 0.167 | 0.499 |
+| 2,048 → 2,560 | 20 | 0.611 | 0.079 | 0.554 |
+| Remaining six shapes | 65 | 1.260 | 0.242 | 1.096 |
+| All owner projections | 217 | 11.617 | 0.977 | 10.896 |
+
+Times are means per mixed step, not per call. The midpoint increased the
+measured total by 0.256 ms (11.617 → 11.873 ms), so the cast and GEMM
+columns do not sum to the control. Without the midpoint, feed-forward
+projections accounted for 73% of owner projection time: 7.014 of 9.763 ms
+with one prefill and 11.431 of 15.311 ms with two.
+
+For a separate wall-time screen, reuse the staged Q input for K and V
+and the gate input for up, eliminating 72 casts per mixed step without
+changing GEMM shapes. The disposable probe relied on this model's fixed
+projection order and checked matching input addresses and dimensions.
+Address equality alone would not prove that a scratch buffer was unchanged
+in a general backend.
+
+Run original, reuse, reuse, original in fresh processes with normal dispatch
+and no timing events. Compare every sampled ID and FP32 logit row outside
+the runner timer. All matched. Mean summed mixed time fell from 9.940 to
+9.859 s (0.225 ms per step, 0.81%). The cast intervals for those 72 calls
+had averaged 0.316 ms with midpoint events. Reuse missed the 3% screen;
+no endpoint, CPU parity or recovery qualification followed.
+
 ### Reproduce the sweep
 
 Use the [server commands below](#reproduce-the-c32-screen), including the
