@@ -746,6 +746,53 @@ path passed against the original vLLM sweep (14 losses each on 1,908
 pairs per run). Do not promote the shuffle. Separate device parity and
 recovery qualification were not run for the rejected candidate.
 
+### Mixed paged attention (2026-12-13)
+
+Replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+at `45b32ce` with direct CUDA events on the RTX 4090. Average over the 359
+mixed steps. First time the unmodified attention launches. Then partition
+only the query grid, once decode first and once prefill first. Finish with
+another unpartitioned pass. All 5,089 sampled IDs matched the trace and
+all 5,089 full FP32 logit rows matched the first pass byte for byte.
+
+The 4,462 decode rows came first in these mixed plans. Verify that order
+against the staged sequence indices. Offset Q, sequence, position, output
+and split-K scratch pointers for each contiguous range. Keep KV, the
+page tables, split count and final merge unchanged. The 24 owner layers
+saw 90,287 prefill rows; the 18 sharing layers saw only the last row of
+each mixed-step prefill. No other part of the forward pass was split.
+
+| Mean `sdpa_paged` ms per mixed step | Together | Decode alone | Prefill alone |
+| --- | ---: | ---: | ---: |
+| KV owners | 4.295 | 3.522 | 2.852 |
+| KV sharing | 1.080 | 1.050 | 0.618 |
+| Total | 5.375 | 4.571 | 3.470 |
+
+The two joint means differed by 0.04%. `sdpa_reduce` added about 0.075 ms
+on sharing layers only. Separate launches cost 49.6% more event time
+before the merge. The isolated columns are not shares of joint time:
+removing prefill from the owner grid reduced its mean by 0.773 ms, not
+2.852 ms. Joint owner time rose from 3.872 ms with one prefill to 5.137 ms
+with two. These are different batches, not a controlled prefill-count test.
+
+Two disposable kernel changes missed the 3% mixed-step screen. One
+remapped the linear block index so adjacent blocks handled heads of the
+same query rather than queries of the same head. The other bounded the
+vectorized BF16 value loop by the valid positions in its final 128-token
+chunk. Run original, remap, bound, bound, remap, original in fresh
+processes without event timing. Sum mixed-step runner times through greedy
+readback and average each pair. Download and compare every logit outside
+the timer on every step. All rows matched the event control exactly.
+
+| Variant | Mixed time, s | Reduction |
+| --- | ---: | ---: |
+| Original | 9.958 | — |
+| Head remap | 9.939 | 0.19% |
+| Bounded value loop | 9.915 | 0.44% |
+
+Neither change advanced to endpoint, CPU parity or recovery qualification.
+Keep the joint grid and original dispatch.
+
 ### Reproduce the sweep
 
 Use the [server commands below](#reproduce-the-c32-screen), including the
