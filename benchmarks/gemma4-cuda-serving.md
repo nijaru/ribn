@@ -670,6 +670,82 @@ but the serial QA control varied even without the change. The speedup was
 under 1% here, with no demonstrated mixed-load goodput win. The fusion
 was not promoted or put through device qualification.
 
+### Mixed-step replay at 48 offers per second (2026-12-13)
+
+At `8acf09d`, replay the [instrumented arrival trace](#missed-stops-under-load-2026-12-12)
+through the streaming CUDA runner. Prime the shared prefix with the
+187-token warmup plan. Replay all 417 plans of the 48/s phase in order,
+including the producers of four 32-token prefix hits. Preserve sequence
+order, positions, page assignments and tokens. Time `execute_step_with_logits`
+through greedy ID readback, without downloading logits. Use normal dispatch
+(graph eligible where supported, direct for cuBLAS). This excludes HTTP,
+arrival pacing and scheduling. All six full replays matched all 5,089
+recorded sampled IDs.
+
+For wall time take the median of three uninstrumented observations per
+step, then summarize those medians. The spread of the three full-pass
+totals divided by their median was 0.80% overall and 0.32% on mixed steps.
+Decode-only totals varied by 6.62%, above the 5% noise screen. Do not use
+that small drain-heavy subset as a stable decode baseline.
+
+| Mixed step | Steps | Decode decisions | Median total rows | Median / p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| One prefill | 239 | 2,927 | 191 | 24.19 / 30.94 |
+| Two prefills | 120 | 1,535 | 372.5 | 32.50 / 39.97 |
+
+Mixed steps accounted for 4,462 of 4,609 decode decisions and 92.2% of
+runner time. In two further passes, run the prefill and decode subsets
+separately in opposite orders before rerunning the original mixed plan to
+restore state. The subsets used disjoint destination blocks. Their mean
+combined time was 43.66 ms versus 27.69 ms together. Each order changed
+the same two decisions: one prefill token and one decode stop. This is
+not a simulation of an alternative scheduler.
+
+A separate direct-only CUDA event pass recorded 29.05 ms of events per
+mixed step, including 11.67 ms for the 217 KV-owner cuBLAS projections
+(including activation casts), 5.38 ms for paged attention, 5.82 ms for
+126 tail projections and 2.05 ms for the vocabulary projection. Event
+timing adds overhead. At 16 emitters, tail and vocabulary GEMV together
+averaged 9.96 ms across 50 mixed steps. Do not infer the benefit of
+switching to GEMM from different batches at 17 emitters.
+
+### Batched GEMV shuffle screen (2026-12-13)
+
+In a disposable build, replace the shared-memory reduction in
+`linear_gemv_b_impl` with full-warp shuffle-down additions at offsets
+16, 8, 4, 2 and 1. Keep lane zero's addition order, activation precision
+and dispatch unchanged. Require at least 3% less mixed-step time, identical
+sampled IDs and identical checked logits before an endpoint comparison.
+
+Run the same executable in fresh processes with the original, candidate,
+candidate and original cubins, verifying the loaded path's hash each time.
+Compare summed mixed-step durations averaged over each pair. All 5,089 IDs
+and 125 full logit rows across 11 steps matched bit for bit. Read those
+rows outside the timed interval. Mixed time fell 3.12% (9.898 → 9.590 s),
+including 4.00% at up to 16 emitters and no measurable change above 16.
+Across all 417 steps the reduction was 2.995%.
+
+Run the [arrival sweep](#reproduce-the-sweep) once per cubin, original
+first, with fresh servers. Exclude warmup. These finite runs on a shared
+desktop are a screen, not sustained capacity or a repeatable latency win.
+
+| Offers/s | Original → shuffle good/s | Passes / 480 | p95 mean ITL, ms |
+| --- | ---: | ---: | ---: |
+| 16 | 15.93 → 15.94 | 479 → 479 | 16.51 → 16.04 |
+| 32 | 31.00 → 31.02 | 477 → 477 | 22.47 → 21.49 |
+| 48 | 42.47 → 42.78 | 461 → 463 | 28.60 → 26.99 |
+| 64 | 53.03 → 53.36 | 448 → 449 | 36.90 → 37.29 |
+
+The client refused ten versus nine at 64/s; no measured requests failed
+at the server or transport. Across 1,910 paired completions the candidate
+lost one question and gained none. At 48/s, `56e1011e` continued after
+“On 7 January 1900” instead of stopping. Both answers also occurred in
+earlier unmodified Ribn and vLLM runs. This does not establish an arithmetic
+regression, but the live comparison failed the per-question gate. Neither
+path passed against the original vLLM sweep (14 losses each on 1,908
+pairs per run). Do not promote the shuffle. Separate device parity and
+recovery qualification were not run for the rejected candidate.
+
 ### Reproduce the sweep
 
 Use the [server commands below](#reproduce-the-c32-screen), including the

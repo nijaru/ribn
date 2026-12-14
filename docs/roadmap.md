@@ -39,10 +39,14 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    individual answers.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
-   the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. Measure mixed-step
-   costs before changing scheduler defaults. Follow the finite sweep with
-   longer runs at fixed rates and independent repeats; neither the rejected
-   prefill cap nor accuracy-changing FP8 is a default.
+   the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. [Mixed replay](../benchmarks/gemma4-cuda-serving.md#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+   put 4,462 of 4,609 decode decisions in mixed steps. Separating the
+   subsets cost 58% more runner time; the [GEMV shuffle](../benchmarks/gemma4-cuda-serving.md#batched-gemv-shuffle-screen-2026-12-13)
+   failed the live quality gate. Break down the 5.38 ms of mixed paged
+   attention by KV owners versus sharing layers and decode versus prefill
+   queries before changing dispatch. Follow the finite sweep with longer
+   runs and independent repeats; neither the rejected prefill cap nor
+   accuracy-changing FP8 is a default.
 3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
    green. CUDA direct and graph-enabled cold starts and eight-step parity
    passed, as did Metal parity. Extend common-history checks to longer and
