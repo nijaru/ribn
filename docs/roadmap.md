@@ -91,13 +91,7 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    [Prefill and continued decode](../benchmarks/qwen4-qualification.md#teacher-forced-prefill-and-continuation)
    fail the distribution check. A fixed-input FP64 control isolates a BF16
    rounding effect in attention, not the full sequence error.
-   Seppia is the oracle for the UD-IQ4_XS local artifact only
-   (BSL-licensed at the pinned revision; no code transplant): matched
-   incumbents by class are llama.cpp for local GGUF and vLLM/SGLang/
-   TensorRT-LLM for BF16/FP8/NVFP4 serving, with TensorFold not yet listing
-   Qwen4 — see [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15).
-   The long-term target spans local through datacenter single-node, then
-   multi-GPU tracks after the current gates. [Fixed-input boundary replay](../benchmarks/qwen4-qualification.md#fixed-input-boundary-replay)
+   [Fixed-input boundary replay](../benchmarks/qwen4-qualification.md#fixed-input-boundary-replay)
    matches KV, pooled keys and convolution history; worst carry relative L2
    is 4.44e-7. Next measure how prefill attention and GDN rounding propagate
    through later layers, including routing changes, on the same histories.
@@ -432,7 +426,7 @@ a kernel on a component result alone.
    configuration. First test llama.cpp on the same GGUF and hardware; compare
    vLLM, SGLang and TensorRT-LLM where the checkpoint, precision, and hardware
    are comparable, and treat Seppia only as the UD-IQ4_XS local oracle (see
-   [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15)).
+   [reference engines](../benchmarks/qwen4-qualification.md#reference-engines)).
    Keep startup failures and unsupported configurations explicit. The existing
    Gemma CUDA and Metal results remain separate; they do not establish a
    three-engine quality-equivalent rank.
