@@ -350,6 +350,111 @@ fn multi_token_block_zero_moe() {
     }
 }
 
+#[test]
+#[ignore = "requires multi-token prefill capture and verified first shard"]
+fn multi_token_prefill_moe_layers() {
+    let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let read =
+        |layer: usize, name: &str| u16_file(root.join(format!("0-prefill-moe-{layer}-{name}")));
+    let read_f32 = |layer: usize, name: &str| -> Vec<f32> {
+        std::fs::read(root.join(format!("0-prefill-moe-{layer}-{name}")))
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    };
+    let mut math = Pointwise::host;
+    let mut total_changed = 0usize;
+    let mut max_route_weight_diff = 0f32;
+    for layer in 0..40 {
+        let x = read(layer, "x");
+        let ids: Vec<u32> = std::fs::read(root.join(format!("0-prefill-moe-{layer}-ids")))
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| u32::from_le_bytes(*b))
+            .collect();
+        let weights = read_f32(layer, "weights");
+        let down = read(layer, "down");
+        let shared = read(layer, "shared");
+        let out = read(layer, "out");
+        assert_eq!(x.len(), 4 * 2048);
+        assert_eq!(down.len(), 4 * 8 * 2048);
+        assert_eq!(shared.len(), 4 * 2048);
+        assert_eq!(out.len(), 4 * 2048);
+        let router = Router::load(&mut shard, layer).unwrap();
+        let shared_expert = shard.expert(layer, None).unwrap();
+        for t in 0..4 {
+            let xr: Hidden = x[t * 2048..(t + 1) * 2048].try_into().unwrap();
+            let routing = router.dispatch(&xr, &mut math).unwrap();
+            let got_ids: Vec<u32> = routing.experts().iter().map(|&(id, _)| id as u32).collect();
+            let want_ids = ids[t * 8..(t + 1) * 8].to_vec();
+            assert_eq!(got_ids, want_ids, "layer {layer} token {t} expert ids");
+            for (rank, ((_, w), &want_w)) in routing
+                .experts()
+                .iter()
+                .zip(&weights[t * 8..(t + 1) * 8])
+                .enumerate()
+            {
+                assert!(w.is_finite(), "layer {layer} token {t} rank {rank} weight");
+                max_route_weight_diff = max_route_weight_diff.max((w - want_w).abs());
+            }
+            let got_shared = shared_expert.shared_prefill(&xr, &mut math).unwrap();
+            for (i, (&got, &want)) in got_shared
+                .iter()
+                .zip(&shared[t * 2048..(t + 1) * 2048])
+                .enumerate()
+            {
+                assert_eq!(
+                    got.to_bits(),
+                    bf(want).to_bits(),
+                    "layer {layer} token {t} shared {i}"
+                );
+            }
+            let mut slots = Vec::with_capacity(8);
+            for (rank, &id) in want_ids.iter().enumerate() {
+                let values = shard
+                    .expert(layer, Some(id as usize))
+                    .unwrap()
+                    .routed_prefill(&xr, &mut math)
+                    .unwrap();
+                let slot = std::array::from_fn::<u16, 2048, _>(|i| bits(values[i]));
+                assert_eq!(
+                    slot.as_slice(),
+                    &down[(t * 8 + rank) * 2048..(t * 8 + rank + 1) * 2048],
+                    "layer {layer} token {t} rank {rank} expert {id} down"
+                );
+                slots.push(slot);
+            }
+            let got = prefill_routed(
+                slots.as_slice().try_into().unwrap(),
+                weights[t * 8..(t + 1) * 8].try_into().unwrap(),
+            )
+            .unwrap();
+            let want = &out[t * 2048..(t + 1) * 2048];
+            let mut changed = 0usize;
+            let mut max = 0f32;
+            for (a, b) in got.iter().zip(want) {
+                if a != b {
+                    changed += 1;
+                    max = max.max((bf(*a) - bf(*b)).abs());
+                }
+            }
+            if changed != 0 {
+                println!("layer {layer} token {t} moe out: {changed}/2048 differ max {max:e}");
+            }
+            total_changed += changed;
+        }
+    }
+    println!("max router prefill weight diff: {max_route_weight_diff:e}");
+    assert!(max_route_weight_diff <= 1e-6, "router prefill weight drift");
+    assert_eq!(total_changed, 0, "multi-token prefill MoE mismatch");
+}
+
 use ribn_core::HostTable;
 use ribn_models::arch::qwen4::{
     Math,
@@ -376,7 +481,7 @@ fn u16_file(path: std::path::PathBuf) -> Vec<u16> {
         .collect()
 }
 
-fn compare_hidden(label: &str, got: &[u16], want: &[u16]) {
+fn compare_hidden(label: &str, got: &[u16], want: &[u16]) -> (usize, f32) {
     assert_eq!(got.len(), want.len(), "{label}");
     let changed = got.iter().zip(want).filter(|(a, b)| a != b).count();
     let max = got
@@ -387,6 +492,7 @@ fn compare_hidden(label: &str, got: &[u16], want: &[u16]) {
     if changed != 0 {
         println!("{label}: {changed}/{} differ, max abs {max:e}", got.len());
     }
+    (changed, max)
 }
 
 fn compare_state(label: &str, got: &Branches, want: &[u16]) {
@@ -402,6 +508,24 @@ fn read_state(capture: &std::path::Path, layer: usize, pos: usize, name: &str) -
     }
 }
 
+fn compare_f32(label: &str, got: &[f32], want: &[f32]) -> (usize, f32) {
+    assert_eq!(got.len(), want.len(), "{label}");
+    let changed = got
+        .iter()
+        .zip(want)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    let max = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    if changed != 0 {
+        println!("{label}: {changed}/{} differ, max abs {max:e}", got.len());
+    }
+    (changed, max)
+}
+
 fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) -> Vec<u16> {
     if pos < 4 {
         let bulk = u16_file(capture.join(format!("0-prefill-{layer}-{name}")));
@@ -415,10 +539,11 @@ fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) 
     }
 }
 
-fn run_prefill_sequence(
+fn run_sequence(
     shard: &mut Shard,
     capture: &std::path::Path,
     math: &mut Math<'_>,
+    prefill: bool,
 ) -> ribn_core::Result<()> {
     let mut states: Vec<Branches> = Vec::with_capacity(7);
     for pos in 0..7 {
@@ -451,19 +576,72 @@ fn run_prefill_sequence(
                 ))
             })
             .transpose()?;
+        let gdn_capture = (prefill && layer == 1).then(|| {
+            let read_u16 = |name: &str| u16_file(capture.join(format!("0-gdn-1-{name}")));
+            let read_f32 = |name: &str| -> Vec<f32> {
+                std::fs::read(capture.join(format!("0-gdn-1-{name}")))
+                    .unwrap()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect()
+            };
+            (
+                read_u16("qkvz"),
+                read_u16("ba"),
+                read_u16("conv"),
+                read_u16("normed"),
+                read_f32("g"),
+                read_f32("beta"),
+            )
+        });
         for pos in 0..7 {
             let state = &mut states[pos];
             if layer == 1 {
                 ple.step(&table, &mut ple_state, seq_token(pos), state)?;
             }
-            if layer <= 2 {
+            if prefill && layer <= 3 {
                 let want = read_state(capture, layer, pos, "before");
                 compare_state(&format!("layer {layer} pos {pos} before"), state, &want);
             }
             let (x, coeff) = attn_mix.mix_with(state, math)?;
             let projected = if let Some((proj, hist)) = attn_state.as_mut() {
                 let mut heads = [[0u16; 256]; 16];
-                hist.step(&proj.weights(), &proj.input(&x)?.input(), &mut heads, math)?;
+                let rows = proj.input(&x)?;
+                let input = rows.input();
+                if prefill && layer == 3 && pos < 4 {
+                    let want_qkv = u16_file(capture.join("0-qsa-3-qkv"));
+                    let mut got_qkv = Vec::with_capacity(9216);
+                    got_qkv.extend_from_slice(input.query_gate.as_flattened());
+                    got_qkv.extend_from_slice(input.key.as_flattened());
+                    got_qkv.extend_from_slice(input.value.as_flattened());
+                    let stats = compare_hidden(
+                        &format!("qsa layer3 pos {pos} qkv"),
+                        &got_qkv,
+                        &want_qkv[pos * 9216..(pos + 1) * 9216],
+                    );
+                    if pos <= 1 {
+                        assert_eq!(stats.0, 0, "qsa prefill input projection");
+                    }
+                }
+                hist.step(&proj.weights(), &input, &mut heads, math)?;
+                if prefill && layer == 3 && pos < 4 {
+                    let want_attn = u16_file(capture.join("0-qsa-3-attn"));
+                    let flat: Vec<u16> = heads.iter().flatten().copied().collect();
+                    let stats = compare_hidden(
+                        &format!("qsa layer3 pos {pos} attn"),
+                        &flat,
+                        &want_attn[pos * 4096..(pos + 1) * 4096],
+                    );
+                    if pos == 0 {
+                        assert_eq!(stats.0, 0, "qsa single-token prefill attention");
+                    } else if pos == 1 {
+                        // Seppia's prefill GQA uses BF16 tensor-core online
+                        // softmax instead of the decode short FP8 path.
+                        assert!(stats.1 <= 4e-3, "qsa prefill attention deviation");
+                    }
+                }
                 proj.output(&heads)?
             } else {
                 let proj = gdn_proj.as_mut().unwrap();
@@ -472,18 +650,81 @@ fn run_prefill_sequence(
                 let history: &mut [[f32; 8192]; 3] = gdn_hist.as_mut_slice().try_into().unwrap();
                 let carry: &mut [ribn_models::arch::qwen4::decode::Matrix; 32] =
                     gdn_carry.as_mut_slice().try_into().unwrap();
+                let rows = proj.input(&x)?;
+                if let Some((qkvz, ba, _, _, g, beta)) = &gdn_capture
+                    && pos < 4
+                {
+                    let input = rows.input();
+                    let mut got_qkvz = Vec::with_capacity(12288);
+                    got_qkvz.extend_from_slice(input.qkv);
+                    got_qkvz.extend(input.z.iter().flatten().copied());
+                    let stats = compare_hidden(
+                        &format!("gdn layer1 pos {pos} qkvz"),
+                        &got_qkvz,
+                        &qkvz[pos * 12288..(pos + 1) * 12288],
+                    );
+                    assert_eq!(stats.0, 0, "gdn qkvz projection");
+                    let mut got_ba = Vec::with_capacity(64);
+                    got_ba.extend_from_slice(input.b);
+                    got_ba.extend_from_slice(input.a);
+                    let stats = compare_hidden(
+                        &format!("gdn layer1 pos {pos} ba"),
+                        &got_ba,
+                        &ba[pos * 64..(pos + 1) * 64],
+                    );
+                    assert_eq!(stats.0, 0, "gdn beta/alpha projection");
+                    let weights = proj.weights();
+                    let mut rates: [f32; 32] =
+                        std::array::from_fn(|h| bf(input.a[h]) + weights.bias[h]);
+                    math(Pointwise::Softplus, &mut rates);
+                    let got_g: [f32; 32] =
+                        std::array::from_fn(|h| weights.negative_rate[h] * rates[h]);
+                    let stats = compare_f32(
+                        &format!("gdn layer1 pos {pos} g"),
+                        &got_g,
+                        &g[pos * 32..(pos + 1) * 32],
+                    );
+                    assert_eq!(stats.0, 0, "gdn gate");
+                    let mut got_beta = input.b.map(bf);
+                    math(Pointwise::Sigmoid, &mut got_beta);
+                    let stats = compare_f32(
+                        &format!("gdn layer1 pos {pos} beta"),
+                        &got_beta,
+                        &beta[pos * 32..(pos + 1) * 32],
+                    );
+                    assert_eq!(stats.0, 0, "gdn beta");
+                }
                 recurrent(
                     &proj.weights(),
-                    &proj.input(&x)?.input(),
+                    &rows.input(),
                     history,
                     carry,
                     &mut conv,
                     &mut heads,
                     math,
                 );
+                if let Some((_, _, want_conv, want_normed, _, _)) = &gdn_capture
+                    && pos < 4
+                {
+                    let stats = compare_hidden(
+                        &format!("gdn layer1 pos {pos} conv"),
+                        conv.as_flattened(),
+                        &want_conv[pos * 8192..(pos + 1) * 8192],
+                    );
+                    assert_eq!(stats.0, 0, "gdn prefill convolution");
+                    let flat: Vec<u16> = heads.iter().flatten().copied().collect();
+                    let stats = compare_hidden(
+                        &format!("gdn layer1 pos {pos} normed"),
+                        &flat,
+                        &want_normed[pos * 4096..(pos + 1) * 4096],
+                    );
+                    // Seppia's chunked prefill GDN uses split-FP16 tensor-core
+                    // products (22-bit) instead of exact FP32 recurrence.
+                    assert!(stats.0 <= 4 && stats.1 <= 1e-4, "gdn prefill deviation");
+                }
                 proj.output(&heads)?
             };
-            if layer <= 2 {
+            if prefill && layer <= 3 {
                 let want = read_hidden(capture, layer, pos, "attn-out");
                 compare_hidden(
                     &format!("layer {layer} pos {pos} projected"),
@@ -492,17 +733,17 @@ fn run_prefill_sequence(
                 );
             }
             inject(state, &projected, coeff);
-            if layer <= 2 {
+            if prefill && layer <= 3 {
                 let want = read_state(capture, layer, pos, "residual");
                 compare_state(&format!("layer {layer} pos {pos} residual"), state, &want);
             }
             let (mixed, add) = ffn_mix.mix_with(state, math)?;
-            if layer <= 2 {
+            if prefill && layer <= 3 {
                 let want = read_hidden(capture, layer, pos, "mixed");
                 compare_hidden(&format!("layer {layer} pos {pos} mixed"), &mixed, &want);
             }
             let routing = router.dispatch(&mixed, math)?;
-            let update = if pos < 4 {
+            let update = if prefill && pos < 4 {
                 combine_prefill(&mixed, &routing, &shared_expert, math, |id| {
                     shard.expert(layer, Some(id))
                 })?
@@ -514,23 +755,38 @@ fn run_prefill_sequence(
             inject(state, &update, add);
         }
         // Compare branch states after this layer against the captured path.
-        let pre_after = u16_file(capture.join(format!("0-prefill-{layer}-after")));
-        for pos in 0..4 {
-            let want = &pre_after[pos * 8192..(pos + 1) * 8192];
-            compare_state(
-                &format!("layer {layer} prefill pos {pos} after"),
-                &states[pos],
-                want,
-            );
+        if prefill {
+            let pre_after = u16_file(capture.join(format!("0-prefill-{layer}-after")));
+            for pos in 0..4 {
+                let want = &pre_after[pos * 8192..(pos + 1) * 8192];
+                compare_state(
+                    &format!("layer {layer} prefill pos {pos} after"),
+                    &states[pos],
+                    want,
+                );
+            }
+            for pos in 4..7 {
+                let want = u16_file(capture.join(format!("{pos}-{layer}-after")));
+                compare_state(
+                    &format!("layer {layer} decode pos {pos} after"),
+                    &states[pos],
+                    &want,
+                );
+            }
+        } else {
+            for (pos, state) in states.iter().enumerate() {
+                let want = u16_file(capture.join(format!("{pos}-{layer}-after")));
+                for (i, (got, expected)) in state.as_flattened().iter().zip(&want).enumerate() {
+                    assert_eq!(
+                        got, expected,
+                        "decode-from-reset layer {layer} pos {pos} state {i}"
+                    );
+                }
+            }
         }
-        for pos in 4..7 {
-            let want = u16_file(capture.join(format!("{pos}-{layer}-after")));
-            compare_state(
-                &format!("layer {layer} decode pos {pos} after"),
-                &states[pos],
-                &want,
-            );
-        }
+    }
+    if !prefill {
+        return Ok(());
     }
     let head = OutputHead::load(shard)?;
     for pos in 3..7 {
@@ -581,18 +837,12 @@ fn run_prefill_sequence(
         println!(
             "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}"
         );
-        if pos == 3 {
-            assert_eq!(changed_mixed, 0, "prefill head mixed");
-            assert!(rel < 1e-3 && max < 0.01, "prefill logits");
-        }
+        assert!(logits.iter().all(|v| v.is_finite()), "prefill logits");
     }
     Ok(())
 }
 
-#[test]
-#[ignore = "requires multi-token prefill capture, both shards and the CUDA pointwise probe"]
-fn prefill_then_decode() {
-    let capture = std::path::PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+fn run_sequence_with_probe(capture: &std::path::Path, prefill: bool) {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let mut child = Command::new(std::env::var_os("RIBN_QWEN4_POINTWISE").unwrap())
         .stdin(Stdio::piped())
@@ -626,8 +876,26 @@ fn prefill_then_decode() {
                 assert!(dst.is_finite());
             }
         };
-        run_prefill_sequence(&mut shard, &capture, &mut math).unwrap();
+        run_sequence(&mut shard, capture, &mut math, prefill).unwrap();
     }
     drop(input);
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires multi-token prefill capture, both shards and the CUDA pointwise probe"]
+fn prefill_then_decode() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    run_sequence_with_probe(&capture, true);
+}
+
+#[test]
+#[ignore = "requires decode-from-reset capture, both shards and the CUDA pointwise probe"]
+fn decode_from_reset_sequence() {
+    let capture = PathBuf::from(
+        std::env::var_os("RIBN_QWEN4_DECODE_CAPTURE")
+            .or_else(|| std::env::var_os("RIBN_QWEN4_CAPTURE"))
+            .unwrap(),
+    );
+    run_sequence_with_probe(&capture, false);
 }

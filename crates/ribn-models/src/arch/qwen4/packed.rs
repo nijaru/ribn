@@ -149,6 +149,42 @@ pub(super) fn tree_sum<const N: usize>(mut lanes: [f32; N]) -> f32 {
     }
     lanes[0]
 }
+/// Seppia's prefill Q8 gate/up accumulates each 32-column sub-block with one
+/// sequential fused multiply-add. The decode `IQ4_XS` GEMV uses a tree sum.
+pub(super) fn prefill_iq4_xs(data: &[u8], x: &[Activation], rows: usize) -> Result<Vec<f32>> {
+    let width = x.len() / 8 * 136;
+    if width == 0 || !x.len().is_multiple_of(8) || data.len() != width * rows {
+        return Err(RibnError::TensorFormat(
+            "wrong packed Qwen4 prefill matrix size".into(),
+        ));
+    }
+    data.chunks_exact(width)
+        .map(|row| {
+            let mut acc = 0f32;
+            for (b, xs) in row.as_chunks::<136>().0.iter().zip(x.as_chunks::<8>().0) {
+                for (g, a) in xs.iter().enumerate() {
+                    let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
+                    let hi = (b[2 + g / 4] >> (g % 4 * 2)) & 3;
+                    let scale = half(b) * (f32::from(lo | hi << 4) - 32.);
+                    let mut dot = 0i32;
+                    for (j, &value) in a.values.iter().enumerate() {
+                        let code = (b[8 + 16 * g + j % 16] >> (j / 16 * 4)) & 15;
+                        dot += value * i32::from(IQ4_LEVELS[usize::from(code)]);
+                    }
+                    acc = (scale * a.scale).mul_add(dot as f32, acc);
+                }
+            }
+            let y = round(acc);
+            if !y.is_finite() {
+                return Err(RibnError::Execution(
+                    "non-finite packed Qwen4 matrix output".into(),
+                ));
+            }
+            Ok(y)
+        })
+        .collect()
+}
+
 impl Format {
     fn bytes(self) -> usize {
         match self {
