@@ -457,7 +457,7 @@ fn multi_token_prefill_moe_layers() {
 use ribn_core::HostTable;
 use ribn_models::arch::qwen4::{
     Math,
-    decode::recurrent,
+    decode::{AttentionHistory, Matrix, recurrent},
     experts::{Branches, Mixer, OutputHead, combine},
     ple::{Ple, PleState},
     projections::{AttentionProjections, GdnProjections},
@@ -830,16 +830,7 @@ fn run_sequence(
             .zip(&want_mixed)
             .filter(|(a, b)| *a != *b)
             .count();
-        let diff = logits
-            .iter()
-            .zip(&want_logits)
-            .map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2))
-            .sum::<f64>();
-        let power = want_logits
-            .iter()
-            .map(|b| f64::from(*b).powi(2))
-            .sum::<f64>();
-        let rel = (diff / power).sqrt();
+        let rel = relative_l2(&logits, &want_logits);
         let max = logits
             .iter()
             .zip(&want_logits)
@@ -859,8 +850,7 @@ fn run_sequence(
     Ok(worst_kl)
 }
 
-fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
-    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
     let mut child = Command::new(std::env::var_os("RIBN_QWEN4_POINTWISE").unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -893,12 +883,155 @@ fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
                 assert!(dst.is_finite());
             }
         };
-        run_sequence(&mut shard, capture, &mut math, sequence)
+        run(&mut math)
     };
     drop(input);
     assert!(child.wait().unwrap().success());
-    let worst_kl = result.unwrap();
+    result
+}
+
+fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let worst_kl = with_probe(|math| run_sequence(&mut shard, capture, math, sequence)).unwrap();
     assert!(worst_kl < 0.001, "worst Seppia-to-Ribn KL {worst_kl:e}");
+}
+
+fn relative_l2(actual: &[f32], reference: &[f32]) -> f64 {
+    assert_eq!(actual.len(), reference.len());
+    let mut diff = 0.;
+    let mut power = 0.;
+    for (&a, &b) in actual.iter().zip(reference) {
+        diff += (f64::from(a) - f64::from(b)).powi(2);
+        power += f64::from(b).powi(2);
+    }
+    let rel = (diff / power).sqrt();
+    assert!(rel.is_finite());
+    rel
+}
+
+// Hold each layer's input fixed, but carry its history forward without resets.
+// This is a state diagnostic, not an alternative to the full sequence gate.
+#[test]
+#[ignore = "requires four-token stage capture, first shard and CUDA pointwise probe"]
+fn prefill_boundary_state() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let mut worst = 0f64;
+    let mut gated_differences = 0;
+    with_probe(|math| {
+        for layer in 0..40 {
+            let mixer = Mixer::attention(&mut shard, layer).unwrap();
+            let mut inputs = Vec::new();
+            for pos in 0..7 {
+                let row = read_state(&capture, layer, pos, "before");
+                let (branches, tail) = row.as_chunks::<2048>();
+                assert_eq!(tail.len(), 0);
+                inputs.push(
+                    mixer
+                        .mix_with(branches.try_into().unwrap(), math)
+                        .unwrap()
+                        .0,
+                );
+            }
+            // Seppia omits the layer number for the first of each kind.
+            let prefix = if matches!(layer, 0 | 3) {
+                String::new()
+            } else {
+                format!("{layer}-")
+            };
+            let path = |pos, name: &str| capture.join(format!("{pos}-{prefix}{name}"));
+            if layer % 4 == 3 {
+                let proj = AttentionProjections::load(&mut shard, layer).unwrap();
+                let mut cache = AttentionHistory::default();
+                let mut heads = [[0; 256]; 16];
+                for (pos, x) in inputs.iter().enumerate() {
+                    let rows = proj.input(x).unwrap();
+                    cache
+                        .step(&proj.weights(), &rows.input(), &mut heads, math)
+                        .unwrap();
+                    let (k, v) = cache.last_kv().unwrap();
+                    for (name, got) in [("kc", k), ("vc", v)] {
+                        let bytes = std::fs::read(path(pos.max(4), name)).unwrap();
+                        assert_eq!(bytes.len(), (pos.max(4) + 1) * 512);
+                        let want = &bytes[pos * 512..(pos + 1) * 512];
+                        assert_eq!(got.as_flattened(), want, "layer {layer} pos {pos} {name}");
+                    }
+                    if pos >= 4 {
+                        let pool = std::fs::read(path(pos, "pool")).unwrap();
+                        assert_eq!(
+                            cache.pool().as_flattened(),
+                            pool,
+                            "layer {layer} pos {pos} pool"
+                        );
+                        let label = format!("layer {layer} pos {pos} attention");
+                        let want = u16_file(path(pos, "attention"));
+                        assert_eq!(
+                            compare_hidden(&label, heads.as_flattened(), &want).0,
+                            0,
+                            "{label}"
+                        );
+                    }
+                }
+            } else {
+                let proj = GdnProjections::load(&mut shard, layer).unwrap();
+                let mut history = vec![[0f32; 8192]; 3];
+                let mut carry: Vec<Matrix> = vec![[[0.; 128]; 128]; 32];
+                let mut conv = [[0; 128]; 64];
+                let mut heads = [[0; 128]; 32];
+                for (pos, x) in inputs.iter().enumerate() {
+                    let floats = |at, name: &str| {
+                        let bytes = std::fs::read(path(at, name)).unwrap();
+                        let (words, tail) = bytes.as_chunks::<4>();
+                        assert_eq!(tail.len(), 0);
+                        words
+                            .iter()
+                            .copied()
+                            .map(f32::from_le_bytes)
+                            .collect::<Vec<_>>()
+                    };
+                    if pos >= 4 {
+                        let label = format!("layer {layer} pos {pos} history");
+                        assert_eq!(
+                            compare_f32(&label, history.as_flattened(), &floats(pos, "history")).0,
+                            0,
+                            "{label}"
+                        );
+                    }
+                    let rows = proj.input(x).unwrap();
+                    recurrent(
+                        &proj.weights(),
+                        &rows.input(),
+                        history.as_mut_slice().try_into().unwrap(),
+                        carry.as_mut_slice().try_into().unwrap(),
+                        &mut conv,
+                        &mut heads,
+                        math,
+                    );
+                    if pos >= 3 {
+                        let expected = if pos == 3 {
+                            floats(4, "state")
+                        } else {
+                            floats(pos, "carry")
+                        };
+                        let got = carry.as_flattened().as_flattened();
+                        let rel = relative_l2(got, &expected);
+                        println!("layer {layer} pos {pos} carry rel {rel:e}");
+                        worst = worst.max(rel);
+                    }
+                    if pos >= 4 {
+                        let label = format!("layer {layer} pos {pos} gated");
+                        let want = u16_file(path(pos, "gated"));
+                        let got = heads.as_flattened();
+                        gated_differences += compare_hidden(&label, got, &want).0;
+                        let unpack = |v: &[u16]| v.iter().copied().map(bf).collect::<Vec<_>>();
+                        assert!(relative_l2(&unpack(got), &unpack(&want)) <= 0.01, "{label}");
+                    }
+                }
+            }
+        }
+    });
+    println!("gated differences {gated_differences}, worst carry rel {worst:e}");
+    assert!(worst <= 1e-4, "GDN carry relative L2");
 }
 
 #[test]

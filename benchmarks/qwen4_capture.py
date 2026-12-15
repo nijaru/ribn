@@ -261,6 +261,11 @@ def main():
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--boundary",
+        action="store_true",
+        help="capture four-token prefill inputs and continued decode state (--prefill-tail 4)",
+    )
+    mode.add_argument(
         "--prompt-tokens",
         type=int,
         help="capture only prefill and three decode heads (--prefill-tail 4)",
@@ -302,6 +307,16 @@ def main():
     lines = source.decode().splitlines(keepends=True)
     hooks = HOOKS | COLD_HOOKS if args.cold else HOOKS
     count = 6 if args.cold else 2055
+    if args.boundary:
+        # Same short, dense attention as --cold, but leave the ppl prefill intact.
+        count = 8
+        hooks = {line: HOOKS[line] for line in (878, 976, 1128, 1315, 1604, 1635)}
+        hooks[1] = HELPER.replace("pos >= 0 && pos <= 4", "pos >= 4 && pos <= 6")
+        hooks[1607] = r"""
+    if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+        ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-before", hc_state.data,
+                  tokens * hidden * hc_count * 2);
+"""
     if args.prompt_tokens is not None:
         if not 2 <= args.prompt_tokens <= 512:
             parser.error("expected a single prefill chunk of 2–512 tokens")
@@ -316,8 +331,9 @@ def main():
             ribn_save(pos0 + n - 1, "prefill-logits", state_->dev_logits, model_.vocab_size*4);
 """,
         }
+    short = args.cold or args.boundary
     for line, hook in sorted(hooks.items(), reverse=True):
-        lines.insert(line - 1, hook.replace("@COLD@", "true" if args.cold else "false"))
+        lines.insert(line - 1, hook.replace("@COLD@", "true" if short else "false"))
     (args.source / "capture").mkdir(mode=0o700)
     ids = [100 + (i * 197 + i // 19) % 30000 for i in range(count)]
     with (args.source / "capture/input.json").open("x") as file:

@@ -614,6 +614,43 @@ fixture. That control bypasses prefill and cannot qualify continuation.
 Neither the cause of the larger gap at 33 tokens nor performance on real
 prompts is established. Qwen4 remains unregistered and unserved.
 
+### Fixed-input boundary replay
+
+To isolate state propagation, start each layer from its captured **input**
+branches at each position. Recompute the mixer and projections, retaining
+only that layer's own history across four prompt tokens and three decode
+steps. This deliberately removes error propagated by the preceding layers.
+It does not restore the reference carry or KV, or test PLE or the full model.
+
+On the four-token stage capture with CUDA pointwise math:
+
+- All ten attention layers matched all seven FP8 K/V rows, the completed
+  four-token index pool and the three continued BF16 attention outputs
+  bit for bit. This short prompt does not exercise sparse selection or
+  verify the unfinished index tail.
+- All 30 GDN layers matched raw convolution history at each decode entry.
+  Worst carry relative L2 at the boundary and after each step was 4.44e-7,
+  3.65e-7, 3.37e-7 and 3.21e-7 respectively (limit 1e-4). Of 368,640 BF16
+  gated output values, 48 differed: 23, 13 and 12 across those steps.
+- An independent FP64 recurrence using captured convolved rows and rates
+  for layers 0 and 1 differed from Seppia's prefill state by relative L2
+  2.27e-7 and 1.47e-7. With identical decode inputs, replacing that FP64
+  initial state with Seppia's carry changed one of 24,576 BF16 core values
+  before gating. This is a two-layer sensitivity check, not a logit bound.
+
+These controls narrow the investigation to propagation through the prompt;
+small state errors can still amplify downstream. The sequence KL failures
+above remain open. To collect the required fields in a fresh pinned tree,
+use `python3 benchmarks/qwen4_capture.py "$SEPPIA" --boundary` instead of
+`--prompt-tokens`, leave `RIBN_PREFILL` and `RIBN_REPLAY` unset and use the
+same build and `--prefill-tail 4` run. With the first shard, probe and
+capture variables above, run:
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  prefill_boundary_state -- --ignored --nocapture
+```
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:
