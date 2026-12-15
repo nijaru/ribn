@@ -242,5 +242,5 @@ fn seppia_components() {
         assert!(max < 1e-5);
         assert!(selected.iter().map(|x| x.0).eq(ids));
     }
-    assert!(data.is_empty());
+    assert_eq!(data.len(), 0);
 }

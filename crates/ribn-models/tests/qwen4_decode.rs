@@ -14,7 +14,7 @@ impl Capture {
     fn values<T, const N: usize>(&self, name: &str, parse: fn([u8; N]) -> T) -> Vec<T> {
         let bytes = self.read(name);
         let (words, tail) = bytes.as_chunks::<N>();
-        assert!(tail.is_empty());
+        assert_eq!(tail.len(), 0);
         words.iter().copied().map(parse).collect()
     }
     fn floats(&self, name: &str) -> Vec<f32> {
@@ -64,7 +64,7 @@ fn fixed<T, const N: usize>(v: &[T]) -> &[T; N] {
 }
 fn rows<T, const N: usize>(v: &[T]) -> &[[T; N]] {
     let (rows, tail) = v.as_chunks();
-    assert!(tail.is_empty());
+    assert_eq!(tail.len(), 0);
     rows
 }
 fn prefix<T: Copy, const N: usize>(v: &[T], count: usize) -> Vec<[[T; N]; 2]> {
