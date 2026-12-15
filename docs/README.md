@@ -32,10 +32,12 @@ cargo test --workspace --locked --no-run
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-For CUDA assembly, backend or CLI changes, also run:
+For CUDA assembly, backend or CLI changes, also run the CUDA-feature checks from
+CI:
 
 ```sh
-cargo clippy --workspace --all-targets --locked --features cuda -- -D warnings
+cargo clippy -p ribn-cuda --features cuda --all-targets --locked -- -D warnings
+cargo clippy -p ribn-cli --features cuda --all-targets --locked -- -D warnings
 ```
 
 For Metal runner changes on macOS (the `ribn-metal` crate is macOS-targeted;
