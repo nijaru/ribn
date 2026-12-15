@@ -285,6 +285,32 @@ impl Expert {
         }
     }
 
+    /// Prefill routed gate/up activation on a decoded hidden row.
+    pub fn routed_prefill_activation(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<u16>> {
+        let input = quantize_with(x, true)?;
+        let first = Format::Iq4Xs;
+        let mut gate = first.project(&self.gate, &input, 512)?;
+        let up = first.project(&self.up, &input, 512)?;
+        let mut sig = gate.clone();
+        math(Pointwise::Sigmoid, &mut sig);
+        for (g, s) in gate.iter_mut().zip(sig) {
+            *g *= s;
+        }
+        Ok(gate.into_iter().zip(up).map(|(g, u)| bits(g * u)).collect())
+    }
+
+    /// Prefill routed expert on a decoded hidden row using the Q8-Q4_K path.
+    pub fn routed_prefill(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<f32>> {
+        let activation = self.routed_prefill_activation(x, math)?;
+        self.prefill_routed_down(&activation)
+    }
+
+    /// Prefill shared expert on a decoded hidden row.
+    pub fn shared_prefill(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<f32>> {
+        let activation = quantize(x)?;
+        self.forward(&activation, true, math)
+    }
+
     /// Decode a routed expert's BF16 activation with the direct `Q4_K` kernel arithmetic.
     pub fn routed_down(&self, activation: &[u16]) -> Result<Vec<f32>> {
         down_q4(&self.down, activation)
@@ -312,6 +338,39 @@ pub fn prefill_routed(slots: &[Hidden; 8], weights: &[f32; 8]) -> Result<Hidden>
         return Err(RibnError::Execution("non-finite prefill expert sum".into()));
     }
     Ok(row)
+}
+
+/// Prefill routed sum in router rank order.
+pub fn prefill_routed_update(
+    x: &Hidden,
+    routing: &Routing,
+    math: &mut Math<'_>,
+    mut load: impl FnMut(usize) -> Result<Expert>,
+) -> Result<Hidden> {
+    let mut slots = vec![[0u16; 2048]; 8];
+    for (rank, (id, _)) in routing.experts.into_iter().enumerate() {
+        let values = load(id)?.routed_prefill(x, math)?;
+        slots[rank] = std::array::from_fn(|i| bits(values[i]));
+    }
+    let weights: [f32; 8] = std::array::from_fn(|i| routing.experts[i].1);
+    prefill_routed(slots.as_slice().try_into().unwrap(), &weights)
+}
+
+/// Full prefill mixture-of-experts update before branch injection. Shared and routed terms
+/// are combined once in order with the prefill kernel's rounding.
+pub fn combine_prefill(
+    x: &Hidden,
+    routing: &Routing,
+    shared: &Expert,
+    math: &mut Math<'_>,
+    mut load: impl FnMut(usize) -> Result<Expert>,
+) -> Result<Hidden> {
+    let shared_out = shared.shared_prefill(x, math)?;
+    let routed = prefill_routed_update(x, routing, math, &mut load)?;
+    let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit);
+    Ok(std::array::from_fn(|i| {
+        bits(gate.mul_add(shared_out[i], bf(routed[i])))
+    }))
 }
 
 pub fn combine(

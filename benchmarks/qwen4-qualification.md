@@ -502,6 +502,33 @@ the captured prefill weights matched all 2,048 routed channels exactly.
 This isolates block zero on one token. It does not test end-to-end prefill
 or decode after prefill.
 
+### Multi-token prefill control (2026-12-14)
+
+A fresh disposable Seppia tree at the pinned revision was instrumented for a
+4-token prefill followed by decode at positions 4–6. A second capture forced
+the same 8 deterministic token IDs through decode from reset at positions 0–6.
+The captures verified that prefill and sequential decode agree through layer
+zero's MoE input but diverge in its prefill MoE output; the final prefill logits
+relative L2 versus the decode-from-reset path was 0.27. Prefill arithmetic
+therefore cannot be inferred from decode replay.
+
+Rust now has multi-token prefill helpers for the shared expert, routed gate/up
+activation, prefill down projection and rank-order combine. The ignored
+`multi_token_block_zero_moe` test passes on the captured 4-token layer-zero
+input: shared output, prefill routed update and layer-zero post-injection
+branches all match bit for bit. Routing IDs match; prefill and decode router
+weights differ by at most 1.04e-7 without changing those outputs.
+
+The full `prefill_then_decode` gate remains failed. It matches layer zero
+bit for bit, then first diverges at layer one: position 2's GDN projection
+differs in 18/2048 values (max 9.8e-4), and position 1's MoE prefill gate/up
+activation differs in up to 177/512 BF16 values by one ULP (max 9.8e-4). After
+cascade, the prefill head mixed row differs in 2023/2048 values and final
+logits have relative L2 0.118 (max absolute 1.01). These are prefill-path
+kernel differences, not evidence of wrong decode state. Next mirror or
+justify the prefill GDN, dense and MoE gate/up arithmetic; do not claim
+end-to-end prefill, longer-prompt or continued-decode support yet.
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:
