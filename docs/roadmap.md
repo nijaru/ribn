@@ -36,7 +36,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    With production GEMM it lost two CPU tokens. Keep the numerical and
    per-question gates open; use the captured mixed steps to check any
    performance change for new flips. Do not tune isolated reductions to
-   individual answers.
+   individual answers. Two open choices remain before further quality-sensitive
+   optimization: whether the scalar CPU oracle remains the sole accuracy
+   authority or is supplemented by a higher-precision reference (the CPU RMS
+   implementation was measurably less accurate than CUDA against FP64), and
+   how to make vendor GEMM numerical policy explicit across batch shapes.
+   Keep the current CPU KL and per-question gates until a replacement is
+   accepted.
 2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
    three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
    the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. [Mixed replay](../benchmarks/gemma4-cuda-serving.md#mixed-step-replay-at-48-offers-per-second-2026-12-13)
@@ -50,7 +56,9 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    saved only 0.81% of mixed time. [Combining gate and up](../benchmarks/gemma4-cuda-serving.md#joint-gate-and-up-projection-2026-12-13)
    changed a stop and saved less than the run-to-run variation. Before
    another kernel screen, compare the deadline misses on matching answers
-   and quantify the decode-time reduction needed to recover them.
+   and quantify the decode-time reduction needed to recover them. After that
+   measurement, prefer Qwen4 end-to-end progress over further isolated Gemma
+   kernel screens unless a candidate addresses the measured target.
    Follow the finite sweep with longer
    runs and independent repeats; neither the rejected prefill cap nor
    accuracy-changing FP8 is a default.
@@ -59,7 +67,8 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    passed, as did Metal parity. Extend common-history checks to longer and
    mixed batches, verify served IDs, and stress cancellation and memory
    recovery under load. The one-GPU backlog test does not cover these.
-4. Use Qwen4-35B-A3B as the lead integration workload. Start the
+4. Use Qwen4-35B-A3B as the lead integration workload and flagship risk;
+   do not defer it behind more Gemma-only micro-optimization. Start the
    [quantized reference preflight](../benchmarks/qwen4-qualification.md#local-quantized-reference)
    alongside Gemma regression work. The 24 GiB 4090 cannot hold BF16 or FP8
    weights, but that does not rule out mixed host/device IQ4 execution.
@@ -1195,6 +1204,9 @@ and distributed training need separate qualification. Training is not an AR sche
   reverted. This does not measure CUDA head cost or justify changing the chunk policy.
 - **Kernel losers:** do not repeat four rows per warp, shared IQ4 codebook or pre-elimination
   decayed keys without new evidence. Keep qualified small-M fallback while scaling work runs.
+- **CPU SIMD (`fearless_simd`):** no current serving hot path. Revisit only if the CPU
+  oracle or CPU serving becomes performance-relevant; preserve per-dot accumulation
+  order when accelerating independent rows or columns.
 - **Approximate hybrid replay:** recent suffix-replay research changes numerical/quality
   semantics. Outside initial production work; any experiment needs explicit policy/cache
   identity and independent task-level acceptance, not an exact-cache label.
