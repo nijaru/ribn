@@ -89,8 +89,15 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    shared outputs exactly. Remaining prefill GDN/QSA differences are
    justified as Seppia's split-FP16 and BF16 tensor-core prefill kernels;
    the exact decode-from-reset sequence (40 layers × 7 positions) matches
-   bit for bit. Next verify longer prompts and continued decode from a
-   prefill state, plus serving ownership/loading, before claiming support.
+   bit for bit. Seppia is the oracle for the UD-IQ4_XS local artifact only
+   (BSL-licensed at the pinned revision; no code transplant): matched
+   incumbents by class are llama.cpp for local GGUF and vLLM/SGLang/
+   TensorRT-LLM for BF16/FP8/NVFP4 serving, with TensorFold not yet listing
+   Qwen4 — see [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15).
+   The long-term target spans local through datacenter single-node, then
+   multi-GPU tracks after the current gates. Next verify longer prompts and
+   continued decode from a prefill state, plus serving ownership/loading,
+   before claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
@@ -418,7 +425,9 @@ a kernel on a component result alone.
    with the [Qwen4 qualification plan](../benchmarks/qwen4-qualification.md):
    pin a text-only artifact, a tokenizer/processor, and a feasible incumbent
    configuration. First test llama.cpp on the same GGUF and hardware; compare
-   vLLM and SGLang where the checkpoint, precision, and hardware are comparable.
+   vLLM, SGLang and TensorRT-LLM where the checkpoint, precision, and hardware
+   are comparable, and treat Seppia only as the UD-IQ4_XS local oracle (see
+   [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15)).
    Keep startup failures and unsupported configurations explicit. The existing
    Gemma CUDA and Metal results remain separate; they do not establish a
    three-engine quality-equivalent rank.

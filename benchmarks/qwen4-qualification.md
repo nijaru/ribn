@@ -8,6 +8,42 @@ regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
 
+## Reference engines and competitive scope (2026-12-15)
+
+Seppia is a differential oracle for one artifact, not Ribn's architecture
+template. At the pinned revision Seppia is Business Source License 1.1, so
+transplanting its kernel code into shipped Ribn would require a separate
+license decision. The Rust reference instead mirrors observed arithmetic
+(quantization scales, accumulation and recurrence order) in original code and
+verifies it against captures. Parity with Seppia qualifies the reference for
+the UD-IQ4_XS local artifact only; it says nothing about datacenter-class
+serving performance.
+
+| Engine | Class it anchors | Status for Qwen4-35B-A3B |
+| --- | --- | --- |
+| Seppia (pinned) | Local UD-IQ4_XS GGUF on a 24 GiB RTX 4090 | Only engine verified here for this artifact. Its split-FP16 prefill GDN and BF16 tensor-core prefill attention are approximations to justify, not targets to clone. |
+| llama.cpp | Local GGUF (ggml-org Q4_K_M/Q6_K/Q8_0, MTP) | Day-0 GGUF incumbent. Next matched local baseline on the same GGUF and hardware (TTFT, TPOT, memory). |
+| vLLM | Datacenter serving: BF16/FP8 checkpoints, NVFP4 KV on SM89+, FP8 indexer, host-resident PLE, FlashInfer sparse attention, CUDA graphs/PDL, prefix caching, MTP | Day-0 support. Upstream reports 514 tok/s single-request FP8 on one B300; not reproduced here and not comparable to the IQ4 4090 configuration. |
+| SGLang | Datacenter and workstation serving: H200/B200/B300 recipes, RTX PRO 6000/5090 NVFP4, FlashInfer GDN backends, MTP/DFlash2 | Cookbook recipes published. Second serving bar, especially for single-card NVFP4 workstations. |
+| TensorRT-LLM | NVIDIA datacenter engines | Engine support merged 2026-12-07 with RTX PRO 6000 recipes; NIM packaging still proposed. Track as the NVIDIA baseline when comparable hardware is available. |
+| TensorFold | Local Zig engine (Metal/CUDA/HIP) | Supported-models list checked 2026-12-15 has no Qwen4-35B-A3B row. Not a Qwen4 baseline yet; revisit when listed. |
+| Transformers | BF16 math reference | Correctness reference for the released checkpoint, not a serving baseline. |
+
+Policy:
+
+1. **Oracle is not template.** Kernel promotion requires matched endpoint
+   evidence (existing quality gates plus goodput, TTFT/TPOT and memory)
+   against the best incumbent in the same artifact/hardware class.
+2. **Three qualification tracks, in order:** local GGUF/IQ4 execution;
+   single-node BF16/FP8/NVFP4 on datacenter/workstation GPUs; multi-GPU
+   tensor/expert parallelism and disaggregation only after the existing
+   roadmap gates. The current single-node scope fence is staging order, not
+   the end state: the long-term target spans local through datacenter.
+3. **Prefer vendor or independent kernels where they win end-to-end**
+   (cuBLAS/cuDNN, FlashInfer-class attention, or Ribn kernels), per the
+   2026-11-05 execution decision. No direct code reuse from BSL-licensed
+   or otherwise restricted upstream kernels without provenance review.
+
 ## Release snapshot (2026-12-04)
 
 | Reference | Revision and relevance |
