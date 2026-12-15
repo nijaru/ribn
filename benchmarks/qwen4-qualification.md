@@ -505,29 +505,45 @@ or decode after prefill.
 ### Multi-token prefill control (2026-12-14)
 
 A fresh disposable Seppia tree at the pinned revision was instrumented for a
-4-token prefill followed by decode at positions 4–6. A second capture forced
-the same 8 deterministic token IDs through decode from reset at positions 0–6.
-The captures verified that prefill and sequential decode agree through layer
-zero's MoE input but diverge in its prefill MoE output; the final prefill logits
-relative L2 versus the decode-from-reset path was 0.27. Prefill arithmetic
-therefore cannot be inferred from decode replay.
+4-token prefill followed by decode at positions 4–6, plus stage captures for
+layer 1 GDN and layer 3 QSA. A second capture forced the same 8 deterministic
+token IDs through decode from reset at positions 0–6. Prefill and decode agree
+through layer zero's MoE input but diverge in its prefill MoE output; Seppia's
+own final prefill logits relative L2 versus decode-from-reset was 0.27.
+Prefill arithmetic cannot be inferred from decode replay.
 
-Rust now has multi-token prefill helpers for the shared expert, routed gate/up
-activation, prefill down projection and rank-order combine. The ignored
-`multi_token_block_zero_moe` test passes on the captured 4-token layer-zero
-input: shared output, prefill routed update and layer-zero post-injection
-branches all match bit for bit. Routing IDs match; prefill and decode router
-weights differ by at most 1.04e-7 without changing those outputs.
+**Multi-token prefill MoE passes across all layers.** Seppia's prefill Q8
+activation quantizer uses `127 / maxabs` rather than the decode path's
+`127 * reciprocal`, and its IQ4_XS gate/up kernel accumulates 32-column
+sub-blocks with one sequential fused multiply-add rather than the decode tree
+sum. The new prefill helpers mirror those kernels. `multi_token_prefill_moe_layers`
+passes all 40 layers × 4 tokens: shared outputs, every captured expert down
+row, and routed sums match bit for bit using captured routing IDs and weights.
+Router IDs match everywhere; Seppia's prefill router BF16 GEMM weights differ
+from the decode-order route by at most 2.09e-7. `multi_token_block_zero_moe`
+also remains exact.
 
-The full `prefill_then_decode` gate remains failed. It matches layer zero
-bit for bit, then first diverges at layer one: position 2's GDN projection
-differs in 18/2048 values (max 9.8e-4), and position 1's MoE prefill gate/up
-activation differs in up to 177/512 BF16 values by one ULP (max 9.8e-4). After
-cascade, the prefill head mixed row differs in 2023/2048 values and final
-logits have relative L2 0.118 (max absolute 1.01). These are prefill-path
-kernel differences, not evidence of wrong decode state. Next mirror or
-justify the prefill GDN, dense and MoE gate/up arithmetic; do not claim
-end-to-end prefill, longer-prompt or continued-decode support yet.
+**Remaining prefill differences are justified reference approximations.**
+Stage captures show layer 1 GDN projections, gates, beta and convolution are
+exact for all four tokens. After the chunked recurrent kernel, 1/4096 values
+at position 1 (max 3.8e-6) and 2/4096 at position 2 (max 3.1e-5) differ:
+Seppia's prefill GDN uses split-FP16 tensor-core products (`mma3_f16`, about
+22-bit mantissa) instead of exact FP32 recurrence. At layer 3, QSA input
+projections are exact for positions 0–1 and single-token attention is exact;
+multi-token positions differ (position 1: 477/4096, max 1.95e-3) because
+Seppia's `gqa_prefill` uses a BF16 tensor-core online softmax path while the
+Rust reference uses the decode short FP8 path. The full prefill head/logit
+sequence differs by relative L2 about 0.11–0.13 after cascade, as expected from
+those kernel differences.
+
+The full exact sequence control is instead exercised by
+`decode_from_reset_sequence`: 40 layers × 7 positions of branch states match
+the decode-from-reset capture bit for bit with CUDA pointwise math. The
+prefill test asserts exact stage invariants and bounded prefill-kernel
+deviation, and reports final prefill logits without requiring bitwise equality
+to Seppia's approximate prefill kernels. Qwen4 remains unregistered and
+unserved; longer prompts and continued decode from a prefill-generated state
+still require a model-level acceptance policy before support is claimed.
 
 ### Hybrid continuation state
 

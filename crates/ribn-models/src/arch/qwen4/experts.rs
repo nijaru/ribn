@@ -2,7 +2,8 @@
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
 use super::packed::{
-    Activation, Format, down_q4, prefill_down_q4, quantize, quantize_with, round, tree_sum,
+    Activation, Format, down_q4, prefill_down_q4, prefill_iq4_xs, quantize, quantize_with, round,
+    tree_sum,
 };
 use super::shard::{Kind, Shard};
 use super::{Math, Pointwise};
@@ -287,10 +288,9 @@ impl Expert {
 
     /// Prefill routed gate/up activation on a decoded hidden row.
     pub fn routed_prefill_activation(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<u16>> {
-        let input = quantize_with(x, true)?;
-        let first = Format::Iq4Xs;
-        let mut gate = first.project(&self.gate, &input, 512)?;
-        let up = first.project(&self.up, &input, 512)?;
+        let input = quantize(x)?;
+        let mut gate = prefill_iq4_xs(&self.gate, &input, 512)?;
+        let up = prefill_iq4_xs(&self.up, &input, 512)?;
         let mut sig = gate.clone();
         math(Pointwise::Sigmoid, &mut sig);
         for (g, s) in gate.iter_mut().zip(sig) {

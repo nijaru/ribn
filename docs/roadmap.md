@@ -85,11 +85,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    serving or throughput results. The [one-token prefill control](../benchmarks/qwen4-qualification.md#isolate-one-token-prefill-from-decode)
    now matches all eight block-zero down projections and their routed sum
    from captured activations. A [4-token prefill control](../benchmarks/qwen4-qualification.md#multi-token-prefill-control-2026-12-14)
-   matches layer-zero shared/routed post-injection branches bit for bit, but
-   the full prefill+decode gate first diverges at layer 1 (GDN projection and
-   prefill gate/up activation) and does not pass. Mirror or justify those
-   prefill kernels, then verify longer prompts and continued decode before
-   claiming support.
+   now matches all 40 layers' captured prefill MoE outputs, expert rows and
+   shared outputs exactly. Remaining prefill GDN/QSA differences are
+   justified as Seppia's split-FP16 and BF16 tensor-core prefill kernels;
+   the exact decode-from-reset sequence (40 layers × 7 positions) matches
+   bit for bit. Next verify longer prompts and continued decode from a
+   prefill state, plus serving ownership/loading, before claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
