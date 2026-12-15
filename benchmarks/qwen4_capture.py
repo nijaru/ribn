@@ -256,6 +256,43 @@ MOE_HOOK = r"""
 """
 
 
+# MOE_HOOK reports per-token byte counts. The four-token capture saves
+# contiguous rows for every layer and the block-zero injection operands.
+PREFILL_MOE_HOOKS = {
+    1: HELPER,
+    1576: r"""
+    const bool trace_moe = !c.is_measuring() && tokens == 4;
+    if (trace_moe) {
+        if (cache.active() || cvec_dir || shape.top_k != 8 || shape.inter != 512 || hidden != 2048)
+            throw std::runtime_error("unsupported prefill MoE capture");
+        static thread_local int layer;
+        layer = lw.idx;
+        ribn_moe_save = [](const char* name, const void* data, std::size_t row_bytes) {
+            ribn_save(0, "prefill-moe-" + std::to_string(layer) + "-" + name, data, 4*row_bytes);
+        };
+        ribn_moe_save("x", x.data, 2048*2);
+        ribn_moe_save("shared", shared_out.data, 2048*2);
+    }
+""",
+    1577: r"""
+    if (trace_moe) {
+        ribn_moe_save("out", moe_bf16.data, 2048*2);
+        ribn_moe_save = nullptr;
+    }
+""",
+    1657: r"""
+        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0 && layer_idx == 0) {
+            ribn_save(0, "prefill-0-residual", hc_state.data, tokens*hidden*hc_count*2);
+            ribn_save(0, "prefill-0-inject", inj.data, tokens*hc_count*4);
+        }
+""",
+    1663: r"""
+        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0 && layer_idx == 0)
+            ribn_save(0, "prefill-0-after", hc_state.data, tokens*hidden*hc_count*2);
+""",
+}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
@@ -275,18 +312,24 @@ def main():
         action="store_true",
         help="decode positions 0–4 from reset instead of prefilling",
     )
+    mode.add_argument(
+        "--prefill-moe",
+        action="store_true",
+        help="capture four-token MoE stages for all layers (--prefill-tail 4)",
+    )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
     source = path.read_bytes()
     if hashlib.sha256(source).hexdigest() != FORWARD_SHA:
         parser.error("expected pristine pinned forward.cpp")
-    if args.cold:
+    if args.cold or args.prefill_moe:
         moe = args.source / "src/nn/moe.cpp"
         moe_source = moe.read_bytes()
         if hashlib.sha256(moe_source).hexdigest() != MOE_SHA:
             parser.error("expected pristine pinned moe.cpp")
         moe_lines = moe_source.decode().splitlines(keepends=True)
         moe_lines.insert(358 - 1, MOE_HOOK)
+    if args.cold:
         driver = args.source / "src/engine/validate.cpp"
         original = driver.read_bytes()
         if hashlib.sha256(original).hexdigest() != VALIDATE_SHA:
@@ -307,6 +350,9 @@ def main():
     lines = source.decode().splitlines(keepends=True)
     hooks = HOOKS | COLD_HOOKS if args.cold else HOOKS
     count = 6 if args.cold else 2055
+    if args.prefill_moe:
+        count = 8
+        hooks = PREFILL_MOE_HOOKS
     if args.boundary:
         # Same short, dense attention as --cold, but leave the ppl prefill intact.
         count = 8
@@ -338,9 +384,10 @@ def main():
     ids = [100 + (i * 197 + i // 19) % 30000 for i in range(count)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)
-    if args.cold:
+    if args.cold or args.prefill_moe:
         lines.insert(0, OBSERVER)
         moe.write_text(OBSERVER + "".join(moe_lines))
+    if args.cold:
         driver.write_text(cold_driver)
     path.write_text("".join(lines))
 
