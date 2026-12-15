@@ -54,12 +54,14 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    saved 0.5% of mixed time. [Owner projection timing](../benchmarks/gemma4-cuda-serving.md#owner-projection-casts-and-cublas-2026-12-13)
    put 73% of that stage's projection time in the FFN. Reusing 72 casts
    saved only 0.81% of mixed time. [Combining gate and up](../benchmarks/gemma4-cuda-serving.md#joint-gate-and-up-projection-2026-12-13)
-   changed a stop and saved less than the run-to-run variation. Before
-   another kernel screen, compare the deadline misses on matching answers
-   and quantify the decode-time reduction needed to recover them. After that
-   measurement, prefer Qwen4 end-to-end progress over further isolated Gemma
-   kernel screens unless a candidate addresses the measured target.
-   Follow the finite sweep with longer
+   changed a stop and saved less than the run-to-run variation. [Paired 48/s misses](../benchmarks/gemma4-cuda-serving.md#paired-deadline-budget-at-48-offers-per-second-2026-12-14)
+   are complete: all 19 Ribn misses matched vLLM's answer text, 16 had vLLM
+   pass, and under fixed tokens/TTFT they need a median 14.2% shorter
+   decode span (about 4 ms of mean mixed-step time; 39% shorter to match
+   vLLM's interval). Recent screens under 1–3% or changing answers cannot
+   reach that. Prefer Qwen4 end-to-end prefill/decode next unless a Gemma
+   change credibly targets double-digit mixed-step reduction. Follow the
+   finite sweep with longer
    runs and independent repeats; neither the rejected prefill cap nor
    accuracy-changing FP8 is a default.
 3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
