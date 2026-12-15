@@ -641,6 +641,47 @@ count minus one. A one-token reply has no ITL and cannot pass. The window
 runs from the first planned arrival through final retirement, including
 failed requests and drain. This differs from the backlog clocks below.
 
+### Paired deadline budget at 48 offers per second (2026-12-14)
+
+Audit the archived 48/s Ribn and vLLM ledgers from the [planned arrivals](#planned-arrivals-2026-12-12)
+independently with `classify` and `verify`, then pair every complete
+request by question ID. Both ledgers have 480 completed requests, no
+refusals or failures, and identical planned schedules. Their complete answer
+texts match on 468/480 pairs; all 12 differing-text pairs passed both SLO
+objectives. All **19/19 Ribn misses had the same answer text as vLLM**, and
+every miss was solely on last-content time (no TTFT or mean-ITL miss).
+vLLM passed 16 of those 19; the remaining three were 62–64-token capped
+answers that also missed for vLLM (Ribn last content 1627–1926 ms vs vLLM
+1125–1176 ms). Do not tune those three requests individually.
+
+For the 16 same-text pairs where vLLM passed:
+
+| Median on 16 recoverable pairs | Ribn | vLLM |
+| --- | ---: | ---: |
+| Last content, ms | 1161.1 | 756.3 |
+| First-to-last content span, ms | 1121.2 | 704.5 |
+| Mean ITL, ms | 28.14 | 17.06 |
+
+All figures are computed from the planned-arrival clock; offer and dispatch
+lags were under 0.6 ms on these 16 pairs. Keeping each request's first-content time and
+output count fixed, bringing Ribn under 1000 ms requires reducing its
+decode span by a median of **161 ms (14.2%)**; mean 14.6%, range 0.1–35.5%.
+The corresponding required median mean ITL is 23.3 ms vs the observed
+28.1 ms. The distribution of required span cuts is 3 pairs ≤5%, 5 pairs
+5–15%, 5 pairs 15–25% and 3 pairs >25%. A hypothetical uniform decode cut
+would recover 7/16 at 10%, 8/16 at 15%, 10/16 at 20%, 13/16 at 25%,
+15/16 at 30% and all 16 at 40%. Matching vLLM's decode interval instead
+requires a median 39% shorter span (vLLM/Ribn span ratio 0.606).
+
+This is a latency budget, not a causal model: queueing and batching change
+with step time. The [mixed-step replay](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+measured a 27.69 ms mean mixed step with 98.2% of decode decisions in
+mixed steps. A 14% cut corresponds to roughly 4 ms per mixed step, and
+the 35% tail to roughly 10 ms. The rejected mixed-step candidates saved at
+most 3.1% of mixed time, and the 3.1% shuffle failed the live quality gate.
+That scale argues against more isolated Gemma kernel screens unless a
+candidate credibly targets a double-digit mixed-step reduction.
+
 ### Decode attribution
 
 A separate `RIBN_STEP_TIMING=1` run on `023319a` measured 19.05 ms/step
