@@ -623,6 +623,30 @@ of expert selection, weights and arithmetic; substituting it does not isolate
 a router bug. Likewise, replacing a projection cuts off upstream differences,
 not just local rounding. None of these substitutions qualifies the sequence.
 
+### Router weights and continuation carry
+
+Using the same four-token capture and environment, run:
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
+  --ignored --nocapture --test-threads=1 fixed_input_routed_sums prefill_restored_boundary
+```
+
+- **Router weights:** With captured MoE inputs and down rows, CUDA pointwise
+  math reproduced all ordered expert IDs. Captured weights reproduced every
+  routed sum. Changing only the weights to Ribn's decode-order calculation
+  changed 116 of 327,680 BF16 elements, first at layer 1, position 3 (two
+  elements, max absolute difference 4.77e-7). This isolates an error before
+  expert selection changes, not its share of the final KL.
+- **Continuation:** With both prefill projections and routed sums replaced,
+  decode +2 first diverged at layer 17 and +3 at layer 5. Both GDN layers
+  had matching mixer inputs but different output projections (182 and 337
+  elements respectively). Restoring only the 30 GDN carries in addition,
+  once before decode +1, reproduced every post-layer branch at all seven
+  positions and all 993,280 checked logits exactly. KV, convolution history
+  and PLE remained Ribn's. This is a regression check for decode from a
+  controlled boundary, not a pass for Ribn's own prefill.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

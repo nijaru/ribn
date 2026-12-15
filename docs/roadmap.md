@@ -95,9 +95,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    matches KV, pooled keys and convolution history; worst carry relative L2
    is 4.44e-7. [Routing controls](../benchmarks/qwen4-qualification.md#prefill-routing-controls)
    found 49/160 changed expert sets. Substituting captured prefill projections
-   and routed sums restores exact logits through decode +1 only. Next isolate
-   the first routed-sum mismatch on fixed inputs and the first decode +2
-   state divergence under that control.
+   and routed sums restores exact logits through decode +1 only. [Restoring
+   GDN carry as well](../benchmarks/qwen4-qualification.md#router-weights-and-continuation-carry)
+   restores all three decode rows. On fixed expert rows, router weights alone
+   change 116 BF16 sums. Next separate router dot-product and softmax rounding
+   on fixed inputs, then measure the effect on the unmodified sequence gate.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
