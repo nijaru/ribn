@@ -20,6 +20,10 @@ Current references:
 - https://docs.nvidia.com/aiperf/
 - https://docs.vllm.ai/en/latest/cli/bench/serve/
 - https://github.com/sgl-project/sglang/blob/main/docs/developer_guide/benchmark_and_profiling.md
+- [truetok](https://truetok.dev/) / [chenwainuo/truetok](https://github.com/chenwainuo/truetok):
+  external Qwen4-35B-A3B black-box harness and sealed-receipt board (RTX 3090/5090
+  only). Complement for quality/concurrency arms, not a replacement for the AIPerf
+  audit; scope and caveats in [Qwen4 qualification](qwen4-qualification.md#external-frontier-board-truetok-checked-2026-12-15).
 
 ## Python environments
 
