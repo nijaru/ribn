@@ -48,7 +48,9 @@ Use [execution-contracts](../execution-contracts/SKILL.md) if admission, ownersh
 
 1. Pin artifact identity, reference implementation revision, inputs, precision,
    hardware and execution options. Use an independent reference, not only a second
-   entrypoint into the same implementation.
+   entrypoint into the same implementation. If that reference is itself an
+   approximate implementation, check disputed operations against higher precision
+   before treating a disagreement as a regression.
 2. Check shapes and finiteness before reducing errors. Use bit equality when the
    transformation promises identical arithmetic; use justified absolute/relative
    bounds for reordered algorithms. State the metric precisely: a ratio of maxima
