@@ -28,7 +28,6 @@ serving performance.
 | TensorRT-LLM | NVIDIA datacenter engines | Engine support merged 2026-12-07 with RTX PRO 6000 recipes; NIM packaging still proposed. Track as the NVIDIA baseline when comparable hardware is available. |
 | TensorFold | Local Zig engine (Metal/CUDA/HIP) | Supported-models list checked 2026-12-15 has no Qwen4-35B-A3B row. Not a Qwen4 baseline yet; revisit when listed. |
 | Transformers | BF16 math reference | Correctness reference for the released checkpoint, not a serving baseline. |
-| [truetok](https://truetok.dev/) | External benchmark board and zero-dependency Python harness (`chenwainuo/truetok`) over OpenAI SSE, SHA-256-sealed receipts | Leads and sanity bands for the local UD-IQ4_XS track only; not qualification evidence. See below. |
 
 Policy:
 
@@ -44,52 +43,6 @@ Policy:
    (cuBLAS/cuDNN, FlashInfer-class attention, or Ribn kernels), per the
    2026-11-05 execution decision. No direct code reuse from BSL-licensed
    or otherwise restricted upstream kernels without provenance review.
-
-### External frontier board: truetok (checked 2026-12-15)
-
-[truetok](https://github.com/chenwainuo/truetok) benchmarks
-Qwen4-35B-A3B over `/v1/chat/completions` streaming and seals each run
-(`truetok.receipt.v1`): dataset digest, launch command, engine version,
-cold/warm prefix-cache separation (`CACHE-TAINTED` on unexpected reuse),
-TTFR/TTFT/TTFA split, real server-reported usage, 10 Hz NVML telemetry,
-and deterministic quality suites (Agentic SWE, HumanEval+, BFCL v3, RULER
-32K/128K, MATH/GPQA, Everyday) plus C=1/4/8 concurrency. Only receipts
-sharing `dataset_sha256` are comparable. The board covers RTX 3090
-(24 GiB, sm86) and RTX 5090 (sm120); there is no RTX 4090/sm89 receipt, so
-absolute numbers do not transfer to Ribn's primary target, and the 5090
-NVFP4 class says nothing about sm89. Host CPU, driver and per-engine
-flags also vary by receipt.
-
-Useful leads, not evidence:
-
-- **No-drafter floor, same artifact:** the RTX 3090 UD-IQ4_XS llama.cpp
-  receipt (no drafter, 140K context, q8_0 KV) reports 107–122 tok/s median
-  decode across tracks, 3,715 tok/s median 128K cold prefill (36.6 s cold
-  TTFT), 205 ms warm next-turn TTFT and 21,660 MiB peak VRAM. Treat this
-  as the sanity band a no-speculation Ribn IQ4_XS result should be judged
-  against locally on the 4090, not as a transferable target.
-- **Speculative headlines are a different class:** the 3090 Seppia receipt
-  runs `--drafter dflash2` (379 tok/s RULER decode, 7,660 tok/s cold
-  prefill, 33 ms warm TTFT); Ribn's first target is explicitly without
-  speculation, so compare spec-on numbers only once Ribn has a drafter,
-  with `0-DIFF` parity. The `qwen4_fast` receipts are authored by the
-  truetok maintainer, and one tqLLM `--exact off` receipt carries an
-  implausible 231k tok/s median on a single track while still conforming:
-  a receipt hash seals internal consistency and dataset identity, not
-  server identity (launch commands are self-reported) or plausibility.
-  Inspect tracks and drop anomalies before citing any figure.
-- **More local engines to screen:** Strata, tqLLM, HyperQwen, QEngine,
-  qwengine and Betelgeuse appear on the 3090 board. Screen license and
-  artifact support before promoting any of them past Seppia/llama.cpp as
-  a local baseline.
-
-As a harness, truetok is a complement to, not a replacement for, the
-[AIPerf endpoint audit](README.md#audited-endpoint-runner): Ribn's chat
-endpoint has no native tool calling, so the Agentic/BFCL composite is not
-comparable, but the RULER, reasoning, everyday, solo and concurrency arms
-can run unchanged once Qwen4 serves. Revisit when a 4090 receipt exists
-or after a local no-spec UD-IQ4_XS run matched against llama.cpp and
-Seppia on the desktop.
 
 ## Release snapshot (2026-12-04)
 
