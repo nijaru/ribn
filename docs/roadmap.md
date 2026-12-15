@@ -93,8 +93,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    rounding effect in attention, not the full sequence error.
    [Fixed-input boundary replay](../benchmarks/qwen4-qualification.md#fixed-input-boundary-replay)
    matches KV, pooled keys and convolution history; worst carry relative L2
-   is 4.44e-7. Next measure how prefill attention and GDN rounding propagate
-   through later layers, including routing changes, on the same histories.
+   is 4.44e-7. [Routing controls](../benchmarks/qwen4-qualification.md#prefill-routing-controls)
+   found 49/160 changed expert sets. Substituting captured prefill projections
+   and routed sums restores exact logits through decode +1 only. Next isolate
+   the first routed-sum mismatch on fixed inputs and the first decode +2
+   state divergence under that control.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

@@ -280,6 +280,11 @@ PREFILL_MOE_HOOKS = {
         ribn_moe_save = nullptr;
     }
 """,
+    1636: r"""
+        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+            ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-attn-out", attn_out.data,
+                      tokens * hidden * 2);
+""",
     1657: r"""
         if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0 && layer_idx == 0) {
             ribn_save(0, "prefill-0-residual", hc_state.data, tokens*hidden*hc_count*2);
@@ -367,8 +372,10 @@ def main():
         if not 2 <= args.prompt_tokens <= 512:
             parser.error("expected a single prefill chunk of 2–512 tokens")
         count = args.prompt_tokens + 4
+        hooks = {}
+    if args.prompt_tokens is not None or args.prefill_moe:
         # Keep the normal ppl driver and avoid dumping layer weights or KV.
-        hooks = {
+        hooks = hooks | {
             1: HELPER.replace("pos >= 2050 && pos <= 2053", "pos >= 0 && pos < 4096"),
             1739: HOOKS[1739].replace(" && ribn_full()", ""),
             1788: HOOKS[1788],

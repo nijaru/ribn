@@ -600,6 +600,29 @@ fixture. That control bypasses prefill and cannot qualify continuation.
 Neither the cause of the larger gap at 33 tokens nor performance on real
 prompts is established. Qwen4 remains unregistered and unserved.
 
+### Prefill routing controls
+
+Use the [four-token MoE capture](#multi-token-prefill-control-2026-12-14)
+with both shards and the CUDA probe as above. Run `cargo test --release
+--locked -p ribn-models --test qwen4_prefill prefill_routing_controls --
+--ignored --nocapture`. This diagnostic substitutes captured prefill outputs
+before residual injection, never the recurrent state, KV or decode outputs.
+It compares unordered top-eight expert IDs over 40 layers × 4 prompt tokens.
+
+| Captured outputs substituted | Changed sets | First layer, position | Prefill KL | Decode +1 | +2 | +3 |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| None | 49 | 3, 3 | 0.018742 | 0.022859 | 0.038580 | 0.034041 |
+| GDN projections | 45 | 8, 3 | 0.003265 | 0.008212 | 0.022092 | 0.024955 |
+| Attention projections | 47 | 8, 3 | 0.015223 | 0.010997 | 0.029829 | 0.015940 |
+| Both projections | 32 | 11, 3 | 0.023928 | 0.008180 | 0.013462 | 0.021066 |
+| Both plus routed MoE sum | 0 | none | 0 | 0 | 0.007431 | 0.012255 |
+
+On the RTX 4090 the last control matched all logits bit for bit at prefill
+and decode +1, but failed at +2 and +3. The routed sum includes the effects
+of expert selection, weights and arithmetic; substituting it does not isolate
+a router bug. Likewise, replacing a projection cuts off upstream differences,
+not just local rounding. None of these substitutions qualifies the sequence.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**
