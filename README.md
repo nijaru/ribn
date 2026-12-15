@@ -7,8 +7,8 @@ The CPU runner is a numerical reference, not a serving option.
 
 ## Try it
 
-Use the [pinned Rust toolchain](rust-toolchain.toml). These commands need
-neither a model nor a GPU:
+Use the Rust toolchain selected by [rust-toolchain.toml](rust-toolchain.toml).
+These commands need neither a model nor a GPU:
 
 ```sh
 cargo run --locked -p ribn-cli -- serve --help

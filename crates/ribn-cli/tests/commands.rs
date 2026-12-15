@@ -42,7 +42,7 @@ fn retired_commands_and_unsupported_controls_are_usage_errors() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert_eq!(output.stdout.len(), 0);
+        assert_ne!(output.stderr.len(), 0);
     }
 }

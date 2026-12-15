@@ -69,7 +69,7 @@ pub(super) fn quantize_with(x: &[u16], routed: bool) -> Result<Vec<Activation>> 
         return Err(RibnError::Execution("non-finite Q8 activation".into()));
     }
     let (blocks, rest) = x.as_chunks::<32>();
-    assert!(rest.is_empty());
+    assert_eq!(rest.len(), 0);
     Ok(blocks
         .iter()
         .map(|b| {

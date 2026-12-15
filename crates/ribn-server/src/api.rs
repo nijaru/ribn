@@ -82,8 +82,7 @@ fn submit_error(err: RibnError) -> Response {
 fn decoded_token_text(tokenizer: &dyn TokenizerBridge, token_id: u32) -> String {
     tokenizer
         .token_bytes(token_id)
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .unwrap_or_default()
+        .map_or_default(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// One `OpenAI` chat-completions logprobs content entry for a sampled token.
@@ -376,7 +375,7 @@ pub async fn chat_completions(
         prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
         prompt_tokens: None,
         sampling,
-        stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
+        stop: request.stop.map_or_default(StopField::into_vec),
         response_schema,
     };
     let stream = match state.engine.submit(engine_request).await {
@@ -646,7 +645,7 @@ pub async fn completions(State(state): State<Arc<AppState>>, body: axum::body::B
         prompt,
         prompt_tokens,
         sampling,
-        stop: request.stop.map(StopField::into_vec).unwrap_or_default(),
+        stop: request.stop.map_or_default(StopField::into_vec),
         response_schema: None,
     };
     let stream = match state.engine.submit(engine_request).await {

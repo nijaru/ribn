@@ -10,12 +10,12 @@ use std::path::PathBuf;
 
 fn words<T, const N: usize>(bytes: &[u8], parse: fn([u8; N]) -> T) -> Vec<T> {
     let (words, rest) = bytes.as_chunks();
-    assert!(rest.is_empty());
+    assert_eq!(rest.len(), 0);
     words.iter().copied().map(parse).collect()
 }
 fn rows<T, const N: usize>(data: &[T]) -> &[[T; N]] {
     let (r, tail) = data.as_chunks();
-    assert!(tail.is_empty());
+    assert_eq!(tail.len(), 0);
     r
 }
 fn fixed<T, const N: usize>(data: &[T]) -> &[T; N] {

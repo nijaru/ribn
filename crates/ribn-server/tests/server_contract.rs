@@ -494,7 +494,7 @@ async fn chat_completions_json_schema_grammar() {
     // The engine published a mask the runner could observe during the
     // steps, and removed it on the terminal path (no registry leak).
     assert!(mask_seen.load(Ordering::Relaxed));
-    assert!(grammar_masks.is_empty());
+    assert_eq!(grammar_masks.len(), 0);
 }
 
 #[tokio::test]
@@ -796,7 +796,7 @@ async fn mid_stream_disconnect_stress_leaks_no_pages() {
                 let _ = futures_util::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await;
             } else {
                 let bytes = body_bytes(response).await;
-                assert!(!bytes.is_empty());
+                assert_ne!(bytes.len(), 0);
                 assert!(
                     String::from_utf8_lossy(&bytes).contains("[DONE]"),
                     "completed stream missing [DONE]"

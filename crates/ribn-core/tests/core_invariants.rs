@@ -323,7 +323,11 @@ fn salted_radix_cache_enforces_tenant_isolation_and_lru_leaf_eviction() {
     );
 
     // Pinned nodes cannot be evicted
-    assert!(cache.evict_lru_pages(2).is_empty());
+    assert_eq!(
+        cache.evict_lru_pages(2).len(),
+        0,
+        "pinned nodes must not be evicted"
+    );
 
     // Unpin n2 then n1: leaf n2 evicts first, exposing n1 as a leaf which then evicts too.
     cache.unpin_nodes(&[n2, n1]).unwrap();
@@ -866,7 +870,7 @@ fn top_logprobs_for_row_matches_reference_log_softmax() {
             reference[*id as usize]
         );
     }
-    assert!(top_logprobs_for_row(&logits, None, None, 0).is_empty());
+    assert_eq!(top_logprobs_for_row(&logits, None, None, 0).len(), 0);
     // Softcapped logprobs stay normalised (probabilities sum to 1).
     let capped = top_logprobs_for_row(&logits, Some(30.0), None, 4);
     let total: f32 = capped.iter().map(|(_, lp)| lp.exp()).sum();
