@@ -259,8 +259,16 @@ MOE_HOOK = r"""
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="disposable Seppia source root")
-    parser.add_argument(
-        "--cold", action="store_true", help="decode positions 0–4 from reset instead of prefilling"
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--prompt-tokens",
+        type=int,
+        help="capture only prefill and three decode heads (--prefill-tail 4)",
+    )
+    mode.add_argument(
+        "--cold",
+        action="store_true",
+        help="decode positions 0–4 from reset instead of prefilling",
     )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
@@ -282,16 +290,36 @@ def main():
         # reset but use the same decode entry point as the remaining tokens.
         code = original.decode()
         start = code.index("    const models::PrefillRequest req{")
-        cold_driver = "#include <cstdlib>\n" + code[:start] + """    if (ids.size() != 1)
+        cold_driver = (
+            "#include <cstdlib>\n"
+            + code[:start]
+            + """    if (ids.size() != 1)
         throw std::invalid_argument("expected one cold token");
     if (!std::getenv("RIBN_PREFILL")) return decode_logits(ids.front(), 0);
-""" + code[start:]
+"""
+            + code[start:]
+        )
     lines = source.decode().splitlines(keepends=True)
     hooks = HOOKS | COLD_HOOKS if args.cold else HOOKS
+    count = 6 if args.cold else 2055
+    if args.prompt_tokens is not None:
+        if not 2 <= args.prompt_tokens <= 512:
+            parser.error("expected a single prefill chunk of 2–512 tokens")
+        count = args.prompt_tokens + 4
+        # Keep the normal ppl driver and avoid dumping layer weights or KV.
+        hooks = {
+            1: HELPER.replace("pos >= 2050 && pos <= 2053", "pos >= 0 && pos < 4096"),
+            1739: HOOKS[1739].replace(" && ribn_full()", ""),
+            1788: HOOKS[1788],
+            2477: r"""
+            ribn_save(pos0 + n - 1, "prefill-head-mixed", final_h.data, 2048*2);
+            ribn_save(pos0 + n - 1, "prefill-logits", state_->dev_logits, model_.vocab_size*4);
+""",
+        }
     for line, hook in sorted(hooks.items(), reverse=True):
         lines.insert(line - 1, hook.replace("@COLD@", "true" if args.cold else "false"))
     (args.source / "capture").mkdir(mode=0o700)
-    ids = [100 + (i * 197 + i // 19) % 30000 for i in range(6 if args.cold else 2055)]
+    ids = [100 + (i * 197 + i // 19) % 30000 for i in range(count)]
     with (args.source / "capture/input.json").open("x") as file:
         json.dump([{"domain": "probe", "token_ids": ids}], file)
     if args.cold:

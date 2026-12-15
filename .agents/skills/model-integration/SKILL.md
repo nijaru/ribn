@@ -58,6 +58,9 @@ Use [execution-contracts](../execution-contracts/SKILL.md) if admission, ownersh
 3. Compare common input histories: teacher-force the same continuation or stop
    numerical aggregation after histories diverge. Token agreement alone is not
    distributional equivalence. Existing baseline error grants no extra error budget.
+   Keep stage diagnostics separate from sequence acceptance: assert the declared
+   output metric at the prefill boundary and each continued decode position.
+   A plausible kernel explanation does not turn a failed gate into a pass.
 4. Test tails, chunk boundaries, longer contexts and continued execution. Check
    persistent continuation components as well as outputs. Diagnose failures using
    captured real inputs and higher-precision references; do not raise tolerances
