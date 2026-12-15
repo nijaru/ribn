@@ -85,19 +85,21 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    serving or throughput results. The [one-token prefill control](../benchmarks/qwen4-qualification.md#isolate-one-token-prefill-from-decode)
    now matches all eight block-zero down projections and their routed sum
    from captured activations. A [4-token prefill control](../benchmarks/qwen4-qualification.md#multi-token-prefill-control-2026-12-14)
-   now matches all 40 layers' captured prefill MoE outputs, expert rows and
-   shared outputs exactly. Remaining prefill GDN/QSA differences are
-   justified as Seppia's split-FP16 and BF16 tensor-core prefill kernels;
-   the exact decode-from-reset sequence (40 layers × 7 positions) matches
-   bit for bit. Seppia is the oracle for the UD-IQ4_XS local artifact only
+   matches shared outputs, expert rows and routed sums with captured routing
+   across all 40 layers. Decode from reset matches branch states and all
+   1,738,240 logits at seven positions exactly with CUDA pointwise math.
+   [Prefill and continued decode](../benchmarks/qwen4-qualification.md#teacher-forced-prefill-and-continuation)
+   fail the distribution check. A fixed-input FP64 control isolates a BF16
+   rounding effect in attention, not the full sequence error.
+   Seppia is the oracle for the UD-IQ4_XS local artifact only
    (BSL-licensed at the pinned revision; no code transplant): matched
    incumbents by class are llama.cpp for local GGUF and vLLM/SGLang/
    TensorRT-LLM for BF16/FP8/NVFP4 serving, with TensorFold not yet listing
    Qwen4 — see [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15).
    The long-term target spans local through datacenter single-node, then
-   multi-GPU tracks after the current gates. Next verify longer prompts and
-   continued decode from a prefill state, plus serving ownership/loading,
-   before claiming support.
+   multi-GPU tracks after the current gates. Next isolate GDN carry and QSA
+   history across the prefill boundary on common inputs. Require sequence
+   parity and verify serving ownership/loading before claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the

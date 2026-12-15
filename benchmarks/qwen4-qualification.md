@@ -559,27 +559,60 @@ Router IDs match everywhere; Seppia's prefill router BF16 GEMM weights differ
 from the decode-order route by at most 2.09e-7. `multi_token_block_zero_moe`
 also remains exact.
 
-**Remaining prefill differences are justified reference approximations.**
-Stage captures show layer 1 GDN projections, gates, beta and convolution are
-exact for all four tokens. After the chunked recurrent kernel, 1/4096 values
-at position 1 (max 3.8e-6) and 2/4096 at position 2 (max 3.1e-5) differ:
-Seppia's prefill GDN uses split-FP16 tensor-core products (`mma3_f16`, about
-22-bit mantissa) instead of exact FP32 recurrence. At layer 3, QSA input
-projections are exact for positions 0–1 and single-token attention is exact;
-multi-token positions differ (position 1: 477/4096, max 1.95e-3) because
-Seppia's `gqa_prefill` uses a BF16 tensor-core online softmax path while the
-Rust reference uses the decode short FP8 path. The full prefill head/logit
-sequence differs by relative L2 about 0.11–0.13 after cascade, as expected from
-those kernel differences.
+**Stage agreement does not establish sequence parity.** Layer 1 GDN projections,
+gates, beta and convolution match for all four tokens. The normalized output
+differs in 1/4096 values at position 1 (max 3.8e-6) and 2/4096 at position 2
+(max 3.1e-5). The split-FP16 chunked kernel and FP32 recurrence use different
+arithmetic; the contribution of each to the final error is unresolved.
 
-The full exact sequence control is instead exercised by
-`decode_from_reset_sequence`: 40 layers × 7 positions of branch states match
-the decode-from-reset capture bit for bit with CUDA pointwise math. The
-prefill test asserts exact stage invariants and bounded prefill-kernel
-deviation, and reports final prefill logits without requiring bitwise equality
-to Seppia's approximate prefill kernels. Qwen4 remains unregistered and
-unserved; longer prompts and continued decode from a prefill-generated state
-still require a model-level acceptance policy before support is claimed.
+Layer 3 QSA input projections match at positions 0–1. To isolate attention,
+hold the captured post-preparation queries, keys, values and gate fixed.
+Round K/V to E4M3, compute causal scaled dot products (scale 1/16), subtract
+the row maximum and exponentiate in FP64. Divide the weighted value sum by
+the unrounded exponential sum, apply the sigmoid gate and round to BF16.
+Compared with Seppia, this differs in 0, 477, 449 and 593 of 4096 outputs
+at positions 0–3. Rounding only the exponentials used in the numerator to
+BF16 reduces those counts to 0, 0, 0 and 1. This isolates a local rounding
+effect, not the cause of the entire logit gap or a reason to change the gate.
+
+### Teacher-forced prefill and continuation
+
+Use the pinned source, shards, build and pointwise probe above. In a fresh
+tree replace the instrumentation command with
+`python3 benchmarks/qwen4_capture.py "$SEPPIA" --prompt-tokens 33`
+(or `4`). Run the same `forward` command with `--prefill-tail 4`, without
+`RIBN_REPLAY`. This mode saves only the final prefill head and three
+teacher-forced decode heads. Export `RIBN_PLE_SHARD` and
+`RIBN_QWEN4_POINTWISE` as for decode from reset.
+
+```sh
+export RIBN_QWEN4_SHARD="$MODEL" RIBN_QWEN4_CAPTURE="$SEPPIA/capture"
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  prompt_then_decode_heads -- --ignored --nocapture
+```
+
+The Rust reference carries PLE, GDN and attention history through the
+prompt and continuation without restoring captured state. It uses prefill
+MoE during the prompt but still uses recurrent GDN and decode attention.
+Check every full-vocabulary row against the common-history capture with
+KL(Seppia ‖ Ribn) < 0.001 at temperature 1. This is a differential screen
+for this artifact, not the independent CPU-versus-device qualification gate.
+
+On the RTX 4090 with CUDA pointwise math, **both prompts fail at every
+position**. The four-token run reused the stage capture; the 33-token run
+used the head-only capture. Each row uses 248,320 logits.
+
+| Prompt tokens | Final prefill KL | Decode +1 | Decode +2 | Decode +3 |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.018742 | 0.022859 | 0.038580 | 0.034041 |
+| 33 | 0.125645 | 0.121147 | 0.044518 | 0.232690 |
+
+By contrast, `decode_from_reset_sequence` matches all 40 layers' branch
+states, final mixed rows and 1,738,240 logits bit for bit over positions
+0–6. It uses the seven-position decode capture, not the five-position cold
+fixture. That control bypasses prefill and cannot qualify continuation.
+Neither the cause of the larger gap at 33 tokens nor performance on real
+prompts is established. Qwen4 remains unregistered and unserved.
 
 ### Hybrid continuation state
 

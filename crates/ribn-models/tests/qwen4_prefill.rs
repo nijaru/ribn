@@ -1,5 +1,4 @@
-//! CPU-only isolation of block zero in paired Seppia captures. The optional
-//! shard-one check holds the activation fixed across down projections.
+//! Paired Seppia stage controls and teacher-forced Qwen4 sequence parity.
 #![allow(
     clippy::cast_lossless,
     clippy::large_stack_arrays,
@@ -539,14 +538,28 @@ fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) 
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sequence {
+    DecodeReset,
+    FourTokenStages,
+    Heads { prompt: usize },
+}
+
 fn run_sequence(
     shard: &mut Shard,
     capture: &std::path::Path,
     math: &mut Math<'_>,
-    prefill: bool,
-) -> ribn_core::Result<()> {
-    let mut states: Vec<Branches> = Vec::with_capacity(7);
-    for pos in 0..7 {
+    sequence: Sequence,
+) -> ribn_core::Result<f32> {
+    let check_stages = sequence == Sequence::FourTokenStages;
+    let prompt = match sequence {
+        Sequence::DecodeReset => 0,
+        Sequence::FourTokenStages => 4,
+        Sequence::Heads { prompt } => prompt,
+    };
+    let count = if prompt == 0 { 7 } else { prompt + 3 };
+    let mut states: Vec<Branches> = Vec::with_capacity(count);
+    for pos in 0..count {
         states.push([shard.embedding(seq_token(pos))?; 4]);
     }
     let ple = Ple::load(shard)?;
@@ -576,7 +589,7 @@ fn run_sequence(
                 ))
             })
             .transpose()?;
-        let gdn_capture = (prefill && layer == 1).then(|| {
+        let gdn_capture = (check_stages && layer == 1).then(|| {
             let read_u16 = |name: &str| u16_file(capture.join(format!("0-gdn-1-{name}")));
             let read_f32 = |name: &str| -> Vec<f32> {
                 std::fs::read(capture.join(format!("0-gdn-1-{name}")))
@@ -596,12 +609,12 @@ fn run_sequence(
                 read_f32("beta"),
             )
         });
-        for pos in 0..7 {
+        for pos in 0..count {
             let state = &mut states[pos];
             if layer == 1 {
                 ple.step(&table, &mut ple_state, seq_token(pos), state)?;
             }
-            if prefill && layer <= 3 {
+            if check_stages && layer <= 3 {
                 let want = read_state(capture, layer, pos, "before");
                 compare_state(&format!("layer {layer} pos {pos} before"), state, &want);
             }
@@ -610,7 +623,7 @@ fn run_sequence(
                 let mut heads = [[0u16; 256]; 16];
                 let rows = proj.input(&x)?;
                 let input = rows.input();
-                if prefill && layer == 3 && pos < 4 {
+                if check_stages && layer == 3 && pos < 4 {
                     let want_qkv = u16_file(capture.join("0-qsa-3-qkv"));
                     let mut got_qkv = Vec::with_capacity(9216);
                     got_qkv.extend_from_slice(input.query_gate.as_flattened());
@@ -626,7 +639,7 @@ fn run_sequence(
                     }
                 }
                 hist.step(&proj.weights(), &input, &mut heads, math)?;
-                if prefill && layer == 3 && pos < 4 {
+                if check_stages && layer == 3 && pos < 4 {
                     let want_attn = u16_file(capture.join("0-qsa-3-attn"));
                     let flat: Vec<u16> = heads.iter().flatten().copied().collect();
                     let stats = compare_hidden(
@@ -724,7 +737,7 @@ fn run_sequence(
                 }
                 proj.output(&heads)?
             };
-            if prefill && layer <= 3 {
+            if check_stages && layer <= 3 {
                 let want = read_hidden(capture, layer, pos, "attn-out");
                 compare_hidden(
                     &format!("layer {layer} pos {pos} projected"),
@@ -733,17 +746,17 @@ fn run_sequence(
                 );
             }
             inject(state, &projected, coeff);
-            if prefill && layer <= 3 {
+            if check_stages && layer <= 3 {
                 let want = read_state(capture, layer, pos, "residual");
                 compare_state(&format!("layer {layer} pos {pos} residual"), state, &want);
             }
             let (mixed, add) = ffn_mix.mix_with(state, math)?;
-            if prefill && layer <= 3 {
+            if check_stages && layer <= 3 {
                 let want = read_hidden(capture, layer, pos, "mixed");
                 compare_hidden(&format!("layer {layer} pos {pos} mixed"), &mixed, &want);
             }
             let routing = router.dispatch(&mixed, math)?;
-            let update = if prefill && pos < 4 {
+            let update = if pos < prompt {
                 combine_prefill(&mixed, &routing, &shared_expert, math, |id| {
                     shard.expert(layer, Some(id))
                 })?
@@ -755,7 +768,7 @@ fn run_sequence(
             inject(state, &update, add);
         }
         // Compare branch states after this layer against the captured path.
-        if prefill {
+        if check_stages {
             let pre_after = u16_file(capture.join(format!("0-prefill-{layer}-after")));
             for pos in 0..4 {
                 let want = &pre_after[pos * 8192..(pos + 1) * 8192];
@@ -773,9 +786,10 @@ fn run_sequence(
                     &want,
                 );
             }
-        } else {
+        } else if sequence == Sequence::DecodeReset {
             for (pos, state) in states.iter().enumerate() {
                 let want = u16_file(capture.join(format!("{pos}-{layer}-after")));
+                assert_eq!(want.len(), state.as_flattened().len());
                 for (i, (got, expected)) in state.as_flattened().iter().zip(&want).enumerate() {
                     assert_eq!(
                         got, expected,
@@ -785,31 +799,32 @@ fn run_sequence(
             }
         }
     }
-    if !prefill {
-        return Ok(());
-    }
     let head = OutputHead::load(shard)?;
-    for pos in 3..7 {
-        let mut math = &mut *math;
-        let mixed = head.mix_with(&states[pos], &mut math)?;
+    let mut worst_kl = 0f32;
+    for pos in prompt.saturating_sub(1)..count {
+        let mixed = head.mix_with(&states[pos], math)?;
         let logits = head.logits(&mixed)?;
-        let (want_mixed, want_logits) = if pos == 3 {
-            (
-                u16_file(capture.join("3-prefill-head-mixed")),
-                std::fs::read(capture.join("3-prefill-logits")).unwrap(),
-            )
+        let prefix = if pos + 1 == prompt {
+            format!("{pos}-prefill")
         } else {
-            (
-                u16_file(capture.join(format!("{pos}-head-mixed"))),
-                std::fs::read(capture.join(format!("{pos}-logits"))).unwrap(),
-            )
+            pos.to_string()
         };
-        let want_logits: Vec<f32> = want_logits
+        let want_mixed = u16_file(capture.join(format!("{prefix}-head-mixed")));
+        assert_eq!(want_mixed.len(), mixed.len());
+        assert!(want_mixed.iter().chain(&mixed).all(|&v| bf(v).is_finite()));
+        let bytes = std::fs::read(capture.join(format!("{prefix}-logits"))).unwrap();
+        assert_eq!(bytes.len(), logits.len() * 4);
+        let want_logits: Vec<_> = bytes
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|b| f32::from_le_bytes(*b))
+            .copied()
+            .map(f32::from_le_bytes)
             .collect();
+        assert!(logits.iter().chain(&want_logits).all(|v| v.is_finite()));
+        let kl = ribn_core::cpu_ref::kl_divergence(&want_logits, &logits)?;
+        assert!(kl.is_finite());
+        worst_kl = worst_kl.max(kl);
         let changed_mixed = mixed
             .iter()
             .zip(&want_mixed)
@@ -835,14 +850,16 @@ fn run_sequence(
             .zip(&want_logits)
             .all(|(a, b)| a.to_bits() == b.to_bits());
         println!(
-            "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}"
+            "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}, KL {kl:e}"
         );
-        assert!(logits.iter().all(|v| v.is_finite()), "prefill logits");
+        if sequence == Sequence::DecodeReset {
+            assert!(changed_mixed == 0 && exact, "decode from reset pos {pos}");
+        }
     }
-    Ok(())
+    Ok(worst_kl)
 }
 
-fn run_sequence_with_probe(capture: &std::path::Path, prefill: bool) {
+fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let mut child = Command::new(std::env::var_os("RIBN_QWEN4_POINTWISE").unwrap())
         .stdin(Stdio::piped())
@@ -852,7 +869,7 @@ fn run_sequence_with_probe(capture: &std::path::Path, prefill: bool) {
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     let mut bytes = Vec::new();
-    {
+    let result = {
         let mut math = |op: Pointwise, row: &mut [f32]| {
             let tag = match op {
                 Pointwise::Sigmoid => 0u32,
@@ -876,17 +893,34 @@ fn run_sequence_with_probe(capture: &std::path::Path, prefill: bool) {
                 assert!(dst.is_finite());
             }
         };
-        run_sequence(&mut shard, capture, &mut math, prefill).unwrap();
-    }
+        run_sequence(&mut shard, capture, &mut math, sequence)
+    };
     drop(input);
     assert!(child.wait().unwrap().success());
+    let worst_kl = result.unwrap();
+    assert!(worst_kl < 0.001, "worst Seppia-to-Ribn KL {worst_kl:e}");
 }
 
 #[test]
 #[ignore = "requires multi-token prefill capture, both shards and the CUDA pointwise probe"]
 fn prefill_then_decode() {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
-    run_sequence_with_probe(&capture, true);
+    run_sequence_with_probe(&capture, Sequence::FourTokenStages);
+}
+
+#[test]
+#[ignore = "requires --prompt-tokens capture, both shards and the CUDA pointwise probe"]
+fn prompt_then_decode_heads() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let corpus: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(capture.join("input.json")).unwrap()).unwrap();
+    let ids = corpus[0]["token_ids"].as_array().unwrap();
+    assert!((6..=516).contains(&ids.len()));
+    for (pos, token) in ids.iter().enumerate() {
+        assert_eq!(token, seq_token(pos), "capture token {pos}");
+    }
+    let prompt = ids.len() - 4;
+    run_sequence_with_probe(&capture, Sequence::Heads { prompt });
 }
 
 #[test]
@@ -897,5 +931,5 @@ fn decode_from_reset_sequence() {
             .or_else(|| std::env::var_os("RIBN_QWEN4_CAPTURE"))
             .unwrap(),
     );
-    run_sequence_with_probe(&capture, false);
+    run_sequence_with_probe(&capture, Sequence::DecodeReset);
 }
