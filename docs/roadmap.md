@@ -97,9 +97,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    TensorRT-LLM for BF16/FP8/NVFP4 serving, with TensorFold not yet listing
    Qwen4 — see [reference engines](../benchmarks/qwen4-qualification.md#reference-engines-and-competitive-scope-2026-12-15).
    The long-term target spans local through datacenter single-node, then
-   multi-GPU tracks after the current gates. Next isolate GDN carry and QSA
-   history across the prefill boundary on common inputs. Require sequence
-   parity and verify serving ownership/loading before claiming support.
+   multi-GPU tracks after the current gates. [Fixed-input boundary replay](../benchmarks/qwen4-qualification.md#fixed-input-boundary-replay)
+   matches KV, pooled keys and convolution history; worst carry relative L2
+   is 4.44e-7. Next measure how prefill attention and GDN rounding propagate
+   through later layers, including routing changes, on the same histories.
+   Require sequence parity and verify serving ownership/loading before
+   claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
 
 See [decision milestones](#decision-milestones) and the
