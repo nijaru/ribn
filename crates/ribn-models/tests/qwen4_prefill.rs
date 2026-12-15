@@ -553,6 +553,7 @@ enum Replacement {
     Attention,
     Both,
     BothAndRoutedSum,
+    RestoreBoundary,
 }
 
 impl Replacement {
@@ -561,7 +562,7 @@ impl Replacement {
             Self::Neither => false,
             Self::Gdn => !sparse,
             Self::Attention => sparse,
-            Self::Both | Self::BothAndRoutedSum => true,
+            Self::Both | Self::BothAndRoutedSum | Self::RestoreBoundary => true,
         }
     }
 }
@@ -591,6 +592,10 @@ fn run_sequence(
         912,
     )?;
     let mut ple_state = PleState::default();
+    let restore_carry = sequence == Sequence::RoutingControl(Replacement::RestoreBoundary);
+    let trace =
+        restore_carry || sequence == Sequence::RoutingControl(Replacement::BothAndRoutedSum);
+    let mut branches_exact = [true; 7];
     let mut changed_sets = 0;
     for layer in 0..40 {
         let attn_mix = Mixer::attention(shard, layer)?;
@@ -641,6 +646,10 @@ fn run_sequence(
                 compare_state(&format!("layer {layer} pos {pos} before"), state, &want);
             }
             let (x, coeff) = attn_mix.mix_with(state, math)?;
+            if trace && pos >= prompt && branches_exact[pos] {
+                let want = read_hidden(capture, layer, pos, "attn-input");
+                compare_hidden(&format!("layer {layer} pos {pos} input"), &x, &want);
+            }
             let projected = if let Some((proj, hist)) = attn_state.as_mut() {
                 let mut heads = [[0u16; 256]; 16];
                 let rows = proj.input(&x)?;
@@ -729,6 +738,20 @@ fn run_sequence(
                     );
                     assert_eq!(stats.0, 0, "gdn beta");
                 }
+                if restore_carry && pos == prompt {
+                    let name = if layer == 0 {
+                        "4-state".to_owned()
+                    } else {
+                        format!("4-{layer}-state")
+                    };
+                    let bytes = std::fs::read(capture.join(name))?;
+                    let flat = carry.as_flattened_mut().as_flattened_mut();
+                    assert_eq!(bytes.len(), flat.len() * 4);
+                    for (dst, &word) in flat.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                        *dst = f32::from_le_bytes(word);
+                        assert!(dst.is_finite());
+                    }
+                }
                 recurrent(
                     &proj.weights(),
                     &rows.input(),
@@ -759,7 +782,7 @@ fn run_sequence(
                 }
                 proj.output(&heads)?
             };
-            if check_stages && layer <= 3 {
+            if (check_stages && layer <= 3) || (trace && pos >= prompt && branches_exact[pos]) {
                 let want = read_hidden(capture, layer, pos, "attn-out");
                 compare_hidden(
                     &format!("layer {layer} pos {pos} projected"),
@@ -767,8 +790,8 @@ fn run_sequence(
                     &want,
                 );
             }
-            // Replace only the prefill residual contribution. Keep Ribn's own
-            // recurrent state, KV, injection coefficients and subsequent decode.
+            // Replace the prefill residual contribution, not the injection
+            // coefficients. Only RestoreBoundary also substitutes GDN carry.
             let mut projected = projected;
             if let Sequence::RoutingControl(replace) = sequence
                 && pos < prompt
@@ -809,9 +832,7 @@ fn run_sequence(
                     changed_sets += 1;
                 }
             }
-            let update = if pos < prompt
-                && sequence == Sequence::RoutingControl(Replacement::BothAndRoutedSum)
-            {
+            let update = if pos < prompt && trace {
                 let rows = u16_file(capture.join(format!("0-prefill-moe-{layer}-out")));
                 assert_eq!(rows.len(), prompt * 2048);
                 let shared = shared_expert.shared_prefill(&mixed, math)?;
@@ -828,6 +849,15 @@ fn run_sequence(
                 })?
             };
             inject(state, &update, add);
+            if trace && branches_exact[pos] {
+                let want = read_state(capture, layer, pos, "after");
+                branches_exact[pos] = compare_hidden(
+                    &format!("layer {layer} pos {pos} first branch drift"),
+                    state.as_flattened(),
+                    &want,
+                )
+                .0 == 0;
+            }
         }
         // Compare branch states after this layer against the captured path.
         if check_stages {
@@ -860,6 +890,13 @@ fn run_sequence(
                 }
             }
         }
+    }
+    if restore_carry {
+        assert_eq!(
+            branches_exact, [true; 7],
+            "branch drift after carry restore"
+        );
+        assert_eq!(changed_sets, 0);
     }
     if matches!(sequence, Sequence::RoutingControl(_)) {
         println!("changed expert sets: {changed_sets}/160");
@@ -908,8 +945,11 @@ fn run_sequence(
         println!(
             "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}, KL {kl:e}"
         );
-        if sequence == Sequence::DecodeReset {
-            assert!(changed_mixed == 0 && exact, "decode from reset pos {pos}");
+        if sequence == Sequence::DecodeReset || restore_carry {
+            assert!(
+                changed_mixed == 0 && exact,
+                "expected bit-exact head at pos {pos}"
+            );
         }
     }
     Ok(worst_kl)
@@ -953,6 +993,66 @@ fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
     drop(input);
     assert!(child.wait().unwrap().success());
     result
+}
+
+#[test]
+#[ignore = "diagnostic only: four-token MoE capture, first shard and CUDA probe"]
+fn fixed_input_routed_sums() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    with_probe(|math| {
+        let mut changed = 0;
+        for layer in 0..40 {
+            let router = Router::load(&mut shard, layer).unwrap();
+            let path = |name: &str| capture.join(format!("0-prefill-moe-{layer}-{name}"));
+            let x = u16_file(path("x"));
+            let down = u16_file(path("down"));
+            let out = u16_file(path("out"));
+            let ids = std::fs::read(path("ids")).unwrap();
+            let weights = std::fs::read(path("weights")).unwrap();
+            assert_eq!(
+                (x.len(), down.len(), out.len(), ids.len(), weights.len()),
+                (8192, 65536, 8192, 128, 128)
+            );
+            for pos in 0..4 {
+                let routing = router
+                    .dispatch(&x.as_chunks::<2048>().0[pos], math)
+                    .unwrap();
+                let slots: &[Hidden; 8] = down.as_chunks::<2048>().0[pos * 8..pos * 8 + 8]
+                    .try_into()
+                    .unwrap();
+                let expected = &out.as_chunks::<2048>().0[pos];
+                let captured = std::array::from_fn(|i| {
+                    f32::from_le_bytes(weights.as_chunks::<4>().0[pos * 8 + i])
+                });
+                for (i, &(id, _)) in routing.experts().iter().enumerate() {
+                    assert_eq!(
+                        id,
+                        u32::from_le_bytes(ids.as_chunks::<4>().0[pos * 8 + i]) as usize
+                    );
+                }
+                assert_eq!(&prefill_routed(slots, &captured).unwrap(), expected);
+                let actual = routing.experts().map(|(_, w)| w);
+                let got = prefill_routed(slots, &actual).unwrap();
+                if got != *expected {
+                    let (n, _) =
+                        compare_hidden(&format!("layer {layer} pos {pos} routed"), &got, expected);
+                    changed += n;
+                }
+            }
+        }
+        println!("fixed input routed differences {changed}/327680");
+    });
+}
+
+#[test]
+#[ignore = "four-token MoE capture with boundary carry, both shards and CUDA probe"]
+fn prefill_restored_boundary() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    run_sequence_with_probe(
+        &capture,
+        Sequence::RoutingControl(Replacement::RestoreBoundary),
+    );
 }
 
 #[test]

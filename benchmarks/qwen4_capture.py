@@ -259,7 +259,21 @@ MOE_HOOK = r"""
 # MOE_HOOK reports per-token byte counts. The four-token capture saves
 # contiguous rows for every layer and the block-zero injection operands.
 PREFILL_MOE_HOOKS = {
-    1: HELPER,
+    878: r"""
+    if (!c.is_measuring() && !is_prefill && tokens == 1 && ribn_position(state_->dev_pos) == 4) {
+        if (use_deferred) throw std::runtime_error("expected materialized GDN carry");
+        const std::string prefix = lw.idx == 0 ? "" : std::to_string(lw.idx) + "-";
+        ribn_save(4, prefix + "state", rec_s, 32*128*128*4);
+    }
+""",
+    1604: r"""
+    const int coupled_pos = !c.is_measuring() && !is_prefill && tokens == 1
+        ? ribn_position(state_->dev_pos) : -1;
+    const auto coupled_name = std::to_string(layer_idx) + "-";
+""",
+    1629: HOOKS[1629],
+    1635: HOOKS[1635],
+    1662: HOOKS[1662],
     1576: r"""
     const bool trace_moe = !c.is_measuring() && tokens == 4;
     if (trace_moe) {
@@ -292,8 +306,9 @@ PREFILL_MOE_HOOKS = {
         }
 """,
     1663: r"""
-        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0 && layer_idx == 0)
-            ribn_save(0, "prefill-0-after", hc_state.data, tokens*hidden*hc_count*2);
+        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+            ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-after", hc_state.data,
+                      tokens*hidden*hc_count*2);
 """,
 }
 
