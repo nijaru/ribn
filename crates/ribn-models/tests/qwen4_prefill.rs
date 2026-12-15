@@ -542,7 +542,28 @@ fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) 
 enum Sequence {
     DecodeReset,
     FourTokenStages,
+    RoutingControl(Replacement),
     Heads { prompt: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replacement {
+    Neither,
+    Gdn,
+    Attention,
+    Both,
+    BothAndRoutedSum,
+}
+
+impl Replacement {
+    fn replaces_projection(self, sparse: bool) -> bool {
+        match self {
+            Self::Neither => false,
+            Self::Gdn => !sparse,
+            Self::Attention => sparse,
+            Self::Both | Self::BothAndRoutedSum => true,
+        }
+    }
 }
 
 fn run_sequence(
@@ -554,7 +575,7 @@ fn run_sequence(
     let check_stages = sequence == Sequence::FourTokenStages;
     let prompt = match sequence {
         Sequence::DecodeReset => 0,
-        Sequence::FourTokenStages => 4,
+        Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
         Sequence::Heads { prompt } => prompt,
     };
     let count = if prompt == 0 { 7 } else { prompt + 3 };
@@ -570,6 +591,7 @@ fn run_sequence(
         912,
     )?;
     let mut ple_state = PleState::default();
+    let mut changed_sets = 0;
     for layer in 0..40 {
         let attn_mix = Mixer::attention(shard, layer)?;
         let ffn_mix = Mixer::feed_forward(shard, layer)?;
@@ -745,6 +767,17 @@ fn run_sequence(
                     &want,
                 );
             }
+            // Replace only the prefill residual contribution. Keep Ribn's own
+            // recurrent state, KV, injection coefficients and subsequent decode.
+            let mut projected = projected;
+            if let Sequence::RoutingControl(replace) = sequence
+                && pos < prompt
+                && replace.replaces_projection(sparse)
+            {
+                let rows = u16_file(capture.join(format!("0-prefill-{layer}-attn-out")));
+                assert_eq!(rows.len(), prompt * 2048);
+                projected.copy_from_slice(&rows[pos * 2048..(pos + 1) * 2048]);
+            }
             inject(state, &projected, coeff);
             if check_stages && layer <= 3 {
                 let want = read_state(capture, layer, pos, "residual");
@@ -756,7 +789,36 @@ fn run_sequence(
                 compare_hidden(&format!("layer {layer} pos {pos} mixed"), &mixed, &want);
             }
             let routing = router.dispatch(&mixed, math)?;
-            let update = if pos < prompt {
+            if matches!(sequence, Sequence::RoutingControl(_)) && pos < prompt {
+                let ids = std::fs::read(capture.join(format!("0-prefill-moe-{layer}-ids")))?;
+                assert_eq!(ids.len(), prompt * 8 * 4);
+                let mut expected = ids.as_chunks::<32>().0[pos]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&b| u32::from_le_bytes(b) as usize)
+                    .collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert!(expected[7] < 256 && expected.windows(2).all(|p| p[0] != p[1]));
+                let mut actual = routing.experts().map(|(id, _)| id);
+                actual.sort_unstable();
+                if actual != expected.as_slice() {
+                    if changed_sets == 0 {
+                        println!("first expert set change: layer {layer} pos {pos}");
+                    }
+                    changed_sets += 1;
+                }
+            }
+            let update = if pos < prompt
+                && sequence == Sequence::RoutingControl(Replacement::BothAndRoutedSum)
+            {
+                let rows = u16_file(capture.join(format!("0-prefill-moe-{layer}-out")));
+                assert_eq!(rows.len(), prompt * 2048);
+                let shared = shared_expert.shared_prefill(&mixed, math)?;
+                let mut gate = [routing.shared_logit()];
+                math(Pointwise::Sigmoid, &mut gate);
+                std::array::from_fn(|i| bits(gate[0].mul_add(shared[i], bf(rows[pos * 2048 + i]))))
+            } else if pos < prompt {
                 combine_prefill(&mixed, &routing, &shared_expert, math, |id| {
                     shard.expert(layer, Some(id))
                 })?
@@ -798,6 +860,9 @@ fn run_sequence(
                 }
             }
         }
+    }
+    if matches!(sequence, Sequence::RoutingControl(_)) {
+        println!("changed expert sets: {changed_sets}/160");
     }
     let head = OutputHead::load(shard)?;
     let mut worst_kl = 0f32;
@@ -888,6 +953,31 @@ fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
     drop(input);
     assert!(child.wait().unwrap().success());
     result
+}
+
+#[test]
+#[ignore = "diagnostic only: four-token MoE and head captures, both shards and CUDA probe"]
+fn prefill_routing_controls() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    with_probe(|math| {
+        for replace in [
+            Replacement::Neither,
+            Replacement::Gdn,
+            Replacement::Attention,
+            Replacement::Both,
+            Replacement::BothAndRoutedSum,
+        ] {
+            println!("replaced prefill outputs: {replace:?}");
+            run_sequence(
+                &mut shard,
+                &capture,
+                math,
+                Sequence::RoutingControl(replace),
+            )
+            .unwrap();
+        }
+    });
 }
 
 fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
