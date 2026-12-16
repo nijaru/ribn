@@ -76,6 +76,38 @@ Encoders, speech encoder-decoder models and iterative media generation have diff
 units of progress. Share mechanisms where concrete consumers demonstrate reuse, not
 scheduling policy or fictional token requests.
 
+### What two workloads actually share
+
+Design test, not a new runtime API. Compare a second packed Qwen4 request
+with a pooled embedding request. Both need bounded preparation, a decision
+on capacity before submission, a completion check before publishing data,
+and a way to abandon delivery without losing track of live storage. They
+do **not** need the same queue, progress unit or result representation.
+
+| Decision | Packed generation | Pooled embeddings |
+| --- | --- | --- |
+| Can this request fit alone? | Check complete prompt plus generation against a supported history. | Check input bytes, token limit and output shape × element size with checked arithmetic. |
+| What can run together? | Schedule suffixes of live histories; backend maps rows to persistent lanes. | Pack compatible inputs within row, token, workspace and result-byte limits. No continuation. |
+| What survives device completion? | A validated continuation for the next step and bounded stream events. | A result allocation until consumed or discarded, even if the caller already dequeued its handle. |
+| What does cancellation release? | Unsubmitted work immediately; a lane only once its last use completes. | Suppress delivery for that row. Retain shared batch storage until all device and consumer uses finish. |
+
+For example, a reader can retain the first embedding while requesting a
+second. Releasing the byte charge at dequeue allows unbounded retained
+results. Holding the entire device workspace until that reader drops a
+copied host vector instead blocks unrelated work. Charge the owning
+allocation: release staging after the copy completes, transfer the result
+charge to the returned buffer, and keep a shared backing allocation charged
+once until its last view drops. A caller-owned copy outside the service
+budget is a separate, explicit boundary.
+
+Keep the [current text path](architecture.md#text-generation) direct.
+Do not pass embeddings through token sampling or expose a message route
+merely because a tokenizer exists. Extract a common primitive only when
+both callers agree on its release event and failure behavior. Test this
+with a stalled reader, a cancelled sibling and a valid peer before claiming
+the same resource bound for both. A downstream device consumer adds a
+different lifetime; see [composition](pipeline-composition.md).
+
 ## Application API and serving
 
 Users load or serve a model and invoke a supported operation. Internal runtime selection
@@ -240,6 +272,104 @@ actually batched rows/tokens, per-phase execution time, host dispatch gaps and f
 frequency. Compare policy changes independently of lane changes, including workloads
 where homogeneous batching wins. Keep the current scheduler as a baseline, not an API
 to preserve or a policy to replace without evidence.
+
+#### Decode cost test
+
+Choose between improving native execution and integrating a prepared
+executor using the same request path. First replay the [short control](../benchmarks/qwen4-qualification.md#short-endpoint-control)
+at width one. A second lane cannot explain a gap observed with no queue.
+Keep the numerical oracle, per-position history, placement and score policy
+fixed. Separate the first prefill from the nine subsequent decode intervals.
+
+- Time client arrivals, worker steps, host lookup, submission, completion
+  wait, host sampling and publication on a monotonic clock. Record each
+  token's position. A long wait may simply be the remainder of queued
+  device work. Never add that wait to the duration of the same kernels.
+- In a separate diagnostic run, bracket device work on the execution stream:
+  input copies, recurrent and attention blocks, routed and shared expert
+  work, vocabulary projection and score copy. Use non-overlapping intervals
+  or report nested spans separately. Read timings after the existing
+  completion point, not a synchronization per layer. Check instrumentation
+  overhead against an uninstrumented run. Stream spans can include idle
+  time; require a timeline or a controlled intervention to attribute gaps.
+- Bound the upside before changing an interface. For example, if the head,
+  score copy and sampling together occupy a small fraction of the critical
+  path, device sampling alone cannot close most of the gap. Conversely,
+  a large host interval warrants a replay with prepared inputs before a
+  kernel rewrite. Report any unexplained time rather than assigning it to
+  the scheduler.
+
+If a few stages dominate, replace one in the native runner and retest
+full scores and endpoint latency. If losses span the model, compare the
+cost of a model-wide prepared path before porting kernels one by one.
+An external HTTP server is a reference, not a drop-in executor. An
+in-process candidate must accept the worker's actual histories, preserve
+request identity and expose completion, reset and resource limits. Reject
+a wrapper that adds another admission queue or silently changes the
+precision policy. Compare load peaks, idle residency, recovery and ongoing
+integration work as well as speed.
+
+#### Two-lane Qwen4 design test
+
+Proposed first extension of the [single-lane runner](../crates/ribn-cuda/src/qwen4/runner.rs),
+not a claim of device capacity. Keep one synchronous worker and one weight
+owner. Size two complete histories, shared workspace for the qualified
+aggregate row count, host lookup staging, and logits for **each emitting
+sequence** before enabling width two. A single last-row projection for
+concatenated prompts loses the first result. Concatenating histories also
+leaks attention and recurrent carry across requests.
+
+1. **Grant.** For this fixed, non-cacheable layout, reserve two disjoint
+   whole-history grants. Validate the complete offer before mutating either
+   history: unique request and grant, correct width, expected position and
+   enough output space. The scheduler owns occupancy. The backend binds each
+   grant to its own state; plan order is not lane identity. Do not infer a
+   device address from page numbers. In this layout only, the
+   [recurrent pool](../crates/ribn-core/src/state.rs) requests one
+   [contiguous run](../crates/ribn-core/src/memory.rs) of P pages in an
+   initially empty 2P arena with no other consumers. Accept exactly
+   [0, P) or [P, 2P) and map to slot 0 or 1 respectively. Mixing other
+   allocations invalidates that proof. The [host grant test](../crates/ribn-core/tests/hybrid_history.rs)
+   exercises this with three-page grants: after A cancels, B moves from
+   row 1 to row 0 while keeping slot 1, and C takes slot 0 for a partial
+   prefill. Synchronous settlement already retired the fence; waiting for
+   another step to release A would strand capacity.
+2. **Execute.** Start with two decode rows at unequal positions. Carry
+   sequence boundaries through lookup, recurrent updates and attention.
+   Share compatible projection and expert work, then scatter emitting rows
+   by request ID. Compare with serialized execution; report actual shared
+   rows and fallback per stage. Two calls to the existing decoder are a
+   correctness control, not the batching deliverable.
+3. **Settle.** Suppose A disconnects while A and B execute. Finish the
+   submitted work and validate the complete receipt before logical commit.
+   Discard A's undeliverable output; B advances exactly once. An uncertain
+   device failure faults the owner, not just A. If A is removed before
+   submission, B can be the only row even if its grant is the second one.
+4. **Recycle.** A new C at position zero must reset all history associated
+   with A's grant, including lookup history, without touching B. A missing
+   row in a plan does not release a lane: it may be paused. Use completed
+   grant reuse as the replacement boundary, not a second backend free list.
+   Retained idle storage stays in the prepared capacity budget.
+
+For the [current decoder](../crates/ribn-cuda/src/qwen4/block/decoder.rs),
+P is 1,050 logical 64 KiB pages. A second history adds 68,780,032 device
+bytes. A second simultaneous FP32 score row adds 993,280 bytes. These
+are payload deltas, not a peak estimate. Keep the 32-row aggregate
+workspace cap for the experiment. Two independent decode tokens cannot
+use the current two-token prefill path: [PLE lookup](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
+would advance one suffix twice, and [attention](../crates/ribn-cuda/src/qwen4/block/attention.rs)
+would write consecutive positions in one KV history. Use per-lane suffixes,
+positions and state views even when a projection consumes a packed matrix.
+Start with a serial mixed-step fallback and count it separately.
+
+Reject the design if grants cannot identify stable independent slots or
+if workspace peaks exceed the budget. In that case change the grant
+representation or retain width one; do not fall back to uncharged state.
+Test row reversal, unequal lengths, non-emitting prefill, cancellation and
+replacement against isolated continuations. Compare full scores at the same
+prompt splits, then measure peer latency and useful throughput. No prefix
+reuse, asynchronous submission or new scheduling policy is required for
+this experiment.
 
 ### Backend-native optimized execution
 
