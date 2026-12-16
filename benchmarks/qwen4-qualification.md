@@ -5,7 +5,7 @@ The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
 scores match Seppia on the tested short histories. The [single-lane engine
 gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
-decoded output. Chat encoding and `ribn serve` registration remain open. Keep Qwen3.8 and Gemma 4 as separate
+decoded output. [Raw HTTP completions](#raw-http-completions) pass; chat encoding remains open. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -38,7 +38,7 @@ loads, fits or runs at a particular speed in llama.cpp.
 
 The [released config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json)
 is `qwen4_moe` (`qwen4_moe_text`), not the `qwen35` GGUF architecture
-accepted by the retired Qwen loader. The CLI does not yet load Qwen checkpoints.
+accepted by the retired Qwen loader. The CLI accepts only the pinned packed pair for Qwen4.
 The model combines 30 Gated DeltaNet layers and 10 sparse-attention layers,
 256 routed experts (8 selected per token, plus a shared expert), four residual
 branches, and a bigram/trigram per-layer embedding (PLE) at layer 2. The
@@ -1538,6 +1538,24 @@ With `RIBN_QWEN4_SHARD` set to the first shard, this reads only its header:
 ```sh
 cargo test --locked -p ribn-models --lib processor_ids -- --ignored
 ```
+
+### Raw HTTP completions
+
+On 2026-12-16 the RTX 4090 passed the [HTTP check](qwen4_http.py) with the
+pinned UD-IQ4_XS pair. Set `RIBN_QWEN4_SHARD` to shard 1 and `RIBN_PLE_SHARD`
+to shard 2. Start an isolated server:
+
+```sh
+cargo run --release --locked -p ribn-cli --features cuda -- serve \
+  "$RIBN_QWEN4_SHARD" --ple-shard "$RIBN_PLE_SHARD" --bind 127.0.0.1:18080
+```
+
+After readiness, run `python3 benchmarks/qwen4_http.py` in a second terminal.
+It checks 404s for all four message routes, invalid IDs and over-budget prompts,
+then disconnects after the first streamed token. The next literal and ID requests
+must reproduce the engine's ten-token continuation and usage. A complete SSE
+stream must match and terminate with `[DONE]`. SIGTERM drained the server cleanly.
+This checks recovery, not cancellation latency, peak memory or throughput.
 
 ### Single-lane serving engine
 

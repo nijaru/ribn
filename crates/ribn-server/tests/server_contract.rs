@@ -281,6 +281,7 @@ fn setup_with(
     .expect("engine spawns");
     (
         Arc::new(AppState {
+            message_routes: true,
             engine,
             tokenizer: Arc::new(ByteTokenizer),
             model_name: MODEL.to_owned(),
@@ -637,6 +638,34 @@ async fn chat_completions_stochastic_sampling_admitted_and_validated() {
             "expected 400 for {extra}"
         );
     }
+}
+
+#[tokio::test]
+async fn literal_only_service_omits_all_message_routes() {
+    let (mut state, _, _) = setup(vec![65], false);
+    Arc::get_mut(&mut state).unwrap().message_routes = false;
+    let app = build_router(state.clone());
+    for path in [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+    ] {
+        assert_eq!(
+            post(&app, path, json!({})).await.status(),
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let result = post(
+        &app,
+        "/v1/completions",
+        json!({"model": MODEL, "prompt":"hello","max_tokens":1}),
+    )
+    .await;
+    assert_eq!(result.status(), StatusCode::OK);
+    drop(result);
+    state.engine.drain().await.unwrap();
 }
 
 #[tokio::test]

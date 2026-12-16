@@ -26,6 +26,12 @@ use ribn_core::{
 #[derive(Debug)]
 struct CliError(String);
 
+impl From<ribn_core::RibnError> for CliError {
+    fn from(err: ribn_core::RibnError) -> Self {
+        Self(err.to_string())
+    }
+}
+
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
@@ -36,6 +42,7 @@ impl fmt::Display for CliError {
 struct ServeArgs {
     bind: String,
     model: String,
+    ple_shard: Option<String>,
     model_name: Option<String>,
     max_tokens_per_step: Option<usize>,
     prefill_cap_when_decoding: Option<usize>,
@@ -54,7 +61,7 @@ struct ServeArgs {
 #[derive(Clone, Debug, PartialEq)]
 enum CliCommand {
     Help,
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     Verify,
     Doctor,
 }
@@ -89,7 +96,7 @@ fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
         "serve" if matches!(rest, [flag] if flag == "--help" || flag == "-h") => {
             Ok(CliCommand::Help)
         }
-        "serve" => parse_serve(rest).map(CliCommand::Serve),
+        "serve" => parse_serve(rest).map(Box::new).map(CliCommand::Serve),
         "verify" if rest.is_empty() => Ok(CliCommand::Verify),
         "doctor" if rest.is_empty() => Ok(CliCommand::Doctor),
         "verify" | "doctor" => Err(CliError(format!(
@@ -117,6 +124,7 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     let mut parsed = ServeArgs {
         bind: "127.0.0.1:8080".into(),
         model: String::new(),
+        ple_shard: None,
         model_name: None,
         max_tokens_per_step: None,
         prefill_cap_when_decoding: None,
@@ -138,6 +146,10 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
             }
             "--model" => {
                 parsed.model = String::from(next_value(args, index, flag)?);
+                index += 2;
+            }
+            "--ple-shard" => {
+                parsed.ple_shard = Some(next_value(args, index, flag)?.into());
                 index += 2;
             }
             "--model-name" => {
@@ -206,6 +218,15 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
         return Err(CliError(
             "`ribn serve` requires --model PATH or a positional checkpoint path".into(),
         ));
+    }
+    if parsed.ple_shard.is_some()
+        && (parsed.quantize_fp8
+            || parsed.max_concurrency.is_some()
+            || parsed.max_model_len.is_some()
+            || parsed.max_tokens_per_step.is_some()
+            || parsed.prefill_cap_when_decoding.is_some())
+    {
+        return Err(CliError("packed Qwen4 uses fixed scheduling and quantization; omit concurrency, context, step, prefill and FP8 overrides".into()));
     }
     let (host, port) = parsed
         .bind
@@ -592,12 +613,20 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
     use ribn_core::SafeTensorsProvider;
     use ribn_models::{Gemma4Architecture, GpuBackend};
-    use ribn_server::{AppState, EngineOptions, ServingEngine};
+    use ribn_server::{EngineOptions, ServingEngine};
 
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
         result.map_err(|err| CliError(err.to_string()))
     }
 
+    if let Some(ple) = &args.ple_shard {
+        #[cfg(target_os = "macos")]
+        return Err(CliError(format!(
+            "packed Qwen4 (--ple-shard {ple}) requires Linux CUDA"
+        )));
+        #[cfg(all(target_os = "linux", feature = "cuda"))]
+        return serve_qwen4(args, ple);
+    }
     let mut timer = PhaseTimer::new();
 
     let model_dir = std::path::PathBuf::from(&args.model);
@@ -667,40 +696,88 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
             None
         }
     };
+    let engine = cli(ServingEngine::new(
+        EngineOptions {
+            max_requests: args.max_requests.unwrap_or(256),
+            max_output_tokens: args.max_output_tokens,
+            scheduler_config,
+            arena,
+            tokenizer: Arc::clone(&tokenizer),
+            grammar_factory,
+            grammar_masks: None,
+            model_name: model_name.clone(),
+            model_fingerprint: model_snapshot_fingerprint(&model_dir),
+        },
+        runner,
+    ))?;
+    serve_engine(args, engine, tokenizer, model_name, true)
+}
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError> {
+    use ribn_cuda::qwen4::ServingWeights;
+    use ribn_models::arch::qwen4::shard::Checkpoint;
+    use ribn_server::{EngineOptions, ServingEngine};
+    use std::sync::Arc;
+    let (checkpoint, vocab) = Checkpoint::open(args.model.as_ref(), ple.as_ref())?;
+    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(vocab);
+    let model_name = args
+        .model_name
+        .clone()
+        .unwrap_or_else(|| "qwen4-35b-a3b".into());
+    let options = EngineOptions {
+        max_requests: args.max_requests.unwrap_or(256),
+        max_output_tokens: args.max_output_tokens,
+        scheduler_config: ServingWeights::scheduler_config(),
+        arena: ServingWeights::arena()?,
+        tokenizer: tokenizer.clone(),
+        grammar_factory: None,
+        grammar_masks: None,
+        model_name: model_name.clone(),
+        // Checkpoint::open verifies the pinned pair.
+        model_fingerprint: 0x9ac1_d6d2_0765_6af4,
+    };
+    let weights = ServingWeights::load(
+        checkpoint,
+        ServingWeights::device_bytes()?,
+        ServingWeights::pinned_bytes()?,
+    )?;
+    let engine =
+        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)?;
+    serve_engine(args, engine, tokenizer, model_name, false)
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+fn serve_engine(
+    args: &ServeArgs,
+    engine: ribn_server::ServingEngine,
+    tokenizer: std::sync::Arc<dyn ribn_core::TokenizerBridge>,
+    model_name: String,
+    message_routes: bool,
+) -> std::result::Result<(), CliError> {
+    use std::sync::Arc;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| CliError(format!("cannot build tokio runtime: {err}")))?;
     runtime.block_on(async move {
-        let engine = cli(ServingEngine::new(
-            EngineOptions {
-                max_requests: args.max_requests.unwrap_or(256),
-                max_output_tokens: args.max_output_tokens,
-                scheduler_config,
-                arena,
-                tokenizer: Arc::clone(&tokenizer),
-                grammar_factory,
-                grammar_masks: None,
-                model_name: model_name.clone(),
-                model_fingerprint: model_snapshot_fingerprint(&model_dir),
-            },
-            runner,
-        ))?;
-        let state = Arc::new(AppState {
+        let state = Arc::new(ribn_server::AppState {
+            message_routes,
             engine,
             tokenizer,
             model_name: model_name.clone(),
             default_max_tokens: args.max_output_tokens.unwrap_or(64).min(64),
         });
         let bind = resolve_bind(&args.bind).await?;
-        eprintln!("ribn: serving model {model_name} on {bind} (kv_pages={kv_pages})");
-        cli(ribn_server::serve_tcp(
+        eprintln!("ribn: serving model {model_name} on {bind}");
+        ribn_server::serve_tcp(
             state,
             bind,
             args.max_connections.unwrap_or(256),
             std::time::Duration::from_secs(args.connection_deadline_secs.unwrap_or(300)),
         )
-        .await)
+        .await
+        .map_err(|err| CliError(err.to_string()))
     })
 }
 
@@ -719,9 +796,10 @@ fn main() -> ExitCode {
                 "Usage: ribn <serve|verify|doctor>
   verify   Fixed synthetic host checks (not a benchmark)
   doctor   Host inventory, not device qualification
-  serve    Gemma 4 text checkpoint directory (Linux CUDA or macOS Metal)
+  serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
 ribn serve PATH [options]  (or --model PATH)
+  --ple-shard PATH              Qwen4 second shard; supply first as model (fixed 1 lane, 256 context, 32 step)
   --model-name NAME             API model ID (default: directory name)
   --bind HOST:PORT              Loopback only (127.0.0.1:8080)
   --max-connections N           HTTP connections (256)
@@ -765,6 +843,17 @@ mod tests {
     }
 
     #[test]
+    fn packed_pair_rejects_scheduler_overrides() {
+        let mut flags = args(&["serve", "first", "--ple-shard", "second"]);
+        assert_eq!(
+            parse_serve(&flags[1..]).unwrap().ple_shard.as_deref(),
+            Some("second")
+        );
+        flags.extend(args(&["--max-concurrency", "2"]));
+        assert!(parse(&flags).is_err());
+    }
+
+    #[test]
     fn unknown_command_exits_2() {
         let err = parse(&args(&["frobnicate"])).unwrap_err();
         assert!(err.to_string().contains("unknown command"));
@@ -794,9 +883,10 @@ mod tests {
         .expect("valid serve");
         assert_eq!(
             command,
-            CliCommand::Serve(ServeArgs {
+            CliCommand::Serve(Box::new(ServeArgs {
                 bind: "0.0.0.0:9090".into(),
                 model: "/tmp/model".into(),
+                ple_shard: None,
                 model_name: None,
                 max_tokens_per_step: Some(1024),
                 prefill_cap_when_decoding: None,
@@ -807,7 +897,7 @@ mod tests {
                 connection_deadline_secs: None,
                 max_model_len: Some(4096),
                 quantize_fp8: false,
-            })
+            }))
         );
         // Gate 0 harness spelling: positional artifact plus compatibility flags.
         let harness = parse(&args(&[
