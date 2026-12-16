@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
-This records artifact checks and layer replay from a Seppia forward, not
-end-to-end inference by Ribn. The first target is bounded,
+The [four-token replay](#four-token-chunk-replay) matches the pinned Seppia
+forward through three teacher-forced decode steps without restoring intermediate
+values. This is a numerical control, not a serving path. The first target is bounded,
 text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
@@ -584,8 +585,8 @@ Check every full-vocabulary row against the common-history capture with
 KL(Seppia ‖ Ribn) < 0.001 at temperature 1. This is a differential screen
 for this artifact, not the independent CPU-versus-device qualification gate.
 
-On the RTX 4090 with CUDA pointwise math, **both prompts fail at every
-position**. The four-token run reused the stage capture; the 33-token run
+On the RTX 4090 with CUDA pointwise math, **the recurrent baseline fails
+both prompts at every position**. The four-token run reused the stage capture; the 33-token run
 used the head-only capture. Each row uses 248,320 logits.
 
 | Prompt tokens | Final prefill KL | Decode +1 | Decode +2 | Decode +3 |
@@ -689,7 +690,7 @@ attention projections and the boundary GDN carry reproduced all 160 expert
 sets, every post-layer branch and all 993,280 logits exactly. This time Ribn
 computed the routed sums without substituting scores, weights or expert rows.
 
-**Both unmodified prompts still fail KL < 0.001 at all four positions.**
+**With recurrent GDN and decode attention, both prompts fail KL < 0.001 at all four positions.**
 With no intermediate substitutions, the router change reduced worst KL on
 the longer prompt but increased it on the shorter one. Fixed-input score
 parity was not tested at 33 tokens.
@@ -770,8 +771,47 @@ Ribn computed all projections and expert outputs in these sequence runs:
 
 The last control requires bit-exact branches at all seven positions and all
 993,280 logits. It isolates the remaining four-token gap to GDN core and
-carry arithmetic. The unsubstituted sequence still fails every position;
-this control does not cover 33-token prefill.
+carry arithmetic. With recurrent GDN the unsubstituted sequence fails every
+position; this control does not cover 33-token prefill.
+
+### Four-token chunk replay
+
+**Passed without intermediate substitutions.** On the same RTX 4090 with
+CUDA 13.4.92, `four_token_chunk_then_decode` matched all four mixed rows
+and all 993,280 logits bit for bit (KL 0 at positions 3–6). The capture
+directory contained only `input.json`, four reference mixed rows and four
+logit rows. Ribn started from empty state, used the batched router and
+four-token attention control, and carried its own GDN state, convolution
+history, KV and PLE into decode.
+
+Use the pinned shards and both CUDA probes above. Run the stage check with
+`RIBN_QWEN4_CAPTURE` pointing to the `--prefill-moe` capture, then the
+sequence check with the `--prompt-tokens 4` head-only capture. Both commands
+use the four-token `forward` settings (`--prefill-tail 4`).
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  prefill_projection_stages -- --ignored --exact --nocapture
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  four_token_chunk_then_decode -- --ignored --exact --nocapture
+```
+
+The [chunk calculation](../crates/ribn-models/src/arch/qwen4/prefill.rs)
+solves the triangular system for the four delta updates, then computes the
+readout and final carry with split-FP16 products. On the pinned device, the
+alignment exponent for a product is the sum of the operand exponents before
+product normalization. Nonzero FP16 subnormals use exponent −14. Using
+normalized products instead missed six core values and 2,499,924 carry
+values. The corrected replay matched all 491,520 BF16 core values and all
+15,728,640 FP32 carry values on the 30 layers' fixed inputs.
+
+**Compatibility is not higher accuracy.** An independent FP64 recurrence
+used the same BF16 convolution rows and FP32 gates. Of 129 differing BF16
+core values, the recurrent oracle was closer to the unrounded FP64 result
+in 113 cases and the chunk replay in 16. Worst per-layer carry relative L2
+against FP64 was 1.12e-7 for recurrence and 4.39e-7 for the chunk. Retain
+the recurrent accuracy oracle. The chunk result covers a single four-token
+prompt from reset, not a second chunk, general generation or throughput.
 
 ### Fixed-input boundary replay
 

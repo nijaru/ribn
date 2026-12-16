@@ -50,14 +50,12 @@ pub fn recurrent(
     gate_core(weights.norm, input.z, out, math);
 }
 
-/// Advance the recurrence and materialize its BF16 output before gated `RMSNorm`.
-pub fn recurrent_core(
+/// Advance convolution history independently of the choice of GDN scan.
+pub fn convolve(
     weights: &GdnWeights<'_>,
     input: &GdnInput<'_>,
     history: &mut [[f32; 8192]; 3],
-    state: &mut [Matrix; 32],
     conv: &mut [[u16; 128]; 64],
-    core: &mut Heads,
     math: &mut Math<'_>,
 ) {
     let mut sums = vec![0.; 8192];
@@ -77,6 +75,19 @@ pub fn recurrent_core(
     for (dst, value) in conv.as_flattened_mut().iter_mut().zip(sums) {
         *dst = bits(value);
     }
+}
+
+/// Advance the recurrence and materialize its BF16 output before gated `RMSNorm`.
+pub fn recurrent_core(
+    weights: &GdnWeights<'_>,
+    input: &GdnInput<'_>,
+    history: &mut [[f32; 8192]; 3],
+    state: &mut [Matrix; 32],
+    conv: &mut [[u16; 128]; 64],
+    core: &mut Heads,
+    math: &mut Math<'_>,
+) {
+    convolve(weights, input, history, conv, math);
     let (log_decay, beta) = weights.gates(input, math);
     for h in 0..32 {
         // The second group of 16 value heads reuses the same 16 Q/K heads.
@@ -185,14 +196,15 @@ pub struct AttentionHistory {
 // Model the warp MMA's eight-product groups: align to a shared exponent,
 // truncate shifted mantissas and normalize the sum toward zero.
 fn mma8(acc: f32, products: [f32; 8]) -> f32 {
+    let max = products.iter().map(|p| p.abs()).fold(acc.abs(), f32::max);
+    aligned_sum(acc, products, (max.to_bits() >> 23).cast_signed() - 127)
+}
+
+pub(super) fn aligned_sum(acc: f32, products: [f32; 8], exponent: i32) -> f32 {
     if !acc.is_finite() || products.iter().any(|p| !p.is_finite()) {
         return f32::NAN;
     }
-    let max = products.iter().map(|p| p.abs()).fold(acc.abs(), f32::max);
-    if max == 0. {
-        return 0.;
-    }
-    let unit = f64::from_bits((u64::from(max.to_bits() >> 23) + 1023 - 127 - 24) << 52);
+    let unit = f64::from_bits(u64::from((exponent + 1023 - 24).cast_unsigned()) << 52);
     let sum = products
         .iter()
         .chain([&acc])

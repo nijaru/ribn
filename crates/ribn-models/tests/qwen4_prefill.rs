@@ -7,6 +7,7 @@
     clippy::too_many_lines
 )]
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
+use ribn_models::arch::qwen4::prefill::GdnRow;
 use ribn_models::arch::qwen4::{
     Pointwise,
     experts::{
@@ -16,6 +17,8 @@ use ribn_models::arch::qwen4::{
     shard::Shard,
 };
 use std::path::PathBuf;
+#[path = "qwen4_prefill/chunk.rs"]
+mod chunk;
 
 // Seppia route.cu combine_vec_top8_kernel accumulates in rank order. The
 // decode Q4_K path accumulates even and odd slots separately. Keep the same
@@ -562,6 +565,7 @@ fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) 
 enum Sequence {
     DecodeReset,
     FourTokenStages,
+    FourTokenChunk,
     RoutingControl(Replacement),
     Heads { prompt: usize, gemm: bool },
 }
@@ -610,21 +614,23 @@ fn run_sequence(
     let check_stages = sequence == Sequence::FourTokenStages;
     let prompt = match sequence {
         Sequence::DecodeReset => 0,
-        Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
+        Sequence::FourTokenStages | Sequence::FourTokenChunk | Sequence::RoutingControl(_) => 4,
         Sequence::Heads { prompt, .. } => prompt,
     };
     let restore_core = matches!(
         sequence,
         Sequence::RoutingControl(Replacement::GdnCore | Replacement::GdnCoreAndCarry)
     );
+    let chunk = sequence == Sequence::FourTokenChunk;
     let mma_attention =
-        restore_core || sequence == Sequence::RoutingControl(Replacement::MmaAttention);
-    let gemm_control = mma_attention
-        || matches!(
-            sequence,
-            Sequence::RoutingControl(Replacement::GemmRouter(_))
-        );
-    let mut gemm = (gemm_control
+        chunk || restore_core || sequence == Sequence::RoutingControl(Replacement::MmaAttention);
+    let gemm_control = matches!(
+        sequence,
+        Sequence::RoutingControl(Replacement::GemmRouter(_) | Replacement::MmaAttention)
+    );
+    let mut gemm = (chunk
+        || restore_core
+        || gemm_control
         || matches!(
             sequence,
             Sequence::Heads { gemm: true, .. }
@@ -658,7 +664,7 @@ fn run_sequence(
     );
     let fixed_projections =
         sequence == Sequence::RoutingControl(Replacement::GemmRouter(Projections::Both));
-    let trace = restore_carry || restore_routed || gemm_control;
+    let trace = restore_carry || restore_core || restore_routed || gemm_control;
     let mut changed_rows = [0usize; 2];
     let mut changed_values = [0usize; 2];
     let mut branches_exact = [true; 7];
@@ -704,8 +710,8 @@ fn run_sequence(
         });
         let mut inputs = Vec::with_capacity(count);
         let mut coefficients = Vec::with_capacity(count);
-        for pos in 0..count {
-            let state = &mut states[pos];
+        let mut mixed_rows = Vec::with_capacity(count);
+        for (pos, state) in states.iter_mut().enumerate() {
             if layer == 1 {
                 ple.step(&table, &mut ple_state, seq_token(pos), state)?;
             }
@@ -713,12 +719,30 @@ fn run_sequence(
                 let want = read_state(capture, layer, pos, "before");
                 compare_state(&format!("layer {layer} pos {pos} before"), state, &want);
             }
-            let (x, coeff) = attn_mix.mix_with(state, math)?;
+            mixed_rows.push(attn_mix.mix_with(state, math)?);
+        }
+        // Only prompt rows enter the parallel scan. The continuation consumes
+        // the resulting convolution history and carry through ordinary decode.
+        let chunk_outputs = if chunk && let Some(proj) = gdn_proj.as_ref() {
+            chunk::project(
+                proj,
+                mixed_rows[..4].try_into().unwrap(),
+                gdn_hist.as_mut_slice().try_into().unwrap(),
+                gdn_carry.as_mut_slice().try_into().unwrap(),
+                math,
+            )?
+        } else {
+            Vec::new()
+        };
+        for (pos, (x, coeff)) in mixed_rows.into_iter().enumerate() {
+            let state = &mut states[pos];
             if trace && pos >= prompt && branches_exact[pos] {
                 let want = read_hidden(capture, layer, pos, "attn-input");
                 compare_hidden(&format!("layer {layer} pos {pos} input"), &x, &want);
             }
-            let projected = if let Some((proj, hist)) = attn_state.as_mut() {
+            let projected = if let Some(output) = chunk_outputs.get(pos) {
+                *output
+            } else if let Some((proj, hist)) = attn_state.as_mut() {
                 let mut heads = [[0u16; 256]; 16];
                 let rows = proj.input(&x)?;
                 let input = rows.input();
@@ -1048,6 +1072,7 @@ fn run_sequence(
             "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}, KL {kl:e}"
         );
         if sequence == Sequence::DecodeReset
+            || chunk
             || restore_carry
             || ((fixed_projections || restore_core) && pos <= prompt)
         {
@@ -1347,6 +1372,7 @@ fn prefill_projection_stages() {
     let capture = Capture(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap().into());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     with_probe(|math| {
+        let mut comparison = chunk::Comparison::default();
         let mut core_changes = 0;
         let mut head_changes = [0usize; 2];
         let mut output_changes = [0usize; 2];
@@ -1400,6 +1426,8 @@ fn prefill_projection_stages() {
                 let weights = proj.weights();
                 let mut history = vec![[0.; 8192]; 3];
                 let mut carry = vec![[[0.; 128]; 128]; 32];
+                let mut chunk_rows = Vec::with_capacity(4);
+                let mut recurrent = [[[0; 128]; 32]; 4];
                 let conv = read("conv", 8192);
                 let core = read("core", 4096);
                 let g = capture.row(&name("g"), 128, true);
@@ -1431,6 +1459,12 @@ fn prefill_projection_stages() {
                         &conv.as_chunks::<8192>().0[pos],
                         "layer {layer} pos {pos} conv"
                     );
+                    chunk_rows.push(GdnRow {
+                        conv: actual_conv,
+                        log_decay: actual_g,
+                        beta: actual_beta,
+                    });
+                    recurrent[pos] = got;
                     let mut restored: Heads = core.as_chunks::<4096>().0[pos]
                         .as_chunks::<128>()
                         .0
@@ -1456,12 +1490,21 @@ fn prefill_projection_stages() {
                         &proj.output(&restored).unwrap(),
                     );
                 }
+                comparison.check(
+                    layer,
+                    &capture,
+                    chunk_rows.as_slice().try_into().unwrap(),
+                    &recurrent,
+                    &carry,
+                    math,
+                );
             }
         }
         println!(
             "GDN core changes {core_changes}; [GDN, attention] heads {head_changes:?}, outputs {output_changes:?}"
         );
         assert_eq!((head_changes[1], output_changes[1]), (0, 0));
+        comparison.verify();
     });
 }
 
@@ -1622,7 +1665,15 @@ fn prompt_gemm_then_decode_heads() {
     check_prompt_heads(true);
 }
 
-fn check_prompt_heads(gemm: bool) {
+#[test]
+#[ignore = "four-token head capture, both shards and both CUDA probes"]
+fn four_token_chunk_then_decode() {
+    let (capture, prompt) = prompt_capture();
+    assert_eq!(prompt, 4);
+    run_sequence_with_probe(&capture, Sequence::FourTokenChunk);
+}
+
+fn prompt_capture() -> (PathBuf, usize) {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let corpus: serde_json::Value =
         serde_json::from_slice(&std::fs::read(capture.join("input.json")).unwrap()).unwrap();
@@ -1631,7 +1682,11 @@ fn check_prompt_heads(gemm: bool) {
     for (pos, token) in ids.iter().enumerate() {
         assert_eq!(token, seq_token(pos), "capture token {pos}");
     }
-    let prompt = ids.len() - 4;
+    (capture, ids.len() - 4)
+}
+
+fn check_prompt_heads(gemm: bool) {
+    let (capture, prompt) = prompt_capture();
     run_sequence_with_probe(&capture, Sequence::Heads { prompt, gemm });
 }
 

@@ -88,24 +88,16 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    matches shared outputs, expert rows and routed sums with captured routing
    across all 40 layers. Decode from reset matches branch states and all
    1,738,240 logits at seven positions exactly with CUDA pointwise math.
-   [Prefill and continued decode](../benchmarks/qwen4-qualification.md#teacher-forced-prefill-and-continuation)
-   fail the distribution check. A fixed-input FP64 control isolates a BF16
-   rounding effect in attention, not the full sequence error.
-   [Fixed-input boundary replay](../benchmarks/qwen4-qualification.md#fixed-input-boundary-replay)
-   matches KV, pooled keys and convolution history; worst carry relative L2
-   is 4.44e-7. [Routing controls](../benchmarks/qwen4-qualification.md#prefill-routing-controls)
-   found 49/160 changed expert sets. Substituting captured prefill projections
-   and routed sums restores exact logits through decode +1 only. [Restoring
-   GDN carry as well](../benchmarks/qwen4-qualification.md#router-weights-and-continuation-carry)
-   restores all three decode rows. [Batched router replay](../benchmarks/qwen4-qualification.md#batched-prefill-router-replay)
-   reproduces that result without replacing routed sums. With no substitutions,
-   worst KL rises to 0.05763 on four tokens and falls to 0.11011 on 33; all
-   eight positions still fail. [Four-token stage replay](../benchmarks/qwen4-qualification.md#four-token-attention-and-gdn-core-isolation)
-   matches attention heads and projections exactly on fixed inputs. Substituting
-   only GDN cores and boundary carry restores all 993,280 logits; without
-   substitutions all four positions still fail. Next reproduce chunked GDN
-   core and carry from the matching convolution and gates. Check both against
-   higher precision before changing the oracle. Keep the sequence gate unchanged.
+   [Four-token chunk replay](../benchmarks/qwen4-qualification.md#four-token-chunk-replay)
+   now matches 993,280 logits at prefill and three teacher-forced positions
+   without restoring intermediate values. This depends on CUDA pointwise math,
+   cuBLASLt routing and matching the reference's split-FP16 arithmetic. The
+   recurrent oracle stays authoritative: it was closer to FP64 for 113 of
+   129 disputed core values. The [33-token control](../benchmarks/qwen4-qualification.md#batched-prefill-router-replay)
+   still fails with recurrent GDN and decode attention. Next cross the 32-token
+   chunk boundary: check nonzero incoming carry, the partial final tile and
+   dense prefill attention before rerunning all four heads. Keep the strict
+   sequence gate and separate compatibility from accuracy.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
