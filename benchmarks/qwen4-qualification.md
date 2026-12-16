@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
-The [four-token replay](#four-token-chunk-replay) matches the pinned Seppia
-forward through three teacher-forced decode steps without restoring intermediate
-values. This is a numerical control, not a serving path. The first target is bounded,
-text-only inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
+The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
+and generates tokens on the pinned packed checkpoint. Its full-vocabulary
+scores match Seppia on the tested short histories. This is not a registered
+serving path. The first target is bounded text inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -1451,6 +1451,61 @@ and the reset fixture's `kc`, `vc` and `attention` files.
 cargo test --release -p ribn-cuda --features cuda --lib --locked \
   qwen4::block::attention::tests::hybrid_group -- --ignored --exact --nocapture
 ```
+
+### Native CUDA base decoder
+
+The [Rust decoder](../crates/ribn-cuda/src/qwen4/block/decoder.rs) runs
+ten hybrid groups on one CUDA stream. It uses the ordinary and PLE host
+lookups, then keeps projections, routing, recurrence, KV and attention on
+the GPU. The last token's four branches feed the final Q8 mixer and Q6_K
+vocabulary projection. Scores round to BF16 before widening to FP32.
+No subprocess, arithmetic probe or captured activation participates in
+the forward pass.
+
+On the RTX 4090, the final mixed row and all 248,320 finite logits
+matched pinned Seppia captures bit for bit at **19 positions** (4,718,080
+scores, KL zero at temperature 1):
+
+| Input schedule | Positions checked |
+| --- | --- |
+| Single-token decode from reset | 0–6 |
+| Four-token prefill and three continued decode steps | 3–6 |
+| 33-token prefill and three continued decode steps | 32–35 |
+| Two separate 32-token prefill calls and three continued decode steps | 63–66 |
+
+The first two sequences interleaved on one workspace. Seven queued decode
+calls also matched the final vocabulary row without a per-step host wait.
+The [capture-free test](../crates/ribn-cuda/src/qwen4/block/decoder/tests.rs)
+fed Ribn's greedy sampler the logits from each step and consumed its own
+predictions. It reproduced the [ten-token continuation](#capture-free-greedy-generation)
+from the five-token prompt. This test copies the scores to the host for
+sampling. It is not a throughput measurement.
+
+The 19,561,755,136-byte packed weight allocation includes the head.
+The shared workspace and pinned payloads are unchanged from the
+[GDN prefix](#native-cuda-gdn-prefix). Each sequence needs 68,780,032
+device bytes for 30 GDN histories, ten KV pairs and PLE history. Callers
+supply another 16,384 bytes per branch row and 993,280 bytes for the
+last token's logits. These are requested payloads, not an admission
+budget or peak-memory measurement.
+
+Use the [first-block capture layout](#native-cuda-first-block) with the
+complete block 39, head and logits files. Put the [split fixture](#separate-prefill-calls)
+including `prefill.tsv` in `32/`. Set both verified shard paths as for
+the GDN prefix. Run each test separately on an idle device:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::block::decoder::tests::full_decoder -- --ignored --exact --nocapture
+unset RIBN_QWEN4_CAPTURE
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::block::decoder::tests::greedy -- --ignored --exact --nocapture
+```
+
+The prepared prefill size is fixed at 2–33 rows. A single 64-token call
+is not interchangeable with 32+32. The 256-token capacity limit is not
+a parity claim at every length. Sparse selection, speculation, physical
+batching, server integration and competitive performance remain unqualified.
 
 ### Hybrid continuation state
 

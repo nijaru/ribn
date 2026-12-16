@@ -107,6 +107,8 @@ struct Kernels {
     rotary: CudaFunction,
     decode: CudaFunction,
     prefill: CudaFunction,
+    head_mix: CudaFunction,
+    vocab: CudaFunction,
 }
 
 impl Kernels {
@@ -130,6 +132,8 @@ impl Kernels {
             rotary: get("q4_attention_prepare")?,
             decode: get("q4_attention_decode")?,
             prefill: get("q4_attention_prefill")?,
+            head_mix: get("q4_head_mix")?,
+            vocab: get("q4_vocab")?,
         })
     }
 }
@@ -148,12 +152,31 @@ impl<'a> Layer<'a> {
     }
 }
 
+const GROUPS: usize = 10;
+struct Banks<'a> {
+    gdn: [Gdn<'a>; 3],
+    dense: Attention<'a>,
+}
+
+impl<'a> Banks<'a> {
+    fn load(weights: &'a PackedWeights, group: usize) -> Result<Self> {
+        let base = 4 * group;
+        Ok(Self {
+            gdn: [
+                Gdn::load(weights, base)?,
+                Gdn::load(weights, base + 1)?,
+                Gdn::load(weights, base + 2)?,
+            ],
+            dense: Attention::load(weights, base + 3)?,
+        })
+    }
+}
+
 struct Blocks<'a> {
     stream: Arc<CudaStream>,
     rows: usize,
-    layers: [Layer<'a>; 4],
-    gdn: [Gdn<'a>; 3],
-    dense: Attention<'a>,
+    layers: Vec<Layer<'a>>,
+    banks: Vec<Banks<'a>>,
     moe: Moe<'a>,
     k: Kernels,
     q: CudaSlice<u8>,
@@ -186,6 +209,8 @@ macro_rules! launch {
     };
 }
 
+mod decoder;
+pub use decoder::{Decoder, DecoderState};
 mod attention;
 use attention::Attention;
 pub use attention::{GroupState, HybridGroup};
@@ -203,7 +228,7 @@ impl<'a> Blocks<'a> {
         let bytes = Self::device_bytes(rows)?;
         if bytes > allowance {
             return Err(RibnError::OutOfMemory(format!(
-                "Qwen4 GDN workspace needs {bytes} bytes"
+                "Qwen4 decoder workspace needs {bytes} bytes"
             )));
         }
         let stream = weights.data.stream();
@@ -211,18 +236,12 @@ impl<'a> Blocks<'a> {
         Ok(Self {
             stream: stream.clone(),
             rows,
-            layers: [
-                Layer::load(weights, 0)?,
-                Layer::load(weights, 1)?,
-                Layer::load(weights, 2)?,
-                Layer::load(weights, 3)?,
-            ],
-            gdn: [
-                Gdn::load(weights, 0)?,
-                Gdn::load(weights, 1)?,
-                Gdn::load(weights, 2)?,
-            ],
-            dense: Attention::load(weights, 3)?,
+            layers: (0..4 * GROUPS)
+                .map(|i| Layer::load(weights, i))
+                .collect::<Result<_>>()?,
+            banks: (0..GROUPS)
+                .map(|i| Banks::load(weights, i))
+                .collect::<Result<_>>()?,
             k: Kernels::load(&moe)?,
             moe,
             q: stream.alloc_zeros(rows * Q_BYTES).map_err(error)?,
@@ -262,7 +281,8 @@ impl<'a> Blocks<'a> {
         carry: &mut GdnCarry,
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
-        if layer >= self.gdn.len()
+        if layer >= self.layers.len()
+            || layer % 4 == 3
             || !Arc::ptr_eq(state.stream(), &self.stream)
             || !Arc::ptr_eq(carry.matrix.stream(), &self.stream)
             || (state.len() != 8192 && state.len() != self.rows * 8192)
@@ -285,10 +305,11 @@ impl<'a> Blocks<'a> {
         rows: usize,
         split: i32,
     ) -> Result<()> {
-        let bank = if layer == 3 {
-            &self.dense.output
+        let group = &self.banks[layer / 4];
+        let bank = if layer % 4 == 3 {
+            &group.dense.output
         } else {
-            &self.gdn[layer].output
+            &group.gdn[layer % 4].output
         };
         // SAFETY: both mixers produce 4096 head channels per row and
         // bind a 4096 x 2048 Q8 output bank. Four branches per token.
@@ -471,7 +492,7 @@ impl<'a> Blocks<'a> {
         rows: usize,
         split: i32,
     ) -> Result<()> {
-        let w = &self.gdn[layer];
+        let w = &self.banks[layer / 4].gdn[layer % 4];
         // SAFETY: validated bank sizes and rows, all operands on one stream.
         // Each channel owns three history entries. Carry rows are partitioned
         // by value channel; each 32-token tile completes before the next one.
@@ -526,7 +547,7 @@ impl<'a> Blocks<'a> {
                 32,
                 &self.core,
                 &self.qkv,
-                &self.gdn[layer].norm,
+                &self.banks[layer / 4].gdn[layer % 4].norm,
                 &mut self.heads
             );
         }

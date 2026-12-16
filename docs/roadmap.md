@@ -732,17 +732,15 @@ to check the pinned configuration, processor IDs and common-history outputs.
 Fill gaps in the baseline before choosing native or prepared execution.
 Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
 
-The [native CUDA weight gate](../benchmarks/qwen4-qualification.md#native-cuda-base-weight-residency)
-verified 18.22 GiB of resident packed base weights on the 4090. The
-[packed MoE](../benchmarks/qwen4-qualification.md#native-cuda-packed-moe)
-now computes routing and both expert branches from fixed mixed rows.
-The [first native hybrid group](../benchmarks/qwen4-qualification.md#native-cuda-first-hybrid-group)
-matches reset decode and 4- and 33-row prefill followed by continued decode
-through blocks 0–3, including PLE and dense attention. Next reuse the same
-workspace across all ten groups with separate per-layer histories, then
-check the final mixer and full-vocabulary logits on those schedules. Keep
-the 256-token short decode bound until the longer path is qualified;
-dense parity does not qualify sparse selection. Budget host
+The [native CUDA base decoder](../benchmarks/qwen4-qualification.md#native-cuda-base-decoder)
+runs all 40 blocks on the packed GGUF on the RTX 4090. It matches full
+vocabulary scores for reset decode and 4-, 33- and 32+32-token prefill
+followed by continued decode. Next connect this decoder to the existing
+execution owner for one bounded text sequence. Verify model and token
+identity, supported prompt shapes, completion, cancellation and subsequent
+reuse before advertising a serving path. Keep the 256-token short decode
+bound until the longer path is qualified; dense parity does not qualify
+sparse selection. Budget host
 lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
 and scratch alongside weights; measure peaks during execution before claiming
 a fit. Show how the backend owns buffers through completion and how the engine
