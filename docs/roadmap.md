@@ -7,6 +7,57 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
+Use the [decision milestones](#decision-milestones) for the active engineering
+question. The sequence below describes what each answer unlocks, not parallel
+assignments. The [historical record](#prior-delivery-and-qualification-record)
+is not a backlog.
+
+### Focused sprints
+
+| Order | Deliverable | Exit or change of direction |
+| --- | --- | --- |
+| 1. Attribute width-one decode | A non-overlapping cost breakdown and one bounded intervention for the pinned packed Qwen4 path. | Identify a material recoverable cost or state exactly what remains indistinguishable. If unresolved, narrow the diagnostic; do not retune scheduling. |
+| 2. Improve that path | Change the implicated region or adopt a compatible external implementation. Compare at the endpoint, retaining the same numerical and history controls. | Keep a demonstrated improvement within the resource and quality gates. Otherwise record the rejection and revisit attribution. No language-wide migration. |
+| 3. Establish physical batching | Exercise the [two-lane case](inference-engine-design.md#two-lane-qwen4-design-test) including cancellation and slot reuse. | Demonstrate shared device work and independent histories, or fix the physical layout before policy tuning. Host row remapping is insufficient. |
+| 4. Establish usable serving scope | Qualify longer histories, processor semantics and pressure recovery separately; expose only supported combinations through the application paths. | Compare the same supported workload through direct and served access. Keep unsupported routes closed. Apply the [competitive matrix](#first-competitive-acceptance-matrix) before ranking. |
+
+Keep the Rust caller, CLI and HTTP adapter on the same engine throughout.
+For each changed capability, include the shortest supported invocation,
+unsupported-input behavior and a useful diagnostic. Preserve Gemma as the
+independent batching control and Metal as a regression target. Broader device
+support and distributed execution are separate decisions after the existing
+single-node gates, not prerequisites for these sprints.
+
+**Working rule:** one active outcome. Before starting, name the affected
+caller, the relevant [upstream mechanism](competitive-design.md), what is
+out of scope and the evidence that would stop or reverse the change. A
+design sprint ends in a decision and counterexample; implementation ends in
+a working path and regression coverage; qualification ends in scoped evidence
+including failures and unrun gates. Do not substitute one for another.
+At handoff, update the active decision below with the blocker or next action
+and link the evidence. Parallel work must serve that same outcome.
+
+### When to extract a library
+
+1. **Local implementation:** solve a concrete engine need. Use an existing
+   implementation if it satisfies the [compute boundary](inference-engine-design.md#computational-foundation)
+   more economically. No requirement to wrap vendor operations or replace
+   native programs with a tensor graph.
+2. **Shared internal component:** extract when a second model or backend
+   repeats a real decision. Name both callers and the duplicated code the
+   extraction removes. Keep the dependency one-way: computation must not
+   import the scheduler, model registry or serving layer. If only the math
+   agrees, share the specification and keep separate kernels.
+3. **Independent product decision:** require a useful non-Ribn program,
+   a supportable public API and a concrete advantage over adapting an
+   existing library. For example, can a standalone application bind packed
+   weights and run a bounded projection without Ribn or a runtime compiler?
+   Compare the integration and maintenance burden before splitting packages
+   or repositories. If the case is weak, keep the internal component.
+
+No separate framework release, general autograd system, portable kernel
+language or new hardware port is implied by extracting a component.
+
 ### Decision milestones
 
 **Next: explain the packed Qwen4 single-request decode gap.**
