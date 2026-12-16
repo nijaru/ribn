@@ -22,9 +22,13 @@ Use the completions example below with that model ID. Text is literal, including
 strings such as `<think>`. Token IDs bypass encoding. Chat, Responses, Messages
 and Messages token counting return 404. Discovery and health routes remain available.
 
-The runner uses one lane, 32 tokens per step and **256 tokens total** for prompt
-plus requested output. Omit scheduler overrides and `--quantize-fp8`. Connection,
-request and output limits below still apply.
+The default is one lane. Add `--max-concurrency 2` to share decode work
+between two requests. The [two-lane gate](../benchmarks/qwen4-qualification.md#two-lane-serving-engine)
+shows the trade-off: a new prompt can delay an ongoing stream because mixed
+prefill and decode still run serially. Both modes allow 32 tokens per step
+across requests and **256 tokens per request** including requested output.
+Omit other scheduler overrides and `--quantize-fp8`. Connection, request
+and output limits below still apply.
 
 ## Choosing capacity (Gemma)
 

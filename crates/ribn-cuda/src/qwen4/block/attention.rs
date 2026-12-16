@@ -108,31 +108,50 @@ impl<'a> HybridGroup<'a> {
         tokens: &[u32],
         branches: &mut CudaSlice<u16>,
     ) -> Result<GroupState> {
-        let end = end_position(prior.position, tokens.len())?;
-        prior.prefix = self.0.enqueue(prior.prefix, tokens, branches)?;
-        self.0
-            .blocks
-            .attend(0, &mut prior.kv, prior.position, branches)?;
-        prior.position = end;
+        self.enqueue_rows([&mut prior], tokens, branches)?;
         Ok(prior)
+    }
+
+    pub(super) fn enqueue_rows<const N: usize>(
+        &mut self,
+        mut histories: [&mut GroupState; N],
+        tokens: &[u32],
+        branches: &mut CudaSlice<u16>,
+    ) -> Result<()> {
+        let n = tokens.len() / N;
+        for h in &histories {
+            end_position(h.position, n)?;
+        }
+        self.0.enqueue_rows(
+            histories.each_mut().map(|h| &mut h.prefix),
+            tokens,
+            branches,
+        )?;
+        self.0.blocks.attend(
+            0,
+            histories.each_mut().map(|h| (&mut h.kv, h.position)),
+            branches,
+        )?;
+        for h in histories {
+            h.position += n;
+        }
+        Ok(())
     }
 }
 
 impl Blocks<'_> {
-    pub(super) fn attend(
+    pub(super) fn attend<const N: usize>(
         &mut self,
         group: usize,
-        history: &mut Kv,
-        position: usize,
+        histories: [(&mut Kv, usize); N],
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
         let rows = state.len() / 8192;
         let layer = group * 4 + 3;
         let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
-        self.mix(layer, state, rows, split, false)?;
+        self.mix::<N>(layer, state, rows, split, false)?;
         let w = &self.banks[group].dense;
-        let start = i32::try_from(position).unwrap();
-        let n = i32::try_from(rows).unwrap();
+        let n = i32::try_from(rows / N).unwrap();
         // SAFETY: prefix validated the row count and stream of the inseparable
         // history and branches. 9216 projected elements fit the GDN workspace
         // of 12288 elements per row. Eighteen CTAs write 16 queries and 2 KV heads; the
@@ -160,53 +179,59 @@ impl Blocks<'_> {
                 &self.q,
                 &mut self.qkv
             );
-            launch!(
-                self,
-                rotary,
-                18,
-                rows,
-                256,
-                &self.qkv,
-                &w.q_norm,
-                &w.k_norm,
-                &start,
-                &mut self.qk,
-                &mut history.keys,
-                &mut history.values
-            );
-            if rows == 1 {
-                let count = start + 1;
+            for (lane, (history, position)) in histories.into_iter().enumerate() {
+                let start = i32::try_from(position).unwrap();
+                // Attention packs 9216 BF16 QKV and 4096 BF16 queries per row.
+                // Query scratch is allocated in f32 units for GDN.
+                let raw = self.qkv.slice(lane * 9216..);
                 launch!(
                     self,
-                    decode,
-                    16,
-                    1,
-                    128,
-                    &self.qk,
-                    &self.qkv,
-                    &history.keys,
-                    &history.values,
-                    &count,
-                    &mut self.heads
-                );
-            } else {
-                launch!(
-                    self,
-                    prefill,
-                    16,
-                    rows.div_ceil(16),
+                    rotary,
+                    18,
+                    n,
                     256,
-                    &self.qk,
-                    &self.qkv,
-                    &history.keys,
-                    &history.values,
+                    &raw,
+                    &w.q_norm,
+                    &w.k_norm,
                     &start,
-                    &n,
-                    &mut self.heads
+                    &mut self.qk.slice_mut(lane * 2048..),
+                    &mut history.keys,
+                    &mut history.values
                 );
+                if n == 1 {
+                    let count = start + 1;
+                    launch!(
+                        self,
+                        decode,
+                        16,
+                        1,
+                        128,
+                        &self.qk.slice(lane * 2048..),
+                        &raw,
+                        &history.keys,
+                        &history.values,
+                        &count,
+                        &mut self.heads.slice_mut(lane * 4096..)
+                    );
+                } else {
+                    launch!(
+                        self,
+                        prefill,
+                        16,
+                        rows.div_ceil(16),
+                        256,
+                        &self.qk,
+                        &self.qkv,
+                        &history.keys,
+                        &history.values,
+                        &start,
+                        &n,
+                        &mut self.heads
+                    );
+                }
             }
         }
-        self.finish(layer, state, rows, split)
+        self.finish::<N>(layer, state, rows, split)
     }
 }
 

@@ -311,8 +311,9 @@ integration work as well as speed.
 
 #### Two-lane Qwen4 design test
 
-Proposed first extension of the [single-lane runner](../crates/ribn-cuda/src/qwen4/runner.rs),
-not a claim of device capacity. Keep one synchronous worker and one weight
+The [packed runner](../crates/ribn-cuda/src/qwen4/runner.rs) passes the
+[bounded two-lane test](../benchmarks/qwen4-qualification.md#two-lane-serving-engine),
+not a sustained capacity gate. Keep one synchronous worker and one weight
 owner. Size two complete histories, shared workspace for the qualified
 aggregate row count, host lookup staging, and logits for **each emitting
 sequence** before enabling width two. A single last-row projection for
@@ -360,7 +361,7 @@ use the current two-token prefill path: [PLE lookup](../crates/ribn-cuda/src/qwe
 would advance one suffix twice, and [attention](../crates/ribn-cuda/src/qwen4/block/attention.rs)
 would write consecutive positions in one KV history. Use per-lane suffixes,
 positions and state views even when a projection consumes a packed matrix.
-Start with a serial mixed-step fallback and count it separately.
+Mixed steps use the serial fallback; report them separately from paired decode.
 
 Reject the design if grants cannot identify stable independent slots or
 if workspace peaks exceed the budget. In that case change the grant

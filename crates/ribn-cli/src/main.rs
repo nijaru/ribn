@@ -221,12 +221,14 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     }
     if parsed.ple_shard.is_some()
         && (parsed.quantize_fp8
-            || parsed.max_concurrency.is_some()
+            || parsed
+                .max_concurrency
+                .is_some_and(|n| !(1..=2).contains(&n))
             || parsed.max_model_len.is_some()
             || parsed.max_tokens_per_step.is_some()
             || parsed.prefill_cap_when_decoding.is_some())
     {
-        return Err(CliError("packed Qwen4 uses fixed scheduling and quantization; omit concurrency, context, step, prefill and FP8 overrides".into()));
+        return Err(CliError("packed Qwen4 supports concurrency 1 or 2; omit context, step, prefill and FP8 overrides".into()));
     }
     let (host, port) = parsed
         .bind
@@ -715,10 +717,15 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError> {
-    use ribn_cuda::qwen4::ServingWeights;
+    use ribn_cuda::qwen4::{ServingLanes, ServingWeights};
     use ribn_models::arch::qwen4::shard::Checkpoint;
     use ribn_server::{EngineOptions, ServingEngine};
     use std::sync::Arc;
+    let lanes = if args.max_concurrency == Some(2) {
+        ServingLanes::Two
+    } else {
+        ServingLanes::One
+    };
     let (checkpoint, vocab) = Checkpoint::open(args.model.as_ref(), ple.as_ref())?;
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(vocab);
     let model_name = args
@@ -728,8 +735,8 @@ fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError>
     let options = EngineOptions {
         max_requests: args.max_requests.unwrap_or(256),
         max_output_tokens: args.max_output_tokens,
-        scheduler_config: ServingWeights::scheduler_config(),
-        arena: ServingWeights::arena()?,
+        scheduler_config: lanes.scheduler_config(),
+        arena: lanes.arena()?,
         tokenizer: tokenizer.clone(),
         grammar_factory: None,
         grammar_masks: None,
@@ -737,11 +744,7 @@ fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError>
         // Checkpoint::open verifies the pinned pair.
         model_fingerprint: 0x9ac1_d6d2_0765_6af4,
     };
-    let weights = ServingWeights::load(
-        checkpoint,
-        ServingWeights::device_bytes()?,
-        ServingWeights::pinned_bytes()?,
-    )?;
+    let weights = lanes.load(checkpoint, lanes.device_bytes()?, lanes.pinned_bytes()?)?;
     let engine =
         ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)?;
     serve_engine(args, engine, tokenizer, model_name, false)
@@ -799,13 +802,13 @@ fn main() -> ExitCode {
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
 ribn serve PATH [options]  (or --model PATH)
-  --ple-shard PATH              Qwen4 second shard; supply first as model (fixed 1 lane, 256 context, 32 step)
+  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 256 context, 32 step)
   --model-name NAME             API model ID (default: directory name)
   --bind HOST:PORT              Loopback only (127.0.0.1:8080)
   --max-connections N           HTTP connections (256)
   --connection-deadline-secs N  Absolute connection lifetime (300)
   --max-requests N              Admitted through delivery (256)
-  --max-concurrency N           Running sequences (4)
+  --max-concurrency N           Running sequences (Gemma: 4; Qwen4: 1, maximum 2)
   --max-model-len N             Prompt plus generation (8192)
   --max-output-tokens N         Optional generation ceiling
   --max-tokens-per-step N       Combined token budget (1024)
@@ -843,13 +846,15 @@ mod tests {
     }
 
     #[test]
-    fn packed_pair_rejects_scheduler_overrides() {
+    fn packed_pair_limits_concurrency() {
         let mut flags = args(&["serve", "first", "--ple-shard", "second"]);
         assert_eq!(
             parse_serve(&flags[1..]).unwrap().ple_shard.as_deref(),
             Some("second")
         );
         flags.extend(args(&["--max-concurrency", "2"]));
+        assert_eq!(parse_serve(&flags[1..]).unwrap().max_concurrency, Some(2));
+        *flags.last_mut().unwrap() = "3".into();
         assert!(parse(&flags).is_err());
     }
 

@@ -37,7 +37,7 @@ fn step(
     }
     let mut state = block.stream.clone_htod(&branches).unwrap();
     block.stream.synchronize().unwrap();
-    block.enqueue(0, &mut carry, &mut state).unwrap();
+    block.enqueue(0, [&mut carry], &mut state).unwrap();
     block.stream.synchronize().unwrap();
     let bf = |name: &str, data: &CudaSlice<u16>, width| {
         check(&root.join(name), data, n * width, |value| {
@@ -97,7 +97,7 @@ fn first_block() {
         let mut wrong = stream.alloc_zeros(8191).unwrap();
         assert!(
             block
-                .enqueue(0, &mut block.reset(GdnCarry::BYTES).unwrap(), &mut wrong)
+                .enqueue(0, [&mut block.reset(GdnCarry::BYTES).unwrap()], &mut wrong)
                 .is_err()
         );
         let dir = root.join(rows.to_string());

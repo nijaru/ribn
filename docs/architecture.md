@@ -51,8 +51,10 @@ The [packed Qwen4 runner](../crates/ribn-cuda/src/qwen4/runner.rs) is one
 such specialization. The execution thread binds a decoder borrowing the
 resident weight allocation. The [engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
 submits literal text or token IDs through the ordinary scheduler and stream,
-not a separate generation loop. The CLI selects this runner with `--ple-shard` and registers only raw
-completions alongside discovery and operational routes.
+not a separate generation loop. With [two lanes](../benchmarks/qwen4-qualification.md#two-lane-serving-engine),
+grants identify independent histories while row order determines scratch
+and score placement. The CLI selects this runner with `--ple-shard` and
+registers only raw completions alongside discovery and operational routes.
 
 There is no distributed rank plan, speculative acceptance or asynchronous
 submission API. The [resource protocol](resource-protocol.md) describes the

@@ -60,14 +60,16 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: establish physical two-lane Qwen4 execution (Sprint 3).**
-The [qualified width-one projection](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
-raised short warm decode from 12.46 to 23.00 tokens/s. Preserve that
-single-lane control. Start with two independent decode histories at different
-positions sharing a device projection. Compare each row with its serial
-continuation. Then exercise [cancellation, compaction and slot reuse](inference-engine-design.md#two-lane-qwen4-design-test).
-Do not raise the serving limit on host remapping or two serial forwards.
-Keep Gemma as the independent physical-batching control.
+**Next: qualify Qwen4 serving under mixed load (Sprint 4).**
+The [two-lane gate](../benchmarks/qwen4-qualification.md#two-lane-serving-engine)
+passed paired decode, cancellation and grant reuse. Keep one lane as the
+default. Mixed prefill still runs serially: the short probe saw a peer gap
+up to 162 ms. Replay fixed arrivals with a long prompt joining an ongoing
+decode, then cancellation, replacement and drain. Compare one and two lanes
+on identical offered work, checking output, peer gaps, rejected work and
+physical memory recovery. Do not infer sustained goodput from pair timing.
+Retain the [width-one control](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
+and Gemma as the independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
 for artifact, processor and reference controls. [Architecture](architecture.md)
 and [serving](serving.md) describe what ships today.

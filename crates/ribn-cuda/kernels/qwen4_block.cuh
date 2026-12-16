@@ -40,11 +40,14 @@ __device__ void hc_store(int i, float dot, BF *lo, float *inject) {
     else inject[i - 256] = 2.f / denom;
 }
 
-// One row, two outputs per warp. Each half-warp evaluates the 16 splits
+// One decode row per grid y, two outputs per warp. Each half-warp evaluates the 16 splits
 // of shared_dot<256,16> concurrently, retaining its exact FP32 add order.
 extern "C" __global__ void q4_hc_down_decode(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
     int i = blockIdx.x * 2 + threadIdx.x / 16;
     int split = threadIdx.x % 16;
+    q += blockIdx.y * 256;
+    lo += blockIdx.y * 256;
+    inject += blockIdx.y * 4;
     bank += i * 256 * 34;
     float lanes[4] = {};
 #pragma unroll 4

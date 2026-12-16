@@ -1,4 +1,4 @@
-"""Short, single-active-request Qwen4 control; emit one JSON record per trial."""
+"""Short Qwen4 control with optional paired requests and disconnect checks."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -68,16 +68,31 @@ def wait_for(predicate):
     return snapshot
 
 
-def recovery():
+def paired():
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        started = monotonic()
+        peers = [executor.submit(trial) for _ in range(2)]
+        wait_for(lambda m: m["ribn_active_requests"] == 2)
+        rows = [peer.result(timeout=5.0) for peer in peers]
+        elapsed = monotonic() - started
+    return {"pair_ms": 1000 * elapsed, "rows": rows}
+
+
+def recovery(two_lanes=False):
     before = metrics()
     with ThreadPoolExecutor(max_workers=1) as executor:
         with post(IDS, stream=True, max_tokens=128) as stream:
             first = next(line for line in stream if line.startswith(b"data:"))
             assert json.loads(first[5:])["choices"][0]["text"] == " Paris"
             peer = executor.submit(trial)
-            wait_for(
-                lambda m: m["ribn_waiting_requests"] == m["ribn_active_requests"] == 1
-            )
+            if two_lanes:
+                wait_for(lambda m: m["ribn_active_requests"] == 2)
+            else:
+                wait_for(
+                    lambda m: (
+                        m["ribn_waiting_requests"] == m["ribn_active_requests"] == 1
+                    )
+                )
             closed = monotonic()
         wait_for(
             lambda m: m["ribn_cancelled_total"] == before["ribn_cancelled_total"] + 1
@@ -107,9 +122,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--recovery", action="store_true", help="also test Ribn cancellation metrics"
     )
+    parser.add_argument(
+        "--paired", action="store_true", help="require a two-lane Ribn server"
+    )
     args = parser.parse_args()
     for i in range(11):
         print(json.dumps({"trial": i, **trial()}), flush=True)
+    if args.paired:
+        for i in range(4):
+            print(json.dumps({"paired": i, **paired()}), flush=True)
     if args.recovery:
         for i in range(3):
-            print(json.dumps({"recovery": i, **recovery()}), flush=True)
+            print(json.dumps({"recovery": i, **recovery(args.paired)}), flush=True)
