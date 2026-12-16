@@ -285,7 +285,8 @@ impl<'a> Blocks<'a> {
             || layer % 4 == 3
             || !Arc::ptr_eq(state.stream(), &self.stream)
             || !Arc::ptr_eq(carry.matrix.stream(), &self.stream)
-            || (state.len() != 8192 && state.len() != self.rows * 8192)
+            || !state.len().is_multiple_of(8192)
+            || !(1..=self.rows).contains(&(state.len() / 8192))
         {
             return Err(RibnError::InvalidArgument(
                 "wrong Qwen4 branch shape or stream".into(),

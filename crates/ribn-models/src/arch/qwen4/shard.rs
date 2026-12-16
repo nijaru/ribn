@@ -11,6 +11,9 @@ use std::{
     path::Path,
 };
 
+mod checkpoint;
+pub use checkpoint::{Checkpoint, Vocabulary};
+
 const SIZE: u64 = 20_516_282_464;
 const HEADER: usize = 11_006_560;
 const DIRECTORY: usize = 10_948_108;

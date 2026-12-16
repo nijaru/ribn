@@ -139,8 +139,9 @@ fn full_decoder() {
     let stream = ctx.new_stream().unwrap();
     let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
     let mut logits = stream.alloc_zeros(VOCAB).unwrap();
+    // One binding must select exact Lt layouts for shorter prompts and tails.
+    let mut engine = prepare(&weights, 33);
     for rows in [4, 33, 32] {
-        let mut engine = prepare(&weights, rows);
         let bytes = DecoderState::DEVICE_BYTES;
         assert!(matches!(
             engine.reset(bytes - 1),

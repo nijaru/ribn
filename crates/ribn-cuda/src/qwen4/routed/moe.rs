@@ -18,7 +18,7 @@ struct Layer<'a> {
     down: CudaView<'a, u8>,
 }
 
-/// One fixed packed prefill shape (2–33 rows), or up to that many independent decode rows.
+/// Packed prefill chunks up to capacity (2–33), or independent decode rows.
 /// All operations use the packed model's stream and reuse the routed scratch.
 pub struct Moe<'a> {
     routed: RoutedExperts<'a>,
@@ -141,7 +141,7 @@ impl<'a> Moe<'a> {
         if layer >= self.layers.len()
             || rows == 0
             || rows > self.logits.len()
-            || (phase == RoutedPhase::Prefill && rows != self.logits.len())
+            || (phase == RoutedPhase::Prefill && rows < 2)
             || input.len() != rows * HIDDEN
             || inject.len() != rows * 4
             || state.len() != rows * HIDDEN * 4

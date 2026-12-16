@@ -201,6 +201,50 @@ fn scheduler_config() -> ribn_core::SchedulerConfig {
     }
 }
 
+#[tokio::test]
+async fn local_runner_startup_and_teardown_bracket_readiness() {
+    struct Local<'a>(&'a StateLayout, std::rc::Rc<()>);
+    impl ModelRunner for Local<'_> {
+        fn state_layout(&self) -> &StateLayout {
+            self.0
+        }
+        fn execute_step(&mut self, _: &StepPlan) -> Result<StepOutput> {
+            unreachable!()
+        }
+    }
+    impl Drop for Local<'_> {
+        fn drop(&mut self) {
+            assert_eq!(std::rc::Rc::strong_count(&self.1), 1);
+        }
+    }
+
+    let options = || EngineOptions {
+        max_requests: 1,
+        max_output_tokens: None,
+        scheduler_config: scheduler_config(),
+        arena: test_arena(),
+        tokenizer: Arc::new(ByteTokenizer),
+        grammar_factory: None,
+        grammar_masks: None,
+        model_name: MODEL.to_owned(),
+        model_fingerprint: 0,
+    };
+    let failed = ServingEngine::with_local_runner(options(), Arc::default(), (), |()| {
+        Err(ribn_core::RibnError::InvalidConfig("bind failed".into()))
+    });
+    assert!(matches!(failed,Err(ribn_core::RibnError::InvalidConfig(msg)) if msg=="bind failed"));
+
+    let layout = Arc::new(test_layout());
+    let engine =
+        ServingEngine::with_local_runner(options(), Arc::default(), layout.clone(), |owner| {
+            Ok(Box::new(Local(owner, std::rc::Rc::new(()))))
+        })
+        .unwrap();
+    assert!(engine.is_ready());
+    engine.drain().await.unwrap();
+    assert_eq!(Arc::strong_count(&layout), 1);
+}
+
 /// Spawn an engine serving the mock output payload and wrap it in the HTTP app state.
 fn setup(
     output: Vec<u32>,

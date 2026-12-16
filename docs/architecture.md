@@ -47,6 +47,12 @@ CPU comparisons. A specialized path can lower the same logical step without
 making the scheduler choose kernels. It must preserve sequence identity,
 state ownership, numerical quality and terminal behavior.
 
+The [packed Qwen4 runner](../crates/ribn-cuda/src/qwen4/runner.rs) is one
+such specialization. The execution thread binds a decoder borrowing the
+resident weight allocation. The [engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
+submits token IDs through the ordinary scheduler and stream, not a separate
+generation loop. The CLI still serves Gemma only.
+
 There is no distributed rank plan, speculative acceptance or asynchronous
 submission API. The [resource protocol](resource-protocol.md) describes the
 current invariants. The [target design](inference-engine-design.md) and

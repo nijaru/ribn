@@ -15,8 +15,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use ribn_core::{
     CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
     GrammarMaskRegistry, ModelRunner, PageArena, PrefixNamespace, RequestId, RequestSpec, Result,
-    RibnError, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent, StopMatcher,
-    TokenLogprobs, TokenizerBridge, Utf8StreamDecoder,
+    RibnError, SamplingParams, Scheduler, SchedulerConfig, StepEvent, StopMatcher, TokenLogprobs,
+    TokenizerBridge, Utf8StreamDecoder,
 };
 
 /// Two additional slots are reserved for decoder tail and terminal event.
@@ -385,7 +385,7 @@ impl ServingEngine {
     ///
     /// # Errors
     /// Returns an error if the scheduler fails capacity validation against the arena.
-    pub fn new(options: EngineOptions, runner: Box<dyn ModelRunner>) -> Result<Self> {
+    pub fn new(options: EngineOptions, runner: Box<dyn ModelRunner + Send>) -> Result<Self> {
         let metrics = Arc::new(ServerMetrics::default());
         Self::with_metrics(options, runner, metrics)
     }
@@ -396,8 +396,19 @@ impl ServingEngine {
     /// Returns an error if the scheduler fails capacity validation against the arena.
     pub fn with_metrics(
         options: EngineOptions,
-        mut runner: Box<dyn ModelRunner>,
+        runner: Box<dyn ModelRunner + Send>,
         metrics: Arc<ServerMetrics>,
+    ) -> Result<Self> {
+        Self::with_local_runner(options, metrics, (), move |()| Ok(runner))
+    }
+
+    /// Prepare a thread-local runner borrowing an owner transferred to the
+    /// execution thread. Startup is synchronous; no request can race binding.
+    pub fn with_local_runner<W: Send + 'static>(
+        options: EngineOptions,
+        metrics: Arc<ServerMetrics>,
+        mut owner: W,
+        prepare: impl for<'a> FnOnce(&'a mut W) -> Result<Box<dyn ModelRunner + 'a>> + Send + 'static,
     ) -> Result<Self> {
         let EngineOptions {
             max_requests,
@@ -419,12 +430,9 @@ impl ServingEngine {
             ));
         }
         let max_model_len = scheduler_config.max_model_len;
-        let layout: StateLayout = runner.state_layout().clone();
-        let scheduler = Scheduler::new(scheduler_config, layout, arena)?;
         let grammar_masks = grammar_masks.unwrap_or_default();
-        if grammar_factory.is_some() {
-            runner.set_grammar_masks(Arc::clone(&grammar_masks));
-        }
+        let constrained = grammar_factory.is_some();
+        let (startup, ready) = std::sync::mpsc::sync_channel(1);
         let model_id = model_id_of(&model_name, model_fingerprint);
         let worker_tokenizer = Arc::clone(&tokenizer);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
@@ -446,10 +454,29 @@ impl ServingEngine {
         engine
             .metrics
             .arena_total_pages
-            .store(u64::from(scheduler.arena().total_pages), Ordering::Relaxed);
+            .store(u64::from(arena.total_pages), Ordering::Relaxed);
         std::thread::Builder::new()
             .name("ribn-execution".into())
             .spawn(move || {
+                let (scheduler, mut runner) = match prepare(&mut owner).and_then(|runner| {
+                    runner.validate_binding(
+                        &scheduler_config,
+                        &arena,
+                        worker_tokenizer.as_ref(),
+                    )?;
+                    let scheduler =
+                        Scheduler::new(scheduler_config, runner.state_layout().clone(), arena)?;
+                    Ok((scheduler, runner))
+                }) {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        let _ = startup.send(Err(err));
+                        return;
+                    }
+                };
+                if constrained {
+                    runner.set_grammar_masks(Arc::clone(&grammar_masks));
+                }
                 let mut worker = Worker::new(
                     scheduler,
                     runner,
@@ -458,6 +485,9 @@ impl ServingEngine {
                     worker_metrics,
                     grammar_masks,
                 );
+                if startup.send(Ok(())).is_err() {
+                    return;
+                }
                 let result = worker.run();
                 // A successful drain includes runner teardown, not just logical completion.
                 if let Err(err) = &result {
@@ -466,10 +496,14 @@ impl ServingEngine {
                     eprintln!("ribn: execution owner failed: {err}");
                 }
                 drop(worker);
+                drop(owner);
                 if let Ok(Some(receipt)) = result {
                     report.send_replace(Some(receipt));
                 }
             })?;
+        ready
+            .recv()
+            .map_err(|_| RibnError::Execution("execution worker failed during startup".into()))??;
         Ok(engine)
     }
 
@@ -652,9 +686,9 @@ impl ServingEngine {
 }
 
 /// Worker state owned by the single background task.
-struct Worker {
+struct Worker<'a> {
     scheduler: Scheduler,
-    runner: Box<dyn ModelRunner>,
+    runner: Box<dyn ModelRunner + 'a>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     tokenizer: Arc<dyn TokenizerBridge>,
     metrics: Arc<ServerMetrics>,
@@ -665,10 +699,10 @@ struct Worker {
     cancelled_total: u64,
 }
 
-impl Worker {
+impl<'a> Worker<'a> {
     fn new(
         scheduler: Scheduler,
-        runner: Box<dyn ModelRunner>,
+        runner: Box<dyn ModelRunner + 'a>,
         tokenizer: Arc<dyn TokenizerBridge>,
         cmd_rx: mpsc::Receiver<EngineCommand>,
         metrics: Arc<ServerMetrics>,
@@ -1014,7 +1048,7 @@ impl Worker {
     }
 }
 
-impl Worker {
+impl Worker<'_> {
     fn run(&mut self) -> Result<Option<DrainReport>> {
         let mut abandoned = Vec::new();
         loop {
@@ -1060,7 +1094,7 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
+impl Drop for Worker<'_> {
     fn drop(&mut self) {
         self.cmd_rx.close();
         self.fail_all("serving engine worker exited");

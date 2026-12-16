@@ -21,6 +21,12 @@ receiver or exhausted ordinary capacity cancels the request rather than
 blocking the worker. Retaining an unread stream holds admission even after
 execution finishes. This is a count bound, not a byte budget for the process.
 
+Only values crossing into the execution thread must be `Send`. A worker-local
+runner may borrow an owner moved to that thread. Construction waits for
+runner preparation and validation of the scheduler, arena and tokenizer
+binding. On drain, drop the runner before its owner and both before
+publishing the drain receipt.
+
 ### State and settlement
 
 - Validate unique live IDs, sampling controls and the entire requested context
@@ -94,12 +100,13 @@ includes that workspace, not a second copy. Its additional payload is
 40 × 257 × 2,048 BF16 router weights, a 32 MiB cuBLASLt workspace and
 5,162 bytes per row for scores, IDs, coefficients, shared gate and output.
 The shared expert reuses the routed activation and Q8 buffers after rank
-reduction. One preparation fixes the prefill row count (2–33) and accepts
-decode batches up to that capacity. The caller supplies mixed rows,
+reduction. Preparation binds exact GEMM shapes from two rows through the
+configured maximum (at most 33) and accepts decode batches up to capacity.
+The caller supplies mixed rows,
 injection coefficients and four unpublished residual branches per row on
 the same stream. Injection mutates those branches in place. A failed
 enqueue or completion invalidates the candidate, not the last committed
-state. No serving owner yet binds this component to request state.
+state.
 
 The [Qwen4 GDN prefix](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
 reuses one projection, scan and MoE workspace across blocks 0–2. Its
@@ -111,7 +118,7 @@ event before refill. Neither host table is staged in full.
 Each sequence owns three independent GDN histories (32 × 128 × 128 FP32
 matrix entries and three 8,192-channel FP32 convolution rows per layer),
 nine 8,192-channel FP32 PLE history rows and the host token suffix.
-One row advances decode; prefill must match the prepared length. The
+One row advances decode; prefill must fit the prepared capacity. The
 prefix consumes all histories together and updates them in place. Caller
 branches must be unpublished BF16 storage on the weight stream. The
 candidate successor may feed subsequent ordered work but enqueue success
@@ -134,6 +141,14 @@ supplies branch rows and one unpublished FP32 vocabulary row on the weight
 stream. The head reads only the last branch row, including after a prefill
 chunk. Neither the logits nor the in-place continuation are committed by
 enqueue. The caller must observe successful completion before publication.
+
+The single-lane Qwen4 runner reserves the entire fixed continuation as
+one non-cacheable request slot, including dense KV. Scheduler pages grant
+exclusive use, not offsets into the CUDA allocations. Position zero always
+starts empty, even after cancellation or request ID reuse. Other steps must
+match the live request and exact position. A completed or cancelled lane
+may retain its bounded allocation until the next reset or worker teardown.
+No predecessor and replacement history may coexist during reset.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
