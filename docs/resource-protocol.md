@@ -73,6 +73,14 @@ expected split directory and file length, not payload identity. Decoding
 uses caller-owned packed and FP32 row buffers. Neither path changes Gemma
 placement or implements expert spill or GPU lookup kernels.
 
+For the pinned Qwen4 GGUF, the [base decoder upload](../crates/ribn-cuda/src/qwen4.rs)
+checks the encoded payload against a caller-supplied weight allowance before
+allocation. The model filters out the host embedding and prediction block.
+The CUDA owner synchronizes each bounded transfer before staging reuse and
+publishes borrowed tensor views only after the entire upload succeeds.
+Failure drops the partial allocation. Weight residency alone reserves no
+request state or scratch and does not authorize admission.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

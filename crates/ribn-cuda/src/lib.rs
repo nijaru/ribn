@@ -4,6 +4,8 @@
 #![cfg_attr(not(feature = "cuda"), forbid(unsafe_code))]
 
 pub mod ops;
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+pub mod qwen4;
 pub mod runner;
 
 pub use ops::{CudaGpuOps, LaunchArg, PendingLaunch};

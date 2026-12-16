@@ -100,7 +100,8 @@ Both local shard SHA-256 hashes also matched the pinned LFS records
 
 With just the n-gram table off device, packed weights occupy **19.10 GiB**.
 Excluding ordinary input embeddings and the optional prediction block as well
-leaves **18.22 GiB**. These are placement scenarios, not allocation totals.
+leaves **18.22 GiB**. These are payload sizes; see the [native CUDA
+measurement](#native-cuda-base-weight-residency) for actual residency.
 The [PLE reader](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/ple.cpp)
 chooses host I/O separately from [embedding placement](https://github.com/sfumato-ai/seppia/blob/cc104b51f6cabe5180c8434df74a84635dafb7df/src/models/qwen4/load.cpp).
 Measure repacking, staging, driver allocations, recurrent state, indexer, KV
@@ -1197,6 +1198,42 @@ capture variables above, run:
 cargo test --release --locked -p ribn-models --test qwen4_prefill \
   prefill_boundary_state -- --ignored --nocapture
 ```
+
+### Native CUDA base weight residency
+
+The [CUDA loader](../crates/ribn-cuda/src/qwen4.rs) keeps all 40 base
+blocks, including all routed experts and the output head, in one packed
+allocation. The [shard reader](../crates/ribn-models/src/arch/qwen4/shard.rs)
+excludes the host token embedding and prediction block 40. The second shard
+(PLE table) is not opened. No model forward, helper process or engine
+admission is involved.
+
+After verifying both shard hashes as above, set `RIBN_QWEN4_SHARD` to
+the first shard and use an idle Linux CUDA device:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::tests::resident_base -- --ignored --exact --nocapture
+```
+
+On the RTX 4090 the test rejected a weight allowance one byte short,
+then uploaded **19,561,755,136 bytes (18.22 GiB)** in 4.57 s with an
+8 MiB host buffer. File cache state was uncontrolled. It read back all
+880 tensors byte for byte, then checked gate, up and down slices against
+the separate CPU expert reader at (layer, ID) (0, 0) and (39, 255).
+
+| Phase | CUDA free bytes | Process peak RSS (KiB) |
+| --- | ---: | ---: |
+| Context and stream ready | 24,856,231,936 | 183,696 |
+| Upload complete | 5,293,998,080 | 228,852 |
+| After verification, drop and stream synchronization | 24,856,231,936 | 239,300 |
+
+Device-wide `nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits`
+peaked at 19,084 MiB over 93 samples (100 ms sleep between queries).
+RSS is Linux `VmHWM`, not system file cache. The **4.93 GiB free** after
+upload is a snapshot, not a request budget. Kernel modules, alternative
+weight layouts, scratch, live continuation, output buffers and the host
+lookup path still need a joint execution measurement.
 
 ### Hybrid continuation state
 
