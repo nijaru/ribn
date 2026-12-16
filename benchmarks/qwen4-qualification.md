@@ -1065,6 +1065,45 @@ chunk cores and carry, and both 32+32 and 64-row head-only schedules
 remained bit-exact. These measurements include external probes and do
 not establish native GPU serving performance.
 
+### Routed expert reuse
+
+At `f686fde`, trace each successful `Shard::expert(layer, Some(id))` in
+`Sequence::forward` with its token position and elapsed time. Use the
+capture-free example above, output limit 16, and the following raw prompts:
+
+- France: `760 6511 314 9338 369`
+- Code: `727 884 7 64 11 292 1590 198 262 460`
+- Counting: `16 11 220 17 11 220 18 11 220 19 11`
+
+Each selection reads three packed matrices totaling 1,703,936 bytes.
+During prefill, [grouping by expert](../crates/ribn-models/src/arch/qwen4/experts.rs)
+loads each distinct (layer, expert) once per call. Results return to their
+original token and rank before reduction. This holds one routed expert at
+a time and at most 2 MiB of BF16 output slots for 64 prompt rows.
+
+| Prompt | Prefill loads before → grouped | Warm loader replay before → grouped | Median routed read time per decode step |
+| --- | ---: | ---: | ---: |
+| France | 1,600 → 1,021 | 200 → 137 ms | 147 ms |
+| Code | 3,200 → 1,288 | 355 → 176 ms | 125 ms |
+| Counting | 3,520 → 1,251 | 389 → 171 ms | 107 ms |
+
+For loader replay, read and drop each expert in trace order or sorted
+distinct order with the same shard handle, no compute. Warm once in trace
+order, then take the median of three interleaved passes per order. This
+measures host loading, not physical disk bandwidth. Whole-process timings
+for one generated token changed direction across default and eight-thread
+runs; **no end-to-end speedup established**. All three 16-token outputs
+matched the original runs. Both 32+32 and 64-row head-only gates stayed
+bit-exact.
+
+**No persistent expert cache.** Across 15 decode steps per prompt, expert
+loading accounted for 9–11% of aggregate decode time. Simulating a separate
+16-entry LRU per layer from an empty cache through prefill and decode
+would retain up to 1.02 GiB of packed data. Of 4,800 decode selections,
+2,882, 2,177 and 3,494 would hit respectively. Their recorded load times
+sum to only 48, 35 and 58 ms per step on average. These are trace estimates,
+not measured savings. Revisit for longer histories or a different placement.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

@@ -5,8 +5,8 @@ use super::{
     Math, Pointwise,
     decode::{AttentionHistory, Matrix, convolve, gate_core, recurrent},
     experts::{
-        Branches, Expert, Hidden, Mixer, OutputHead, Router, combine, combine_prefill, inject,
-        prefill_routed_update,
+        Branches, Expert, Hidden, Mixer, OutputHead, Router, add_shared, combine, inject,
+        prefill_grouped,
     },
     ple::{Ple, PleState},
     prefill::{GdnRow, chunked_gdn},
@@ -206,34 +206,35 @@ impl Sequence<'_> {
             let (inputs, injects) = mix(&block.feed_forward, &states, batch, math)?;
             let router = &block.router;
             let shared = &block.shared;
-            let scores = kernels.as_mut().map(|k| k.router(router, &inputs));
-            if let Some(rows) = &scores
-                && rows.len() != inputs.len()
-            {
-                return Err(RibnError::InvalidArgument(
-                    "wrong Qwen4 router row count".into(),
-                ));
-            }
-            let shared_rows = kernels
-                .as_mut()
-                .filter(|_| tokens.len() == 64)
-                .map(|k| shared.fp8_shared(k.fp8(), &inputs, math));
-            for (i, ((state, x), add)) in states.iter_mut().zip(&inputs).zip(injects).enumerate() {
-                let load = |id| self.shard.expert(layer, Some(id));
-                let update = if let Some(rows) = &scores {
-                    let routing = router.dispatch_prefill(x, rows[i], math)?;
-                    if let Some(shared) = &shared_rows {
-                        let update = prefill_routed_update(x, &routing, math, load)?;
-                        let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit());
-                        std::array::from_fn(|j| bits(gate.mul_add(bf(shared[i][j]), bf(update[j]))))
+            let load = |id| self.shard.expert(layer, Some(id));
+            if let Some(k) = &mut kernels {
+                let scores = k.router(router, &inputs);
+                if scores.len() != inputs.len() {
+                    return Err(RibnError::InvalidArgument(
+                        "wrong Qwen4 router row count".into(),
+                    ));
+                }
+                let selections = inputs
+                    .iter()
+                    .zip(scores)
+                    .map(|(x, row)| router.dispatch_prefill(x, row, math))
+                    .collect::<Result<Vec<_>>>()?;
+                let sums = prefill_grouped(&inputs, &selections, math, load)?;
+                let shared_rows =
+                    (tokens.len() == 64).then(|| shared.fp8_shared(k.fp8(), &inputs, math));
+                for (i, (state, add)) in states.iter_mut().zip(injects).enumerate() {
+                    let update = if let Some(rows) = &shared_rows {
+                        let gate = Pointwise::Sigmoid.scalar(math, selections[i].shared_logit());
+                        std::array::from_fn(|j| bits(gate.mul_add(bf(rows[i][j]), bf(sums[i][j]))))
                     } else {
-                        combine_prefill(x, batch, &routing, shared, math, load)?
-                    }
-                } else {
-                    let routing = router.dispatch(x, math)?;
-                    combine(x, &routing, shared, math, load)?
-                };
-                inject(state, &update, add);
+                        add_shared(&inputs[i], batch, &selections[i], shared, &sums[i], math)?
+                    };
+                    inject(state, &update, add);
+                }
+            } else {
+                let routing = router.dispatch(&inputs[0], math)?;
+                let update = combine(&inputs[0], &routing, shared, math, load)?;
+                inject(&mut states[0], &update, injects[0]);
             }
         }
         let mixed = self.head.mix_with(states.last().unwrap(), math)?;
