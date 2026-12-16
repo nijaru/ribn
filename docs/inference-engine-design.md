@@ -371,6 +371,53 @@ prompt splits, then measure peer latency and useful throughput. No prefix
 reuse, asynchronous submission or new scheduling policy is required for
 this experiment.
 
+### Computational foundation
+
+Build the engine first. Keep reusable computation independent of request
+identity, token scheduling, HTTP and checkpoint naming. Start at the smallest
+useful boundary: a region of computation with known inputs, outputs and
+resource needs. Keep it local until another real caller needs it. Neither a
+public tensor API nor a graph compiler is required to run a native model.
+
+| Decision | Owner |
+| --- | --- |
+| Which rows advance, what history means, which results are needed, whether prior state must survive | Ribn workload and model |
+| Logical shapes, decoded meaning of packed values, permitted arithmetic and state transitions | Mathematical definition of the region |
+| Compatible kernels, physical layouts, conversions, workspace and submission order | Backend preparation |
+| Permission to bind or overwrite storage, completion and retirement | Existing [execution owner](resource-protocol.md), including external implementations |
+
+A program describes reusable execution; an instance binds resident weights
+and execution resources. Each invocation binds actual rows, state and output
+destinations. These are lifetimes, not a requirement for three new Rust types.
+Before accepting work, account for resident representations, temporary
+repacking peaks, per-flight scratch, state and retained outputs. Reject an
+unsupported binding or return a smaller feasible range before submission;
+never silently expand packed weights or grow an admitted workspace.
+
+**Two examples that constrain the design:**
+
+- [Qwen4 decoder](../crates/ribn-cuda/src/qwen4/block/decoder.rs) runs the
+  head even when the [runner](../crates/ribn-cuda/src/qwen4/runner.rs)
+  skips copying scores. A state-only prefill plan could omit the head, but
+  must preserve recurrent and attention updates. An emitting plan needs
+  the requested rows. Neither plan implies that the head explains decode
+  latency. In-place state updates require permission to consume the old
+  state; an input/output pair alone does not promise rollback.
+- [Routed projection](../crates/ribn-cuda/src/qwen4/routed.rs) reuses Q8
+  scratch after gate/up consumes it; prefill requantizes the activation,
+  while decode feeds the activation directly to the down projection.
+  Keep the whole sequence selectable as one region. An overlapping plan
+  must order the last read before overwrite or budget separate scratch.
+  A retained result must not silently change on the next invocation.
+
+For new NVIDIA kernels consider CUDA Rust first, under the existing
+[migration gates](cuda-rust-migration.md). Keep qualified vendor and native
+alternatives. Share mathematical contracts where they hold, not a physical
+instruction set: Metal and CPU can choose different encodings and schedules.
+A prepared external executor may replace a whole region or program without
+wrapping each operation in a Ribn tensor. See the [source comparison](competitive-design.md)
+and [extraction criteria](roadmap.md#when-to-extract-a-library).
+
 ### Backend-native optimized execution
 
 Prioritize scalable prefill GEMM, tiled attention, packed/ragged work and persistent
