@@ -21,6 +21,13 @@ compare vLLM, SGLang or TensorRT-LLM only on matched checkpoints, precision,
 hardware and workloads. Apply the [benchmark methodology](README.md) to
 each comparison.
 
+At `3f4c934b9534bc311f8cc3ed8259e6c58455ac91`, llama.cpp recognizes the
+shard's [`qwen4exp` architecture](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/src/models/qwen4exp.cpp)
+and parses PLE metadata. Its [CUDA quantized matrix-vector path](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmvq.cu#L790-L826)
+uses device IDs to select expert weights independently of output slots.
+That is a useful layout reference, not evidence that this split artifact
+loads, fits or runs at a particular speed in llama.cpp.
+
 ## Release snapshot (2026-12-04)
 
 | Reference | Revision and relevance |
@@ -1234,6 +1241,46 @@ RSS is Linux `VmHWM`, not system file cache. The **4.93 GiB free** after
 upload is a snapshot, not a request budget. Kernel modules, alternative
 weight layouts, scratch, live continuation, output buffers and the host
 lookup path still need a joint execution measurement.
+
+### Native CUDA routed experts
+
+[Ribn's CUDA branch](../crates/ribn-cuda/src/qwen4/routed.rs) consumes
+BF16 hidden rows and eight device-resident (byte ID, FP32 weight) pairs
+per row. IDs select resident matrices; results stay in router rank order.
+Each row is quantized once for all eight gate/up projections. Prefill
+requantizes the SwiGLU activations for down projection and reduces in rank
+order. Decode consumes BF16 activations directly and sums even and odd
+ranks separately. The caller chooses the phase independently of batch size.
+
+On the RTX 4090, all 40 layers matched the pinned Seppia captures bit for
+bit on fixed inputs:
+
+- Four-row prefill: 655,360 BF16 activations, 2,621,440 down values and
+  327,680 routed outputs. Seppia groups activations by expert ID, so the
+  check compares whole activation rows within each ID, then requires exact
+  slot order for down and exact token order for the sum.
+- Decode positions 0, 3 and 6: 245,760 routed outputs, both individually
+  and as a single three-row decode batch. These are independent captured
+  inputs, not a replay of continuation state.
+
+Under `RIBN_QWEN4_CAPTURE`, put the four-token `--prefill-moe` capture
+in `capture-prefill/` and the seven-position reset decode capture in
+`capture-decode/`. To generate the latter, use the cold procedure with a
+disposable copy of [the capture tool](qwen4_capture.py): extend the cold
+position limit from 4 to 6 and the cold input count from 6 to 8 before
+instrumenting. The default five-position cold capture lacks position 6.
+Set `RIBN_QWEN4_SHARD` as in the weight gate. No helper process runs during
+this test.
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::routed::tests::resident_routes -- --ignored --exact --nocapture
+```
+
+The test reuses 198,656 workspace bytes across layers. It checks a
+one-byte-short allowance and rejects an invalid layer and a missing ID.
+It does not compute router decisions, the shared expert or branch injection,
+and does not establish end-to-end speed or serving capacity.
 
 ### Hybrid continuation state
 

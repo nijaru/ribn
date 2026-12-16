@@ -81,6 +81,14 @@ publishes borrowed tensor views only after the entire upload succeeds.
 Failure drops the partial allocation. Weight residency alone reserves no
 request state or scratch and does not authorize admission.
 
+The [Qwen4 routed branch](../crates/ribn-cuda/src/qwen4/routed.rs) borrows
+those weights and reserves 49,664 bytes per row of workspace capacity:
+4,608 for reusable Q8 groups, 8,192 for BF16 activations, 32,768 for rank
+slots and 4,096 for output. Input rows, router IDs and coefficients are
+caller-owned views on the same stream. The output borrows the workspace;
+enqueuing kernels does not establish completion. Reuse follows stream order
+and publication requires a successful completion check.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and
