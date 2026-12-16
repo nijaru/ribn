@@ -205,6 +205,12 @@ impl Router {
             shared: convert(shard.floats(layer, "ffn_gate_inp_shexp", &[2048])?),
         })
     }
+    /// Decode-order BF16 dot products before expert selection or normalization.
+    #[must_use]
+    pub fn scores(&self, x: &Hidden) -> [f32; 256] {
+        router_scores(x, self.weights.as_chunks::<2048>().0.try_into().unwrap())
+    }
+
     pub fn dispatch(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Routing> {
         route(
             x,
@@ -222,26 +228,53 @@ pub fn route(
     shared: &Hidden,
     math: &mut Math<'_>,
 ) -> Result<Routing> {
-    let dot = |w: &Hidden| {
-        x.as_chunks::<256>()
-            .0
-            .iter()
-            .zip(w.as_chunks::<256>().0)
-            .map(|(x, w)| {
-                let lanes: [f32; 32] = std::array::from_fn(|i| {
-                    (i * 8..i * 8 + 8).fold(0., |acc, j| bf(x[j]).mul_add(bf(w[j]), acc))
-                });
-                tree_sum(lanes)
-            })
-            .sum::<f32>()
-    };
-    let mut scores: Vec<_> = router.iter().map(dot).enumerate().collect();
-    let shared_logit = round(dot(shared));
-    if !shared_logit.is_finite() || scores.iter().any(|(_, s)| !s.is_finite()) {
-        return Err(RibnError::Execution("non-finite Qwen4 router".into()));
+    let scores = router_scores(x, router);
+    let shared_logit = round(router_dot(x, shared));
+    if !shared_logit.is_finite() {
+        return Err(RibnError::Execution("non-finite Qwen4 shared gate".into()));
     }
-    scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    let mut experts: [(usize, f32); 8] = scores[..8].try_into().unwrap();
+    Ok(Routing {
+        experts: select_decode(scores, math)?,
+        shared_logit,
+    })
+}
+
+fn router_dot(x: &Hidden, w: &Hidden) -> f32 {
+    x.as_chunks::<256>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<256>().0)
+        .map(|(x, w)| {
+            let lanes: [f32; 32] = std::array::from_fn(|i| {
+                (i * 8..i * 8 + 8).fold(0., |acc, j| bf(x[j]).mul_add(bf(w[j]), acc))
+            });
+            tree_sum(lanes)
+        })
+        .sum::<f32>()
+}
+
+fn router_scores(x: &Hidden, router: &[Hidden; 256]) -> [f32; 256] {
+    std::array::from_fn(|i| router_dot(x, &router[i]))
+}
+
+fn top_eight(scores: &[f32; 256]) -> [(usize, f32); 8] {
+    let mut ranked: Vec<_> = scores.iter().copied().enumerate().collect();
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    ranked[..8].try_into().unwrap()
+}
+
+fn check_scores(scores: &[f32; 256]) -> Result<()> {
+    if scores.iter().all(|s| s.is_finite()) {
+        Ok(())
+    } else {
+        Err(RibnError::Execution("non-finite Qwen4 router".into()))
+    }
+}
+
+/// Apply decode normalization to fixed router logits.
+pub fn select_decode(scores: [f32; 256], math: &mut Math<'_>) -> Result<[(usize, f32); 8]> {
+    check_scores(&scores)?;
+    let mut experts = top_eight(&scores);
     let best = experts[0].1;
     let mut mass = experts.map(|(_, score)| score - best);
     math(Pointwise::Exp, &mut mass);
@@ -249,10 +282,26 @@ pub fn route(
     for ((_, s), value) in experts.iter_mut().zip(mass) {
         *s = value * inv;
     }
-    Ok(Routing {
-        experts,
-        shared_logit,
-    })
+    Ok(experts)
+}
+
+/// Prefill normalizes all experts before selection, then renormalizes the
+/// selected probabilities in rank order. Both roundings affect BF16 sums.
+pub fn select_prefill(mut scores: [f32; 256], math: &mut Math<'_>) -> Result<[(usize, f32); 8]> {
+    check_scores(&scores)?;
+    let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for s in &mut scores {
+        *s -= best;
+    }
+    math(Pointwise::Exp, &mut scores);
+    let groups: [f32; 8] = std::array::from_fn(|i| tree_sum(scores.as_chunks::<32>().0[i]));
+    let inv = tree_sum(groups).recip();
+    let mut experts = top_eight(&scores.map(|s| s * inv));
+    let scale = experts.iter().map(|e| e.1).sum::<f32>().recip();
+    for (_, p) in &mut experts {
+        *p *= scale;
+    }
+    Ok(experts)
 }
 
 /// A single packed `SwiGLU` expert. Shared uses `Q8_0` throughout; routed uses

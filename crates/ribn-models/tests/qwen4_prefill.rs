@@ -9,7 +9,10 @@
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_models::arch::qwen4::{
     Pointwise,
-    experts::{Hidden, Router, combine_prefill, inject, prefill_routed, prefill_routed_update},
+    experts::{
+        Hidden, Router, combine_prefill, inject, prefill_routed, prefill_routed_update,
+        select_decode, select_prefill,
+    },
     shard::Shard,
 };
 use std::path::PathBuf;
@@ -27,6 +30,23 @@ fn decode_sum(down: &[f32], weights: &[f32]) -> Vec<f32> {
         }
     }
     sums.into_iter().map(|[a, b]| bf(bits(a + b))).collect()
+}
+
+#[test]
+fn prefill_breaks_ties_after_rounding_probabilities() {
+    let mut scores = [0.; 256];
+    scores[255] = 1e-9; // exp(-1e-9) rounds to one in FP32.
+    let decode = select_decode(scores, &mut Pointwise::host).unwrap();
+    assert_eq!(decode[0].0, 255);
+    let prefill = select_prefill(scores, &mut Pointwise::host).unwrap();
+    assert_eq!(prefill.map(|(id, _)| id), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(
+        prefill
+            .iter()
+            .all(|(_, w)| w.to_bits() == 0.125f32.to_bits())
+    );
+    scores[100] = f32::NAN;
+    assert!(select_prefill(scores, &mut Pointwise::host).is_err());
 }
 
 #[test]
@@ -1001,7 +1021,9 @@ fn fixed_input_routed_sums() {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     with_probe(|math| {
-        let mut changed = 0;
+        let mut changed = [0usize; 4];
+        let mut weights_changed = [0usize; 4];
+        let mut scores_changed = 0;
         for layer in 0..40 {
             let router = Router::load(&mut shard, layer).unwrap();
             let path = |name: &str| capture.join(format!("0-prefill-moe-{layer}-{name}"));
@@ -1014,10 +1036,22 @@ fn fixed_input_routed_sums() {
                 (x.len(), down.len(), out.len(), ids.len(), weights.len()),
                 (8192, 65536, 8192, 128, 128)
             );
+            let bytes = std::fs::read(path("scores")).unwrap();
+            assert_eq!(bytes.len(), 4096);
+            let scores: Vec<_> = bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b))
+                .collect();
             for pos in 0..4 {
-                let routing = router
-                    .dispatch(&x.as_chunks::<2048>().0[pos], math)
-                    .unwrap();
+                let native = router.scores(&x.as_chunks::<2048>().0[pos]);
+                let reference = scores.as_chunks::<256>().0[pos];
+                scores_changed += native
+                    .iter()
+                    .zip(reference)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
                 let slots: &[Hidden; 8] = down.as_chunks::<2048>().0[pos * 8..pos * 8 + 8]
                     .try_into()
                     .unwrap();
@@ -1025,23 +1059,35 @@ fn fixed_input_routed_sums() {
                 let captured = std::array::from_fn(|i| {
                     f32::from_le_bytes(weights.as_chunks::<4>().0[pos * 8 + i])
                 });
-                for (i, &(id, _)) in routing.experts().iter().enumerate() {
-                    assert_eq!(
-                        id,
-                        u32::from_le_bytes(ids.as_chunks::<4>().0[pos * 8 + i]) as usize
-                    );
-                }
                 assert_eq!(&prefill_routed(slots, &captured).unwrap(), expected);
-                let actual = routing.experts().map(|(_, w)| w);
-                let got = prefill_routed(slots, &actual).unwrap();
-                if got != *expected {
-                    let (n, _) =
-                        compare_hidden(&format!("layer {layer} pos {pos} routed"), &got, expected);
-                    changed += n;
+                // Hold the shared branch out of this routed-only comparison.
+                for (case, routing) in [
+                    select_decode(native, math),
+                    select_prefill(native, math),
+                    select_decode(reference, math),
+                    select_prefill(reference, math),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let experts = routing.unwrap();
+                    for (i, (id, w)) in experts.into_iter().enumerate() {
+                        assert_eq!(
+                            id,
+                            u32::from_le_bytes(ids.as_chunks::<4>().0[pos * 8 + i]) as usize
+                        );
+                        weights_changed[case] += usize::from(w.to_bits() != captured[i].to_bits());
+                    }
+                    let got = prefill_routed(slots, &experts.map(|(_, w)| w)).unwrap();
+                    changed[case] += got.iter().zip(expected).filter(|(a, b)| a != b).count();
                 }
             }
         }
-        println!("fixed input routed differences {changed}/327680");
+        println!("router scores changed {scores_changed}/40960");
+        println!(
+            "native then captured scores, each decode then prefill normalization: weights {weights_changed:?}/1280, routed {changed:?}/327680"
+        );
+        assert_eq!((weights_changed[3], changed[3]), (0, 0));
     });
 }
 

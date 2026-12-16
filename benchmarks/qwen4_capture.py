@@ -349,6 +349,11 @@ def main():
             parser.error("expected pristine pinned moe.cpp")
         moe_lines = moe_source.decode().splitlines(keepends=True)
         moe_lines.insert(358 - 1, MOE_HOOK)
+        if args.prefill_moe:
+            moe_lines.insert(
+                264 - 1,
+                '        if (ribn_moe_save) ribn_moe_save("scores", logits, shape.experts*4);\n',
+            )
     if args.cold:
         driver = args.source / "src/engine/validate.cpp"
         original = driver.read_bytes()
