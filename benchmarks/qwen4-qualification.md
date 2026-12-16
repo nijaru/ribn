@@ -1,11 +1,13 @@
 # Qwen4-35B-A3B qualification
 
-Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
+Qwen4-35B-A3B is Ribn's lead integration workload. Serving is limited to
+raw completions on the pinned UD-IQ4_XS pair.
 The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
 scores match Seppia on the tested short histories. The [single-lane engine
 gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
-decoded output. [Raw HTTP completions](#raw-http-completions) pass; chat encoding remains open. Keep Qwen3.8 and Gemma 4 as separate
+decoded output. [Raw HTTP completions](#raw-http-completions) pass; chat
+encoding remains open. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -26,8 +28,8 @@ At `3f4c934b9534bc311f8cc3ed8259e6c58455ac91`, llama.cpp recognizes the
 shard's [`qwen4exp` architecture](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/src/models/qwen4exp.cpp)
 and parses PLE metadata. Its [CUDA quantized matrix-vector path](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmvq.cu#L790-L826)
 uses device IDs to select expert weights independently of output slots.
-That is a useful layout reference, not evidence that this split artifact
-loads, fits or runs at a particular speed in llama.cpp.
+The [short endpoint control](#short-endpoint-control) ran this revision
+on the same split artifact with FP16 KV. It rejected FP8 KV.
 
 ## Release snapshot (2026-12-04)
 
@@ -1556,6 +1558,80 @@ then disconnects after the first streamed token. The next literal and ID request
 must reproduce the engine's ten-token continuation and usage. A complete SSE
 stream must match and terminate with `[DONE]`. SIGTERM drained the server cleanly.
 This checks recovery, not cancellation latency, peak memory or throughput.
+
+### Short endpoint control
+
+Run [the probe](qwen4_endpoint.py) against an isolated loopback server
+started as [above](#raw-http-completions). Use Python without `-O`.
+For Ribn run `python3 benchmarks/qwen4_endpoint.py --recovery`. Omit
+`--recovery` for an OpenAI-compatible reference with the same model alias,
+port, raw IDs and no prefix reuse. The client opens a fresh connection per
+request. It requires five input tokens, ten greedy output tokens, the
+expected text in ten nonempty pieces, a length finish, usage and `[DONE]`.
+Trial zero warms the endpoint; retain it separately. TTFT starts before
+the POST and ends at the first nonempty piece. Decode rate uses the nine
+intervals between the first and last pieces. Elapsed time includes `[DONE]`.
+
+Ribn `1f6bd76`, release CUDA, RTX 4090, driver 620.85.02, 2026-12-16:
+
+| Metric | Median, ten warm trials | Range |
+| --- | ---: | ---: |
+| TTFT | 118.21 ms | 117.94–118.34 |
+| Decode | 12.472 tokens/s | 12.470–12.475 |
+| Elapsed | 839.90 ms | 839.71–840.15 |
+
+Process start to observed readiness took 21.73 s (250 ms polling, filesystem
+cache uncontrolled). First TTFT was 136.63 ms. From startup through the
+recovery probe, whole-device memory use sampled by `nvidia-smi` every
+100 ms reached 19,316 MiB. Linux process `VmHWM` after recovery was
+813,244 KiB. Neither measure captures all host page cache, and sampling
+can miss transient device peaks. Neither is a capacity guarantee.
+
+In three additional trials, the client held a 128-token stream open until
+metrics showed one running and one waiting request, then disconnected.
+The cancellation count rose by one within 78–83 ms of closing; the queued
+peer returned the expected continuation within 917 ms. Each trial ended
+with no active or waiting requests and all logical pages free, none pending.
+These are client observations, not device release timestamps: a reserved
+history can remain resident. This single-prompt check does not qualify
+sustained pressure, general quality, multi-lane execution or comparative
+goodput. Use the [full gate](#first-qualification-slice) for those claims.
+
+#### llama.cpp reference with different KV precision
+
+On the same 4090, build the [pinned revision](#reference-engines) with
+CUDA 13.4, CMake Release, `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89`.
+After stopping Ribn, start the reference and run the probe without
+`--recovery`:
+
+```sh
+llama-server -m "$RIBN_QWEN4_SHARD" --alias qwen4-35b-a3b \
+  --host 127.0.0.1 --port 18080 -np 1 -c 256 -b 256 -ub 32 -ngl 99 \
+  --fit off -ot '^(per_layer_)?token_embd[.]weight$=CPU' -fa on \
+  -ctk f16 -ctv f16 --no-cache-prompt --cache-ram 0 \
+  --no-mmproj --no-webui --no-warmup
+```
+
+With both cache types set to `f8_e4m3`, the [context check](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/src/llama-context.cpp#L4785)
+rejected `qwen4exp` after weight loading. FP16 KV worked. No drafter
+was configured (default speculative type `NONE`). The server reported
+one slot, 256 context and five evaluated prompt tokens for all eleven
+requests. All ten output pieces matched Ribn on every trial.
+
+| Metric | Median, ten warm trials | Range |
+| --- | ---: | ---: |
+| TTFT | 30.55 ms | 30.26–31.90 |
+| Decode | 152.37 tokens/s | 151.16–152.58 |
+| Elapsed | 89.69 ms | 89.33–91.28 |
+
+Readiness took 5.40 s; first TTFT was 78.52 ms. Whole-device memory
+sampled at 100 ms reached 19,264 MiB; process `VmHWM` was 20,566,524 KiB
+and final RSS 1,265,360 KiB. Do not equate file-backed high water with
+persistent private allocations or rank startup from sequential runs with
+uncontrolled page cache. The two warm medians imply about 80.2 ms versus
+6.6 ms per decode interval. Different KV precision, one short prompt and
+separate runs make this a diagnostic lead, not matched performance or
+evidence about the cause. No reference pressure or cancellation run yet.
 
 ### Single-lane serving engine
 
