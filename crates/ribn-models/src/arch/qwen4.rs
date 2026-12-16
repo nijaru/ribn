@@ -157,35 +157,42 @@ pub fn delta_step(
     log_decay: f32,
     beta: f32,
 ) -> [f32; DIM] {
-    delta_with(state, q, k, v, log_decay, beta, &mut Pointwise::host)
-}
-
-fn delta_with(
-    state: &mut [[f32; DIM]; DIM],
-    q: &[u16; DIM],
-    k: &[u16; DIM],
-    v: &[u16; DIM],
-    log_decay: f32,
-    beta: f32,
-    math: &mut Math<'_>,
-) -> [f32; DIM] {
-    let mut normalize = |x: [f32; DIM], gain: f32| {
-        let scale = gain * Pointwise::Rsqrt.scalar(math, warp_dot(&x, &x) + EPS);
+    let normalize = |x: [f32; DIM], gain: f32| {
+        let scale = gain * Pointwise::Rsqrt.scalar(&mut Pointwise::host, warp_dot(&x, &x) + EPS);
         x.map(|a| a * scale)
     };
     let q = normalize(q.map(bf16_to_f32), SCALE);
     let k = normalize(k.map(bf16_to_f32), 1.);
-    let decay = Pointwise::Exp.scalar(math, log_decay);
+    delta_normalized(state, &q, &k, v, log_decay.exp(), beta)
+}
+
+// The first 32 convolution rows are 16 queries followed by 16 keys.
+// Both groups of value heads share them, but not their decay or state.
+fn qk_norms(conv: &[[u16; DIM]; 64]) -> [f32; 32] {
+    std::array::from_fn(|h| {
+        let x = conv[h].map(bf16_to_f32);
+        warp_dot(&x, &x) + EPS
+    })
+}
+
+fn delta_normalized(
+    state: &mut [[f32; DIM]; DIM],
+    q: &[f32; DIM],
+    k: &[f32; DIM],
+    v: &[u16; DIM],
+    decay: f32,
+    beta: f32,
+) -> [f32; DIM] {
     std::array::from_fn(|j| {
         let row = &mut state[j];
         for x in &mut *row {
             *x *= decay;
         }
-        let correction = beta * (bf16_to_f32(v[j]) - warp_dot(row, &k));
+        let correction = beta * (bf16_to_f32(v[j]) - warp_dot(row, k));
         for (x, key) in row.iter_mut().zip(k) {
             *x = key.mul_add(correction, *x);
         }
-        warp_dot(row, &q)
+        warp_dot(row, q)
     })
 }
 

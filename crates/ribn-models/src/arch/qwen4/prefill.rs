@@ -1,7 +1,7 @@
 //! Differential GDN replay for short prompts in 32-token chunks.
 //! This models a split-FP16 tensor-core evaluation, not the accuracy oracle.
 use super::decode::{Heads, Matrix, aligned_sum};
-use super::{EPS, Math, Pointwise, SCALE, warp_dot};
+use super::{Math, Pointwise, SCALE, qk_norms};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits, f32_to_fp16, fp16_to_f32};
 
 pub struct GdnRow {
@@ -67,10 +67,10 @@ fn product<const N: usize>(a: &[Split; N], b: &[Split; N]) -> f32 {
     sum
 }
 
-fn normalized(x: &[u16; 128], gain: f32, math: &mut Math<'_>) -> [Split; 128] {
-    let row = x.map(bf);
-    let inv = Pointwise::Rsqrt.scalar(math, warp_dot(&row, &row) + EPS) * gain;
-    row.map(|v| split(v * inv))
+fn tile_inverses(rows: &[GdnRow], math: &mut Math<'_>) -> Vec<[f32; 32]> {
+    let mut inv: Vec<_> = rows.iter().map(|r| qk_norms(&r.conv)).collect();
+    math(Pointwise::Rsqrt, inv.as_flattened_mut());
+    inv
 }
 
 const TILE: usize = 32;
@@ -125,9 +125,10 @@ fn incoming(
 pub fn chunked_gdn(rows: &[GdnRow], carry: &mut [Matrix; 32], math: &mut Math<'_>) -> Vec<Heads> {
     let mut cores = vec![[[0; 128]; 32]; rows.len()];
     for (index, (chunk, out)) in rows.chunks(TILE).zip(cores.chunks_mut(TILE)).enumerate() {
+        let inv = tile_inverses(chunk, math);
         for (h, state) in carry.iter_mut().enumerate() {
             let prior = index != 0 || state.as_flattened().iter().any(|&v| v != 0.);
-            scan_head(chunk, out, state, h, prior, math);
+            scan_head(chunk, &inv, out, state, h, prior, math);
         }
     }
     cores
@@ -135,6 +136,7 @@ pub fn chunked_gdn(rows: &[GdnRow], carry: &mut [Matrix; 32], math: &mut Math<'_
 
 fn scan_head(
     rows: &[GdnRow],
+    inv: &[[f32; 32]],
     cores: &mut [Heads],
     state: &mut Matrix,
     h: usize,
@@ -142,14 +144,17 @@ fn scan_head(
     math: &mut Math<'_>,
 ) {
     let n = rows.len();
-    let q: Vec<_> = rows
-        .iter()
-        .map(|r| normalized(&r.conv[h % 16], Q * SCALE, math))
-        .collect();
-    let k: Vec<_> = rows
-        .iter()
-        .map(|r| normalized(&r.conv[16 + h % 16], K, math))
-        .collect();
+    let normalized = |head: usize, gain: f32| {
+        rows.iter()
+            .zip(inv)
+            .map(|(row, scales)| {
+                let scale = scales[head] * gain;
+                row.conv[head].map(|v| split(bf(v) * scale))
+            })
+            .collect::<Vec<_>>()
+    };
+    let q = normalized(h % 16, Q * SCALE);
+    let k = normalized(16 + h % 16, K);
     // Inclusive parallel scan. Descending indices preserve the previous round.
     let mut prefix = [0.; TILE];
     for (t, row) in rows.iter().enumerate() {
@@ -240,6 +245,7 @@ mod tests {
         for (i, (chunk, out)) in rows.chunks(TILE).zip(cores.chunks_mut(TILE)).enumerate() {
             scan_head(
                 chunk,
+                &tile_inverses(chunk, &mut Pointwise::host),
                 out,
                 state.as_mut_slice().try_into().unwrap(),
                 0,
