@@ -1,7 +1,7 @@
 //! Per-layer n-gram embedding update before block 1's attention mixer.
 use super::{
     Math, PleHistory, Pointwise,
-    experts::{Branches, Hidden, normalize_with},
+    experts::{Branches, Hidden, normalize_standalone},
     packed::tree_sum,
     projections::{Int8Row, expanded, int8_project, int8_rows},
     shard::{Kind, Shard},
@@ -176,12 +176,12 @@ impl Ple {
         val: &Hidden,
         math: &mut Math<'_>,
     ) -> Result<()> {
-        let k = normalize_with(
+        let k = normalize_standalone(
             key.as_chunks::<2048>().0.try_into().unwrap(),
             &self.norm_key,
             math,
         );
-        let q = normalize_with(branches, &self.norm_query, math);
+        let q = normalize_standalone(branches, &self.norm_query, math);
         let mut gated = [[0; 2048]; 4];
         for ((dst, k), q) in gated
             .iter_mut()
@@ -191,7 +191,7 @@ impl Ple {
             let g = gate(k, q, math);
             *dst = val.map(|v| bits(bf(v) * g));
         }
-        let normalized = normalize_with(&gated, &self.norm_conv, math);
+        let normalized = normalize_standalone(&gated, &self.norm_conv, math);
         state.apply(next, branches, &gated, &normalized, &self.filter, math)
     }
 }

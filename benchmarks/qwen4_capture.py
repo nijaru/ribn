@@ -358,7 +358,7 @@ def main():
         "--prefill-moe",
         nargs="?",
         type=int,
-        choices=(4, 33),
+        choices=(4, 33, 64),
         const=4,
         help="capture prefill stages for all layers (default 4 tokens; --prefill-tail 4)",
     )

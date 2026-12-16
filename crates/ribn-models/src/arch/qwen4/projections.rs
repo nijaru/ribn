@@ -1,5 +1,6 @@
-//! Packed, single-token CPU projections for the pinned Qwen4 GGUF.
+//! Packed projections for the pinned Qwen4 GGUF.
 //! Inputs and results use BF16 bits, as do the decode and residual paths.
+pub mod fp8;
 use super::{
     decode::{AttentionHeads, AttentionInput, AttentionWeights, GdnInput, GdnWeights, Heads},
     experts::Hidden,

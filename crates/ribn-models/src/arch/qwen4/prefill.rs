@@ -218,44 +218,68 @@ fn scan_head(
 mod tests {
     use super::*;
 
+    fn unit_key_rows(n: usize, coordinate: usize) -> Vec<GdnRow> {
+        (0..n)
+            .map(|_| {
+                let mut conv = [[0; 128]; 64];
+                conv[0][coordinate] = bits(1.);
+                conv[16][coordinate] = bits(1.);
+                GdnRow {
+                    conv,
+                    log_decay: [0.; 32],
+                    beta: [0.; 32],
+                }
+            })
+            .collect()
+    }
+
+    // Only head zero is active in these fixtures.
+    fn scan_two_chunks(rows: &[GdnRow]) -> (Vec<Heads>, Vec<[f32; 128]>) {
+        let mut state = vec![[0.; 128]; 128];
+        let mut cores = vec![[[0; 128]; 32]; rows.len()];
+        for (i, (chunk, out)) in rows.chunks(TILE).zip(cores.chunks_mut(TILE)).enumerate() {
+            scan_head(
+                chunk,
+                out,
+                state.as_mut_slice().try_into().unwrap(),
+                0,
+                i != 0,
+                &mut Pointwise::host,
+            );
+        }
+        (cores, state)
+    }
+
     #[test]
     fn tail_reads_and_corrects_the_previous_chunk() {
-        let mut rows: Vec<_> = (0..33)
-            .map(|_| GdnRow {
-                conv: [[0; 128]; 64],
-                log_decay: [0.; 32],
-                beta: [0.; 32],
-            })
-            .collect();
-        for row in &mut rows {
-            row.conv[0][0] = bits(1.);
-            row.conv[16][0] = bits(1.);
-        }
+        let mut rows = unit_key_rows(33, 0);
         rows[31].beta[0] = 1.;
         rows[31].conv[32][0] = bits(2.);
         rows[32].beta[0] = 0.5;
-        let mut state = vec![[0.; 128]; 128];
-        let state: &mut Matrix = state.as_mut_slice().try_into().unwrap();
-        let mut cores = vec![[[0; 128]; 32]; 33];
-        scan_head(
-            &rows[..32],
-            &mut cores[..32],
-            state,
-            0,
-            false,
-            &mut Pointwise::host,
-        );
-        scan_head(
-            &rows[32..],
-            &mut cores[32..],
-            state,
-            0,
-            true,
-            &mut Pointwise::host,
-        );
+        let (cores, state) = scan_two_chunks(&rows);
         assert_eq!(cores[31][0][0], bits(2. * SCALE));
         assert_eq!(cores[32][0][0], bits(SCALE));
         assert!((state[0][0] - 1.).abs() < 1e-5);
+    }
+
+    #[test]
+    fn full_second_chunk_combines_prior_state_and_interacting_updates() {
+        // One active coordinate in the second 64-key tile. In the unit-key
+        // limit each correction averages the decayed state with the value.
+        let mut rows = unit_key_rows(64, 97);
+        rows[31].beta[0] = 1.;
+        rows[31].conv[32][0] = bits(8.);
+        rows[32].log_decay[0] = -std::f32::consts::LN_2;
+        rows[32].beta[0] = 0.5;
+        rows[32].conv[32][0] = bits(2.);
+        rows[48].beta[0] = 0.5;
+        rows[48].conv[32][0] = bits(-1.);
+        rows[63].log_decay[0] = -std::f32::consts::LN_2;
+        let (cores, carry) = scan_two_chunks(&rows);
+        for (t, expected) in [(31, 8.), (32, 3.), (47, 3.), (48, 1.), (62, 1.), (63, 0.5)] {
+            assert_eq!(cores[t][0][0], bits(expected * SCALE), "token {t}");
+        }
+        assert!((carry[0][97] - 0.5).abs() < 1e-5);
     }
 
     #[test]

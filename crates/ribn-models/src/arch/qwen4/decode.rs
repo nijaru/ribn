@@ -89,6 +89,18 @@ pub fn recurrent_core(
 ) {
     convolve(weights, input, history, conv, math);
     let (log_decay, beta) = weights.gates(input, math);
+    recurrent_update(state, conv, &log_decay, &beta, core, math);
+}
+
+/// Replay one delta update independently of projection and convolution arithmetic.
+pub fn recurrent_update(
+    state: &mut [Matrix; 32],
+    conv: &[[u16; 128]; 64],
+    log_decay: &[f32; 32],
+    beta: &[f32; 32],
+    core: &mut Heads,
+    math: &mut Math<'_>,
+) {
     for h in 0..32 {
         // The second group of 16 value heads reuses the same 16 Q/K heads.
         let key = h % 16;
@@ -400,11 +412,8 @@ impl AttentionHistory {
             }
             math(Pointwise::Exp2, active);
             for (lane, mass) in masses.iter_mut().enumerate() {
-                *mass *= alpha;
-                for base in [0, 16] {
-                    let i = base + 2 * lane;
-                    *mass += p[i] + p[i + 1] + p[i + 8] + p[i + 9];
-                }
+                let partial = |i: usize| p[i] + p[i + 1] + p[i + 8] + p[i + 9];
+                *mass = alpha.mul_add(*mass, partial(2 * lane)) + partial(16 + 2 * lane);
             }
             let weights = p.map(|x| bf(bits(x)));
             for (j, sum) in sums.iter_mut().enumerate() {
