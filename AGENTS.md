@@ -27,7 +27,9 @@ Qwen3.8 a control. Use qualified vendor kernels where they win.
 - Before retrying rejected kernels, read the relevant
   [Qwen3.8](benchmarks/qwen-prefill-qualification.md) or
   [Gemma](docs/roadmap.md#conditional-work-and-known-non-promotions) evidence.
-  Qwen GDN chunk scan stays opt-in while the full-model gate fails.
+  The Qwen3.8 GDN chunk scan stays opt-in while its full-model gate fails.
+  For [Qwen4](benchmarks/qwen4-qualification.md), distinguish numerical
+  reference checks from native CUDA gates and serving qualification.
 - On `ssh desktop`, check GPU utilization before launching and serialize full-model
   tests. Use `ssh desktop bash -s` for multiline scripts (login shell is fish).
   Preserve untracked `cuda-rust-probe/simt/*`. Profiler counters currently require
