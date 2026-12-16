@@ -903,6 +903,43 @@ This covers dense attention and two internal GDN chunks in one prefill
 call. It does not test splitting a request across prefill calls, sparse
 attention, free generation or serving performance.
 
+### Separate prefill calls
+
+**Passed on the same RTX 4090 and pinned GGUF.** The reference recorded
+`(start, rows)` pairs `(0, 32)` and `(32, 32)` inside its prefill loop. Ribn
+made two separate calls to [Sequence::prefill](../crates/ribn-models/src/arch/qwen4/sequence.rs)
+followed by three calls to `decode`. The final prompt head and all three
+teacher-forced heads matched bit for bit: four mixed rows, 993,280 logits
+and zero KL at positions 63–66. No intermediate values were available to
+the model. The one-call 4-, 33- and 64-row sequences passed through the
+same model API, and their fixed-input stage checks passed separately.
+
+Use the same `--prompt-tokens 64` capture recipe as above in a fresh tree.
+Add `--prefill-chunk 32` to the reference run, keeping `--prefill-tail 4`.
+Point `RIBN_QWEN4_CAPTURE` at the resulting directory. The split test
+requires the exact two rows in `prefill.tsv`, not just the CLI option.
+Keep both shard variables and the pointwise and router probes set.
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  split_then_decode -- --ignored --exact --nocapture
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  failed_prefill_discards_partial_history -- --ignored --exact
+```
+
+The two schedules are **not interchangeable**. On identical token IDs,
+246,039 of 248,320 reference logits at position 63 differed in bits between
+32+32 and 64. The 32-row calls use packed dense projections rather than
+the 64-row FP8 path. Match the reference schedule before judging drift.
+
+The synchronous sequence owns all 30 GDN carries and convolution histories,
+ten attention histories, PLE history and position. Each call consumes the
+old sequence and returns its successor only on success. The host-only
+failure check supplies missing router rows after layer zero updates its
+GDN state, then opens a fresh sequence at position zero. This is not a
+serving executor: it reloads layer weights on each call and still relies
+on external probes for device arithmetic.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

@@ -94,10 +94,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    each match 993,280 logits at prefill and three teacher-forced positions
    without restoring intermediates. The last case checks two full GDN chunks
    and FP8 dense projections on the pinned GGUF. Keep recurrence as the
-   accuracy oracle. These are numerical tests with CUDA probes, not a model
-   runner. Next separate the model's continuation state from the test harness
-   and check a request split across prefill calls against a reference with
-   the same split. Preserve the head-only sequence gate.
+   accuracy oracle. The synchronous model now owns continuation state:
+   [32+32 prefill calls](../benchmarks/qwen4-qualification.md#separate-prefill-calls)
+   and three decode calls matched the same-split reference exactly. The
+   one-shot 64-row reference differs. Next run a short greedy continuation
+   from the packed shards without test captures, feeding the model's own
+   tokens back through decode. Keep the schedule-matched head-only gate.
+   Layer loading per call and external CUDA probes still block serving.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
