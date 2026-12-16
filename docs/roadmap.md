@@ -7,6 +7,10 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
+Lead with the [Qwen4 integration milestone](#decision-milestones). The open
+Gemma quality and performance gates below remain regression controls, not
+prerequisites for starting Qwen4.
+
 1. Resolve remaining per-question losses against vLLM. The
    [clean-cache replay](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
    verified the input IDs at the Ribn runner and isolated a paged-attention
@@ -70,9 +74,8 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    mixed batches, verify served IDs, and stress cancellation and memory
    recovery under load. The one-GPU backlog test does not cover these.
 4. Use Qwen4-35B-A3B as the lead integration workload and flagship risk;
-   do not defer it behind more Gemma-only micro-optimization. Start the
-   [quantized reference preflight](../benchmarks/qwen4-qualification.md#local-quantized-reference)
-   alongside Gemma regression work. The 24 GiB 4090 cannot hold BF16 or FP8
+   use the [quantized reference](../benchmarks/qwen4-qualification.md#local-quantized-reference)
+   to check the model-wide path. The 24 GiB 4090 cannot hold BF16 or FP8
    weights, but that does not rule out mixed host/device IQ4 execution.
    Qualify those configurations separately. State descriptors and Qwen3.8
    results do not establish Qwen4 support. The host scheduler can own
@@ -106,13 +109,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    removed 3,750 probe calls per decode step but cut ten-token wall time
    by only 2.5%. [Grouping prompt rows by expert](../benchmarks/qwen4-qualification.md#routed-expert-reuse)
    removed 36–64% of expert loads on three short prompts without establishing
-   an end-to-end speedup. Leave decode experts uncached. The opt-in
+   an end-to-end speedup. The reference runner loads decode experts on
+   demand; this does not decide backend weight placement. The opt-in
    [CUDA decode expert](../benchmarks/qwen4-qualification.md#packed-cuda-decode-expert)
    matched both head-only schedules but lost with unrestricted CPU affinity.
-   Next remove the 545 MB of packed weight traffic through the helper pipe
-   per decode step. Compare in-process execution against both paths with
-   matched CPU affinity, including loading and transfers. External probes
-   still block serving.
+   The helper transfers 545 MB of weights per decode step. That cost belongs
+   to the reference harness; it does not establish a serving bottleneck.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
@@ -724,10 +726,19 @@ prove ordering; an early shared-read fence must not release model state.
 
 ### Decision milestones
 
-For Qwen4, first show that a pinned reference can load the intended configuration
-within a measured capacity envelope, then capture processor IDs and common-history
-outputs. Use that evidence to choose a model-local native or prepared execution
-slice. Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
+**Qwen4: integrate bounded text prefill and continued decode under Ribn’s
+existing Rust serving owner.** Use the [first qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
+to check the pinned configuration, processor IDs and common-history outputs.
+Fill gaps in the baseline before choosing native or prepared execution.
+Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
+
+Start with a [placement budget](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
+for packed weights, host tables, continuation state and scratch. Measure peak
+host and device usage through loading and execution. Show how the backend
+owns buffers through completion and how the engine retires a request after
+success or cancellation. Keep the greedy example and probes as numerical
+controls. Change them when a missing check blocks integration or the work
+transfers to the model-wide path, not to improve standalone timings.
 
 If multi-sequence work still launches serial model forwards, fix
 physical lanes before retuning scheduler policy. If executable
