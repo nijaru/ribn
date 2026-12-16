@@ -98,8 +98,10 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    and routed sums restores exact logits through decode +1 only. [Restoring
    GDN carry as well](../benchmarks/qwen4-qualification.md#router-weights-and-continuation-carry)
    restores all three decode rows. On fixed expert rows, router weights alone
-   change 116 BF16 sums. Next separate router dot-product and softmax rounding
-   on fixed inputs, then measure the effect on the unmodified sequence gate.
+   change 116 BF16 sums. Prefill normalization alone leaves 111 differences;
+   matching the BF16 GEMM scores as well removes all of them. Next reproduce
+   the prefill router GEMM from Ribn inputs without captured scores and
+   measure both changes on the teacher-forced sequence gate.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

@@ -632,20 +632,35 @@ cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
   --ignored --nocapture --test-threads=1 fixed_input_routed_sums prefill_restored_boundary
 ```
 
-- **Router weights:** With captured MoE inputs and down rows, CUDA pointwise
-  math reproduced all ordered expert IDs. Captured weights reproduced every
-  routed sum. Changing only the weights to Ribn's decode-order calculation
-  changed 116 of 327,680 BF16 elements, first at layer 1, position 3 (two
-  elements, max absolute difference 4.77e-7). This isolates an error before
-  expert selection changes, not its share of the final KL.
-- **Continuation:** With both prefill projections and routed sums replaced,
-  decode +2 first diverged at layer 17 and +3 at layer 5. Both GDN layers
-  had matching mixer inputs but different output projections (182 and 337
-  elements respectively). Restoring only the 30 GDN carries in addition,
-  once before decode +1, reproduced every post-layer branch at all seven
-  positions and all 993,280 checked logits exactly. KV, convolution history
-  and PLE remained Ribn's. This is a regression check for decode from a
-  controlled boundary, not a pass for Ribn's own prefill.
+**Router weights.** Regenerate `--prefill-moe` captures that lack
+`0-prefill-moe-<layer>-scores`. The probe saves all 256 FP32 scores per
+token immediately after the BF16 GEMM, before expert selection. On the
+RTX 4090 (CUDA 13.4.92, GCC 16), 36,706 of 40,960 scores differed bitwise
+from Ribn's decode-order dot products. All four combinations below reproduced
+the ordered expert IDs on the same MoE inputs and down rows. Counts are
+bitwise differences from the capture across 40 layers and four tokens.
+
+| Scores | Normalization | FP32 weights / 1,280 | BF16 routed sums / 327,680 |
+| --- | --- | ---: | ---: |
+| Ribn decode | Decode | 1,132 | 116 |
+| Ribn decode | Prefill | 1,146 | 111 |
+| Captured GEMM | Decode | 701 | 20 |
+| Captured GEMM | Prefill | 0 | 0 |
+
+Decode normalizes the top eight logits. Prefill normalizes all 256, selects
+eight rounded probabilities, then renormalizes in rank order. The test
+requires exact weights and sums with captured scores and prefill normalization.
+The effects are not additive. This does not measure how much either change
+would reduce sequence KL; the sequence replay still uses decode routing.
+
+**Continuation:** With both prefill projections and routed sums replaced,
+decode +2 first diverged at layer 17 and +3 at layer 5. Both GDN layers
+had matching mixer inputs but different output projections (182 and 337
+elements respectively). Restoring only the 30 GDN carries in addition,
+once before decode +1, reproduced every post-layer branch at all seven
+positions and all 993,280 checked logits exactly. KV, convolution history
+and PLE remained Ribn's. This is a regression check for decode from a
+controlled boundary, not a pass for Ribn's own prefill.
 
 ### Fixed-input boundary replay
 
