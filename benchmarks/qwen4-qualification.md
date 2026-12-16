@@ -706,7 +706,7 @@ from the batched replay above, run:
 
 ```sh
 cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
-  --ignored --nocapture --test-threads=1 prefill_gemm_projection_controls prefill_bf16_pv_controls
+  --ignored --nocapture --test-threads=1 prefill_gemm_projection_controls
 ```
 
 These controls replace only the listed prompt projections. Ribn computes
@@ -720,8 +720,8 @@ first branch mismatch without substitutions was at GDN layer 1, position 2
 | FP32 | GDN | 37 | 0.00441 | 0.00768 | 0.00879 | 0.01558 |
 | FP32 | Attention | 51 | 0.01562 | 0.00908 | 0.01265 | 0.02706 |
 | Either | Both | 0 | 0 | 0 | 0.00743 | 0.01225 |
-| BF16 | None | 47 | 0.02513 | 0.01139 | 0.04569 | 0.04081 |
-| BF16 | GDN | 4 | 0.001016 | 0.001167 | 0.00887 | 0.01172 |
+| BF16 only (`014255d`) | None | 47 | 0.02513 | 0.01139 | 0.04569 | 0.04081 |
+| BF16 only (`014255d`) | GDN | 4 | 0.001016 | 0.001167 | 0.00887 | 0.01172 |
 
 Restoring both projections keeps all prompt branches exact. Before replacing
 those outputs, 1,892 GDN values differed across 12/120 rows. Attention
@@ -729,12 +729,49 @@ differed in 44,195 values across 30/40 rows with FP32 weights, versus 320
 values in one row with BF16 weights. With GDN restored, the latter first
 diverged at layer 27, position 2 and changed expert selection at layer 32.
 
-The BF16 control rounds the unnormalized numerator weights only. The short
-decode algorithm assigns tokens to four warps, so the merge weights represent
-individual tokens only through four keys. This control rejects longer histories
-and leaves decode unchanged. It still misses KL < 0.001 even at prefill with
-GDN restored. Neither the smaller fixed-input error nor the exact first two
-heads with both projections restored qualifies a sequence.
+The `prefill_bf16_pv_controls` experiment at `014255d` rounded only the
+unnormalized numerator weights. It missed KL < 0.001 even at prefill with
+GDN restored. The four-token control below replaces that approximation.
+
+### Four-token attention and GDN core isolation
+
+Regenerate `--prefill-moe` captures that lack `0-prefill-1-core` or
+`0-prefill-27-heads`. With the same two probes and shards, run:
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
+  --ignored --nocapture --test-threads=1 prefill_projection_stages \
+  prefill_gdn_core_controls prefill_restored_core_and_carry
+```
+
+**Attention:** With captured mixer outputs, BF16 numerator rounding alone
+left five head values different. One at layer 27, position 2 changed 320
+projected values. Modeling eight-product QK accumulation alone on top of
+that rounding left two head differences but no projection differences.
+Modeling both QK and PV accumulation and summing adjacent FP32 probability
+pairs matched all 163,840 head and 81,920 projection values bitwise. The
+control handles up to four keys and leaves decode unchanged.
+
+**GDN:** All 30 layers matched convolution, log decay and update weights
+bitwise. The recurrent oracle differed from chunked prefill in 129 of
+491,520 BF16 core values before gated normalization, 122 after it and 1,892
+projected values. At layer 1, position 2, two core differences (max absolute
+1.19e-7) changed two gated values and 18 projection values. Substituting the
+captured core reproduced every gated and projected row exactly.
+
+On the RTX 4090 with batched routing and the four-token attention control,
+Ribn computed all projections and expert outputs in these sequence runs:
+
+| Substituted GDN state | Changed expert sets | Prefill KL | Decode +1 | +2 | +3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 47/160 | 0.02110 | 0.01162 | 0.04884 | 0.04346 |
+| Prompt cores | 0/160 | 0 | 0 | 0.00743 | 0.01225 |
+| Prompt cores and boundary carry | 0/160 | 0 | 0 | 0 | 0 |
+
+The last control requires bit-exact branches at all seven positions and all
+993,280 logits. It isolates the remaining four-token gap to GDN core and
+carry arithmetic. The unsubstituted sequence still fails every position;
+this control does not cover 33-token prefill.
 
 ### Fixed-input boundary replay
 

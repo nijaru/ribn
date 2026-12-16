@@ -22,6 +22,20 @@ pub struct GdnInput<'a> {
     pub b: &'a [u16; 32],
 }
 
+impl GdnWeights<'_> {
+    /// Per-head log decay and update weight, before applying the recurrence.
+    pub fn gates(&self, input: &GdnInput<'_>, math: &mut Math<'_>) -> ([f32; 32], [f32; 32]) {
+        let mut rates: [f32; 32] = std::array::from_fn(|h| bf(input.a[h]) + self.bias[h]);
+        math(Pointwise::Softplus, &mut rates);
+        let mut beta = input.b.map(bf);
+        math(Pointwise::Sigmoid, &mut beta);
+        (
+            std::array::from_fn(|h| self.negative_rate[h] * rates[h]),
+            beta,
+        )
+    }
+}
+
 /// Consume the oldest history row, then append the raw (not convolved) input.
 pub fn recurrent(
     weights: &GdnWeights<'_>,
@@ -30,6 +44,20 @@ pub fn recurrent(
     state: &mut [Matrix; 32],
     conv: &mut [[u16; 128]; 64],
     out: &mut Heads,
+    math: &mut Math<'_>,
+) {
+    recurrent_core(weights, input, history, state, conv, out, math);
+    gate_core(weights.norm, input.z, out, math);
+}
+
+/// Advance the recurrence and materialize its BF16 output before gated `RMSNorm`.
+pub fn recurrent_core(
+    weights: &GdnWeights<'_>,
+    input: &GdnInput<'_>,
+    history: &mut [[f32; 8192]; 3],
+    state: &mut [Matrix; 32],
+    conv: &mut [[u16; 128]; 64],
+    core: &mut Heads,
     math: &mut Math<'_>,
 ) {
     let mut sums = vec![0.; 8192];
@@ -49,28 +77,32 @@ pub fn recurrent(
     for (dst, value) in conv.as_flattened_mut().iter_mut().zip(sums) {
         *dst = bits(value);
     }
-    let mut rates: [f32; 32] = std::array::from_fn(|h| bf(input.a[h]) + weights.bias[h]);
-    math(Pointwise::Softplus, &mut rates);
-    let mut beta = input.b.map(bf);
-    math(Pointwise::Sigmoid, &mut beta);
-    let mut gates = input.z.map(|z| z.map(bf));
-    math(Pointwise::Sigmoid, gates.as_flattened_mut());
+    let (log_decay, beta) = weights.gates(input, math);
     for h in 0..32 {
         // The second group of 16 value heads reuses the same 16 Q/K heads.
         let key = h % 16;
-        let y = delta_with(
+        core[h] = delta_with(
             &mut state[h],
             &conv[key],
             &conv[16 + key],
             &conv[32 + h],
-            weights.negative_rate[h] * rates[h],
+            log_decay[h],
             beta[h],
             math,
         )
-        .map(|x| bf(bits(x)));
+        .map(bits);
+    }
+}
+
+/// Normalize and gate an already rounded core without advancing the carry.
+pub fn gate_core(norm: &[f32; 128], z: &Heads, core: &mut Heads, math: &mut Math<'_>) {
+    let mut gates = z.map(|row| row.map(bf));
+    math(Pointwise::Sigmoid, gates.as_flattened_mut());
+    for h in 0..32 {
+        let y = core[h].map(bf);
         let inv = Pointwise::Rsqrt.scalar(math, super::warp_dot(&y, &y) / 128. + EPS);
         for (i, &v) in y.iter().enumerate() {
-            out[h][i] = bits(v * inv * weights.norm[i] * gates[h][i]);
+            core[h][i] = bits(v * inv * norm[i] * gates[h][i]);
         }
     }
 }
@@ -228,8 +260,7 @@ impl AttentionHistory {
         self.step_inner(weights, input, out, math, false)
     }
 
-    /// Four-token prefill control only. With one token per warp, each merge
-    /// factor is an unnormalized softmax weight. Round only the P*V operand.
+    /// Dense four-token prefill control: BF16 matrix products and FP32 softmax.
     pub fn step_four_token_prefill(
         &mut self,
         weights: &AttentionWeights<'_>,
@@ -251,7 +282,7 @@ impl AttentionHistory {
         input: &AttentionInput<'_>,
         out: &mut AttentionHeads,
         math: &mut Math<'_>,
-        bf16_pv: bool,
+        prefill: bool,
     ) -> Result<Vec<usize>> {
         let pos = self.keys.len();
         if pos >= 262_144 {
@@ -296,8 +327,10 @@ impl AttentionHistory {
             let (raw, gate) = input.query_gate[h].split_at(256);
             let q = prepare(raw, weights.query, &rotation, math).map(bf);
             let group = h / 8;
-            let (sums, denom) = if n <= 256 {
-                self.attend_short(&q, group, math, bf16_pv)
+            let (sums, denom) = if prefill {
+                self.attend_four(&q, group, math)
+            } else if n <= 256 {
+                self.attend_short(&q, group, math)
             } else {
                 self.attend(&q, group, &positions, math)
             };
@@ -310,6 +343,42 @@ impl AttentionHistory {
         Ok(selected)
     }
 
+    // The causal prefix fits one score tile. Accumulate QK in eight-product
+    // groups, sum adjacent pairs in FP32 and round only the weights fed to PV.
+    fn attend_four(
+        &self,
+        query: &[f32; 256],
+        group: usize,
+        math: &mut Math<'_>,
+    ) -> ([f32; 256], f32) {
+        let mut p = [0.; 4];
+        let active = &mut p[..self.keys.len()];
+        for (score, keys) in active.iter_mut().zip(&self.keys) {
+            let dot = (0..256).step_by(8).fold(0., |acc, j| {
+                mma8(
+                    acc,
+                    std::array::from_fn(|i| query[j + i] * fp8_e4m3_to_f32(keys[group][j + i])),
+                )
+            });
+            *score = dot * (std::f32::consts::LOG2_E / 16.);
+        }
+        let peak = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for score in &mut *active {
+            *score -= peak;
+        }
+        math(Pointwise::Exp2, active);
+        let mass = (p[0] + p[1]) + (p[2] + p[3]);
+        let weights = p.map(|x| bf(bits(x)));
+        let sums = std::array::from_fn(|j| {
+            let mut products = [0.; 8];
+            for (t, values) in self.values.iter().enumerate() {
+                products[t] = weights[t] * fp8_e4m3_to_f32(values[group][j]);
+            }
+            mma8(0., products)
+        });
+        (sums, mass)
+    }
+
     // The short FP8 path distributes tokens over four warps. Each keeps
     // its own online softmax in FP32. Decode keeps the merge in FP32 too.
     fn attend_short(
@@ -317,9 +386,7 @@ impl AttentionHistory {
         query: &[f32; 256],
         group: usize,
         math: &mut Math<'_>,
-        bf16_pv: bool,
     ) -> ([f32; 256], f32) {
-        debug_assert!(!bf16_pv || self.keys.len() <= 4);
         let mut peaks = [f32::NEG_INFINITY; 4];
         // Running peaks depend only on scores. Batch the independent exp2
         // operands before accumulating values in the original warp order.
@@ -356,7 +423,6 @@ impl AttentionHistory {
         let mut denom = 0.;
         for ((weight, mass), row) in factors.into_iter().zip(masses).zip(sums) {
             denom = weight.mul_add(mass, denom);
-            let weight = if bf16_pv { bf(bits(weight)) } else { weight };
             for (dst, v) in total.iter_mut().zip(row) {
                 *dst = weight.mul_add(v, *dst);
             }
@@ -477,7 +543,7 @@ mod tests {
         values[1][1][1] = pack(1.);
         let history =
             AttentionHistory::restore(keys, values, vec![[0; 128]], &[[0.; 128]]).unwrap();
-        let (sum, mass) = history.attend_short(&q, 1, &mut Pointwise::host, false);
+        let (sum, mass) = history.attend_short(&q, 1, &mut Pointwise::host);
         // Token 4 raises warp 0's maximum. Token 1 rescales only at merge.
         let p = (-1f32).exp();
         assert!((sum[0] - p).abs() < 1e-7);
@@ -494,11 +560,11 @@ mod tests {
         keys[3][0][0] = pack(1.);
         values[1][0][0] = pack(1.);
         let history = AttentionHistory::restore(keys, values, vec![[0; 128]], &[]).unwrap();
-        let (decode, mass) = history.attend_short(&q, 0, &mut Pointwise::host, false);
-        let (prefill, kept) = history.attend_short(&q, 0, &mut Pointwise::host, true);
-        assert_eq!(kept.to_bits(), mass.to_bits());
-        assert_ne!(decode[0].to_bits(), prefill[0].to_bits());
-        assert_eq!(prefill[0].to_bits(), bf(bits(decode[0])).to_bits());
+        let (prefill, mass) = history.attend_four(&q, 0, &mut Pointwise::host);
+        let p = (-std::f32::consts::LOG2_E).exp2();
+        assert_eq!(mass.to_bits(), ((p + p) + (p + 1.)).to_bits());
+        assert_ne!(p.to_bits(), prefill[0].to_bits());
+        assert_eq!(prefill[0].to_bits(), bf(bits(p)).to_bits());
     }
 
     #[test]
