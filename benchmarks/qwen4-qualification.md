@@ -1633,6 +1633,88 @@ uncontrolled page cache. The two warm medians imply about 80.2 ms versus
 separate runs make this a diagnostic lead, not matched performance or
 evidence about the cause. No reference pressure or cancellation run yet.
 
+### Width-one decode attribution
+
+On 2026-12-16, a temporary change to just the branch down projection
+reduced the median warm decode interval from **80.12 to 43.44 ms**.
+This identifies a material native execution cost, not the cause of the
+entire difference from llama.cpp. No kernel change was promoted.
+
+Ribn `d44bc16`, release CUDA, RTX 4090, driver 620.85.02, CUDA 13.4.
+Repeat the [short control](#short-endpoint-control) without recovery.
+Each row is a separate process in run order, one warmup then ten measured
+requests. All 44 requests passed the piece, usage and finish checks.
+The client's `decode_ms` array records the nine successive intervals,
+corresponding to runner input offsets 5 through 13 for this prompt.
+
+| Arm | Median TTFT (ms) | Decode tokens/s, median (range) | Median elapsed (ms) |
+| --- | ---: | ---: | ---: |
+| Unmodified | 118.30 | 12.464 (12.460–12.466) | 840.44 |
+| Instrumented | 118.61 | 12.417 (12.413–12.418) | 843.56 |
+| Projection experiment, no probes | 118.16 | 23.022 (23.013–23.032) | 509.08 |
+| Unmodified repeat | 118.11 | 12.481 (12.479–12.483) | 839.26 |
+
+The nine position medians were 43.40–43.47 ms in the experiment and
+80.09–80.15 ms in the repeat. Instrumentation added about 0.31 ms per
+interval relative to the first control. Runs were sequential, not randomized.
+
+**Host view.** In the [runner](../crates/ribn-cuda/src/qwen4/runner.rs),
+time step entry through decoder enqueue, subtracting the pinned-buffer
+access, embedding and PLE gather measured in the prefix. Then time the
+score-copy call, explicit synchronization and finite check plus sampling
+separately. The worker times execution and then scheduler completion through
+event dispatch, not socket delivery. Medians in ms, ten warm prefill steps
+and 90 warm decode steps, respectively:
+
+| Host interval | Prefill | Decode |
+| --- | ---: | ---: |
+| Host lookup | 0.066 | 0.013 |
+| Other preparation and submission | 41.035 | 22.323 |
+| Score-copy call including any wait | 76.354 | 57.846 |
+| Explicit stream wait | 0.004 | 0.004 |
+| Output assembly and sampling | 0.240 | 0.238 |
+| Completion and dispatch | 0.004 | 0.002 |
+
+The enclosing worker execution call, including probe readout, took 117.82
+and 80.53 ms. Do not add it or the following stream times to the host rows.
+
+**Stream view.** Record adjacent timing events on the execution stream,
+starting immediately before the input upload. Read them after the existing
+step synchronization. Sum each category within a step before taking medians.
+These spans can include submission gaps. The 57.85 ms host call overlaps
+prior stream work; the last stream interval is only 0.10 ms.
+
+| Stream interval (ms) | Prefill | Decode |
+| --- | ---: | ---: |
+| Input upload, embedding and PLE | 0.16 | 0.05 |
+| 30 GDN blocks through output projection, including initial branch mix | 55.44 | 34.29 |
+| 10 attention blocks through output projection, including initial branch mix | 11.13 | 9.06 |
+| FFN branch mix and router | 21.76 | 21.76 |
+| Routed projection including quantization and reduction | 16.58 | 2.79 |
+| Shared expert and residual | 10.35 | 10.43 |
+| Vocabulary head | 1.68 | 1.67 |
+| Score copy | 0.10 | 0.10 |
+| Entire measured stream | 117.20 | 80.17 |
+
+**Intervention.** The [branch mixer](../crates/ribn-cuda/src/qwen4/block.rs)
+calls [`q4_hc_down`](../crates/ribn-cuda/kernels/qwen4_block.cuh) twice per
+block. Its cost therefore crosses three rows of the table. The baseline
+assigns one thread per output (three blocks of 128). Each thread processes
+16 splits of 16 Q8 groups. For one-row split block calls only, launch 130
+blocks of 32 threads. Assign each half-warp one output and each lane one
+split. Keep the four FMA chains per split. Use width-16 shuffles to add
+splits `s, s+4, s+8, s+12` in order for each residue `s`, then combine
+`(p0+p1)+(p2+p3)` before the existing rounding and activation. Only lane
+zero of each half-warp writes. Leave prefill and the separate 256-output
+head launch unchanged. The [reference MMVQ implementation](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmvq.cu#L518)
+also varies parallelism by workload; that does not identify the kernel
+used by the reference request.
+
+This tests the projection and launch change together, not occupancy or a
+specific stall mechanism. The original numerical qualification does not
+transfer to the experiment. Require full-vocabulary reset and continuation
+checks, resource accounting and endpoint requalification before adoption.
+
 ### Single-lane serving engine
 
 The [engine integration test](../crates/ribn-cli/tests/qwen4_engine.rs)

@@ -30,6 +30,7 @@ class EndpointControl(unittest.TestCase):
                 result = probe.trial()
             self.assertEqual(result["ttft_ms"], 1000)
             self.assertEqual(result["decode_tps"], 1)
+            self.assertEqual(result["decode_ms"], [1000] * 9)
             self.assertEqual(result["elapsed_ms"], 11000)
 
     def test_reject_incomplete_or_unequal_work(self):
