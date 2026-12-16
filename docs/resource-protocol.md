@@ -101,6 +101,18 @@ the same stream. Injection mutates those branches in place. A failed
 enqueue or completion invalidates the candidate, not the last committed
 state. No serving owner yet binds this component to request state.
 
+[Qwen4 block zero](../crates/ribn-cuda/src/qwen4/block.rs) includes the
+MoE reservation once. The block owns reusable projection and scan scratch,
+not a sequence. Each sequence supplies a separate 32 × 128 × 128 FP32
+matrix bank and three 8,192-channel FP32 convolution rows. A single
+sequence call consumes that history, updates it in place and returns a
+candidate successor. A one-row call advances decode; a prefill call must
+match the prepared length. Both use caller-owned, unpublished BF16 branch
+rows on the weight stream. Enqueue success alone cannot publish the new
+history or branches. On failure retire both after outstanding uses finish;
+there is no rollback copy. This component does not implement serving
+admission, cancellation or multi-sequence execution.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

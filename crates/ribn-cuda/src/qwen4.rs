@@ -1,10 +1,12 @@
-//! Native packed weight storage for the pinned Qwen4 UD-IQ4_XS text decoder.
-//! This prepares immutable device bytes, not an executable or a request slot.
+//! Packed weights and native execution components for Qwen4 UD-IQ4_XS.
+//! No serving registration or request admission.
 use cudarc::driver::{CudaSlice, CudaStream, CudaView, DriverError};
 use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::shard::Shard;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
+mod block;
+pub use block::{BlockZero, GdnCarry};
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 

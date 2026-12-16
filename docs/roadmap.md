@@ -736,9 +736,11 @@ The [native CUDA weight gate](../benchmarks/qwen4-qualification.md#native-cuda-b
 verified 18.22 GiB of resident packed base weights on the 4090. The
 [packed MoE](../benchmarks/qwen4-qualification.md#native-cuda-packed-moe)
 now computes routing and both expert branches from fixed mixed rows.
-Connect block zero's hyper-connections and GDN projections, convolution
-and recurrent carry to that path. Check prefill and continued decode
-against the same histories before expanding to other blocks. Budget host
+The [first complete CUDA block](../benchmarks/qwen4-qualification.md#native-cuda-first-block)
+matches reset decode and 4- and 33-row prefill followed by continued decode.
+Next cross the PLE boundary into block one, reusing the workspace while
+keeping each layer's history distinct. Check the uninterrupted sequence
+through the first attention block before expanding model-wide. Budget host
 lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
 and scratch alongside weights; measure peaks during execution before claiming
 a fit. Show how the backend owns buffers through completion and how the engine

@@ -1323,6 +1323,54 @@ was 75,880,616 bytes at four rows and 77,470,570 at 33. These are requested
 allocation sizes, not measured peaks. They exclude caller buffers, CUDA
 modules and library overhead. Neither result qualifies serving capacity.
 
+### Native CUDA first block
+
+[Block zero](../crates/ribn-cuda/src/qwen4/block.rs) runs from the four
+embedding branches through both hyper-connections, GDN and the packed
+MoE. The test reads ordinary token rows from the first shard, replicates
+each row four times and uploads the branches. All subsequent arithmetic
+runs on one CUDA stream. It reads captures only to check results, never
+to set an intermediate, route or continuation.
+
+The [prefill scan](../crates/ribn-cuda/kernels/qwen4_scan.cuh) uses
+32-token tiles. One warp per head prepares the triangular solve and
+readout; one warp per 16 value channels reads and updates its own carry
+rows. The split-FP16 products accumulate low-high, high-low and high-high
+with WMMA. Decode uses a [direct FP32 recurrence](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+instead. Both paths retain the three most recent raw convolution inputs.
+
+On the RTX 4090, the following schedules matched the pinned Seppia results
+bit for bit. Each schedule starts with an empty history.
+
+| Schedule | Checks |
+| --- | --- |
+| Seven decode steps from reset | Convolution, gated heads, FP32 carry, output projection, FFN input and all four output branches at every step |
+| Four prefill rows + three decode steps | Prefill convolution, decay, beta, core, gated heads, FP32 carry, projection, FFN input, injection weights and output branches; projection and branches on each subsequent step |
+| 33 prefill rows + three decode steps | Same checks, including a second tile that reads and updates the first tile's carry |
+
+The test alternates the reset decode and four-row continuation through
+one workspace with distinct histories. This checks isolation, not physical
+batching. Across the three schedules it checks 409,600 BF16 branch values
+and 4,718,592 FP32 carry values. It does not exercise another layer, PLE,
+attention KV, separate prefill calls or token generation.
+
+Set `RIBN_QWEN4_SHARD` to the first shard. Under `RIBN_QWEN4_CAPTURE`,
+put the seven-position reset fixture described [above](#native-cuda-packed-moe)
+in `decode/` and the complete `--prefill-moe 4` and `--prefill-moe 33`
+stage captures, including continued decode, in `4/` and `33/`. Run on an
+idle CUDA device:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::block::tests::first_block -- --ignored --exact --nocapture
+```
+
+Beyond the resident weights, the block requested 76,584,168 bytes at four
+rows and 81,314,938 at 33, including the MoE preparation. Each history
+adds 2,195,456 bytes; caller-owned branches add 16,384 bytes per row.
+After each prefill call CUDA reported 5,187,043,328 bytes free. These
+snapshots are neither execution peaks nor a whole-model capacity result.
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:

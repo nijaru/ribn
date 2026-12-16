@@ -120,6 +120,10 @@ impl<'a> Moe<'a> {
         })
     }
 
+    pub(in crate::qwen4) fn module(&self) -> &Arc<cudarc::driver::CudaModule> {
+        &self.routed.module
+    }
+
     /// Enqueue one layer on unpublished residual state. The owner must check
     /// completion before publication and discard the candidate on any error.
     pub fn enqueue(
