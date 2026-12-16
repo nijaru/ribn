@@ -60,17 +60,14 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify the width-one Qwen4 branch projection (Sprint 2).**
-The [decode attribution](../benchmarks/qwen4-qualification.md#width-one-decode-attribution)
-isolated a recoverable ~36.7 ms per interval in a temporary `q4_hc_down`
-variant. This is not shipped or a matched llama.cpp comparison. Preserve
-the 16-way arithmetic order, the head's 256-output bound and the existing
-prefill path. Check full scores across reset and continuation, memory and
-cold/warm endpoint behavior before promotion. Reject on numerical drift
-or loss of the endpoint benefit. Do not change scheduling or add a lane
-to recover this cost. Extend the comparison to more histories, matched
-precision where available, quality, load and recovery. Keep Gemma as the
-independent physical-batching control.
+**Next: establish physical two-lane Qwen4 execution (Sprint 3).**
+The [qualified width-one projection](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
+raised short warm decode from 12.46 to 23.00 tokens/s. Preserve that
+single-lane control. Start with two independent decode histories at different
+positions sharing a device projection. Compare each row with its serial
+continuation. Then exercise [cancellation, compaction and slot reuse](inference-engine-design.md#two-lane-qwen4-design-test).
+Do not raise the serving limit on host remapping or two serial forwards.
+Keep Gemma as the independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
 for artifact, processor and reference controls. [Architecture](architecture.md)
 and [serving](serving.md) describe what ships today.
