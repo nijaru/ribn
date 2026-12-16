@@ -88,6 +88,12 @@ fn directory(header: &[u8]) -> Result<BTreeMap<String, Entry>> {
     Ok(entries)
 }
 
+// The optional prediction block is not part of the text decoder. Keep the
+// ordinary embedding row-addressable on the host, like the separate PLE table.
+fn base_tensor(name: &str) -> bool {
+    name != "token_embd.weight" && !name.starts_with("blk.40.")
+}
+
 impl Shard {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut file = File::open(path)?;
@@ -102,6 +108,42 @@ impl Shard {
             file,
             entries: directory(&header)?,
         })
+    }
+
+    /// Encoded bytes for the pinned base decoder, without host row lookups.
+    #[must_use]
+    pub fn base_weight_bytes(&self) -> usize {
+        // Disjoint ranges of the authenticated directory, bounded by SIZE.
+        self.entries
+            .iter()
+            .filter(|(name, _)| base_tensor(name))
+            .map(|(_, e)| e.bytes)
+            .sum()
+    }
+
+    /// Visit the device-bound tensors in file order. The consumer must
+    /// drain each bounded reader before the next tensor can be published.
+    pub fn visit_base_weights(
+        &mut self,
+        mut visit: impl FnMut(&str, usize, &mut dyn Read) -> Result<()>,
+    ) -> Result<()> {
+        let mut tensors: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(name, _)| base_tensor(name))
+            .collect();
+        tensors.sort_unstable_by_key(|(_, e)| e.start);
+        for (name, entry) in tensors {
+            self.file.seek(SeekFrom::Start(entry.start))?;
+            let mut source = (&mut self.file).take(entry.bytes as u64);
+            visit(name, entry.bytes, &mut source)?;
+            if source.limit() != 0 {
+                return Err(RibnError::Execution(format!(
+                    "incomplete packed upload: {name}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Read exactly one packed `Q5_K` vocabulary row, without staging the table.
@@ -222,6 +264,63 @@ mod tests {
         assert!(directory(&[0; 24]).is_err());
         assert!(directory(&vec![0; HEADER]).is_err());
         assert!(Shard::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).is_err());
+    }
+
+    #[test]
+    fn base_stream_excludes_host_and_prediction_rows_and_bounds_each_read() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/arch/qwen4/shard.rs");
+        let data = std::fs::read(path).unwrap();
+        let mut shard = Shard {
+            file: File::open(path).unwrap(),
+            entries: [
+                "blk.4.ffn_up_exps.weight",
+                "blk.40.test",
+                "output.weight",
+                "token_embd.weight",
+            ]
+            .into_iter()
+            .zip([15, 10, 5, 0])
+            .map(|(name, start)| {
+                (
+                    name.to_owned(),
+                    Entry {
+                        kind: 0,
+                        shape: vec![1],
+                        start,
+                        bytes: 5,
+                    },
+                )
+            })
+            .collect(),
+        };
+        assert_eq!(shard.base_weight_bytes(), 10);
+        assert!(shard.visit_base_weights(|_, _, _| Ok(())).is_err());
+        let mut seen = Vec::new();
+        shard
+            .visit_base_weights(|name, len, src| {
+                let mut buf = Vec::new();
+                src.read_to_end(&mut buf)?;
+                assert_eq!(len, buf.len());
+                seen.push((name.to_owned(), buf));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            seen,
+            [
+                ("output.weight".to_owned(), data[5..10].to_vec()),
+                ("blk.4.ffn_up_exps.weight".to_owned(), data[15..20].to_vec())
+            ]
+        );
+        shard.entries.get_mut("output.weight").unwrap().start = data.len() as u64 - 1;
+        assert!(
+            shard
+                .visit_base_weights(|_, _, src| {
+                    src.read_exact(&mut [0; 5])?;
+                    Ok(())
+                })
+                .is_err()
+        );
     }
 
     #[test]

@@ -732,11 +732,13 @@ to check the pinned configuration, processor IDs and common-history outputs.
 Fill gaps in the baseline before choosing native or prepared execution.
 Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
 
-Start with a [placement budget](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
-for packed weights, host tables, continuation state and scratch. Measure peak
-host and device usage through loading and execution. Show how the backend
-owns buffers through completion and how the engine retires a request after
-success or cancellation. Keep the greedy example and probes as numerical
+The [native CUDA weight gate](../benchmarks/qwen4-qualification.md#native-cuda-base-weight-residency)
+verified 18.22 GiB of resident packed base weights on the 4090. Next bind
+resident views to the first model block and check prefill and continued
+decode against the same histories. Budget host lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
+and scratch alongside weights; measure peaks during execution before claiming
+a fit. Show how the backend owns buffers through completion and how the engine
+retires a request after success or cancellation. Keep the greedy example and probes as numerical
 controls. Change them when a missing check blocks integration or the work
 transfers to the model-wide path, not to improve standalone timings.
 
