@@ -4,6 +4,7 @@ pub mod decode;
 pub mod experts;
 mod packed;
 pub mod ple;
+pub mod prefill;
 pub mod projections;
 pub mod shard;
 
