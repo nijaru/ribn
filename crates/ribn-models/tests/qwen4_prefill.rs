@@ -563,7 +563,7 @@ enum Sequence {
     DecodeReset,
     FourTokenStages,
     RoutingControl(Replacement),
-    Heads { prompt: usize },
+    Heads { prompt: usize, gemm: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -574,6 +574,7 @@ enum Replacement {
     Both,
     BothAndRoutedSum,
     RestoreBoundary,
+    ProjectionsAndCarry,
 }
 
 impl Replacement {
@@ -582,7 +583,10 @@ impl Replacement {
             Self::Neither => false,
             Self::Gdn => !sparse,
             Self::Attention => sparse,
-            Self::Both | Self::BothAndRoutedSum | Self::RestoreBoundary => true,
+            Self::Both
+            | Self::BothAndRoutedSum
+            | Self::RestoreBoundary
+            | Self::ProjectionsAndCarry => true,
         }
     }
 }
@@ -597,8 +601,14 @@ fn run_sequence(
     let prompt = match sequence {
         Sequence::DecodeReset => 0,
         Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
-        Sequence::Heads { prompt } => prompt,
+        Sequence::Heads { prompt, .. } => prompt,
     };
+    let mut gemm = matches!(
+        sequence,
+        Sequence::Heads { gemm: true, .. }
+            | Sequence::RoutingControl(Replacement::ProjectionsAndCarry)
+    )
+    .then(|| RouterGemm::new(prompt));
     let count = if prompt == 0 { 7 } else { prompt + 3 };
     let mut states: Vec<Branches> = Vec::with_capacity(count);
     for pos in 0..count {
@@ -612,9 +622,15 @@ fn run_sequence(
         912,
     )?;
     let mut ple_state = PleState::default();
-    let restore_carry = sequence == Sequence::RoutingControl(Replacement::RestoreBoundary);
-    let trace =
-        restore_carry || sequence == Sequence::RoutingControl(Replacement::BothAndRoutedSum);
+    let restore_carry = matches!(
+        sequence,
+        Sequence::RoutingControl(Replacement::RestoreBoundary | Replacement::ProjectionsAndCarry)
+    );
+    let restore_routed = matches!(
+        sequence,
+        Sequence::RoutingControl(Replacement::RestoreBoundary | Replacement::BothAndRoutedSum)
+    );
+    let trace = restore_carry || restore_routed;
     let mut branches_exact = [true; 7];
     let mut changed_sets = 0;
     for layer in 0..40 {
@@ -656,6 +672,8 @@ fn run_sequence(
                 read_f32("beta"),
             )
         });
+        let mut inputs = Vec::with_capacity(count);
+        let mut coefficients = Vec::with_capacity(count);
         for pos in 0..count {
             let state = &mut states[pos];
             if layer == 1 {
@@ -811,7 +829,7 @@ fn run_sequence(
                 );
             }
             // Replace the prefill residual contribution, not the injection
-            // coefficients. Only RestoreBoundary also substitutes GDN carry.
+            // coefficients. GDN carry is handled at the decode boundary.
             let mut projected = projected;
             if let Sequence::RoutingControl(replace) = sequence
                 && pos < prompt
@@ -831,7 +849,22 @@ fn run_sequence(
                 let want = read_hidden(capture, layer, pos, "mixed");
                 compare_hidden(&format!("layer {layer} pos {pos} mixed"), &mixed, &want);
             }
-            let routing = router.dispatch(&mixed, math)?;
+            inputs.push(mixed);
+            coefficients.push(add);
+        }
+        // Preserve the prompt GEMM shape. Continued tokens still use decode routing.
+        let scores = gemm
+            .as_mut()
+            .map(|probe| probe.project(&router, &inputs[..prompt]));
+        for pos in 0..count {
+            let state = &mut states[pos];
+            let mixed = inputs[pos];
+            let add = coefficients[pos];
+            let routing = if let Some(row) = scores.as_ref().and_then(|rows| rows.get(pos)) {
+                router.dispatch_prefill(&mixed, *row, math)?
+            } else {
+                router.dispatch(&mixed, math)?
+            };
             if matches!(sequence, Sequence::RoutingControl(_)) && pos < prompt {
                 let ids = std::fs::read(capture.join(format!("0-prefill-moe-{layer}-ids")))?;
                 assert_eq!(ids.len(), prompt * 8 * 4);
@@ -852,7 +885,7 @@ fn run_sequence(
                     changed_sets += 1;
                 }
             }
-            let update = if pos < prompt && trace {
+            let update = if pos < prompt && restore_routed {
                 let rows = u16_file(capture.join(format!("0-prefill-moe-{layer}-out")));
                 assert_eq!(rows.len(), prompt * 2048);
                 let shared = shared_expert.shared_prefill(&mixed, math)?;
@@ -972,7 +1005,66 @@ fn run_sequence(
             );
         }
     }
+    if let Some(probe) = gemm {
+        probe.finish();
+    }
     Ok(worst_kl)
+}
+
+struct RouterGemm {
+    child: std::process::Child,
+    prompt: usize,
+}
+
+impl RouterGemm {
+    fn new(prompt: usize) -> Self {
+        let mut child = Command::new(std::env::var_os("RIBN_QWEN4_ROUTER_GEMM").unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&u32::try_from(prompt).unwrap().to_le_bytes())
+            .unwrap();
+        Self { child, prompt }
+    }
+
+    fn project(&mut self, router: &Router, inputs: &[Hidden]) -> Vec<[f32; 256]> {
+        assert_eq!(inputs.len(), self.prompt);
+        let mut bytes: Vec<_> = router
+            .weights()
+            .iter()
+            .chain(inputs)
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+        bytes.truncate(self.prompt * 256 * 4);
+        self.child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        bytes
+            .as_chunks::<1024>()
+            .0
+            .iter()
+            .map(|row| std::array::from_fn(|i| f32::from_le_bytes(row.as_chunks::<4>().0[i])))
+            .collect()
+    }
+
+    fn finish(mut self) {
+        assert!(self.child.wait().unwrap().success());
+    }
 }
 
 fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
@@ -1013,6 +1105,37 @@ fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
     drop(input);
     assert!(child.wait().unwrap().success());
     result
+}
+
+#[test]
+#[ignore = "four-token MoE capture, first shard and CUDA router GEMM probe"]
+fn prefill_router_scores() {
+    let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let mut gemm = RouterGemm::new(4);
+    for layer in 0..40 {
+        let router = Router::load(&mut shard, layer).unwrap();
+        let path = |name: &str| capture.join(format!("0-prefill-moe-{layer}-{name}"));
+        let x = u16_file(path("x"));
+        assert_eq!(x.len(), 8192);
+        let got = gemm.project(&router, x.as_chunks::<2048>().0);
+        let want = std::fs::read(path("scores")).unwrap();
+        assert_eq!(want.len(), 4096);
+        for (i, (&score, &bytes)) in got
+            .as_flattened()
+            .iter()
+            .zip(want.as_chunks::<4>().0)
+            .enumerate()
+        {
+            assert!(score.is_finite());
+            assert_eq!(
+                score.to_bits(),
+                u32::from_le_bytes(bytes),
+                "layer {layer} score {i}"
+            );
+        }
+    }
+    gemm.finish();
 }
 
 #[test]
@@ -1094,11 +1217,18 @@ fn fixed_input_routed_sums() {
 #[test]
 #[ignore = "four-token MoE capture with boundary carry, both shards and CUDA probe"]
 fn prefill_restored_boundary() {
+    check_boundary(Replacement::RestoreBoundary);
+}
+
+#[test]
+#[ignore = "four-token MoE capture with boundary carry, both shards and both CUDA probes"]
+fn prefill_gemm_restored_projections_and_carry() {
+    check_boundary(Replacement::ProjectionsAndCarry);
+}
+
+fn check_boundary(replacement: Replacement) {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
-    run_sequence_with_probe(
-        &capture,
-        Sequence::RoutingControl(Replacement::RestoreBoundary),
-    );
+    run_sequence_with_probe(&capture, Sequence::RoutingControl(replacement));
 }
 
 #[test]
@@ -1280,6 +1410,16 @@ fn prefill_then_decode() {
 #[test]
 #[ignore = "requires --prompt-tokens capture, both shards and the CUDA pointwise probe"]
 fn prompt_then_decode_heads() {
+    check_prompt_heads(false);
+}
+
+#[test]
+#[ignore = "requires --prompt-tokens capture, both shards, CUDA pointwise and router GEMM probes"]
+fn prompt_gemm_then_decode_heads() {
+    check_prompt_heads(true);
+}
+
+fn check_prompt_heads(gemm: bool) {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let corpus: serde_json::Value =
         serde_json::from_slice(&std::fs::read(capture.join("input.json")).unwrap()).unwrap();
@@ -1289,7 +1429,7 @@ fn prompt_then_decode_heads() {
         assert_eq!(token, seq_token(pos), "capture token {pos}");
     }
     let prompt = ids.len() - 4;
-    run_sequence_with_probe(&capture, Sequence::Heads { prompt });
+    run_sequence_with_probe(&capture, Sequence::Heads { prompt, gemm });
 }
 
 #[test]

@@ -205,16 +205,37 @@ impl Router {
             shared: convert(shard.floats(layer, "ffn_gate_inp_shexp", &[2048])?),
         })
     }
+
+    /// Expert-major BF16 matrix for batched prefill projection.
+    #[must_use]
+    pub fn weights(&self) -> &[Hidden; 256] {
+        self.weights.as_chunks::<2048>().0.try_into().unwrap()
+    }
+
+    /// Combine a prefill GEMM score row with the independent shared gate.
+    pub fn dispatch_prefill(
+        &self,
+        x: &Hidden,
+        scores: [f32; 256],
+        math: &mut Math<'_>,
+    ) -> Result<Routing> {
+        with_shared_gate(
+            x,
+            self.shared.as_slice().try_into().unwrap(),
+            select_prefill(scores, math)?,
+        )
+    }
+
     /// Decode-order BF16 dot products before expert selection or normalization.
     #[must_use]
     pub fn scores(&self, x: &Hidden) -> [f32; 256] {
-        router_scores(x, self.weights.as_chunks::<2048>().0.try_into().unwrap())
+        router_scores(x, self.weights())
     }
 
     pub fn dispatch(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Routing> {
         route(
             x,
-            self.weights.as_chunks::<2048>().0.try_into().unwrap(),
+            self.weights(),
             self.shared.as_slice().try_into().unwrap(),
             math,
         )
@@ -229,12 +250,16 @@ pub fn route(
     math: &mut Math<'_>,
 ) -> Result<Routing> {
     let scores = router_scores(x, router);
+    with_shared_gate(x, shared, select_decode(scores, math)?)
+}
+
+fn with_shared_gate(x: &Hidden, shared: &Hidden, experts: [(usize, f32); 8]) -> Result<Routing> {
     let shared_logit = round(router_dot(x, shared));
     if !shared_logit.is_finite() {
         return Err(RibnError::Execution("non-finite Qwen4 shared gate".into()));
     }
     Ok(Routing {
-        experts: select_decode(scores, math)?,
+        experts,
         shared_logit,
     })
 }

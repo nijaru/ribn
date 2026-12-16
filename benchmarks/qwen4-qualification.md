@@ -651,7 +651,7 @@ Decode normalizes the top eight logits. Prefill normalizes all 256, selects
 eight rounded probabilities, then renormalizes in rank order. The test
 requires exact weights and sums with captured scores and prefill normalization.
 The effects are not additive. This does not measure how much either change
-would reduce sequence KL; the sequence replay still uses decode routing.
+would reduce sequence KL. The baseline sequence replay uses decode routing.
 
 **Continuation:** With both prefill projections and routed sums replaced,
 decode +2 first diverged at layer 17 and +3 at layer 5. Both GDN layers
@@ -661,6 +661,43 @@ once before decode +1, reproduced every post-layer branch at all seven
 positions and all 993,280 checked logits exactly. KV, convolution history
 and PLE remained Ribn's. This is a regression check for decode from a
 controlled boundary, not a pass for Ribn's own prefill.
+
+### Batched prefill router replay
+
+The [router probe](qwen4_router.cu) takes only Ribn's BF16 router matrix and
+prompt rows. It requests one cuBLASLt heuristic with a 32 MiB workspace,
+FP32 accumulation, compute-type reduction and FP32 output. Rust applies
+prefill normalization and computes the shared gate and experts. Decode still
+routes one token at a time. This is a differential test, not a serving path.
+
+Build alongside the pointwise probe and use the same shard variables. Set
+`RIBN_QWEN4_CAPTURE` to a fresh `--prefill-moe` capture for the first two
+tests. For the last test use each `--prompt-tokens` capture (4 and 33).
+
+```sh
+export RIBN_QWEN4_ROUTER_GEMM="$SEPPIA/build/qwen4-router"
+nvcc -std=c++17 -arch=sm_89 benchmarks/qwen4_router.cu -lcublasLt -o "$RIBN_QWEN4_ROUTER_GEMM"
+cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
+  --ignored --nocapture --test-threads=1 prefill_router_scores prefill_gemm_restored_projections_and_carry
+cargo test --release --locked -p ribn-models --test qwen4_prefill \
+  prompt_gemm_then_decode_heads -- --ignored --exact --nocapture
+```
+
+On the RTX 4090 (CUDA 13.4.92, GCC 16), all 40,960 scores matched bitwise
+on the four-token captured inputs. Restoring only the prefill GDN and
+attention projections and the boundary GDN carry reproduced all 160 expert
+sets, every post-layer branch and all 993,280 logits exactly. This time Ribn
+computed the routed sums without substituting scores, weights or expert rows.
+
+**Both unmodified prompts still fail KL < 0.001 at all four positions.**
+With no intermediate substitutions, the router change reduced worst KL on
+the longer prompt but increased it on the shorter one. Fixed-input score
+parity was not tested at 33 tokens.
+
+| Prompt | Baseline worst KL | GEMM prefill | Decode +1 | +2 | +3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0.03858 | 0.01859 | 0.01783 | 0.03944 | 0.05763 |
+| 33 | 0.23269 | 0.05703 | 0.08662 | 0.02966 | 0.11011 |
 
 ### Fixed-input boundary replay
 
