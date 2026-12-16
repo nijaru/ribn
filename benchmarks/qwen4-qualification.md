@@ -1371,6 +1371,51 @@ adds 2,195,456 bytes; caller-owned branches add 16,384 bytes per row.
 After each prefill call CUDA reported 5,187,043,328 bytes free. These
 snapshots are neither execution peaks nor a whole-model capacity result.
 
+### Native CUDA GDN prefix
+
+[The three-block prefix](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
+takes token IDs and returns block 2's four branches, just before the first
+attention block. The host reads the ordinary embedding and 16 hashed PLE
+rows per token. One packed transfer supplies both BF16 inputs. The GPU
+broadcasts the embedding, runs block 0, applies the [PLE update](../crates/ribn-cuda/kernels/qwen4_ple.cuh)
+and runs blocks 1 and 2. It never restores an intermediate from a capture.
+
+The short PLE path uses row-scaled INT8 weights with BF16 inputs. The first
+four-token trial diverged in block 1's carry because halfway weight codes
+rounded away from zero. Rounding to nearest even fixed it. Longer prefill
+expands those codes to BF16 before cuBLASLt projection. Decode after either
+prefill uses the short path.
+
+On the RTX 4090 these schedules matched the pinned Seppia captures bit
+for bit at the block 2 output:
+
+- 4- and 33-token prefill, each followed by three teacher-forced decode
+  steps. All three FP32 carry matrices matched at each prefill boundary.
+- Seven decode steps from reset, interleaved with the other sequence on
+  each workspace. The projected PLE values, gated rows and all three
+  layers' FP32 carries matched at every step.
+- Seven queued decode calls with the same output and staging buffers and
+  no explicit synchronization between calls. The final block 2 branches
+  and carry matched after stream completion.
+
+| Prepared rows | Additional device payload | Pinned staging | CUDA free after prefill |
+| ---: | ---: | ---: | ---: |
+| 4 | 97,776,872 B | 40,960 B | 5,153,488,896 B |
+| 33 | 145,757,306 B | 278,528 B | 5,117,837,312 B |
+
+Payload excludes the packed model, caller branches and 6,881,280 device
+bytes per sequence. Free memory was sampled with two histories allocated;
+it is not a peak or a whole-model admission budget.
+
+Use the [first-block fixtures](#native-cuda-first-block) with all layers
+and PLE stages retained. Set `RIBN_PLE_SHARD` to the verified second shard
+in addition to `RIBN_QWEN4_SHARD` and `RIBN_QWEN4_CAPTURE`.
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::block::prefix::tests::gdn_prefix -- --ignored --exact --nocapture
+```
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:

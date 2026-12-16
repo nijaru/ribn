@@ -17,6 +17,7 @@ fn main() {
     println!("cargo::rerun-if-changed=kernels/qwen4_moe.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_block.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_scan.cuh");
+    println!("cargo::rerun-if-changed=kernels/qwen4_ple.cuh");
 
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;

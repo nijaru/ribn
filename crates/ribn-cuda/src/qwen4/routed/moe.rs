@@ -1,11 +1,11 @@
 //! Mixture of experts from mixed rows through injection into four residual branches.
 use super::{HIDDEN, INNER, PackedWeights, RoutedExperts, RoutedPhase, TOP, config, error};
+use crate::qwen4::gemm;
+use cudarc::driver::CudaViewMut;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceSlice, PushKernelArg};
-use cudarc::driver::{CudaStream, CudaViewMut};
 use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::projections::DenseBatch;
 use std::sync::Arc;
-mod router;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +24,8 @@ pub struct Moe<'a> {
     routed: RoutedExperts<'a>,
     layers: Vec<Layer<'a>>,
     matrices: CudaSlice<u16>,
-    prefill: router::Prefill,
+    prefill: gemm::Gemm<f32>,
+    pub(in crate::qwen4) workspace: CudaSlice<u8>,
     dot: CudaFunction,
     select: CudaFunction,
     gate: CudaFunction,
@@ -50,7 +51,7 @@ impl<'a> Moe<'a> {
         Ok(RoutedExperts::workspace_bytes(rows)?
             + rows * EXTRA_ROW
             + 40 * MATRIX * 2
-            + router::WORKSPACE)
+            + gemm::WORKSPACE)
     }
 
     pub fn new(weights: &'a PackedWeights, rows: usize, allowance: usize) -> Result<Self> {
@@ -105,7 +106,8 @@ impl<'a> Moe<'a> {
         Ok(Self {
             layers,
             matrices,
-            prefill: router::Prefill::new(stream, rows)?,
+            prefill: gemm::Gemm::new(stream, rows, 256)?,
+            workspace: stream.alloc_zeros(gemm::WORKSPACE).map_err(error)?,
             dot: function("q4_router_dot")?,
             select: function("q4_select")?,
             gate: function("q4_shared_gate")?,
@@ -154,7 +156,8 @@ impl<'a> Moe<'a> {
         let matrix = self.matrices.slice(layer * MATRIX..(layer + 1) * MATRIX);
         let prefill = i32::from(phase == RoutedPhase::Prefill);
         if prefill != 0 {
-            self.prefill.scores(&matrix, input, &mut self.scores)?;
+            self.prefill
+                .project(&matrix, input, &mut self.scores, &mut self.workspace)?;
         }
         // SAFETY: validated input rows and 257 matrix rows. Launch one warp
         // per score (only the shared logit for prefill), then one per token.
