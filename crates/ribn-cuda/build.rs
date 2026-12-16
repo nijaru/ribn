@@ -13,6 +13,7 @@ use std::{
 
 fn main() {
     println!("cargo::rerun-if-changed=kernels/kernels.cu");
+    println!("cargo::rerun-if-changed=kernels/qwen4.cuh");
 
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
