@@ -9,8 +9,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ### Decision milestones
 
-**Next: expose raw Qwen4-35B-A3B completions through `ribn serve`.**
-Use the existing Rust worker.
+**Next: measure the packed Qwen4-35B-A3B endpoint baseline.**
+[Raw completions](../benchmarks/qwen4-qualification.md#raw-http-completions)
+run through the existing Rust worker. Record peak memory, time to first token,
+decode rate and recovery against a reference serving the same pair. Match
+prompt IDs, output budgets and sampling; check output quality before comparing speed.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
 for artifact, processor and reference controls. [Architecture](architecture.md)
 and [serving](serving.md) describe what ships today.

@@ -1,4 +1,6 @@
-# Serving Gemma text
+# Serving text
+
+For packed Qwen4, see [below](#packed-qwen4). For Gemma, follow these steps.
 
 Use the [build and request example](../README.md#try-it) or run
 `ribn serve --help`. Supply one checkpoint directory positionally or with
@@ -6,7 +8,25 @@ Use the [build and request example](../README.md#try-it) or run
 `--model-name` for a stable ID. The server accepts loopback HTTP/1 only,
 one request per connection. It has no authentication or TLS.
 
-## Choosing capacity
+## Packed Qwen4
+
+On Linux CUDA (sm_89 or newer), supply the two [pinned UD-IQ4_XS
+shards](../benchmarks/qwen4-qualification.md#raw-http-completions) in order.
+The loader verifies both digests. The API model ID defaults to `qwen4-35b-a3b`.
+
+```sh
+ribn serve "$RIBN_QWEN4_SHARD" --ple-shard "$RIBN_PLE_SHARD"
+```
+
+Use the completions example below with that model ID. Text is literal, including
+strings such as `<think>`. Token IDs bypass encoding. Chat, Responses, Messages
+and Messages token counting return 404. Discovery and health routes remain available.
+
+The runner uses one lane, 32 tokens per step and **256 tokens total** for prompt
+plus requested output. Omit scheduler overrides and `--quantize-fp8`. Connection,
+request and output limits below still apply.
+
+## Choosing capacity (Gemma)
 
 | Flag | Default | What it limits |
 | --- | ---: | --- |

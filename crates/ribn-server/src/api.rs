@@ -18,6 +18,8 @@ use ribn_core::{FinishReason, RibnError, SamplingParams, TokenLogprobs, Tokenize
 
 /// Shared HTTP state: the serving engine, tokenizer, and model identity.
 pub struct AppState {
+    /// Expose message-based APIs only with a qualified message processor.
+    pub message_routes: bool,
     pub engine: ServingEngine,
     pub tokenizer: Arc<dyn TokenizerBridge>,
     pub model_name: String,
