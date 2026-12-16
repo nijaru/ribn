@@ -45,6 +45,7 @@
 #include <mma.h>
 #include "qwen4_scan.cuh"
 #include "qwen4_ple.cuh"
+#include "qwen4_attention.cuh"
 
 namespace {
 

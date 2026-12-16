@@ -217,7 +217,7 @@ impl<'a> Ple<'a> {
 /// One prepared prefill length and one-token decode. The first shard and
 /// PLE table stay host-side for bounded lookup; projection weights are resident.
 pub struct GdnPrefix<'a> {
-    blocks: Blocks<'a>,
+    pub(super) blocks: Blocks<'a>,
     ple: Ple<'a>,
     shard: Shard,
     table: HostTable,

@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 mod block;
 mod gemm;
-pub use block::{GdnPrefix, PrefixState};
+pub use block::{GdnPrefix, GroupState, HybridGroup, PrefixState};
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 
