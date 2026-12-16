@@ -1282,6 +1282,47 @@ one-byte-short allowance and rejects an invalid layer and a missing ID.
 It does not compute router decisions, the shared expert or branch injection,
 and does not establish end-to-end speed or serving capacity.
 
+### Native CUDA packed MoE
+
+The [in-process MoE](../crates/ribn-cuda/src/qwen4/routed/moe.rs)
+starts from BF16 mixed rows, not captured routing decisions. It prepares
+BF16 router matrices once from resident F32 weights. Prefill scores use
+cuBLASLt; decode and the independent shared gate use tiled dot products.
+Prefill ranks normalized probabilities, while decode ranks scores before
+normalizing the selected eight. Both branches run on the same stream,
+then the gated sum updates four residual branches in place.
+
+On the RTX 4090, all 40 layers matched the pinned Seppia captures bit for
+bit at 4 and 33 prefill rows, one decode row (position 0), and three
+batched decode rows (positions 0, 3, 6). The checks cover expert IDs,
+FP32 routing weights, both BF16 expert outputs, prefill scores and decode
+shared logits. The four updated residual branches matched for **block zero
+on prefill and every block on decode**. The prefill fixture saves incoming
+residuals and injection coefficients only for block zero. Other prefill
+layers use dummy branches and check only through the expert outputs.
+The rows come from fixed histories; this does not run the recurrent path.
+
+The first 64-row attempt matched block zero routing and the routed sum
+but failed at shared output element zero (BF16 bits 15326 vs 15339).
+At 64 rows the reference uses FP8 for eligible dense projections. This
+packed component rejects prefill shapes outside 2–33 before allocation;
+it does not substitute the Q8 shared path for FP8.
+
+Use the reset decode capture above and generate `--prefill-moe 4` and
+`--prefill-moe 33` captures including router scores. Put them in
+`capture-prefill/` and `capture-33/` respectively under
+`RIBN_QWEN4_CAPTURE`, with `RIBN_QWEN4_SHARD` set to the first shard.
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::routed::moe::tests::resident_moe -- --ignored --exact --nocapture
+```
+
+The [additional device payload](../docs/resource-protocol.md#hybrid-state-and-placement)
+was 75,880,616 bytes at four rows and 77,470,570 at 33. These are requested
+allocation sizes, not measured peaks. They exclude caller buffers, CUDA
+modules and library overhead. Neither result qualifies serving capacity.
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:

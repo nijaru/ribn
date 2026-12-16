@@ -89,6 +89,18 @@ caller-owned views on the same stream. The output borrows the workspace;
 enqueuing kernels does not establish completion. Reuse follows stream order
 and publication requires a successful completion check.
 
+The [packed Qwen4 MoE](../crates/ribn-cuda/src/qwen4/routed/moe.rs)
+includes that workspace, not a second copy. Its additional payload is
+40 × 257 × 2,048 BF16 router weights, a 32 MiB cuBLASLt workspace and
+5,162 bytes per row for scores, IDs, coefficients, shared gate and output.
+The shared expert reuses the routed activation and Q8 buffers after rank
+reduction. One preparation fixes the prefill row count (2–33) and accepts
+decode batches up to that capacity. The caller supplies mixed rows,
+injection coefficients and four unpublished residual branches per row on
+the same stream. Injection mutates those branches in place. A failed
+enqueue or completion invalidates the candidate, not the last committed
+state. No serving owner yet binds this component to request state.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

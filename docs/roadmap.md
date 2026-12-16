@@ -734,10 +734,12 @@ Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
 
 The [native CUDA weight gate](../benchmarks/qwen4-qualification.md#native-cuda-base-weight-residency)
 verified 18.22 GiB of resident packed base weights on the 4090. The
-[routed expert branch](../benchmarks/qwen4-qualification.md#native-cuda-routed-experts)
-matches fixed prefill and decode inputs across all 40 layers. Complete the
-first block, including routing, the shared expert and recurrent state, then
-check prefill and continued decode against the same histories. Budget host lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
+[packed MoE](../benchmarks/qwen4-qualification.md#native-cuda-packed-moe)
+now computes routing and both expert branches from fixed mixed rows.
+Connect block zero's hyper-connections and GDN projections, convolution
+and recurrent carry to that path. Check prefill and continued decode
+against the same histories before expanding to other blocks. Budget host
+lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
 and scratch alongside weights; measure peaks during execution before claiming
 a fit. Show how the backend owns buffers through completion and how the engine
 retires a request after success or cancellation. Keep the greedy example and probes as numerical
