@@ -60,16 +60,15 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: explain the packed Qwen4 single-request decode gap.**
-The [short endpoint control](../benchmarks/qwen4-qualification.md#short-endpoint-control)
-measured about 80 ms per warm decode interval on Ribn and 6.6 ms on
-llama.cpp. The same GGUF and output text do not erase the KV mismatch:
-llama.cpp rejected FP8 KV and ran with FP16. This is not a competitive ranking.
-
-First separate host lookup, device execution, score transfer, sampling
-and delivery using the [decode cost test](inference-engine-design.md#decode-cost-test).
-Recheck the largest candidate on the endpoint before changing scheduling
-or adding a second lane. Extend the comparison to more histories, matched
+**Next: qualify the width-one Qwen4 branch projection (Sprint 2).**
+The [decode attribution](../benchmarks/qwen4-qualification.md#width-one-decode-attribution)
+isolated a recoverable ~36.7 ms per interval in a temporary `q4_hc_down`
+variant. This is not shipped or a matched llama.cpp comparison. Preserve
+the 16-way arithmetic order, the head's 256-output bound and the existing
+prefill path. Check full scores across reset and continuation, memory and
+cold/warm endpoint behavior before promotion. Reject on numerical drift
+or loss of the endpoint benefit. Do not change scheduling or add a lane
+to recover this cost. Extend the comparison to more histories, matched
 precision where available, quality, load and recovery. Keep Gemma as the
 independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)

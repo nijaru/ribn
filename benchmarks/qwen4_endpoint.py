@@ -4,6 +4,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
+from itertools import pairwise
 from time import monotonic, sleep
 
 from qwen4_http import IDS, PIECES, post
@@ -40,6 +41,7 @@ def trial():
     return {
         "ttft_ms": 1000 * (times[0] - started),
         "decode_tps": 9 / (times[-1] - times[0]),
+        "decode_ms": [1000 * (b - a) for a, b in pairwise(times)],
         "elapsed_ms": 1000 * elapsed,
         "pieces": pieces,
     }
