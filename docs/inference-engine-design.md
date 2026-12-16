@@ -12,11 +12,16 @@ implemented boundary see [source owners](architecture.md#source-owners) and
 
 ## Scope and success criterion
 
-Ribn targets a state-of-the-art, idiomatic Rust, **server-first** inference engine,
-initially competitive with vLLM, SGLang and similar engines. Throughput within latency
-objectives, memory efficiency, model-support velocity, hardware breadth and reliability
-are joint goals. Correct ownership enables that destination; it is not a substitute
-correctness-only niche. Rust alone is neither a performance advantage nor a kernel strategy.
+Ribn aims to be a state-of-the-art Rust inference engine for local and datacenter
+workloads across model families and hardware. Judge competitiveness on the intended
+workload: time to first token and memory footprint on a local machine, for example,
+or throughput within latency objectives under concurrent load. Initial serving
+comparisons target vLLM, SGLang and similar engines.
+
+Reliability, memory efficiency and the speed of adding model support matter
+alongside performance. Broad coverage is a long-term goal. A change can target
+one model and device without introducing a general abstraction or requiring
+every kernel to be written in Rust.
 
 Qwen GGUF/CUDA and the development RTX 4090 are qualification workloads, not the
 product boundary. Establish a matched competitive baseline now, expand qualified
@@ -24,8 +29,9 @@ workloads and support, and report gaps. Pin hardware, artifacts, quality policy,
 competitor versions, protocol semantics and arrival distributions. Neither internal
 speedups nor a feature checklist establishes competitiveness or optimality.
 
-Server-first means sustained concurrency, fairness, overload, cancellation and bounded
-memory. It does not require IPC. CLI, Rust, Python and HTTP reuse model behavior and
+**Server-first** means designing for sustained concurrency, fairness, overload,
+cancellation and bounded memory. Local inference needs neither a server process
+nor IPC. CLI, Rust, Python and HTTP reuse model behavior and
 execution ownership rather than implementing separate schedulers. Minimal serving and
 competitive measurement must not wait for prefix caching, broad model coverage or a
 kernel-language migration. The qualified contiguous path is a valid initial baseline.
