@@ -1,0 +1,185 @@
+#pragma once
+#include "qwen4_moe.cuh"
+
+namespace qwen4 {
+// One CTA per branch. The standalone embedding normalization and fused
+// residual normalization have different cross-warp reduction orders.
+extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int fused, BF *out) {
+    __shared__ float sums[8];
+    int tid = threadIdx.x, index = blockIdx.x * Hidden + tid * 8;
+    float x[8], sum = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        x[j] = __bfloat162float(state[index + j]);
+        sum = fmaf(x[j], x[j], sum);
+    }
+    sum = warp_sum(sum);
+    if (!(tid % 32)) sums[tid / 32] = sum;
+    __syncthreads();
+    if (!tid) {
+        float total = 0;
+        if (fused) {
+            for (int j = 0; j < 8; j += 2) total += sums[j] + sums[j+1];
+        } else {
+            for (int d = 4; d; d >>= 1)
+                for (int j = 0; j < d; ++j) sums[j] += sums[j+d];
+            total = sums[0];
+        }
+        sums[0] = rsqrtf(total / Hidden + 1e-6f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        out[index+j] = __float2bfloat16_rn(x[j] * sums[0] * weight[index % 8192 + j]);
+}
+
+extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, int split, BF *lo, float *inject) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    if (i >= 260) return;
+    bank += i * 256 * 34;
+    q += row * 256;
+    float x = 0.25f * (split ? shared_dot<256,16>(bank,q) : shared_dot<256,1>(bank,q));
+    float denom = 1.f + expf(-x);
+    if (i < 256) lo[row * 256 + i] = __float2bfloat16_rn(x / denom);
+    else inject[row * 4 + i - 256] = 2.f / denom;
+}
+
+__device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }
+
+// One Q6_K block per gate. Each half of a Q8 group gets its own
+// binary16-rounded scale before the two integer dots are combined.
+__device__ float hc_gate(const Byte *b, const Q8 *q) {
+    float acc = 0;
+    for (int g = 0; g < 8; ++g) {
+        int dots[2] = {};
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            int lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
+            int hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
+            dots[j / 16] += q[g].values[j] * ((lo | (hi << 4)) - 32);
+        }
+        float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
+        float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
+        acc = fmaf(q[g].scale, fmaf(a, float(dots[0]), c * dots[1]), acc);
+    }
+    return 1.f / (1.f + expf(-rounded(acc)));
+}
+
+extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm, BF *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    float v[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        int j = b * Hidden + i;
+        v[b] = __fmul_rn(__bfloat162float(norm[row * 8192 + j]), hc_gate(up + j * 210, q + row * 8));
+    }
+    out[row * Hidden + i] = __float2bfloat16_rn(((v[0] + v[1]) + (v[2] + v[3])) * 0.25f);
+}
+
+extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    weights += i * 8 * 176;
+    q += row * 64;
+    float sums[4] = {};
+    for (int t = 0; t < 64; ++t) {
+        const Byte *b = weights + (t / 8) * 176;
+        int g = t % 8;
+        int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
+        int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
+        int dot = 0, sum = 0;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            int low = (b[48 + 32 * (g / 2) + j] >> (4 * (g % 2))) & 15;
+            int code = low | (((b[16 + j] >> g) & 1) << 4);
+            dot += code * q[t].values[j];
+            sum += q[t].values[j];
+        }
+        float y = fmaf(-half_round(fp16(b + 2) * mn), q[t].scale * sum, sums[g % 4]);
+        sums[g % 4] = fmaf(half_round(fp16(b) * sc) * q[t].scale, float(dot), y);
+    }
+    out[row * 12288 + i] = __float2bfloat16_rn(sums[0] + sums[1] + sums[2] + sums[3]);
+}
+
+extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,
+                                        const float *rate, int split, float *g, float *beta) {
+    int h = threadIdx.x, row = blockIdx.x;
+    bank += h * 64 * 34;
+    q += row * 64;
+    float b = split ? shared_dot<64,16>(bank,q) : shared_dot<64,1>(bank,q);
+    bank += 32 * 64 * 34;
+    float a = (split ? shared_dot<64,16>(bank,q) : shared_dot<64,1>(bank,q)) + bias[h];
+    g[row * 32 + h] = rate[h] * (a > 20.f ? a : log1pf(expf(a)));
+    beta[row * 32 + h] = 1.f / (1.f + expf(-b));
+}
+
+// Each thread owns the complete causal history of one raw QKV channel.
+extern "C" __global__ void q4_conv(const BF *input, const float *filter, int rows,
+                                   float *history, BF *conv) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float a = history[i], b = history[8192+i], c = history[16384+i];
+    filter += 4 * i;
+    for (int t = 0; t < rows; ++t) {
+        float x = __bfloat162float(input[t * 12288 + i]);
+        float y = fmaf(filter[1], b, filter[0] * a);
+        y = fmaf(filter[2], c, y);
+        y = fmaf(filter[3], x, y);
+        conv[t * 8192 + i] = __float2bfloat16_rn(y / (1.f + expf(-y)));
+        a = b; b = c; c = x;
+    }
+    history[i] = a; history[8192+i] = b; history[16384+i] = c;
+}
+
+__device__ float dot128(const float *x, const float *y) {
+    float v = 0;
+#pragma unroll
+    for (int j = 3; j >= 0; --j) v = fmaf(x[j], y[j], v);
+    return __shfl_sync(0xffffffff, warp_sum(v), 0);
+}
+
+extern "C" __global__ void q4_gdn_qk(const BF *conv, float *qk) {
+    int head = blockIdx.x, base = blockIdx.y * 8192 + head * 128 + threadIdx.x * 4;
+    float x[4];
+    for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(conv[base + j]);
+    float scale = rsqrtf(dot128(x,x) + 1e-6f) * (head < 16 ? 0.088388346f : 1.f);
+    for (int j = 0; j < 4; ++j) qk[blockIdx.y * 4096 + head * 128 + threadIdx.x * 4 + j] = x[j] * scale;
+}
+
+// One warp per value channel owns a full row of the FP32 [value,key] carry.
+extern "C" __global__ void q4_gdn_step(const float *qk, const BF *conv, const float *g,
+                                       const float *beta, float *carry, BF *core) {
+    int h = blockIdx.x / 128, offset = threadIdx.x * 4;
+    float *dst = carry + blockIdx.x * 128 + offset;
+    const float *query = qk + (h % 16) * 128 + offset, *key = query + 2048;
+    float decay = expf(g[h]), x[4];
+    for (int j = 0; j < 4; ++j) x[j] = dst[j] * decay;
+    float delta = beta[h] * (__bfloat162float(conv[4096 + blockIdx.x]) - dot128(x,key));
+    for (int j = 0; j < 4; ++j) dst[j] = x[j] = fmaf(key[j], delta, x[j]);
+    float y = dot128(x,query);
+    if (!threadIdx.x) core[blockIdx.x] = __float2bfloat16_rn(y);
+}
+
+extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const float *norm, BF *heads) {
+    int i = blockIdx.x * 128 + threadIdx.x * 4, index = blockIdx.y * 4096 + i;
+    float x[4];
+    for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(core[index + j]);
+    float inv = rsqrtf(dot128(x,x) / 128.f + 1e-6f);
+    for (int j = 0; j < 4; ++j) {
+        float z = __bfloat162float(input[blockIdx.y * 12288 + 8192 + i + j]);
+        float gate = 1.f / (1.f + expf(-z));
+        heads[index+j] = __float2bfloat16_rn(x[j] * inv * norm[i % 128 + j] * gate);
+    }
+}
+
+extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int split,
+                                         const float *inject, BF *projection, BF *state) {
+    int row = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    bank += i * 128 * 34;
+    q += row * 128;
+    float v = split ? shared_dot<128,2>(bank,q) : shared_dot<128,1>(bank,q);
+    projection[row * Hidden + i] = __float2bfloat16_rn(v);
+    for (int b = 0; b < 4; ++b) {
+        int j = (row * 4 + b) * Hidden + i;
+        state[j] = __float2bfloat16_rn(fmaf(inject[row * 4 + b], v, __bfloat162float(state[j])));
+    }
+}
+} // namespace qwen4
