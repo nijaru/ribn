@@ -3,8 +3,14 @@
 ## Current workspace
 
 Start with the [host verification gate](../docs/README.md#verification).
-For device qualification use a dedicated, idle target and the full pinned
-Gemma 4 E4B IT BF16 snapshot. Set `RIBN_GEMMA4_E4B` to the checkpoint
+Use a dedicated, idle target for device qualification.
+
+For packed Qwen4, choose the affected [native decoder](qwen4-qualification.md#native-cuda-base-decoder),
+[literal processor](qwen4-qualification.md#literal-text-processor) or
+[serving engine](qwen4-qualification.md#single-lane-serving-engine) gate.
+The engine test does not exercise the CLI or HTTP transport.
+
+For Gemma, use the full pinned Gemma 4 E4B IT BF16 snapshot. Set `RIBN_GEMMA4_E4B` to the checkpoint
 directory, unset `RIBN_TRUNCATE_LAYERS`, and run tests serially.
 
 ```sh
@@ -260,7 +266,7 @@ The host selection regression failed before the fix and passes afterward.
 `mixed_request_reaches_preserve_reference_and_cancelled_peers` exercises three identical
 prompts with output budgets 4/8/8, including cancellation leaving compatible survivors.
 Both cases passed on RTX 4090, driver 615.71.09, Rust 1.98.0, using the pinned GGUF and
-independent llama.cpp fixture in [fixture provenance](../crates/qwen/tests/fixtures/README.md).
+independent llama.cpp fixture in [fixture provenance](https://github.com/nijaru/ribn/blob/cce4238caeff38e8da14f59d5aa0f16c96117a85/crates/qwen/tests/fixtures/README.md).
 The gate compares eight tokens, not a complete 32-token reference: the fixture's known
 near-tie divergence after its eighteen-token agreed prefix remains unresolved.
 The existing full-model Qwen gates also passed again: reference/cancellation at

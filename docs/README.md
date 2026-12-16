@@ -38,6 +38,8 @@ CI:
 ```sh
 cargo clippy -p ribn-cuda --features cuda --all-targets --locked -- -D warnings
 cargo clippy -p ribn-cli --features cuda --all-targets --locked -- -D warnings
+cargo test -p ribn-cuda --features cuda --lib --locked
+cargo test -p ribn-cli --features cuda --locked
 ```
 
 For Metal runner changes on macOS (the `ribn-metal` crate is macOS-targeted;

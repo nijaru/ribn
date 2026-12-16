@@ -1391,7 +1391,7 @@ impl MetalGpuOps {
 /// Synchronous single-device [`ModelRunner`] over [`MetalGpuOps`].
 ///
 /// Mirrors [`CpuRefModelRunner`](ribn_models::CpuRefModelRunner): one [`ModelInstance`], one
-/// backend, weights registered once at construction, and host-side greedy sampling after the
+/// backend, weights registered once at construction, and shared host sampling after the
 /// command buffer completes.
 pub struct MetalModelRunner {
     instance: Box<dyn ModelInstance>,

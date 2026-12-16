@@ -7,123 +7,62 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ## Current execution order
 
-Lead with the [Qwen4 integration milestone](#decision-milestones). The open
-Gemma quality and performance gates below remain regression controls, not
-prerequisites for starting Qwen4.
+### Decision milestones
 
-1. Resolve remaining per-question losses against vLLM. The
-   [clean-cache replay](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
-   verified the input IDs at the Ribn runner and isolated a paged-attention
-   reduction race. Separate max and sum storage restored exact repeated logits
-   on all 15 selected questions, but 11 still scored below the original vLLM
-   answers in isolation. The [fixed-prefix control](../benchmarks/gemma4-cuda-serving.md#fixed-prefix-projection-control-2026-12-12)
-   reproduced the first-token flip by changing only the cuBLAS row count.
-   Both production shapes exceeded 0.001 KL against CPU on that prompt.
-   [Two-part BF16 prefill](../benchmarks/gemma4-cuda-serving.md#two-part-bf16-prefill-2026-12-12)
-   recovered the CPU token but still missed KL on mixed batches and cost
-   goodput. Keep FP32-input GEMV as the numerical control, not the default
-   for large batches. The [vLLM worker trace](../benchmarks/gemma4-cuda-serving.md#served-ids-and-first-disagreements-2026-12-12)
-   matched all 2,048 prompts, but two matched vLLM arrival runs differed
-   on 25 answers. On the [seven shared losses](../benchmarks/gemma4-cuda-serving.md#cpu-decisions-on-the-seven-shared-losses-2026-12-12),
-   CPU favored Ribn's archived decision on five. Both [missed stops under load](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12)
-   flipped back by changing only prefill GEMM `n`. [Fixed cuBLASLt algorithms](../benchmarks/gemma4-cuda-serving.md#fixed-cublaslt-algorithms-2026-12-12)
-   stabilized prefill across the five tested groups, but no policy passed
-   all CPU checks. [Decode controls](../benchmarks/gemma4-cuda-serving.md#decode-history-and-the-16-row-boundary-2026-12-13)
-   reject fixed 128: both earlier KV and the final projection switch
-   affect stops. [Matched projection inputs](../benchmarks/gemma4-cuda-serving.md#projection-rounding-versus-accumulation-2026-12-13)
-   show larger local error from BF16 rounding than accumulation, but
-   CPU-order FP32 projections still missed both prefill-only KL gates.
-   [First-layer KV swaps](../benchmarks/gemma4-cuda-serving.md#first-layer-kv-rounding-and-attention-2026-12-13)
-   restored both decisions below the KL limit on this control. Cache
-   bytes were correct. [CPU-order normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)
-   explained most of those differences only with sequential projections.
-   With production GEMM it lost two CPU tokens. Keep the numerical and
-   per-question gates open; use the captured mixed steps to check any
-   performance change for new flips. Do not tune isolated reductions to
-   individual answers. Two open choices remain before further quality-sensitive
-   optimization: whether the scalar CPU oracle remains the sole accuracy
-   authority or is supplemented by a higher-precision reference (the CPU RMS
-   implementation was measurably less accurate than CUDA against FP64), and
-   how to make vendor GEMM numerical policy explicit across batch shapes.
-   Keep the current CPU KL and per-question gates until a replacement is
-   accepted.
-2. Reduce decode time during mixed prefill. At 48 offers/s Ribn met all
-   three objectives on 461/480 vs vLLM's 477/480. Every Ribn miss exceeded
-   the last-content deadline; p95 ITL was 28.4 vs 17.9 ms. [Mixed replay](../benchmarks/gemma4-cuda-serving.md#mixed-step-replay-at-48-offers-per-second-2026-12-13)
-   put 4,462 of 4,609 decode decisions in mixed steps. Separating the
-   subsets cost 58% more runner time; the [GEMV shuffle](../benchmarks/gemma4-cuda-serving.md#batched-gemv-shuffle-screen-2026-12-13)
-   failed the live quality gate. [Joint paged attention](../benchmarks/gemma4-cuda-serving.md#mixed-paged-attention-2026-12-13)
-   took 5.37 ms (4.29 ms in KV owners); separate query launches cost
-   50% more. Neither block remapping nor trimming the BF16 value loop
-   saved 0.5% of mixed time. [Owner projection timing](../benchmarks/gemma4-cuda-serving.md#owner-projection-casts-and-cublas-2026-12-13)
-   put 73% of that stage's projection time in the FFN. Reusing 72 casts
-   saved only 0.81% of mixed time. [Combining gate and up](../benchmarks/gemma4-cuda-serving.md#joint-gate-and-up-projection-2026-12-13)
-   changed a stop and saved less than the run-to-run variation. [Paired 48/s misses](../benchmarks/gemma4-cuda-serving.md#paired-deadline-budget-at-48-offers-per-second-2026-12-14)
-   are complete: all 19 Ribn misses matched vLLM's answer text, 16 had vLLM
-   pass, and under fixed tokens/TTFT they need a median 14.2% shorter
-   decode span (about 4 ms of mean mixed-step time; 39% shorter to match
-   vLLM's interval). Recent screens under 1–3% or changing answers cannot
-   reach that. Prefer Qwen4 end-to-end prefill/decode next unless a Gemma
-   change credibly targets double-digit mixed-step reduction. Follow the
-   finite sweep with longer
-   runs and independent repeats; neither the rejected prefill cap nor
-   accuracy-changing FP8 is a default.
-3. Keep the [device gates](../benchmarks/runtime-contract.md#current-workspace)
-   green. CUDA direct and graph-enabled cold starts and eight-step parity
-   passed, as did Metal parity. Extend common-history checks to longer and
-   mixed batches, verify served IDs, and stress cancellation and memory
-   recovery under load. The one-GPU backlog test does not cover these.
-4. Use Qwen4-35B-A3B as the lead integration workload and flagship risk;
-   use the [quantized reference](../benchmarks/qwen4-qualification.md#local-quantized-reference)
-   to check the model-wide path. The 24 GiB 4090 cannot hold BF16 or FP8
-   weights, but that does not rule out mixed host/device IQ4 execution.
-   Qualify those configurations separately. State descriptors and Qwen3.8
-   results do not establish Qwen4 support. The host scheduler can own
-   [compressed index and recurrent pages](resource-protocol.md#hybrid-state-and-placement),
-   and [captured decode replay](../benchmarks/qwen4-qualification.md#captured-decode-replay)
-   matches 993,280 logits at four positions with restored histories and
-   1,241,600 logits at five positions from reset. Both require CUDA
-   pointwise math; the restored CPU-only control diverges at block 8
-   (worst logit relative L2 2.70%). These are numerical controls, not
-   serving or throughput results. The [one-token prefill control](../benchmarks/qwen4-qualification.md#isolate-one-token-prefill-from-decode)
-   now matches all eight block-zero down projections and their routed sum
-   from captured activations. A [4-token prefill control](../benchmarks/qwen4-qualification.md#multi-token-prefill-control-2026-12-14)
-   matches shared outputs, expert rows and routed sums with captured routing
-   across all 40 layers. Decode from reset matches branch states and all
-   1,738,240 logits at seven positions exactly with CUDA pointwise math.
-   [Four-token](../benchmarks/qwen4-qualification.md#four-token-chunk-replay),
-   [33-token](../benchmarks/qwen4-qualification.md#crossing-the-32-token-chunk-boundary)
-   and [64-token replay](../benchmarks/qwen4-qualification.md#two-full-gdn-chunks)
-   each match 993,280 logits at prefill and three teacher-forced positions
-   without restoring intermediates. The last case checks two full GDN chunks
-   and FP8 dense projections on the pinned GGUF. Keep recurrence as the
-   accuracy oracle. The synchronous model now owns continuation state:
-   [32+32 prefill calls](../benchmarks/qwen4-qualification.md#separate-prefill-calls)
-   and three decode calls matched the same-split reference exactly. The
-   one-shot 64-row reference differs. A [capture-free example](../benchmarks/qwen4-qualification.md#capture-free-greedy-generation)
-   now generates raw token IDs from the packed shards. [Parallel CPU projections](../benchmarks/qwen4-qualification.md#packed-cpu-projection-timing)
-   reduced the ten-token example's median wall time from 46.22 to 26.82 s.
-   [Resident block weights](../benchmarks/qwen4-qualification.md#resident-block-weights)
-   cut median decode from 2.02 to 1.13 s at 1.45 GiB additional peak RSS.
-   [Batched GDN math](../benchmarks/qwen4-qualification.md#batched-gdn-pointwise-math)
-   removed 3,750 probe calls per decode step but cut ten-token wall time
-   by only 2.5%. [Grouping prompt rows by expert](../benchmarks/qwen4-qualification.md#routed-expert-reuse)
-   removed 36–64% of expert loads on three short prompts without establishing
-   an end-to-end speedup. The reference runner loads decode experts on
-   demand; this does not decide backend weight placement. The opt-in
-   [CUDA decode expert](../benchmarks/qwen4-qualification.md#packed-cuda-decode-expert)
-   matched both head-only schedules but lost with unrestricted CPU affinity.
-   The helper transfers 545 MB of weights per decode step. That cost belongs
-   to the reference harness; it does not establish a serving bottleneck.
-   Require sequence parity and verify serving ownership/loading before
-   claiming support.
-   Do not enable hybrid prefix reuse without complete state restoration.
+**Next: expose raw Qwen4-35B-A3B completions through `ribn serve`.**
+Use the existing Rust worker.
+Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
+for artifact, processor and reference controls. [Architecture](architecture.md)
+and [serving](serving.md) describe what ships today.
 
-See [decision milestones](#decision-milestones) and the
-[competitive matrix](#first-competitive-acceptance-matrix) for selection
-criteria. Distributed execution, disaggregation and storage tiers remain
-conditional. [Architecture](architecture.md) and [serving](serving.md) own
-current implementation status and CLI behavior.
+The [native CUDA base decoder](../benchmarks/qwen4-qualification.md#native-cuda-base-decoder)
+runs all 40 blocks on the packed GGUF on the RTX 4090. It matches full
+vocabulary scores for reset decode and 4-, 33- and 32+32-token prefill
+followed by continued decode. The [single-lane engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
+checks literal text against token-ID submission, streaming, cancellation,
+reuse and drain. Reject chat until the processor's structural IDs and reasoning modes are qualified;
+rendering a string and passing it to the literal encoder is insufficient.
+Keep the 256-token combined prompt and output limit until longer histories pass;
+dense parity does not qualify sparse selection. Measure memory peaks and
+matched endpoint performance before making capacity or competitive claims.
+
+Compare the same prompt splits: [32+32 and one-shot 64](../benchmarks/qwen4-qualification.md#separate-prefill-calls)
+are different numerical schedules. Keep recurrence as the accuracy oracle.
+Do not enable prefix reuse without restoring the complete [hybrid state](resource-protocol.md#hybrid-state-and-placement).
+The 4090 result does not qualify BF16 or FP8. Use [reference probes](../benchmarks/qwen4-qualification.md#local-quantized-reference)
+for missing checks, not as standalone optimization targets.
+
+If multi-sequence work still launches serial model forwards, fix
+physical lanes before retuning scheduler policy. If executable
+external preparation passes full state/lifetime/quality requirements
+and wins overall serving *and* integration economics, adopt it for
+its qualified scope; otherwise use model-wide native execution.
+Select kernels/layout for measured device losses, graph/overlap for
+actual launch gaps, and compatible packing for excessive fallback.
+No SOTA claim without matched admission, quality, SLO goodput,
+representative traffic and physical pressure recovery per the
+[competitive matrix](#first-competitive-acceptance-matrix).
+
+### Gemma regression gates
+
+These checks remain open. They do not block Qwen4 integration.
+
+- **Quality.** Retain the CPU KL and per-question gates. The
+  [repeatability fix](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
+  did not resolve all losses against vLLM. Changing only the prefill GEMM
+  row count can [flip a stop](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12).
+  Replay captured mixed steps before promoting a change. Decide how to
+  constrain vendor GEMM numerics across batch shapes and whether to supplement
+  the CPU oracle with higher precision: [CPU normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)
+  was less accurate than CUDA against FP64.
+- **Mixed decode.** At 48 offers/s, all 19 deadline misses matched vLLM's
+  answer text. With tokens and TTFT fixed, the [paired misses](../benchmarks/gemma4-cuda-serving.md#paired-deadline-budget-at-48-offers-per-second-2026-12-14)
+  need a median 14.2% shorter decode span. Prioritize Gemma tuning only for
+  a credible double-digit mixed-step reduction. Recheck answer quality and
+  repeat longer arrival runs before inferring sustained capacity.
+- **Device coverage.** Keep [cold starts and parity](../benchmarks/runtime-contract.md#current-workspace)
+  green. Extend common histories to longer and mixed batches, verify served
+  IDs, and test cancellation and memory recovery under load.
 
 ## Prior delivery and qualification record
 
@@ -433,7 +372,7 @@ decode-protective cap was A/B'd and rejected as default (above). Note
 4. Integrate Qwen4 on suitable hardware/artifacts (BF16/FP8 do not fit the 24 GiB
    RTX 4090). Retain Gemma as a regression control.
 
-**Top priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
+**Earlier priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
 integration and serving workload. Ribn remains a general inference engine:
 keep one Rust serving owner across models and devices, and keep model-specific
 semantics and physical execution behind that boundary. Retain Qwen3.8 and
@@ -567,7 +506,7 @@ checks. They do not establish that Ribn can replace another engine for a
 workload. That requires comparable answer quality and serving results on the
 same workload, as well as the models, hardware, and API features it needs.
 
-### Active deliveries
+### Earlier delivery plan (historical)
 
 1. **Matched quality/serving baseline.** Start with the Qwen4 reference plan
    above; the Gemma results below are cross-model controls, not prerequisites
@@ -723,40 +662,6 @@ For later capture/replay or restore, delay the final cache/feature load and late
 metadata reads, compare common-history results against eager, and test cancellation
 and failed drain with dependencies pending. A passing undelayed replay does not
 prove ordering; an early shared-read fence must not release model state.
-
-### Decision milestones
-
-**Qwen4: integrate bounded text prefill and continued decode under Ribn’s
-existing Rust serving owner.** Use the [first qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
-to check the pinned configuration, processor IDs and common-history outputs.
-Fill gaps in the baseline before choosing native or prepared execution.
-Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
-
-The [native CUDA base decoder](../benchmarks/qwen4-qualification.md#native-cuda-base-decoder)
-runs all 40 blocks on the packed GGUF on the RTX 4090. It matches full
-vocabulary scores for reset decode and 4-, 33- and 32+32-token prefill
-followed by continued decode. The [single-lane engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
-checks literal text against token-ID submission, streaming, cancellation,
-reuse and drain. Next expose raw completions through `ribn serve`. Reject
-chat until the processor's structural IDs and reasoning modes are qualified;
-rendering a string and passing it to the literal encoder is insufficient.
-Keep the 256-token short decode bound until the longer path is qualified;
-dense parity does not qualify sparse selection. Measure memory peaks and
-matched endpoint performance before
-making capacity or competitive claims. Keep the greedy example and probes
-as numerical controls. Change them when a missing check blocks integration or the work
-transfers to the model-wide path, not to improve standalone timings.
-
-If multi-sequence work still launches serial model forwards, fix
-physical lanes before retuning scheduler policy. If executable
-external preparation passes full state/lifetime/quality requirements
-and wins overall serving *and* integration economics, adopt it for
-its qualified scope; otherwise use model-wide native execution.
-Select kernels/layout for measured device losses, graph/overlap for
-actual launch gaps, and compatible packing for excessive fallback.
-No SOTA claim without matched admission, quality, SLO goodput,
-representative traffic and physical pressure recovery per the
-[competitive matrix](#first-competitive-acceptance-matrix).
 
 ## Completed foundations
 
@@ -1132,10 +1037,11 @@ need their own qualified state dependencies.
 
 ### 4e. Model-local integration and composition
 
-Gemma 4 E4B text has CPU, Metal and CUDA decoders. The model-wide Metal path
-supports greedy and stochastic output. CPU and CUDA currently use greedy output.
-Keep its model-local processor/configuration,
-independent CPU oracle and qualified fallbacks. Retain historical
+For Gemma 4 E4B text, keep the model-local processor, independent CPU
+oracle and qualified fallbacks. Exercise the sampling path under test:
+[CUDA](../crates/ribn-cuda/src/runner.rs) can use device greedy selection,
+but stochastic, grammar-masked and logprob rows use the
+[shared host sampler](../crates/ribn-core/src/runner.rs). Retain historical
 experiment data in [Gemma CUDA](../benchmarks/gemma4-cuda-baseline.md),
 [Metal](../benchmarks/gemma4-metal-baseline.md) and
 [model reference](../benchmarks/gemma4-reference/README.md).
@@ -1148,12 +1054,12 @@ programs on quality, serving economics, integration speed and
 maintenance, not just stock Python forward timing. Keep model
 semantics/model-specific kernels local; no universal graph ABI.
 
-The Gemma VLM reference and CPU vision code are not serving support:
+Historical Gemma VLM reference and CPU vision results are not serving support:
 the strict full-checkpoint numerical gate remains unresolved,
 including normalization differences. Qualify numerical policy,
 feature lifetime, media processor, shared workspace and complete
-handoff before multimodal serving. The specialized BERT batch
-runtime retains separate input-byte, readiness and shutdown gates.
+handoff before multimodal serving. A future encoder must separately qualify input-byte bounds,
+readiness and shutdown.
 
 ## 5. Minimal serving, then wider systems
 
@@ -1239,7 +1145,7 @@ and distributed training need separate qualification. Training is not an AR sche
 
 ## Conditional work and known non-promotions
 
-- **GDN scan:** opt-in while full-model error `1.10e-2` exceeds `5.0e-3`. Compare captured
+- **Qwen3.8 GDN scan:** opt-in while full-model error `1.10e-2` exceeds `5.0e-3`. Compare captured
   common-history state against higher precision; no tolerance widening from baseline error.
 - **Decode subgroups:** bounded device cases passed, but matched mixed traces showed no
   benefit and zero SLO goodput. Promotion also needs failed-drain evidence: no uncertain

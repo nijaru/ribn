@@ -1,8 +1,9 @@
 # Execution foundation: evidence and limits
 
-`ribn-foundation` owns shared byte-pool accounting, readiness notifications, parameter
-version labels and artifact scalar metadata. It contains no request, token, KV,
-autograd or optimizer policy. Physical storage remains backend-owned.
+The examples below describe the pre-rewrite workspace. Its `ribn-foundation`
+crate separated byte accounting, readiness and parameter metadata from
+request policy and backend storage. For current owners see the
+[source map](architecture.md#source-owners).
 
 [Target design](inference-engine-design.md) owns architecture,
 [resource protocol](resource-protocol.md) owns execution contracts, and
