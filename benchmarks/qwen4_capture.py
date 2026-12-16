@@ -427,6 +427,11 @@ def main():
             1: HELPER.replace("pos >= 2050 && pos <= 2053", "pos >= 0 && pos < 4096"),
             1739: HOOKS[1739].replace(" && ribn_full()", ""),
             1788: HOOKS[1788],
+            2343: r"""
+        if (auto out = std::ofstream("capture/prefill.tsv", std::ios::app);
+            !(out << pos0 << '\t' << n << '\n'))
+            throw std::runtime_error("prefill schedule capture failed");
+""",
             2477: r"""
             ribn_save(pos0 + n - 1, "prefill-head-mixed", final_h.data, 2048*2);
             ribn_save(pos0 + n - 1, "prefill-logits", state_->dev_logits, model_.vocab_size*4);

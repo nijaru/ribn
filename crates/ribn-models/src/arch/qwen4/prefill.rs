@@ -120,14 +120,14 @@ fn incoming(
     (prediction, readout)
 }
 
-/// Compute pre-gate cores from reset and overwrite the final `[value, key]`
-/// carry. Only the first chunk starts empty. Query and key heads repeat twice.
+/// Advance the supplied `[value, key]` carry. Zero it only at request reset.
+/// Each call starts a fresh tile, not a fresh sequence.
 pub fn chunked_gdn(rows: &[GdnRow], carry: &mut [Matrix; 32], math: &mut Math<'_>) -> Vec<Heads> {
     let mut cores = vec![[[0; 128]; 32]; rows.len()];
-    carry.as_flattened_mut().as_flattened_mut().fill(0.);
     for (index, (chunk, out)) in rows.chunks(TILE).zip(cores.chunks_mut(TILE)).enumerate() {
         for (h, state) in carry.iter_mut().enumerate() {
-            scan_head(chunk, out, state, h, index != 0, math);
+            let prior = index != 0 || state.as_flattened().iter().any(|&v| v != 0.);
+            scan_head(chunk, out, state, h, prior, math);
         }
     }
     cores
@@ -248,6 +248,23 @@ mod tests {
             );
         }
         (cores, state)
+    }
+
+    #[test]
+    fn separate_call_reads_incoming_carry() {
+        let mut rows = unit_key_rows(1, 97);
+        rows[0].beta[0] = 0.5;
+        let mut state: Vec<Matrix> = (0..32)
+            .map(|_| std::array::from_fn(|_| [0.; 128]))
+            .collect();
+        state[0][0][97] = 8.;
+        let out = chunked_gdn(
+            &rows,
+            state.as_mut_slice().try_into().unwrap(),
+            &mut Pointwise::host,
+        );
+        assert_eq!(out[0][0][0], bits(4. * SCALE));
+        assert!((state[0][0][97] - 4.).abs() < 1e-5);
     }
 
     #[test]

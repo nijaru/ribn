@@ -6,6 +6,7 @@ mod packed;
 pub mod ple;
 pub mod prefill;
 pub mod projections;
+pub mod sequence;
 pub mod shard;
 
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32};

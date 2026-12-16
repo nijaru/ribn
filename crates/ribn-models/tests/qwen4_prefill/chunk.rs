@@ -1,54 +1,6 @@
 //! Compare split-half and recurrent arithmetic on identical convolution and gates.
-use super::{Capture, GdnProjections, Heads, Hidden, Math, Matrix, bf};
-use ribn_models::arch::qwen4::decode::{convolve, gate_core};
+use super::{Capture, Heads, Math, Matrix, bf};
 use ribn_models::arch::qwen4::prefill::{GdnRow, chunked_gdn};
-
-pub(super) fn project(
-    proj: &GdnProjections,
-    inputs: &[(Hidden, [f32; 4])],
-    history: &mut [[f32; 8192]; 3],
-    carry: &mut [Matrix; 32],
-    math: &mut Math<'_>,
-    mut fp8: Option<&mut super::fp8::Probe>,
-) -> ribn_core::Result<Vec<Hidden>> {
-    let weights = proj.weights();
-    let batch = super::DenseBatch::for_rows(inputs.len());
-    let mut rows = Vec::with_capacity(inputs.len());
-    let mut gates = Vec::with_capacity(inputs.len());
-    let projected = if let Some(probe) = &mut fp8 {
-        let x: Vec<_> = inputs.iter().map(|(x, _)| *x).collect();
-        proj.fp8_inputs(*probe, &x)
-    } else {
-        inputs
-            .iter()
-            .map(|(x, _)| proj.input_batch(x, batch))
-            .collect::<ribn_core::Result<Vec<_>>>()?
-    };
-    for projected in projected {
-        let input = projected.input();
-        let mut conv = [[0; 128]; 64];
-        convolve(&weights, &input, history, &mut conv, math);
-        let (log_decay, beta) = weights.gates(&input, math);
-        rows.push(GdnRow {
-            conv,
-            log_decay,
-            beta,
-        });
-        gates.push(*input.z);
-    }
-    let mut cores = chunked_gdn(&rows, carry, math);
-    for (core, z) in cores.iter_mut().zip(&gates) {
-        gate_core(weights.norm, z, core, math);
-    }
-    if let Some(probe) = fp8 {
-        Ok(proj.fp8_outputs(probe, cores.as_flattened().as_flattened()))
-    } else {
-        cores
-            .iter()
-            .map(|core| proj.output_batch(core, batch))
-            .collect()
-    }
-}
 
 #[derive(Default)]
 pub(super) struct Comparison {
