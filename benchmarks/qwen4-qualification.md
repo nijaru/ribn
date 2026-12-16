@@ -1036,6 +1036,35 @@ The extra upfront loading was visible before starting the probes. The
 small first-head difference does not establish a prefill speedup. These
 are single-request reference timings, not server throughput.
 
+### Batched GDN pointwise math
+
+On the same ten-token example, batching GDN head operations removed
+3,750 synchronous pointwise calls per decode step. The two groups of
+16 value heads reuse normalized queries and keys. Decay and gated RMS
+normalization still have separate values for all 32 heads. The recurrence
+and output gate together now issue four calls per layer instead of 129.
+Prefill batches query and key inverse norms across each 32-row tile.
+
+Compare release builds against `49dee9c` with the resident-weight timing
+procedure above. All runs returned the same ten IDs. Three interleaved
+process runs per version took 19.92, 20.05, 22.66 s before and 19.68,
+19.55, 19.50 s after. The median improvement was only **2.5%** for the
+whole process. Separate instrumented runs counted calls to the pointwise
+adapter and timed each `Sequence::decode` (three requests, 27 steps per
+version):
+
+| Metric | Scalar heads | Batched heads |
+| --- | ---: | ---: |
+| Pointwise calls per decode step, all layers | 5,581 | 1,831 |
+| Median decode time | 1.200 s | 1.013 s |
+| Range of per-request decode medians | 1.105–1.416 s | 1.009–1.022 s |
+
+The host regression compares all 32 core and gated heads and every FP32
+carry bit against individual updates. The 64-row projection check matched
+chunk cores and carry, and both 32+32 and 64-row head-only schedules
+remained bit-exact. These measurements include external probes and do
+not establish native GPU serving performance.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

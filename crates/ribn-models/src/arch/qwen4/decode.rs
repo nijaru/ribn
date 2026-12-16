@@ -1,6 +1,8 @@
 //! Single-token CPU oracles between the input and output projections.
 //! Shapes and head order are specific to the pinned GGUF, not `SafeTensors`.
-use super::{EPS, IndexTail, Math, Pointwise, delta_with, pack, select_blocks};
+use super::{
+    EPS, IndexTail, Math, Pointwise, SCALE, delta_normalized, pack, qk_norms, select_blocks,
+};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits, fp8_e4m3_to_f32};
 use ribn_core::dtype::{f32_to_fp16, fp16_to_f32};
 use ribn_core::{Result, RibnError};
@@ -101,17 +103,23 @@ pub fn recurrent_update(
     core: &mut Heads,
     math: &mut Math<'_>,
 ) {
+    let mut inv = qk_norms(conv);
+    math(Pointwise::Rsqrt, &mut inv);
+    let qk: [[f32; 128]; 32] = std::array::from_fn(|h| {
+        let scale = if h < 16 { SCALE * inv[h] } else { inv[h] };
+        conv[h].map(|v| bf(v) * scale)
+    });
+    let mut decay = *log_decay;
+    math(Pointwise::Exp, &mut decay);
     for h in 0..32 {
-        // The second group of 16 value heads reuses the same 16 Q/K heads.
         let key = h % 16;
-        core[h] = delta_with(
+        core[h] = delta_normalized(
             &mut state[h],
-            &conv[key],
-            &conv[16 + key],
+            &qk[key],
+            &qk[16 + key],
             &conv[32 + h],
-            log_decay[h],
+            decay[h],
             beta[h],
-            math,
         )
         .map(bits);
     }
@@ -121,11 +129,14 @@ pub fn recurrent_update(
 pub fn gate_core(norm: &[f32; 128], z: &Heads, core: &mut Heads, math: &mut Math<'_>) {
     let mut gates = z.map(|row| row.map(bf));
     math(Pointwise::Sigmoid, gates.as_flattened_mut());
+    let mut inv = core.each_ref().map(|head| {
+        let y = head.map(bf);
+        super::warp_dot(&y, &y) / 128. + EPS
+    });
+    math(Pointwise::Rsqrt, &mut inv);
     for h in 0..32 {
-        let y = core[h].map(bf);
-        let inv = Pointwise::Rsqrt.scalar(math, super::warp_dot(&y, &y) / 128. + EPS);
-        for (i, &v) in y.iter().enumerate() {
-            core[h][i] = bits(v * inv * norm[i] * gates[h][i]);
+        for (i, v) in core[h].iter_mut().enumerate() {
+            *v = bits(bf(*v) * inv[h] * norm[i] * gates[h][i]);
         }
     }
 }
@@ -572,6 +583,69 @@ impl AttentionHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_gdn_matches_individual_heads_and_carry() {
+        let conv: [[u16; 128]; 64] = std::array::from_fn(|h| {
+            std::array::from_fn(|i| bits(((h * 17 + i * 5) % 101) as f32 / 32. - 1.))
+        });
+        let decay = std::array::from_fn(|h| -(h as f32) / 32.);
+        let beta = std::array::from_fn(|h| (h + 1) as f32 / 32.);
+        let mut state: Vec<Matrix> = (0..32)
+            .map(|h| std::array::from_fn(|_| [h as f32 / 64.; 128]))
+            .collect();
+        let mut expected = state.clone();
+        let mut core = [[0; 128]; 32];
+        let mut calls = Vec::new();
+        let mut math = |op: Pointwise, x: &mut [f32]| {
+            calls.push(x.len());
+            op.host(x);
+        };
+        recurrent_update(
+            state.as_mut_slice().try_into().unwrap(),
+            &conv,
+            &decay,
+            &beta,
+            &mut core,
+            &mut math,
+        );
+        let z = std::array::from_fn(|h| conv[h]);
+        let norm = std::array::from_fn(|i| i as f32 / 128.);
+        let mut output = core;
+        gate_core(&norm, &z, &mut output, &mut math);
+        assert_eq!(calls, [32, 32, 4096, 32]);
+        for h in 0..32 {
+            let row = super::super::delta_step(
+                &mut expected[h],
+                &conv[h % 16],
+                &conv[16 + h % 16],
+                &conv[32 + h],
+                decay[h],
+                beta[h],
+            )
+            .map(bits);
+            assert_eq!(core[h], row);
+            let y = row.map(bf);
+            let inv = Pointwise::Rsqrt.scalar(
+                &mut Pointwise::host,
+                super::super::warp_dot(&y, &y) / 128. + EPS,
+            );
+            let mut gates = z[h].map(bf);
+            Pointwise::Sigmoid.host(&mut gates);
+            assert_eq!(
+                output[h],
+                std::array::from_fn(|i| bits(y[i] * inv * norm[i] * gates[i]))
+            );
+        }
+        assert!(
+            state
+                .as_flattened()
+                .as_flattened()
+                .iter()
+                .zip(expected.as_flattened().as_flattened())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 
     #[test]
     fn aligned_products_truncate_before_and_after_accumulation() {

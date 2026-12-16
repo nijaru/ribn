@@ -102,9 +102,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    reduced the ten-token example's median wall time from 46.22 to 26.82 s.
    [Resident block weights](../benchmarks/qwen4-qualification.md#resident-block-weights)
    cut median decode from 2.02 to 1.13 s at 1.45 GiB additional peak RSS.
-   Next batch independent GDN head operations to reduce synchronous
-   pointwise probe calls. Measure decode time and keep both head-only
-   schedules exact. Routed expert reads and external probes remain.
+   [Batched GDN math](../benchmarks/qwen4-qualification.md#batched-gdn-pointwise-math)
+   removed 3,750 probe calls per decode step but cut ten-token wall time
+   by only 2.5%. Next measure routed expert reuse and read cost across
+   real token histories before reserving memory for expert weights.
+   Keep both head-only schedules exact. External probes still block serving.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
