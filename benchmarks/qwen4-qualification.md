@@ -940,6 +940,38 @@ GDN state, then opens a fresh sequence at position zero. This is not a
 serving executor: it reloads layer weights on each call and still relies
 on external probes for device arithmetic.
 
+### Capture-free greedy generation
+
+The [standalone example](../crates/ribn-models/examples/qwen4_greedy/main.rs)
+accepts a positive output limit followed by raw token IDs. Set the two shard
+paths and the pointwise and router probes as above. It shares arithmetic
+adapters with the parity tests, not their capture reader. It accepts 2–33
+or 64 prompt tokens (64 requires the FP8 probe) and caps the combined
+prompt and output budget at 2,048. Those are input bounds, not a claim of
+parity at every length.
+
+```sh
+unset RIBN_QWEN4_CAPTURE
+cargo run --release --locked -p ribn-models --example qwen4_greedy -- \
+  10 760 6511 314 9338 369
+# [11751,13,561,6511,314,9564,369,19241,13,561]
+```
+
+On the pinned GGUF and RTX 4090, the five IDs spell “The capital of France
+is”. The output above spells “ Paris. The capital of Germany is Berlin. The”
+in the shard vocabulary. The first prediction came from prefill; nine
+decode calls consumed the preceding predictions. A separate six-token run
+matched the prefix. Changing only France to Germany (9564) produced a
+fill-in-the-blank continuation, not a direct answer. These are raw text
+completions, not a chat or accuracy evaluation.
+
+The example uses Ribn's greedy sampler, emits the metadata EOS (248046)
+if selected and stops without decoding it. It does not apply a chat
+template or interpret the PLE boundary as a generation stop. Host tests
+cover feedback, ties, budget and EOS. The 32+32 teacher-forced regression
+remained bit-exact with the shared adapters; the free-running text was
+not compared against an independent generator.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

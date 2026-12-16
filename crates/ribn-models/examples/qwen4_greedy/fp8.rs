@@ -1,10 +1,10 @@
 use super::{Command, Read, Stdio, Write};
 use ribn_models::arch::qwen4::projections::fp8::Gemm;
 
-pub(super) struct Probe(std::process::Child);
+pub(crate) struct Probe(std::process::Child);
 
 impl Probe {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(
             Command::new(std::env::var_os("RIBN_QWEN4_FP8").unwrap())
                 .stdin(Stdio::piped())
