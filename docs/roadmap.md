@@ -100,11 +100,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    restores all three decode rows. [Batched router replay](../benchmarks/qwen4-qualification.md#batched-prefill-router-replay)
    reproduces that result without replacing routed sums. With no substitutions,
    worst KL rises to 0.05763 on four tokens and falls to 0.11011 on 33; all
-   eight positions still fail. [Four-token projection controls](../benchmarks/qwen4-qualification.md#projection-controls-with-batched-routing)
-   reduce fixed-input attention drift from 30 rows to one with BF16 numerator
-   weights. GDN still differs in 12 rows and its carry affects decode +2/+3.
-   Next isolate prefill GDN arithmetic at layer 1, position 2 and the remaining
-   attention mismatch at layer 27, position 2. Keep the sequence gate unchanged.
+   eight positions still fail. [Four-token stage replay](../benchmarks/qwen4-qualification.md#four-token-attention-and-gdn-core-isolation)
+   matches attention heads and projections exactly on fixed inputs. Substituting
+   only GDN cores and boundary carry restores all 993,280 logits; without
+   substitutions all four positions still fail. Next reproduce chunked GDN
+   core and carry from the matching convolution and gates. Check both against
+   higher precision before changing the oracle. Keep the sequence gate unchanged.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

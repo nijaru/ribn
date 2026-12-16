@@ -477,7 +477,7 @@ fn multi_token_prefill_moe_layers() {
 use ribn_core::HostTable;
 use ribn_models::arch::qwen4::{
     Math,
-    decode::{AttentionHistory, Matrix, recurrent},
+    decode::{AttentionHistory, Heads, Matrix, gate_core, recurrent, recurrent_core},
     experts::{Branches, Mixer, OutputHead, combine},
     ple::{Ple, PleState},
     projections::{AttentionProjections, GdnProjections},
@@ -578,7 +578,9 @@ enum Projections {
 enum Replacement {
     DecodeRouter(Projections),
     GemmRouter(Projections),
-    GemmBf16Pv(Projections),
+    MmaAttention,
+    GdnCore,
+    GdnCoreAndCarry,
     BothAndRoutedSum,
     RestoreBoundary,
     ProjectionsAndCarry,
@@ -587,14 +589,13 @@ enum Replacement {
 impl Replacement {
     fn replaces_projection(self, sparse: bool) -> bool {
         match self {
-            Self::DecodeRouter(which) | Self::GemmRouter(which) | Self::GemmBf16Pv(which) => {
-                match which {
-                    Projections::Neither => false,
-                    Projections::Gdn => !sparse,
-                    Projections::Attention => sparse,
-                    Projections::Both => true,
-                }
-            }
+            Self::MmaAttention | Self::GdnCore | Self::GdnCoreAndCarry => false,
+            Self::DecodeRouter(which) | Self::GemmRouter(which) => match which {
+                Projections::Neither => false,
+                Projections::Gdn => !sparse,
+                Projections::Attention => sparse,
+                Projections::Both => true,
+            },
             Self::BothAndRoutedSum | Self::RestoreBoundary | Self::ProjectionsAndCarry => true,
         }
     }
@@ -612,11 +613,13 @@ fn run_sequence(
         Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
         Sequence::Heads { prompt, .. } => prompt,
     };
-    let bf16_pv = matches!(
+    let restore_core = matches!(
         sequence,
-        Sequence::RoutingControl(Replacement::GemmBf16Pv(_))
+        Sequence::RoutingControl(Replacement::GdnCore | Replacement::GdnCoreAndCarry)
     );
-    let gemm_control = bf16_pv
+    let mma_attention =
+        restore_core || sequence == Sequence::RoutingControl(Replacement::MmaAttention);
+    let gemm_control = mma_attention
         || matches!(
             sequence,
             Sequence::RoutingControl(Replacement::GemmRouter(_))
@@ -643,18 +646,18 @@ fn run_sequence(
     let mut ple_state = PleState::default();
     let restore_carry = matches!(
         sequence,
-        Sequence::RoutingControl(Replacement::RestoreBoundary | Replacement::ProjectionsAndCarry)
+        Sequence::RoutingControl(
+            Replacement::RestoreBoundary
+                | Replacement::ProjectionsAndCarry
+                | Replacement::GdnCoreAndCarry
+        )
     );
     let restore_routed = matches!(
         sequence,
         Sequence::RoutingControl(Replacement::RestoreBoundary | Replacement::BothAndRoutedSum)
     );
-    let fixed_projections = matches!(
-        sequence,
-        Sequence::RoutingControl(
-            Replacement::GemmRouter(Projections::Both) | Replacement::GemmBf16Pv(Projections::Both)
-        )
-    );
+    let fixed_projections =
+        sequence == Sequence::RoutingControl(Replacement::GemmRouter(Projections::Both));
     let trace = restore_carry || restore_routed || gemm_control;
     let mut changed_rows = [0usize; 2];
     let mut changed_values = [0usize; 2];
@@ -734,7 +737,7 @@ fn run_sequence(
                         assert_eq!(stats.0, 0, "qsa prefill input projection");
                     }
                 }
-                if bf16_pv && pos < prompt {
+                if mma_attention && pos < prompt {
                     hist.step_four_token_prefill(&proj.weights(), &input, &mut heads, math)?;
                 } else {
                     hist.step(&proj.weights(), &input, &mut heads, math)?;
@@ -786,20 +789,13 @@ fn run_sequence(
                         &ba[pos * 64..(pos + 1) * 64],
                     );
                     assert_eq!(stats.0, 0, "gdn beta/alpha projection");
-                    let weights = proj.weights();
-                    let mut rates: [f32; 32] =
-                        std::array::from_fn(|h| bf(input.a[h]) + weights.bias[h]);
-                    math(Pointwise::Softplus, &mut rates);
-                    let got_g: [f32; 32] =
-                        std::array::from_fn(|h| weights.negative_rate[h] * rates[h]);
+                    let (got_g, got_beta) = proj.weights().gates(&input, math);
                     let stats = compare_f32(
                         &format!("gdn layer1 pos {pos} g"),
                         &got_g,
                         &g[pos * 32..(pos + 1) * 32],
                     );
                     assert_eq!(stats.0, 0, "gdn gate");
-                    let mut got_beta = input.b.map(bf);
-                    math(Pointwise::Sigmoid, &mut got_beta);
                     let stats = compare_f32(
                         &format!("gdn layer1 pos {pos} beta"),
                         &got_beta,
@@ -821,15 +817,19 @@ fn run_sequence(
                         assert!(dst.is_finite());
                     }
                 }
-                recurrent(
-                    &proj.weights(),
-                    &rows.input(),
-                    history,
-                    carry,
-                    &mut conv,
-                    &mut heads,
-                    math,
+                let weights = proj.weights();
+                let input = rows.input();
+                recurrent_core(
+                    &weights, &input, history, carry, &mut conv, &mut heads, math,
                 );
+                if restore_core && pos < prompt {
+                    let core = u16_file(capture.join(format!("0-prefill-{layer}-core")));
+                    assert_eq!(core.len(), prompt * 4096);
+                    heads
+                        .as_flattened_mut()
+                        .copy_from_slice(&core.as_chunks::<4096>().0[pos]);
+                }
+                gate_core(weights.norm, input.z, &mut heads, math);
                 if let Some((_, _, want_conv, want_normed, _, _)) = &gdn_capture
                     && pos < 4
                 {
@@ -984,15 +984,11 @@ fn run_sequence(
             }
         }
     }
-    if fixed_projections {
+    if fixed_projections || restore_core {
         assert!(branches_exact[..=prompt].iter().all(|&v| v));
-        if bf16_pv {
-            assert!(
-                changed_rows[1] <= 1 && changed_values[1] <= 320,
-                "four-token attention projection regression"
-            );
-        }
         assert_eq!(changed_sets, 0);
+    }
+    if fixed_projections {
         println!(
             "fixed-input projection drift [GDN, attention]: rows {changed_rows:?}, BF16 values {changed_values:?}"
         );
@@ -1053,7 +1049,7 @@ fn run_sequence(
         );
         if sequence == Sequence::DecodeReset
             || restore_carry
-            || (fixed_projections && pos <= prompt)
+            || ((fixed_projections || restore_core) && pos <= prompt)
         {
             assert!(
                 changed_mixed == 0 && exact,
@@ -1312,12 +1308,14 @@ fn prefill_gemm_projection_controls() {
 
 #[test]
 #[ignore = "four-token MoE capture, both shards and both CUDA probes"]
-fn prefill_bf16_pv_controls() {
-    routing_controls(&[
-        Replacement::GemmBf16Pv(Projections::Both),
-        Replacement::GemmBf16Pv(Projections::Neither),
-        Replacement::GemmBf16Pv(Projections::Gdn),
-    ]);
+fn prefill_gdn_core_controls() {
+    routing_controls(&[Replacement::MmaAttention, Replacement::GdnCore]);
+}
+
+#[test]
+#[ignore = "four-token MoE capture with core and carry, both shards and both CUDA probes"]
+fn prefill_restored_core_and_carry() {
+    check_boundary(Replacement::GdnCoreAndCarry);
 }
 
 fn routing_controls(cases: &[Replacement]) {
@@ -1341,6 +1339,130 @@ fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let worst_kl = with_probe(|math| run_sequence(&mut shard, capture, math, sequence)).unwrap();
     assert!(worst_kl < 0.001, "worst Seppia-to-Ribn KL {worst_kl:e}");
+}
+
+#[test]
+#[ignore = "four-token --prefill-moe stage capture, first shard and CUDA pointwise probe"]
+fn prefill_projection_stages() {
+    let capture = Capture(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap().into());
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    with_probe(|math| {
+        let mut core_changes = 0;
+        let mut head_changes = [0usize; 2];
+        let mut output_changes = [0usize; 2];
+        for layer in 0..40 {
+            let name = |stage: &str| format!("prefill-{layer}-{stage}");
+            let read =
+                |stage, width: usize| capture.read(&name(stage), 4 * width, u16::from_le_bytes);
+            let inputs = read("attn-input", 2048);
+            let heads = read("heads", 4096);
+            let outputs = read("attn-out", 2048);
+            let attention = layer % 4 == 3;
+            let kind = usize::from(attention);
+            let mut check = |pos: usize, got: &[u16], out: &Hidden, restored: &Hidden| {
+                let expected = &outputs.as_chunks::<2048>().0[pos];
+                assert_eq!(
+                    restored, expected,
+                    "layer {layer} pos {pos} output from captured heads"
+                );
+                head_changes[kind] += compare_hidden(
+                    &format!("layer {layer} pos {pos} heads"),
+                    got,
+                    &heads.as_chunks::<4096>().0[pos],
+                )
+                .0;
+                output_changes[kind] +=
+                    compare_hidden(&format!("layer {layer} pos {pos} output"), out, expected).0;
+            };
+            if attention {
+                let proj = AttentionProjections::load(&mut shard, layer).unwrap();
+                let mut cache = AttentionHistory::default();
+                for (pos, x) in inputs.as_chunks::<2048>().0.iter().enumerate() {
+                    let rows = proj.input(x).unwrap();
+                    let mut got = [[0; 256]; 16];
+                    cache
+                        .step_four_token_prefill(&proj.weights(), &rows.input(), &mut got, math)
+                        .unwrap();
+                    let want = heads.as_chunks::<4096>().0[pos]
+                        .as_chunks::<256>()
+                        .0
+                        .try_into()
+                        .unwrap();
+                    check(
+                        pos,
+                        got.as_flattened(),
+                        &proj.output(&got).unwrap(),
+                        &proj.output(want).unwrap(),
+                    );
+                }
+            } else {
+                let proj = GdnProjections::load(&mut shard, layer).unwrap();
+                let weights = proj.weights();
+                let mut history = vec![[0.; 8192]; 3];
+                let mut carry = vec![[[0.; 128]; 128]; 32];
+                let conv = read("conv", 8192);
+                let core = read("core", 4096);
+                let g = capture.row(&name("g"), 128, true);
+                let beta = capture.row(&name("beta"), 128, true);
+                for (pos, x) in inputs.as_chunks::<2048>().0.iter().enumerate() {
+                    let rows = proj.input(x).unwrap();
+                    let input = rows.input();
+                    let (actual_g, actual_beta) = weights.gates(&input, math);
+                    for (label, got, want) in [("g", actual_g, &g), ("beta", actual_beta, &beta)] {
+                        assert_eq!(
+                            got.map(f32::to_bits),
+                            want.as_chunks::<32>().0[pos].map(f32::to_bits),
+                            "layer {layer} pos {pos} {label}"
+                        );
+                    }
+                    let mut actual_conv = [[0; 128]; 64];
+                    let mut got = [[0; 128]; 32];
+                    recurrent_core(
+                        &weights,
+                        &input,
+                        history.as_mut_slice().try_into().unwrap(),
+                        carry.as_mut_slice().try_into().unwrap(),
+                        &mut actual_conv,
+                        &mut got,
+                        math,
+                    );
+                    assert_eq!(
+                        actual_conv.as_flattened(),
+                        &conv.as_chunks::<8192>().0[pos],
+                        "layer {layer} pos {pos} conv"
+                    );
+                    let mut restored: Heads = core.as_chunks::<4096>().0[pos]
+                        .as_chunks::<128>()
+                        .0
+                        .try_into()
+                        .unwrap();
+                    core_changes += compare_hidden(
+                        &format!("layer {layer} pos {pos} core"),
+                        got.as_flattened(),
+                        restored.as_flattened(),
+                    )
+                    .0;
+                    gate_core(weights.norm, input.z, &mut got, math);
+                    gate_core(weights.norm, input.z, &mut restored, math);
+                    assert_eq!(
+                        restored.as_flattened(),
+                        &heads.as_chunks::<4096>().0[pos],
+                        "layer {layer} pos {pos} gated from captured core"
+                    );
+                    check(
+                        pos,
+                        got.as_flattened(),
+                        &proj.output(&got).unwrap(),
+                        &proj.output(&restored).unwrap(),
+                    );
+                }
+            }
+        }
+        println!(
+            "GDN core changes {core_changes}; [GDN, attention] heads {head_changes:?}, outputs {output_changes:?}"
+        );
+        assert_eq!((head_changes[1], output_changes[1]), (0, 0));
+    });
 }
 
 fn relative_l2(actual: &[f32], reference: &[f32]) -> f64 {

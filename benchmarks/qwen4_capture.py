@@ -271,7 +271,29 @@ PREFILL_MOE_HOOKS = {
         ? ribn_position(state_->dev_pos) : -1;
     const auto coupled_name = std::to_string(layer_idx) + "-";
 """,
-    1629: HOOKS[1629],
+    951: r"""
+            if (!c.is_measuring() && is_prefill && tokens == 4) {
+                const auto prefix = "prefill-" + std::to_string(lw.idx) + "-";
+                ribn_save(0, prefix + "conv", qkv_conv.data, tokens*qkv_dim*2);
+                ribn_save(0, prefix + "g", g_buf.data, tokens*shape.v_heads*4);
+                ribn_save(0, prefix + "beta", beta_buf.data, tokens*shape.v_heads*4);
+                ribn_save(0, prefix + "core", core_out.data, tokens*val_dim*2);
+            }
+""",
+    975: r"""
+    if (!c.is_measuring() && is_prefill && tokens == 4)
+        ribn_save(0, "prefill-" + std::to_string(lw.idx) + "-heads", core_out.data, tokens*val_dim*2);
+""",
+    1395: r"""
+    if (!c.is_measuring() && is_prefill && tokens == 4)
+        ribn_save(0, "prefill-" + std::to_string(lw.idx) + "-heads", attn_out.data,
+                  tokens*q_heads*head_dim*2);
+""",
+    1629: HOOKS[1629]
+    + r"""
+        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+            ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-attn-input", x.data, tokens*hidden*2);
+""",
     1635: HOOKS[1635],
     1662: HOOKS[1662],
     1576: r"""
