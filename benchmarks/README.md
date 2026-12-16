@@ -109,7 +109,7 @@ path strings.
 - [Runtime contract](runtime-contract.md) — runtime, driver and text-facade device gates.
 - [Encoder qualification](encoder-qualification.md) — BERT encoder numerical parity with an
   independent Hugging Face reference.
-- [Qwen4 qualification plan](qwen4-qualification.md) — release pins, verified GGUF directory inventory and first integration gates; no inference results.
+- [Qwen4 qualification](qwen4-qualification.md) — packed GGUF reference checks, native CUDA decoder, literal processor and single-lane engine gates.
 - [Qwen3.8 prefill qualification](qwen-prefill-qualification.md) — qualified artifact and retained CUDA experiments.
 - [Runtime alignment](runtime-alignment/README.md) — host and CUDA frontend overhead.
 - [Loader memory](loader-memory/README.md) — sharded BERT host-loading peak and bit preservation.
@@ -291,7 +291,7 @@ A workload is a JSON array. Each row specifies a nondecreasing `arrival_ms`,
 positive `output_tokens`, a `prompt_fixture` path relative to the workload file,
 and optional `prompt_tokens` selecting a nonempty fixture prefix. Fixture files use
 the three-line artifact/prompt/reference format in
-[`crates/qwen/tests/fixtures`](../crates/qwen/tests/fixtures/README.md).
+[`crates/qwen/tests/fixtures`](https://github.com/nijaru/ribn/blob/cce4238caeff38e8da14f59d5aa0f16c96117a85/crates/qwen/tests/fixtures/README.md).
 The trace supplies request lengths; do not combine it with burst prompt/token flags.
 
 `--concurrency` bounds active requests; `--queue-capacity` bounds additional requests

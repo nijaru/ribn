@@ -1,4 +1,7 @@
-# Gate 0: what Ribn already serves
+# Gate 0: pre-rewrite serving audit
+
+> Historical inventory. The approval questions below concern the former
+> workspace. Use the [roadmap](docs/roadmap.md#decision-milestones) for current decisions.
 
 **Source:** `e902837fa0999471b75a7fc1be64870c95bac80d` on `main`, 2026-12-07. **Decision requested, not an implementation plan.** Keep the serving owner and the working Metal page pool. The first missing memory contract is *when a physical page may be reused, across all of its device readers*; it is not how to create a free list. No source change is needed to review this audit.
 

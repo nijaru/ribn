@@ -5,9 +5,11 @@ description: Use when changing request lifecycle, resource ownership, readiness,
 
 # Execution contract changes
 
-Start with the affected section of [the resource protocol](../../../docs/resource-protocol.md),
-then trace the owner and its callers. Use [target design](../../../docs/inference-engine-design.md)
-for boundary changes and the [roadmap](../../../docs/roadmap.md) for open decisions.
+Start with the [current boundary](../../../docs/resource-protocol.md#current-boundary)
+and trace the owner and its callers. After the protocol's [scope break](../../../docs/resource-protocol.md#historical-protocols-and-future-requirements),
+distinguish historical implementations from proposed requirements.
+Use [target design](../../../docs/inference-engine-design.md) for boundary changes
+and the [roadmap](../../../docs/roadmap.md#decision-milestones) for open decisions.
 
 ## Settle the contract before dependent code
 
