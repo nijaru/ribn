@@ -23,10 +23,30 @@ pub fn inject(state: &mut Branches, update: &Hidden, weights: [f32; 4]) {
     }
 }
 
-pub(super) fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<'_>) -> Vec<u16> {
+#[derive(Clone, Copy)]
+enum Reduction {
+    Standalone,
+    Fused,
+}
+
+pub(super) fn normalize_standalone(
+    state: &Branches,
+    weights: &[f32],
+    math: &mut Math<'_>,
+) -> Vec<u16> {
+    normalize_with(state, weights, math, Reduction::Standalone)
+}
+
+fn normalize_with(
+    state: &Branches,
+    weights: &[f32],
+    math: &mut Math<'_>,
+    reduction: Reduction,
+) -> Vec<u16> {
     let mut inv = state.each_ref().map(|branch| {
         // Match the grouped RMS reduction before BF16 and Q8 rounding:
-        // eight channels per lane, 32 lanes per warp, then four warp pairs.
+        // eight channels per lane, 32 lanes per warp. Only the fused
+        // residual kernel adds adjacent warp pairs in sequence.
         let mut sums = [0f32; 8];
         for (warp, chunk) in branch.as_chunks::<256>().0.iter().enumerate() {
             let mut lanes = [0f32; 32];
@@ -40,12 +60,15 @@ pub(super) fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<
             }
             sums[warp] = lanes[0];
         }
-        let ss = sums
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|p| p[0] + p[1])
-            .sum::<f32>();
+        let ss = match reduction {
+            Reduction::Standalone => tree_sum(sums),
+            Reduction::Fused => sums
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| p[0] + p[1])
+                .sum::<f32>(),
+        };
         ss / 2048. + super::EPS
     });
     math(Pointwise::Rsqrt, &mut inv);
@@ -63,6 +86,7 @@ pub(super) fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<
 }
 
 pub struct Mixer {
+    reduction: Reduction,
     norm: Vec<f32>,
     down_inject_q8: Vec<u8>,
     up_q6: Vec<u8>,
@@ -76,6 +100,12 @@ impl Mixer {
     }
     fn load(shard: &mut Shard, layer: usize, part: &str) -> Result<Self> {
         Ok(Self {
+            // No fused residual precedes the embedding or the PLE update.
+            reduction: if part == "attn" && layer <= 1 {
+                Reduction::Standalone
+            } else {
+                Reduction::Fused
+            },
             norm: shard.floats(layer, &format!("hc_{part}_norm"), &[8192])?,
             down_inject_q8: shard.matrix(
                 layer,
@@ -110,7 +140,7 @@ impl Mixer {
         batch: DenseBatch,
         math: &mut Math<'_>,
     ) -> Result<(Hidden, [f32; 4])> {
-        let normalized = normalize_with(state, &self.norm, math);
+        let normalized = normalize_with(state, &self.norm, math, self.reduction);
         let raw = batch
             .q8(16)
             .project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
@@ -175,7 +205,7 @@ impl OutputHead {
         self.mix_with(state, &mut Pointwise::host)
     }
     pub fn mix_with(&self, state: &Branches, math: &mut Math<'_>) -> Result<Hidden> {
-        let normalized = normalize_with(state, &self.norm, math);
+        let normalized = normalize_with(state, &self.norm, math, Reduction::Fused);
         let raw = Format::Q8(16).project(&self.down, &quantize(&normalized)?, 256)?;
         mix_branches(&normalized, &raw, Format::Q8GatedMix, &self.up, math)
     }

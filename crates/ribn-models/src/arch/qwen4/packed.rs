@@ -33,6 +33,41 @@ fn q5(b: &[u8], g: usize, i: usize) -> u8 {
     low | (((b[16 + i] >> g) & 1) << 4)
 }
 
+// Expand one packed dense weight row before finding its E4M3 scale.
+pub(super) fn expand_q8(data: &[u8], dst: &mut [f32]) {
+    assert_eq!(data.len(), dst.len() / 32 * 34);
+    for (block, values) in data
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        let scale = half(block);
+        for (v, &code) in values.iter_mut().zip(&block[2..]) {
+            *v = scale * f32::from(code.cast_signed());
+        }
+    }
+}
+
+pub(super) fn expand_q5k(data: &[u8], dst: &mut [f32]) {
+    assert_eq!(data.len(), dst.len() / 256 * 176);
+    for (block, values) in data
+        .as_chunks::<176>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        for (g, group) in values.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let (s, m) = scale_min(block, g);
+            let scale = subscale(half(block), f32::from(s));
+            let min = subscale(half(&block[2..]), f32::from(m));
+            for (i, v) in group.iter_mut().enumerate() {
+                *v = scale.mul_add(f32::from(q5(block, g, i)), -min);
+            }
+        }
+    }
+}
+
 // Direct lookup uses the file's scales, not the S8 GEMV repack.
 pub(super) fn embedding(row: &[u8; 1408]) -> Result<super::experts::Hidden> {
     let mut out = [0; 2048];

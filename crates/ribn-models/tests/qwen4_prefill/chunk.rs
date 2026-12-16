@@ -9,13 +9,22 @@ pub(super) fn project(
     history: &mut [[f32; 8192]; 3],
     carry: &mut [Matrix; 32],
     math: &mut Math<'_>,
+    mut fp8: Option<&mut super::fp8::Probe>,
 ) -> ribn_core::Result<Vec<Hidden>> {
     let weights = proj.weights();
     let batch = super::DenseBatch::for_rows(inputs.len());
     let mut rows = Vec::with_capacity(inputs.len());
     let mut gates = Vec::with_capacity(inputs.len());
-    for (x, _) in inputs {
-        let projected = proj.input_batch(x, batch)?;
+    let projected = if let Some(probe) = &mut fp8 {
+        let x: Vec<_> = inputs.iter().map(|(x, _)| *x).collect();
+        proj.fp8_inputs(*probe, &x)
+    } else {
+        inputs
+            .iter()
+            .map(|(x, _)| proj.input_batch(x, batch))
+            .collect::<ribn_core::Result<Vec<_>>>()?
+    };
+    for projected in projected {
         let input = projected.input();
         let mut conv = [[0; 128]; 64];
         convolve(&weights, &input, history, &mut conv, math);
@@ -28,14 +37,17 @@ pub(super) fn project(
         gates.push(*input.z);
     }
     let mut cores = chunked_gdn(&rows, carry, math);
-    cores
-        .iter_mut()
-        .zip(&gates)
-        .map(|(core, z)| {
-            gate_core(weights.norm, z, core, math);
-            proj.output_batch(core, batch)
-        })
-        .collect()
+    for (core, z) in cores.iter_mut().zip(&gates) {
+        gate_core(weights.norm, z, core, math);
+    }
+    if let Some(probe) = fp8 {
+        Ok(proj.fp8_outputs(probe, cores.as_flattened().as_flattened()))
+    } else {
+        cores
+            .iter()
+            .map(|core| proj.output_batch(core, batch))
+            .collect()
+    }
 }
 
 #[derive(Default)]

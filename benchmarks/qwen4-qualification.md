@@ -849,6 +849,60 @@ values, the chunk path for 215. Worst per-layer carry relative L2 was
 This test covers one full chunk and a one-token tail, not a second full
 chunk, sparse attention, independent model accuracy or serving readiness.
 
+### Two full GDN chunks
+
+**Passed without intermediate substitutions.** On the same RTX 4090 and
+pinned UD-IQ4_XS GGUF, the 64-token prompt and three teacher-forced steps
+matched all four mixed rows and all 993,280 logits bit for bit. KL was zero
+at positions 63–66. The sequence directory held only `input.json` and eight
+expected output files. A separate stage capture reproduced those files
+byte for byte. The four- and 33-token stage and sequence regressions passed
+with the same binaries.
+
+At 64 rows the reference switches eligible dense projections to FP8. The
+shorter prompt's Q8 path already disagreed on layer 0's first log decay.
+Ribn now expands the packed weights, computes per-row E4M3 scales and sends
+only the quantized operands and matrix dimensions to a cuBLASLt probe. It
+rescales the BF16 GEMM result in Rust. This is a change in arithmetic on the
+same GGUF, not qualification of an FP8 checkpoint.
+
+- Keeping query, gate, key and value in one 9,216-row projection mattered.
+  Separate GEMMs changed 32 of 4,096 first-token attention values at layer 3.
+  Fusing the running softmax mass rescale with the first partial sum removed
+  the last BF16 head difference at layer 19, position 49.
+- With the dense projections matched, the sequence still failed at position
+  63 (KL 0.05155). The first attention input difference was at layer 1,
+  position 13. PLE and the standalone mixer normalization reduce warp sums
+  as a tree; the fused residual path adds adjacent pairs in sequence.
+- All 7,864,320 BF16 GDN core values and 15,728,640 terminal FP32 carry
+  values matched on fixed inputs. Of 4,120 disputed core values, recurrence
+  was closer to FP64 for 3,596 and chunk replay for 524. Worst per-layer
+  carry relative L2 favored chunk replay on this prompt (6.40e-7 versus
+  8.20e-7). Neither comparison establishes independent model accuracy.
+
+Use the same shard and probe environment as above. Build the additional
+[FP8 probe](qwen4_fp8.cu) and generate `--prefill-moe 64` and
+`--prompt-tokens 64` captures from separate pristine source trees, both
+with `--prefill-tail 4`. Point `STAGES` and `HEADS` at their respective
+capture directories. The first check isolates GDN using captured convolution
+rows and gates; the second recomputes projections from layer inputs; only
+the last checks the sequence from reset.
+
+```sh
+export RIBN_QWEN4_FP8="$PWD/target/qwen4-fp8"
+nvcc -std=c++17 -arch=sm_89 benchmarks/qwen4_fp8.cu -lcublasLt -o "$RIBN_QWEN4_FP8"
+for test in prefill_gdn_fixed_inputs prefill_projection_stages; do
+  RIBN_QWEN4_CAPTURE="$STAGES" cargo test --release --locked -p ribn-models \
+    --test qwen4_prefill "$test" -- --ignored --exact --nocapture || exit 1
+done
+RIBN_QWEN4_CAPTURE="$HEADS" cargo test --release --locked -p ribn-models \
+  --test qwen4_prefill chunk_then_decode -- --ignored --exact --nocapture
+```
+
+This covers dense attention and two internal GDN chunks in one prefill
+call. It does not test splitting a request across prefill calls, sparse
+attention, free generation or serving performance.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**
