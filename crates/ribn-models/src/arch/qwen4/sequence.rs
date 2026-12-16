@@ -5,8 +5,8 @@ use super::{
     Math, Pointwise,
     decode::{AttentionHistory, Matrix, convolve, gate_core, recurrent},
     experts::{
-        Branches, Expert, Hidden, Mixer, OutputHead, Router, add_shared, combine, inject,
-        prefill_grouped,
+        Branches, DecodeExpert, Expert, Hidden, Mixer, OutputHead, Router, add_shared, combine,
+        combine_with, inject, prefill_grouped,
     },
     ple::{Ple, PleState},
     prefill::{GdnRow, chunked_gdn},
@@ -18,7 +18,12 @@ use ribn_core::{
     dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits},
 };
 
-/// Numerical adapters for one prompt batch. Decode needs only pointwise math.
+enum Pass<'a> {
+    Prefill(&'a mut dyn PrefillKernels),
+    Decode(Option<&'a mut dyn DecodeExpert>),
+}
+
+/// Numerical adapters for one prompt batch.
 pub trait PrefillKernels {
     fn router(&mut self, router: &Router, inputs: &[Hidden]) -> Vec<[f32; 256]>;
     fn ple(&mut self, weights: &[Hidden], inputs: &[Hidden]) -> Vec<u16>;
@@ -156,19 +161,34 @@ impl Sequence<'_> {
                 "unsupported dense Qwen4 prefill shape".into(),
             ));
         }
-        self.forward(tokens, Some(kernels), math)
+        self.forward(tokens, Pass::Prefill(kernels), math)
     }
 
     pub fn decode(self, token: u32, math: &mut Math<'_>) -> Result<(Self, Head)> {
-        self.forward(&[token], None, math)
+        self.forward(&[token], Pass::Decode(None), math)
+    }
+
+    /// Decode with an explicit packed routed-expert adapter. All routing,
+    /// weighting and request histories remain model-owned.
+    pub fn decode_with(
+        self,
+        token: u32,
+        expert: &mut dyn DecodeExpert,
+        math: &mut Math<'_>,
+    ) -> Result<(Self, Head)> {
+        self.forward(&[token], Pass::Decode(Some(expert)), math)
     }
 
     fn forward(
         mut self,
         tokens: &[u32],
-        mut kernels: Option<&mut dyn PrefillKernels>,
+        pass: Pass<'_>,
         math: &mut Math<'_>,
     ) -> Result<(Self, Head)> {
+        let (mut kernels, mut expert) = match pass {
+            Pass::Prefill(k) => (Some(k), None),
+            Pass::Decode(e) => (None, e),
+        };
         let batch = DenseBatch::for_rows(tokens.len());
         let mut states: Vec<Branches> = tokens
             .iter()
@@ -206,7 +226,7 @@ impl Sequence<'_> {
             let (inputs, injects) = mix(&block.feed_forward, &states, batch, math)?;
             let router = &block.router;
             let shared = &block.shared;
-            let load = |id| self.shard.expert(layer, Some(id));
+            let mut load = |id| self.shard.expert(layer, Some(id));
             if let Some(k) = &mut kernels {
                 let scores = k.router(router, &inputs);
                 if scores.len() != inputs.len() {
@@ -233,7 +253,14 @@ impl Sequence<'_> {
                 }
             } else {
                 let routing = router.dispatch(&inputs[0], math)?;
-                let update = combine(&inputs[0], &routing, shared, math, load)?;
+                let x = &inputs[0];
+                let update = if let Some(kernel) = &mut expert {
+                    combine_with(x, &routing, shared, math, |id, _| {
+                        Ok(kernel.project(&load(id)?, x)?.into_iter().map(bf))
+                    })?
+                } else {
+                    combine(x, &routing, shared, math, load)?
+                };
                 inject(&mut states[0], &update, injects[0]);
             }
         }
