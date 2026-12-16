@@ -21,9 +21,17 @@ fn request(ids: Vec<u32>, max_tokens: u32) -> EngineRequest {
     }
 }
 
-async fn complete(engine: &ServingEngine, ids: Vec<u32>, n: u32) -> (Vec<u32>, String) {
-    let len = ids.len();
-    let mut stream = engine.submit(request(ids, n)).await.unwrap();
+fn text_request(prompt: &str, n: u32) -> EngineRequest {
+    EngineRequest {
+        prompt: prompt.into(),
+        prompt_tokens: None,
+        ..request(vec![], n)
+    }
+}
+
+async fn complete(engine: &ServingEngine, req: EngineRequest, len: usize) -> (Vec<u32>, String) {
+    let n = req.sampling.max_tokens;
+    let mut stream = engine.submit(req).await.unwrap();
     let mut tokens = vec![];
     let mut text = String::new();
     while let Some(event) = stream.next().await {
@@ -88,11 +96,14 @@ fn single_lane() {
         let prompt = vec![760, 6511, 314, 9338, 369];
         assert!(engine.submit(request(vec![248_320], 1)).await.is_err());
         assert!(engine.submit(request(vec![1; 256], 1)).await.is_err());
-        let mut unsupported = request(vec![], 1);
-        unsupported.prompt_tokens = None;
-        unsupported.prompt = "text".into();
-        assert!(engine.submit(unsupported).await.is_err());
-        let mut abandoned = engine.submit(request(prompt.clone(), 128)).await.unwrap();
+        let raw = "The capital of France is";
+        assert!(
+            engine
+                .submit(text_request(&"1".repeat(256), 1))
+                .await
+                .is_err()
+        );
+        let mut abandoned = engine.submit(text_request(raw, 128)).await.unwrap();
         assert!(matches!(
             abandoned.next().await,
             Some(StreamEvent::Token {
@@ -101,7 +112,7 @@ fn single_lane() {
             })
         ));
         drop(abandoned);
-        let (tokens, text) = complete(&engine, prompt.clone(), 10).await;
+        let (tokens, text) = complete(&engine, text_request(raw, 10), prompt.len()).await;
         assert_eq!(
             tokens,
             [11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561]
@@ -109,8 +120,11 @@ fn single_lane() {
         assert_eq!(text, " Paris. The capital of Germany is Berlin. The");
         eprintln!("cancel and restart: {text}");
         let split = (0..64).map(|i| 100 + (i * 197 + i / 19) % 30000).collect();
-        assert_eq!(complete(&engine, split, 1).await.0, [6]);
-        assert_eq!(complete(&engine, prompt, 1).await.0, [11751]);
+        assert_eq!(complete(&engine, request(split, 1), 64).await.0, [6]);
+        assert_eq!(
+            complete(&engine, request(prompt, 10), 5).await,
+            (tokens, text)
+        );
         let report = engine.drain().await.unwrap();
         assert_eq!(
             (report.completed_requests, report.cancelled_requests),

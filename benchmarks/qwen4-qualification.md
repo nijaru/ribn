@@ -4,8 +4,8 @@ Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
 The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
 scores match Seppia on the tested short histories. The [single-lane engine
-gate](#single-lane-serving-engine) accepts token IDs and streams decoded output.
-Text encoding, chat templates and `ribn serve` registration remain open. Keep Qwen3.8 and Gemma 4 as separate
+gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
+decoded output. Chat encoding and `ribn serve` registration remain open. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -1509,6 +1509,36 @@ is not interchangeable with 32+32. The 256-token capacity limit is not
 a parity claim at every length. Sparse selection, speculation, physical
 batching, server integration and competitive performance remain unqualified.
 
+### Literal text processor
+
+The pinned [Qwen4 tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/tokenization_qwen4.py)
+distinguishes literal segments from protocol tokens. Ribn uses
+`tokenize_segment(allow_special=False)` semantics for raw text, not the
+special-enabled default of `encode`. There is no implicit BOS or EOS.
+For example, the final ` <think>` in the processor README's linked-list
+prompt encodes as `[361, 26003, 29]`, not structural ID 248068 or the
+compatibility tokenizer's `[220, 13314, 741, 29]`. Submit explicit IDs for
+structural markers. This does not qualify message framing or reasoning modes.
+
+The Rust bridge uses the processor's split pattern and the authenticated
+GGUF's ordinary token bytes as BPE ranks. No processor sidecar is required.
+All 248,044 byte strings matched the same rank in the released
+`tiktoken.model` (SHA-256
+`0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315`).
+The host test checks a rank-ordered digest and ID fixtures from Python
+tiktoken 0.14.0 with that file and the pinned pretokenization regex.
+They cover multilingual text, combining marks, emoji, digits, contractions,
+whitespace, NUL and all 276 control or reserved spellings in literal context.
+For the marker digest, encode `before {marker} after` for each ID in order
+and hash the concatenated little-endian u32 IDs. Use the processor's
+`<|reserved_token_{id}|>` names, not GGUF padding labels.
+
+With `RIBN_QWEN4_SHARD` set to the first shard, this reads only its header:
+
+```sh
+cargo test --locked -p ribn-models --lib processor_ids -- --ignored
+```
+
 ### Single-lane serving engine
 
 The [engine integration test](../crates/ribn-cli/tests/qwen4_engine.rs)
@@ -1519,10 +1549,9 @@ model selection is involved.
 
 The [checkpoint loader](../crates/ribn-models/src/arch/qwen4/shard/checkpoint.rs)
 checks both complete SHA-256 digests before uploading, retaining the same
-file handles. Input is a nonempty sequence of raw vocabulary IDs. Output
+file handles. Input is [literal text](#literal-text-processor) or raw IDs. Output
 uses the pinned GGUF byte alphabet and suppresses control and unused rows.
 Only 248046 ends generation. The 248044 PLE boundary is not an EOS.
-The bridge rejects text rather than substituting another model's processor.
 
 The runner permits one active sequence and 256 total tokens including
 the requested output. A step consumes at most 32 tokens. Shorter chunks
@@ -1531,13 +1560,14 @@ decode arithmetic. The decoder gate above also matched all 19 vocabulary
 rows with one 33-row workspace shared across its different prompt lengths.
 
 - After the first streamed token of a 128-token request, dropping the
-  receiver cancelled generation. A fresh request reproduced all ten greedy
+  receiver cancelled generation. A fresh text request (“The capital of France is”)
+  reproduced all ten greedy
   IDs and the decoded text “ Paris. The capital of Germany is Berlin. The”.
   Each token carried a finite sampled log probability and two alternatives.
 - A 64-token prompt ran in two scheduler steps and emitted ID 6, matching
-  the split reference's first prediction. A subsequent five-token prompt
-  again emitted 11751. Invalid IDs, excessive context and unencoded text
-  were rejected without stopping the worker.
+  the split reference's first prediction. Submitting the first prompt as
+  IDs `[760, 6511, 314, 9338, 369]` reproduced all ten tokens and the same
+  text. Invalid IDs and overlong prompts in both forms were rejected.
 - Drain reported three completions, one cancellation and all 1,050 logical
   pages free, none pending. The requested payload was 19,777,618,240 device
   bytes and 270,336 pinned bytes, including room for one history. This

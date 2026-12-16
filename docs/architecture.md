@@ -50,8 +50,8 @@ state ownership, numerical quality and terminal behavior.
 The [packed Qwen4 runner](../crates/ribn-cuda/src/qwen4/runner.rs) is one
 such specialization. The execution thread binds a decoder borrowing the
 resident weight allocation. The [engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
-submits token IDs through the ordinary scheduler and stream, not a separate
-generation loop. The CLI still serves Gemma only.
+submits literal text or token IDs through the ordinary scheduler and stream,
+not a separate generation loop. The CLI still serves Gemma only.
 
 There is no distributed rank plan, speculative acceptance or asynchronous
 submission API. The [resource protocol](resource-protocol.md) describes the
