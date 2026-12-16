@@ -190,6 +190,36 @@ fn full_decoder() {
             );
             eprintln!("queued reset decode matched");
         }
+        if rows == 4 {
+            // Seed one lane with prefill and the other with empty state.
+            // Both histories already have independent serial fixtures above.
+            let a = engine.reset(bytes).unwrap();
+            let b = engine.reset(bytes).unwrap();
+            let mut pair = [step(&mut engine, a, &dir, 4, &mut logits), b];
+            let mut branches = stream.alloc_zeros(2 * 8192).unwrap();
+            let mut other = stream.alloc_zeros(VOCAB).unwrap();
+            let mut dirs = [dir.clone(), root.join("decode")];
+            for _ in 0..3 {
+                let starts = pair.each_ref().map(DecoderState::position);
+                let tokens = starts.map(|i| 100 + 197 * i as u32);
+                pair = engine
+                    .enqueue_pair(pair, tokens, &mut branches, [&mut logits, &mut other])
+                    .unwrap();
+                stream.synchronize().unwrap();
+                for (i, out) in [&logits, &other].into_iter().enumerate() {
+                    assert_eq!(pair[i].position(), starts[i] + 1);
+                    check(
+                        &dirs[i].join(format!("{}-logits", starts[i])),
+                        out,
+                        VOCAB,
+                        f32::to_le_bytes,
+                    );
+                }
+                eprintln!("paired decode {starts:?}: both vocabularies matched");
+                pair.reverse();
+                dirs.reverse();
+            }
+        }
         eprintln!(
             "{rows} rows: {} free after continuation",
             ctx.mem_get_info().unwrap().0

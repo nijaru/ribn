@@ -6,7 +6,7 @@ The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
 scores match Seppia on the tested short histories. The [single-lane engine
 gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
-decoded output. [Raw HTTP completions](#raw-http-completions) pass; chat
+decoded output. [Two-lane decode](#two-lane-serving-engine) is opt-in. [Raw HTTP completions](#raw-http-completions) pass; chat
 encoding remains open. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
@@ -1762,7 +1762,7 @@ file handles. Input is [literal text](#literal-text-processor) or raw IDs. Outpu
 uses the pinned GGUF byte alphabet and suppresses control and unused rows.
 Only 248046 ends generation. The 248044 PLE boundary is not an EOS.
 
-The runner permits one active sequence and 256 total tokens including
+The default permits one active sequence and 256 total tokens including
 the requested output. A step consumes at most 32 tokens. Shorter chunks
 use their own prepared GEMM layouts without padding; a one-row tail uses
 decode arithmetic. The decoder gate above also matched all 19 vocabulary
@@ -1789,6 +1789,60 @@ No captures or external numerical helpers are required.
 cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
   single_lane -- --ignored --exact --nocapture
 ```
+
+### Two-lane serving engine
+
+Add `--max-concurrency 2` to the [raw completions command](#raw-http-completions).
+This selects two independent 256-token histories, one weight allocation
+and a shared 32-token step budget. One lane remains the default.
+
+| Operation | Two one-token rows | Any multi-token input |
+| --- | --- | --- |
+| Host suffix and embedding lookup | Private suffixes, packed upload | Serial by request |
+| PLE projections, branch mixing, GDN and attention projections, router, routed and shared experts | Two rows per shared operation, decode arithmetic | Serial by request, original chunk arithmetic |
+| PLE and GDN history updates, rotary and KV writes, attention reads | Separate state views and positions | Serial by request |
+| Vocabulary and sampling | Separate heads and score rows, sample by request ID | Separate heads, copy only emitting rows |
+
+On 2026-12-16, RTX 4090, release CUDA, the [decoder gate](#native-cuda-base-decoder)
+passed the original 19 positions and six paired vocabulary comparisons against
+the same serial fixtures. After a four-token prefill on one lane, the input
+positions were (4, 0), (1, 5), (6, 2), reversing order between calls. All
+248,320 FP32 scores per row matched byte for byte. Queued reset, greedy
+generation and the default engine gate also passed.
+
+The [scheduler test](../crates/ribn-cli/tests/qwen4_engine.rs) starts A and B
+with five and nine tokens. After their first paired decode it cancels A.
+B moves to row zero, keeping grant one. C takes grant zero for a 40-token
+prompt, initially without emitting. Five paired decode steps ran in total.
+Every emitted token and top-two logprob report matched single-row replay
+at the same chunk boundaries. All 2,100 logical pages returned, none pending.
+
+```sh
+# With the verified pair and an idle GPU, separately from the HTTP run:
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
+  two_lanes -- --ignored --exact --nocapture
+
+# Against the two-lane server on loopback port 18080:
+python3 benchmarks/qwen4_endpoint.py --paired --recovery
+```
+
+The [probe](qwen4_endpoint.py) first ran the short isolated control on
+each configuration. Warm median decode was 23.10 tokens/s with one lane
+and 22.98 with two configured but only one active. The two-lane process
+then served four overlapping pairs of the same request. All eight streams
+passed the output checks. Pair completion took 736–768 ms including both
+prompts. Of 72 inter-piece intervals, 66 took 54–57 ms, three took about
+43 ms and three took 161–162 ms as the second prompt joined. This last
+gap is consistent with serial mixed steps; the client does not trace kernels.
+
+Three disconnects with two active requests each registered cancellation
+within 57 ms and the peer completed within 403 ms of disconnection. In
+one-lane mode the probe instead requires a queued peer. Both configurations
+returned all logical pages after each case. The two-lane payload budget
+is 19,847,391,552 device bytes and 270,336 pinned bytes. Whole-device
+memory sampled every 100 ms peaked at 19,316 MiB for one lane and 19,380
+MiB for two. These short sequential runs do not establish sustained
+capacity, physical reclamation or a matched throughput ranking.
 
 ### Hybrid continuation state
 

@@ -112,29 +112,62 @@ impl<'a> Decoder<'a> {
     /// stream completion. On failure discard state and outputs; never retry in place.
     pub fn enqueue(
         &mut self,
-        mut prior: DecoderState,
+        prior: DecoderState,
         tokens: &[u32],
         branches: &mut CudaSlice<u16>,
         logits: &mut CudaSlice<f32>,
     ) -> Result<DecoderState> {
-        if logits.len() != VOCAB || !Arc::ptr_eq(logits.stream(), &self.first.blocks().stream) {
+        let [next] = self.enqueue_rows([prior], tokens, branches, [logits])?;
+        Ok(next)
+    }
+
+    /// Advance two independent single-token histories. Both candidates are
+    /// consumed on failure. Outputs follow input order, not persistent slots.
+    pub fn enqueue_pair(
+        &mut self,
+        prior: [DecoderState; 2],
+        tokens: [u32; 2],
+        branches: &mut CudaSlice<u16>,
+        logits: [&mut CudaSlice<f32>; 2],
+    ) -> Result<[DecoderState; 2]> {
+        self.enqueue_rows(prior, &tokens, branches, logits)
+    }
+
+    fn enqueue_rows<const N: usize>(
+        &mut self,
+        mut prior: [DecoderState; N],
+        tokens: &[u32],
+        branches: &mut CudaSlice<u16>,
+        logits: [&mut CudaSlice<f32>; N],
+    ) -> Result<[DecoderState; N]> {
+        if logits.iter().any(|out| {
+            out.len() != VOCAB || !Arc::ptr_eq(out.stream(), &self.first.blocks().stream)
+        }) {
             return Err(RibnError::InvalidArgument(
                 "wrong Qwen4 logits shape or stream".into(),
             ));
         }
-        let start = prior.position();
+        let per_sequence = tokens.len() / N;
         // This validates the entire suffix, branch storage and state stream
         // before any layer writes. No per-layer position can drift.
-        prior.first = self.first.enqueue(prior.first, tokens, branches)?;
+        self.first
+            .enqueue_rows(prior.each_mut().map(|h| &mut h.first), tokens, branches)?;
         let blocks = self.first.blocks_mut();
-        for (i, history) in prior.rest.iter_mut().enumerate() {
-            let group = i + 1;
-            for (j, carry) in history.gdn.iter_mut().enumerate() {
-                blocks.enqueue(4 * group + j, carry, branches)?;
+        for group in 1..GROUPS {
+            for j in 0..3 {
+                let carries = prior.each_mut().map(|h| &mut h.rest[group - 1].gdn[j]);
+                blocks.enqueue(4 * group + j, carries, branches)?;
             }
-            blocks.attend(group, &mut history.kv, start, branches)?;
+            let kv = prior.each_mut().map(|h| {
+                let start = h.position() - per_sequence;
+                (&mut h.rest[group - 1].kv, start)
+            });
+            blocks.attend(group, kv, branches)?;
         }
-        blocks.head(&self.head, &branches.slice(branches.len() - 8192..), logits)?;
+        for (lane, out) in logits.into_iter().enumerate() {
+            let end = (lane + 1) * (branches.len() / N);
+            blocks.head(&self.head, &branches.slice(end - 8192..end), out)?;
+        }
         Ok(prior)
     }
 }

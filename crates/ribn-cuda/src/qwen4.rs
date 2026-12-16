@@ -9,7 +9,7 @@ mod block;
 mod gemm;
 pub use block::{Decoder, DecoderState, GdnPrefix, GroupState, HybridGroup, PrefixState};
 mod runner;
-pub use runner::ServingWeights;
+pub use runner::{ServingLanes, ServingWeights};
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 

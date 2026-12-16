@@ -137,14 +137,21 @@ is retained, so the state cannot continue into sparse execution.
 The packed base decoder advances all ten groups under one position. Its
 per-sequence allowance covers 30 recurrent histories, ten KV pairs and
 one PLE history. All groups reuse the same physical scratch. The caller
-supplies branch rows and one unpublished FP32 vocabulary row on the weight
-stream. The head reads only the last branch row, including after a prefill
-chunk. Neither the logits nor the in-place continuation are committed by
+supplies branch rows and one unpublished FP32 vocabulary row per sequence
+on the weight stream. A single sequence projects its last row. A decode
+pair packs one token from each of two independently validated histories,
+not a two-token suffix. Each stateful operation uses its own history and
+position; the two heads read distinct branch rows in invocation order. Neither the logits nor the in-place continuation are committed by
 enqueue. The caller must observe successful completion before publication.
 
-The single-lane Qwen4 runner reserves the entire fixed continuation as
-one non-cacheable request slot, including dense KV. Scheduler pages grant
-exclusive use, not offsets into the CUDA allocations. Position zero always
+The Qwen4 runner reserves one or two whole non-cacheable slots, including
+dense KV. Each slot has an exact contiguous grant of 1,050 pages starting
+at 0 or 1,050 in a dedicated arena. These are exclusive grants, not CUDA
+addresses. Validate the whole step, including distinct requests and slots,
+before taking any history. A missing row does not release its slot. The
+32-token budget covers both rows. Mixed steps run serially with separate
+logits. The worker waits for stream completion and returns one receipt
+keyed by request ID; a partial failure faults the worker. Position zero always
 starts empty, even after cancellation or request ID reuse. Other steps must
 match the live request and exact position. A completed or cancelled lane
 may retain its bounded allocation until the next reset or worker teardown.

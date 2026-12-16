@@ -149,11 +149,11 @@ impl<'a> Ple<'a> {
         Ok(ple)
     }
 
-    fn apply(
+    fn apply<const N: usize>(
         &mut self,
         blocks: &mut Blocks<'_>,
         input: &CudaView<'_, u16>,
-        history: &mut CudaSlice<f32>,
+        histories: [&mut CudaSlice<f32>; N],
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
         self.key
@@ -199,16 +199,20 @@ impl<'a> Ple<'a> {
         // SAFETY: exactly 8192 channels, each with four filter coefficients
         // and nine exclusive history entries. Caller validated the row count.
         unsafe {
-            stream
-                .launch_builder(&self.update)
-                .arg(&self.filter)
-                .arg(&*gated)
-                .arg(&blocks.normalized)
-                .arg(&i32::try_from(rows).unwrap())
-                .arg(history)
-                .arg(state)
-                .launch(grid(64, 1, 128))
-                .map_err(error)?;
+            let n = rows / N;
+            for (lane, history) in histories.into_iter().enumerate() {
+                let offset = lane * n * BRANCHES;
+                stream
+                    .launch_builder(&self.update)
+                    .arg(&self.filter)
+                    .arg(&gated.slice(offset..))
+                    .arg(&blocks.normalized.slice(offset..))
+                    .arg(&i32::try_from(n).unwrap())
+                    .arg(history)
+                    .arg(&mut state.slice_mut(offset..))
+                    .launch(grid(64, 1, 128))
+                    .map_err(error)?;
+            }
         }
         Ok(())
     }
@@ -312,12 +316,25 @@ impl<'a> GdnPrefix<'a> {
         tokens: &[u32],
         state: &mut CudaSlice<u16>,
     ) -> Result<PrefixState> {
+        self.enqueue_rows([&mut prior], tokens, state)?;
+        Ok(prior)
+    }
+
+    pub(super) fn enqueue_rows<const N: usize>(
+        &mut self,
+        mut histories: [&mut PrefixState; N],
+        tokens: &[u32],
+        state: &mut CudaSlice<u16>,
+    ) -> Result<()> {
         let rows = tokens.len();
         let stream = &self.blocks.stream;
         if !(1..=self.blocks.rows).contains(&rows)
             || state.len() != rows * BRANCHES
             || !Arc::ptr_eq(stream, state.stream())
-            || !Arc::ptr_eq(stream, prior.history.stream())
+            || (N != 1 && N != rows)
+            || histories
+                .iter()
+                .any(|h| !Arc::ptr_eq(stream, h.history.stream()))
         {
             return Err(RibnError::InvalidArgument(
                 "wrong Qwen4 prefix shape or stream".into(),
@@ -336,7 +353,11 @@ impl<'a> GdnPrefix<'a> {
         for (i, &token) in tokens.iter().enumerate() {
             embeddings[i * WIDTH..(i + 1) * WIDTH].copy_from_slice(&self.shard.embedding(token)?);
             let mut gathered = [[0.; 128]; 16];
-            prior.suffix.gather(token, &self.table, &mut gathered)?;
+            histories[if N == 1 { 0 } else { i }].suffix.gather(
+                token,
+                &self.table,
+                &mut gathered,
+            )?;
             for (dst, &x) in lookup[i * WIDTH..(i + 1) * WIDTH]
                 .iter_mut()
                 .zip(gathered.as_flattened())
@@ -355,18 +376,22 @@ impl<'a> GdnPrefix<'a> {
                 .launch(grid(16, rows, 128))
                 .map_err(error)?;
         }
-        for (layer, carry) in prior.gdn.iter_mut().enumerate() {
+        for layer in 0..3 {
             if layer == 1 {
                 self.ple.apply(
                     &mut self.blocks,
                     &self.input.slice(rows * WIDTH..rows * 2 * WIDTH),
-                    &mut prior.history,
+                    histories.each_mut().map(|h| &mut h.history),
                     state,
                 )?;
             }
-            self.blocks.enqueue(layer, carry, state)?;
+            self.blocks.enqueue(
+                layer,
+                histories.each_mut().map(|h| &mut h.gdn[layer]),
+                state,
+            )?;
         }
-        Ok(prior)
+        Ok(())
     }
 }
 

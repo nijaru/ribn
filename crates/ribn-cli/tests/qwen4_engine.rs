@@ -1,7 +1,7 @@
-//! Real single-lane engine, not a standalone decoder loop.
+//! Real serving engine and scheduler-driven CUDA runner checks.
 #![cfg(all(feature = "cuda", target_os = "linux"))]
 use ribn_core::{FinishReason, SamplingParams, TokenizerBridge};
-use ribn_cuda::qwen4::ServingWeights;
+use ribn_cuda::qwen4::{ServingLanes, ServingWeights};
 use ribn_models::arch::qwen4::shard::Checkpoint;
 use ribn_server::{EngineOptions, EngineRequest, ServingEngine, StreamEvent};
 use std::{path::PathBuf, sync::Arc};
@@ -74,14 +74,15 @@ fn single_lane() {
     assert_eq!(vocab.token_bytes(11751).unwrap(), b" Paris");
     assert_eq!(vocab.token_bytes(248_044).unwrap(), b"");
     eprintln!("verified both shards and vocabulary");
-    let device = ServingWeights::device_bytes().unwrap();
-    let pinned = ServingWeights::pinned_bytes().unwrap();
-    let weights = ServingWeights::load(checkpoint, device, pinned).unwrap();
+    let lanes = ServingLanes::One;
+    let device = lanes.device_bytes().unwrap();
+    let pinned = lanes.pinned_bytes().unwrap();
+    let weights = lanes.load(checkpoint, device, pinned).unwrap();
     let options = EngineOptions {
         max_requests: 2,
         max_output_tokens: None,
-        scheduler_config: ServingWeights::scheduler_config(),
-        arena: ServingWeights::arena().unwrap(),
+        scheduler_config: lanes.scheduler_config(),
+        arena: lanes.arena().unwrap(),
         tokenizer: Arc::new(vocab),
         grammar_factory: None,
         grammar_masks: None,
@@ -134,4 +135,106 @@ fn single_lane() {
         assert_eq!(report.arena.pending_free_pages, 0);
         eprintln!("{report:?}");
     });
+}
+
+#[test]
+#[ignore = "requires pinned Qwen4 shards and an idle CUDA device"]
+fn two_lanes() {
+    use ribn_core::{PrefixNamespace, RequestId, RequestSpec, Scheduler, StepPlan};
+    let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let (checkpoint, vocab) =
+        Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
+    let lanes = ServingLanes::Two;
+    let mut weights = lanes
+        .load(
+            checkpoint,
+            lanes.device_bytes().unwrap(),
+            lanes.pinned_bytes().unwrap(),
+        )
+        .unwrap();
+    let mut runner = weights.bind().unwrap();
+    let arena = lanes.arena().unwrap();
+    let config = lanes.scheduler_config();
+    runner.validate_binding(&config, &arena, &vocab).unwrap();
+    let mut scheduler = Scheduler::new(config, runner.state_layout().clone(), arena).unwrap();
+    for (id, len) in [(1, 5), (2, 9), (3, 40)] {
+        scheduler
+            .enqueue(RequestSpec {
+                req_id: RequestId(id),
+                namespace: PrefixNamespace {
+                    model_id: 1,
+                    adapter_id: None,
+                    tenant_salt: 0,
+                },
+                prompt: (0..len).map(|i| 100 * id as u32 + i * 197).collect(),
+                sampling: SamplingParams {
+                    max_tokens: 8,
+                    top_logprobs: Some(2),
+                    ..Default::default()
+                },
+                eos_token_ids: vec![],
+                grammar_mask: None,
+            })
+            .unwrap();
+    }
+    let mut steps = Vec::new();
+    let mut paired = 0;
+    while scheduler.running_len() + scheduler.waiting_len() > 0 {
+        let plan = scheduler.plan_step().unwrap().unwrap();
+        if steps.len() == 1 {
+            assert_eq!(
+                plan.seqs
+                    .iter()
+                    .map(|s| s.position_offset)
+                    .collect::<Vec<_>>(),
+                [5, 9]
+            );
+        }
+        if steps.len() == 2 {
+            let [b, c] = plan.seqs.as_slice() else {
+                panic!("expected surviving and recycled slots")
+            };
+            assert_eq!(
+                (b.req_id, b.position_offset, c.req_id, c.position_offset),
+                (2, 10, 3, 0)
+            );
+            assert!(b.emit_token && !c.emit_token);
+            assert!(b.recurrent_pages[0].0 > 0);
+            assert_eq!(c.recurrent_pages[0].0, 0);
+        }
+        if plan.seqs.len() == 2 && plan.total_tokens() == 2 {
+            paired += 1;
+        }
+        let output = runner.execute_step(&plan).unwrap();
+        scheduler.complete_step(output.clone()).unwrap();
+        steps.push((plan, output));
+        if steps.len() == 2 {
+            scheduler.cancel_request(RequestId(1)).unwrap().unwrap();
+        }
+    }
+    assert!(paired >= 2);
+    assert_eq!(
+        scheduler.arena().free_pages(),
+        scheduler.arena().total_pages as usize
+    );
+    assert_eq!(scheduler.arena().pending_free_pages(), 0);
+    // Replay identical chunks and inputs one sequence at a time. Every
+    // request starts from reset, including C after reusing A's grant.
+    for (plan, expected) in steps {
+        let mut tokens = Vec::new();
+        let mut reports = Vec::new();
+        for seq in &plan.seqs {
+            let single = runner
+                .execute_step(&StepPlan {
+                    step_id: plan.step_id,
+                    seqs: vec![seq.clone()],
+                })
+                .unwrap();
+            tokens.extend(single.sampled_tokens);
+            reports.extend(single.top_logprobs.unwrap_or_default());
+        }
+        assert_eq!(tokens, expected.sampled_tokens);
+        assert_eq!(reports, expected.top_logprobs.unwrap_or_default());
+    }
+    eprintln!("{paired} shared decode steps matched serial replay");
 }

@@ -277,16 +277,19 @@ impl<'a> Blocks<'a> {
     }
 
     // Mutate only candidate state. Prefix ownership prevents retry after errors.
-    fn enqueue(
+    fn enqueue<const N: usize>(
         &mut self,
         layer: usize,
-        carry: &mut GdnCarry,
+        carries: [&mut GdnCarry; N],
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
         if layer >= self.layers.len()
             || layer % 4 == 3
             || !Arc::ptr_eq(state.stream(), &self.stream)
-            || !Arc::ptr_eq(carry.matrix.stream(), &self.stream)
+            || carries
+                .iter()
+                .any(|c| !Arc::ptr_eq(c.matrix.stream(), &self.stream))
+            || (N != 1 && state.len() != N * 8192)
             || !state.len().is_multiple_of(8192)
             || !(1..=self.rows).contains(&(state.len() / 8192))
         {
@@ -296,12 +299,12 @@ impl<'a> Blocks<'a> {
         }
         let rows = state.len() / 8192;
         let split = i32::from(matches!(DenseBatch::for_rows(rows), DenseBatch::Short));
-        self.mix(layer, state, rows, split, false)?;
-        self.recurrent(layer, carry, rows, split)?;
-        self.finish(layer, state, rows, split)
+        self.mix::<N>(layer, state, rows, split, false)?;
+        self.recurrent(layer, carries, rows, split)?;
+        self.finish::<N>(layer, state, rows, split)
     }
 
-    fn finish(
+    fn finish<const N: usize>(
         &mut self,
         layer: usize,
         state: &mut CudaSlice<u16>,
@@ -341,8 +344,8 @@ impl<'a> Blocks<'a> {
                 &mut *state
             );
         }
-        self.mix(layer, state, rows, split, true)?;
-        let phase = if rows == 1 {
+        self.mix::<N>(layer, state, rows, split, true)?;
+        let phase = if rows == N {
             RoutedPhase::Decode
         } else {
             RoutedPhase::Prefill
@@ -357,7 +360,7 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    fn mix(
+    fn mix<const N: usize>(
         &mut self,
         layer: usize,
         state: &CudaSlice<u16>,
@@ -395,14 +398,14 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            if rows == 1 && split != 0 {
+            if rows == N && split != 0 {
                 // Two half-warps per block cover exactly 260 branch outputs.
                 // The vocabulary head has only 256 and uses its own launch.
                 launch!(
                     self,
                     down_decode,
                     130,
-                    1,
+                    rows,
                     32,
                     &w.down,
                     &self.q,
@@ -448,7 +451,7 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    fn advance(&mut self, carry: &mut GdnCarry, rows: usize) -> Result<()> {
+    fn advance(&mut self, carry: &mut GdnCarry, rows: usize, lane: usize) -> Result<()> {
         // SAFETY: one warp per carry row for decode or 16 rows per warp for
         // prefill. A tile has at most 32 rows and never crosses the batch.
         unsafe {
@@ -459,12 +462,12 @@ impl<'a> Blocks<'a> {
                     4096,
                     1,
                     32,
-                    &self.qk,
-                    &self.conv,
-                    &self.g,
-                    &self.beta,
+                    &self.qk.slice(lane * 4096..),
+                    &self.conv.slice(lane * 8192..),
+                    &self.g.slice(lane * 32..),
+                    &self.beta.slice(lane * 32..),
                     &mut carry.matrix,
-                    &mut self.core
+                    &mut self.core.slice_mut(lane * 4096..)
                 );
             } else {
                 for start in (0..rows).step_by(32) {
@@ -504,10 +507,10 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    fn recurrent(
+    fn recurrent<const N: usize>(
         &mut self,
         layer: usize,
-        carry: &mut GdnCarry,
+        mut carries: [&mut GdnCarry; N],
         rows: usize,
         split: i32,
     ) -> Result<()> {
@@ -541,21 +544,27 @@ impl<'a> Blocks<'a> {
                 &mut self.g,
                 &mut self.beta
             );
-            launch!(
-                self,
-                conv,
-                64,
-                1,
-                128,
-                &self.qkv,
-                &w.filter,
-                &i32::try_from(rows).unwrap(),
-                &mut carry.history,
-                &mut self.conv
-            );
+            let per_sequence = rows / N;
+            for (i, carry) in carries.iter_mut().enumerate() {
+                let offset = i * per_sequence;
+                launch!(
+                    self,
+                    conv,
+                    64,
+                    1,
+                    128,
+                    &self.qkv.slice(offset * 12288..),
+                    &w.filter,
+                    &i32::try_from(per_sequence).unwrap(),
+                    &mut carry.history,
+                    &mut self.conv.slice_mut(offset * 8192..)
+                );
+            }
             launch!(self, qk, 32, rows, 32, &self.conv, &mut self.qk);
         }
-        self.advance(carry, rows)?;
+        for (i, carry) in carries.into_iter().enumerate() {
+            self.advance(carry, rows / N, i)?;
+        }
         // SAFETY: 32 heads per row and four branches, all sized at construction.
         unsafe {
             launch!(
