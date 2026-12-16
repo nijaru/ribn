@@ -217,6 +217,64 @@ fn paged_history_matches_monolithic_carry_and_pooling() {
     }
 }
 
+/// Whole-history grants, unlike the indexed layout above, come from the
+/// ordinary free-run allocator. A plan row is not a stable lane identifier.
+#[test]
+fn fixed_history_grants_survive_reordering_and_recycle_after_retirement() {
+    use ribn_core::PageId;
+    let layout = StateLayout::new(
+        vec![StateSlotSpec::Recurrent {
+            bytes_per_request: PAGE_SIZE_64K * 3 - 1,
+            supports_rollback: false,
+        }],
+        256,
+    )
+    .unwrap();
+    let mut sched = Scheduler::new(
+        SchedulerConfig {
+            max_model_len: 256,
+            max_concurrency: 2,
+            max_tokens_per_step: 32,
+            ..Default::default()
+        },
+        layout,
+        PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 6).unwrap(),
+    )
+    .unwrap();
+    for (id, len) in [(1, 5), (2, 9), (3, 40)] {
+        sched.enqueue(request(id, len)).unwrap();
+    }
+    let first = sched.plan_step().unwrap().unwrap();
+    let [a, b] = first.seqs.as_slice() else {
+        panic!("expected both lanes")
+    };
+    assert_eq!((a.req_id, b.req_id), (1, 2));
+    assert_eq!(a.recurrent_pages, [PageId(0), PageId(1), PageId(2)]);
+    assert_eq!(b.recurrent_pages, [PageId(3), PageId(4), PageId(5)]);
+    sched
+        .complete_step(StepOutput {
+            step_id: first.step_id,
+            fence_id: FenceId(first.step_id),
+            sampled_tokens: vec![(1, vec![7]), (2, vec![8])],
+            top_logprobs: None,
+        })
+        .unwrap();
+    sched.cancel_request(RequestId(1)).unwrap();
+    // complete_step already retired the synchronous receipt. Cancellation
+    // must not strand a grant waiting for an unrelated future submission.
+    assert_eq!(sched.arena().free_pages(), 3);
+    assert_eq!(sched.arena().pending_free_pages(), 0);
+    let next = sched.plan_step().unwrap().unwrap();
+    let [peer, replacement] = next.seqs.as_slice() else {
+        panic!("expected decode and prefill")
+    };
+    assert_eq!((peer.req_id, peer.position_offset), (2, 9));
+    assert_eq!(peer.recurrent_pages, b.recurrent_pages);
+    assert_eq!((replacement.req_id, replacement.position_offset), (3, 0));
+    assert_eq!(replacement.recurrent_pages, a.recurrent_pages);
+    assert!(peer.emit_token && !replacement.emit_token);
+}
+
 #[test]
 fn cancelling_a_lane_resets_only_its_carry() {
     let mut sched = scheduler(32);

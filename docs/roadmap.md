@@ -9,11 +9,18 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 ### Decision milestones
 
-**Next: measure the packed Qwen4-35B-A3B endpoint baseline.**
-[Raw completions](../benchmarks/qwen4-qualification.md#raw-http-completions)
-run through the existing Rust worker. Record peak memory, time to first token,
-decode rate and recovery against a reference serving the same pair. Match
-prompt IDs, output budgets and sampling; check output quality before comparing speed.
+**Next: explain the packed Qwen4 single-request decode gap.**
+The [short endpoint control](../benchmarks/qwen4-qualification.md#short-endpoint-control)
+measured about 80 ms per warm decode interval on Ribn and 6.6 ms on
+llama.cpp. The same GGUF and output text do not erase the KV mismatch:
+llama.cpp rejected FP8 KV and ran with FP16. This is not a competitive ranking.
+
+First separate host lookup, device execution, score transfer, sampling
+and delivery using the [decode cost test](inference-engine-design.md#decode-cost-test).
+Recheck the largest candidate on the endpoint before changing scheduling
+or adding a second lane. Extend the comparison to more histories, matched
+precision where available, quality, load and recovery. Keep Gemma as the
+independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)
 for artifact, processor and reference controls. [Architecture](architecture.md)
 and [serving](serving.md) describe what ships today.
@@ -36,7 +43,8 @@ The 4090 result does not qualify BF16 or FP8. Use [reference probes](../benchmar
 for missing checks, not as standalone optimization targets.
 
 If multi-sequence work still launches serial model forwards, fix
-physical lanes before retuning scheduler policy. If executable
+[physical lanes](inference-engine-design.md#two-lane-qwen4-design-test)
+before retuning scheduler policy. If executable
 external preparation passes full state/lifetime/quality requirements
 and wins overall serving *and* integration economics, adopt it for
 its qualified scope; otherwise use model-wide native execution.
@@ -45,6 +53,22 @@ actual launch gaps, and compatible packing for excessive fallback.
 No SOTA claim without matched admission, quality, SLO goodput,
 representative traffic and physical pressure recovery per the
 [competitive matrix](#first-competitive-acceptance-matrix).
+
+### When to extend the runtime
+
+Keep Gemma BF16 as an independent batching and quality control. A packed
+single-lane win cannot settle server scheduling or datacenter precision.
+Separate arithmetic checks, matched endpoint measurements and the fastest
+practical configuration (including speculation). Report a missing or
+incompatible reference rather than silently substituting a different workload.
+
+Before adding another architecture, identify the assumption it tests.
+Record which processor, loader and backend paths it reuses, what shared
+contracts changed, and which device and quality gates had to be repeated.
+For a first non-generating workload, test a pooled embedding result against
+the [ownership boundary](inference-engine-design.md#what-two-workloads-actually-share)
+before extracting common machinery. This is a candidate, not a dependency
+of the Qwen4 gate. Broader media support is not a delivery commitment.
 
 ### Gemma regression gates
 
