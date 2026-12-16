@@ -1,8 +1,9 @@
 # Ribn agent guidance
 
-Ribn is a Rust, server-first inference engine targeting competitive serving across
-model families and hardware. Single-node Linux CUDA (`sm_89`+) is the primary
-competitive target; Metal is a secondary regression backend. Qwen4-35B-A3B is the
+Ribn aims to make Rust inference competitive for both local and datacenter
+workloads. [Server-first](docs/inference-engine-design.md#scope-and-success-criterion)
+does not mean server-only. Keep current work focused on single-node Linux CUDA
+(`sm_89`+), with Metal as a secondary regression backend. Qwen4-35B-A3B is the
 lead integration workload. Its BF16 and FP8 checkpoints do not fit the RTX 4090;
 packed GGUF results qualify neither. Gemma 4 E4B is the qualified bring-up vehicle,
 Qwen3.8 a control. Use qualified vendor kernels where they win.
@@ -11,8 +12,8 @@ Qwen3.8 a control. Use qualified vendor kernels where they win.
   Dec 2026; `v2-clean-slate` is retired). v0 APIs are unstable; replace flawed
   contracts rather than adding compatibility shims for obsolete paths.
 - Use [decision milestones](docs/roadmap.md#decision-milestones) to select open-ended
-  work. Identify the serving gate the change advances before optimizing a
-  reference runner. If device access is unavailable, advance a concrete baseline
+  work. Identify the integration or performance gate the change advances before
+  optimizing a reference runner. If device access is unavailable, advance a concrete baseline
   or model integration prerequisite instead of stacking unqualified device changes.
 - Follow the relevant owner, not the whole doc set:
   [source map](docs/architecture.md#source-owners) for navigation,
