@@ -23,7 +23,7 @@ Qwen3.8 a control. Use qualified vendor kernels where they win.
   change alters its contract; use the roadmap for unresolved choices.
 - Use [execution-contracts](.agents/skills/execution-contracts/SKILL.md) for lifecycle
   and resource changes; use [model-integration](.agents/skills/model-integration/SKILL.md)
-  for model support or automatic variant selection.
+  for model support, processor or endpoint integration, or automatic variant selection.
 - Before retrying rejected kernels, read the relevant
   [Qwen3.8](benchmarks/qwen-prefill-qualification.md) or
   [Gemma](docs/roadmap.md#conditional-work-and-known-non-promotions) evidence.

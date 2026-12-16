@@ -1,6 +1,6 @@
 ---
 name: model-integration
-description: Use when adding or reviewing model support or qualifying a variant for automatic selection.
+description: Use when adding or reviewing model support, connecting a model to serving endpoints, or qualifying automatic variant selection.
 ---
 
 # Model integration and qualification
@@ -27,6 +27,20 @@ Use [execution-contracts](../execution-contracts/SKILL.md) if admission, ownersh
 4. Reuse qualified backend components where appropriate. Allow physical layouts and
    kernels to specialize. Preserve the direct single-runtime path; distinguish a
    genuinely sequential handoff from coupled encoder/AR scheduling.
+
+## Check processor and endpoint boundaries
+
+When exposing a model, trace each [route](../../../crates/ribn-server/src/router.rs)
+through [prompt construction](../../../crates/ribn-server/src/api.rs) to the
+IDs the runner receives. Compare literal text and structural markers against
+the pinned processor. Equal rendered strings need not produce equal IDs:
+[Qwen4 literal text](../../../benchmarks/qwen4-qualification.md#literal-text-processor)
+must not turn a user's `<think>` into a reasoning delimiter.
+
+Test that unqualified message formats are rejected, not silently flattened
+to `role: content`. Check Responses items separately from the tokenizer's
+chat renderer, and include Messages token counting even though it bypasses
+engine admission. A passing engine test alone does not qualify CLI or HTTP.
 
 ## Review ownership before performance
 
