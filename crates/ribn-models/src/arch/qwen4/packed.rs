@@ -1,4 +1,5 @@
 //! Single-token GGML matrix products shared by both halves of a block.
+use rayon::prelude::*;
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits, fp16_to_f32};
 use ribn_core::weights::IQ4_LEVELS;
 use ribn_core::{Result, RibnError};
@@ -184,6 +185,20 @@ pub(super) fn tree_sum<const N: usize>(mut lanes: [f32; N]) -> f32 {
     }
     lanes[0]
 }
+
+// Only split independent output rows. Indexed collection preserves vocabulary
+// and channel order, and each dot retains its own reduction and rounding.
+fn project_rows<T: Send>(
+    rows: impl IndexedParallelIterator<Item = T>,
+    dot: impl Fn(T) -> f32 + Sync + Send,
+) -> Result<Vec<f32>> {
+    let output: Vec<_> = rows.with_min_len(128).map(dot).collect();
+    if output.iter().any(|x| !x.is_finite()) {
+        return Err(RibnError::Execution("non-finite packed projection".into()));
+    }
+    Ok(output)
+}
+
 /// Seppia's prefill Q8 gate/up accumulates each 32-column sub-block with one
 /// sequential fused multiply-add. The decode `IQ4_XS` GEMV uses a tree sum.
 pub(super) fn prefill_iq4_xs(data: &[u8], x: &[Activation], rows: usize) -> Result<Vec<f32>> {
@@ -193,31 +208,23 @@ pub(super) fn prefill_iq4_xs(data: &[u8], x: &[Activation], rows: usize) -> Resu
             "wrong packed Qwen4 prefill matrix size".into(),
         ));
     }
-    data.chunks_exact(width)
-        .map(|row| {
-            let mut acc = 0f32;
-            for (b, xs) in row.as_chunks::<136>().0.iter().zip(x.as_chunks::<8>().0) {
-                for (g, a) in xs.iter().enumerate() {
-                    let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
-                    let hi = (b[2 + g / 4] >> (g % 4 * 2)) & 3;
-                    let scale = half(b) * (f32::from(lo | hi << 4) - 32.);
-                    let mut dot = 0i32;
-                    for (j, &value) in a.values.iter().enumerate() {
-                        let code = (b[8 + 16 * g + j % 16] >> (j / 16 * 4)) & 15;
-                        dot += value * i32::from(IQ4_LEVELS[usize::from(code)]);
-                    }
-                    acc = (scale * a.scale).mul_add(dot as f32, acc);
+    project_rows(data.par_chunks_exact(width), |row| {
+        let mut acc = 0f32;
+        for (b, xs) in row.as_chunks::<136>().0.iter().zip(x.as_chunks::<8>().0) {
+            for (g, a) in xs.iter().enumerate() {
+                let lo = (b[4 + g / 2] >> (g % 2 * 4)) & 15;
+                let hi = (b[2 + g / 4] >> (g % 4 * 2)) & 3;
+                let scale = half(b) * (f32::from(lo | hi << 4) - 32.);
+                let mut dot = 0i32;
+                for (j, &value) in a.values.iter().enumerate() {
+                    let code = (b[8 + 16 * g + j % 16] >> (j / 16 * 4)) & 15;
+                    dot += value * i32::from(IQ4_LEVELS[usize::from(code)]);
                 }
+                acc = (scale * a.scale).mul_add(dot as f32, acc);
             }
-            let y = round(acc);
-            if !y.is_finite() {
-                return Err(RibnError::Execution(
-                    "non-finite packed Qwen4 matrix output".into(),
-                ));
-            }
-            Ok(y)
-        })
-        .collect()
+        }
+        round(acc)
+    })
 }
 
 impl Format {
@@ -325,15 +332,7 @@ impl Format {
                 "wrong packed Qwen4 matrix size".into(),
             ));
         }
-        data.chunks_exact(width)
-            .map(|row| {
-                let y = round(self.dot(row, x));
-                if !y.is_finite() {
-                    return Err(RibnError::Execution("non-finite packed projection".into()));
-                }
-                Ok(y)
-            })
-            .collect()
+        project_rows(data.par_chunks_exact(width), |row| round(self.dot(row, x)))
     }
 }
 
@@ -343,48 +342,40 @@ pub(super) fn down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
     if data.len() != 2048 * 288 || x.len() != 512 {
         return Err(RibnError::TensorFormat("wrong Q4_K down size".into()));
     }
-    data.as_chunks::<288>()
-        .0
-        .iter()
-        .map(|row| {
-            let mut partial = [0f32; 16];
-            for (block, b) in row.as_chunks::<144>().0.iter().enumerate() {
-                for g in 0..8 {
-                    let (sc, min) = scale_min(b, g);
-                    let scale = half(b) * f32::from(sc);
-                    let offset = half(&b[2..]) * f32::from(min);
-                    for part in 0..2 {
-                        let mut dot = [0.; 2];
-                        let mut sum = [0.; 2];
-                        for j in (16 * part..16 * part + 16).step_by(4) {
-                            let base = 256 * block + 32 * g + j;
-                            for lane in 0..2 {
-                                let a = bf(x[base + lane]);
-                                let c = bf(x[base + lane + 2]);
-                                sum[lane] = round(sum[lane] + round(a + c));
-                                for (i, v) in [(j + lane, a), (j + lane + 2, c)] {
-                                    let q = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
-                                    dot[lane] = round(f32::from(q).mul_add(v, dot[lane]));
-                                }
+    project_rows(data.as_chunks::<288>().0.par_iter(), |row| {
+        let mut partial = [0f32; 16];
+        for (block, b) in row.as_chunks::<144>().0.iter().enumerate() {
+            for g in 0..8 {
+                let (sc, min) = scale_min(b, g);
+                let scale = half(b) * f32::from(sc);
+                let offset = half(&b[2..]) * f32::from(min);
+                for part in 0..2 {
+                    let mut dot = [0.; 2];
+                    let mut sum = [0.; 2];
+                    for j in (16 * part..16 * part + 16).step_by(4) {
+                        let base = 256 * block + 32 * g + j;
+                        for lane in 0..2 {
+                            let a = bf(x[base + lane]);
+                            let c = bf(x[base + lane + 2]);
+                            sum[lane] = round(sum[lane] + round(a + c));
+                            for (i, v) in [(j + lane, a), (j + lane + 2, c)] {
+                                let q = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+                                dot[lane] = round(f32::from(q).mul_add(v, dot[lane]));
                             }
                         }
-                        partial[block * 8 + g / 2 * 2 + part] +=
-                            scale.mul_add(dot[0] + dot[1], -offset * (sum[0] + sum[1]));
                     }
+                    partial[block * 8 + g / 2 * 2 + part] +=
+                        scale.mul_add(dot[0] + dot[1], -offset * (sum[0] + sum[1]));
                 }
             }
-            for width in [8, 4, 2, 1] {
-                for i in 0..width {
-                    partial[i] += partial[i + width];
-                }
+        }
+        for width in [8, 4, 2, 1] {
+            for i in 0..width {
+                partial[i] += partial[i + width];
             }
-            let value = round(partial[0]);
-            if !value.is_finite() {
-                return Err(RibnError::Execution("non-finite Q4_K projection".into()));
-            }
-            Ok(value)
-        })
-        .collect()
+        }
+        round(partial[0])
+    })
 }
 
 // Prefill routes Q4_K down through quantize_q8_kernel + wgemm_q8_kernel
@@ -395,35 +386,25 @@ pub(super) fn prefill_down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
         return Err(RibnError::TensorFormat("wrong Q4_K down size".into()));
     }
     let q = quantize(x)?;
-    data.as_chunks::<288>()
-        .0
-        .iter()
-        .map(|row| {
-            let mut acc = 0f32;
-            for (b, xs) in row.as_chunks::<144>().0.iter().zip(q.as_chunks::<8>().0) {
-                for (g, a) in xs.iter().enumerate() {
-                    let (sc, mv) = scale_min(b, g);
-                    let dw = half(b) * f32::from(sc);
-                    let mw = half(&b[2..]) * f32::from(mv);
-                    let mut dot = 0i32;
-                    for (i, &v) in a.values.iter().enumerate() {
-                        let q4 = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
-                        dot += v * i32::from(q4);
-                    }
-                    let ar_y = a.scale * a.values.iter().sum::<i32>() as f32;
-                    acc = (-ar_y).mul_add(mw, acc);
-                    acc = (dot as f32).mul_add(dw * a.scale, acc);
+    project_rows(data.as_chunks::<288>().0.par_iter(), |row| {
+        let mut acc = 0f32;
+        for (b, xs) in row.as_chunks::<144>().0.iter().zip(q.as_chunks::<8>().0) {
+            for (g, a) in xs.iter().enumerate() {
+                let (sc, mv) = scale_min(b, g);
+                let dw = half(b) * f32::from(sc);
+                let mw = half(&b[2..]) * f32::from(mv);
+                let mut dot = 0i32;
+                for (i, &v) in a.values.iter().enumerate() {
+                    let q4 = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
+                    dot += v * i32::from(q4);
                 }
+                let ar_y = a.scale * a.values.iter().sum::<i32>() as f32;
+                acc = (-ar_y).mul_add(mw, acc);
+                acc = (dot as f32).mul_add(dw * a.scale, acc);
             }
-            let value = round(acc);
-            if !value.is_finite() {
-                return Err(RibnError::Execution(
-                    "non-finite prefill Q4_K projection".into(),
-                ));
-            }
-            Ok(value)
-        })
-        .collect()
+        }
+        round(acc)
+    })
 }
 
 #[cfg(test)]
@@ -518,6 +499,26 @@ mod tests {
         assert!(quantize(&[bits(f32::NAN); 32]).is_err());
         assert_eq!(quantize(&[1; 32]).unwrap()[0].values, [127; 32]);
         assert_eq!(quantize(&[0; 32]).unwrap()[0].values, [0; 32]);
+    }
+
+    #[test]
+    fn parallel_projection_preserves_row_order_and_rejects_nonfinite_tail() {
+        let x = quantize(&[bits(1.); 32]).unwrap();
+        let format = Format::Q8(1);
+        let mut data = block(34).repeat(513);
+        for (i, row) in data.as_chunks_mut::<34>().0.iter_mut().enumerate() {
+            row[2] = i as u8;
+        }
+        let got = format.project(&data, &x, 513).unwrap();
+        assert_eq!(got.len(), 513);
+        for (v, row) in got.iter().zip(data.as_chunks::<34>().0) {
+            assert_eq!(v.to_bits(), round(format.dot(row, &x)).to_bits());
+        }
+        data[512 * 34..][..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        assert!(matches!(
+            format.project(&data, &x, 513),
+            Err(RibnError::Execution(_))
+        ));
     }
 
     #[test]
