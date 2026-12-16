@@ -100,8 +100,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    restores all three decode rows. [Batched router replay](../benchmarks/qwen4-qualification.md#batched-prefill-router-replay)
    reproduces that result without replacing routed sums. With no substitutions,
    worst KL rises to 0.05763 on four tokens and falls to 0.11011 on 33; all
-   eight positions still fail. Next isolate GDN and attention projection drift
-   separately with batched routing, keeping the continuation gate unchanged.
+   eight positions still fail. [Four-token projection controls](../benchmarks/qwen4-qualification.md#projection-controls-with-batched-routing)
+   reduce fixed-input attention drift from 30 rows to one with BF16 numerator
+   weights. GDN still differs in 12 rows and its carry affects decode +2/+3.
+   Next isolate prefill GDN arithmetic at layer 1, position 2 and the remaining
+   attention mismatch at layer 27, position 2. Keep the sequence gate unchanged.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

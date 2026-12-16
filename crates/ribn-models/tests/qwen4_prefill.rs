@@ -567,11 +567,18 @@ enum Sequence {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Replacement {
+enum Projections {
     Neither,
     Gdn,
     Attention,
     Both,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Replacement {
+    DecodeRouter(Projections),
+    GemmRouter(Projections),
+    GemmBf16Pv(Projections),
     BothAndRoutedSum,
     RestoreBoundary,
     ProjectionsAndCarry,
@@ -580,13 +587,15 @@ enum Replacement {
 impl Replacement {
     fn replaces_projection(self, sparse: bool) -> bool {
         match self {
-            Self::Neither => false,
-            Self::Gdn => !sparse,
-            Self::Attention => sparse,
-            Self::Both
-            | Self::BothAndRoutedSum
-            | Self::RestoreBoundary
-            | Self::ProjectionsAndCarry => true,
+            Self::DecodeRouter(which) | Self::GemmRouter(which) | Self::GemmBf16Pv(which) => {
+                match which {
+                    Projections::Neither => false,
+                    Projections::Gdn => !sparse,
+                    Projections::Attention => sparse,
+                    Projections::Both => true,
+                }
+            }
+            Self::BothAndRoutedSum | Self::RestoreBoundary | Self::ProjectionsAndCarry => true,
         }
     }
 }
@@ -603,11 +612,21 @@ fn run_sequence(
         Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
         Sequence::Heads { prompt, .. } => prompt,
     };
-    let mut gemm = matches!(
+    let bf16_pv = matches!(
         sequence,
-        Sequence::Heads { gemm: true, .. }
-            | Sequence::RoutingControl(Replacement::ProjectionsAndCarry)
-    )
+        Sequence::RoutingControl(Replacement::GemmBf16Pv(_))
+    );
+    let gemm_control = bf16_pv
+        || matches!(
+            sequence,
+            Sequence::RoutingControl(Replacement::GemmRouter(_))
+        );
+    let mut gemm = (gemm_control
+        || matches!(
+            sequence,
+            Sequence::Heads { gemm: true, .. }
+                | Sequence::RoutingControl(Replacement::ProjectionsAndCarry)
+        ))
     .then(|| RouterGemm::new(prompt));
     let count = if prompt == 0 { 7 } else { prompt + 3 };
     let mut states: Vec<Branches> = Vec::with_capacity(count);
@@ -630,7 +649,15 @@ fn run_sequence(
         sequence,
         Sequence::RoutingControl(Replacement::RestoreBoundary | Replacement::BothAndRoutedSum)
     );
-    let trace = restore_carry || restore_routed;
+    let fixed_projections = matches!(
+        sequence,
+        Sequence::RoutingControl(
+            Replacement::GemmRouter(Projections::Both) | Replacement::GemmBf16Pv(Projections::Both)
+        )
+    );
+    let trace = restore_carry || restore_routed || gemm_control;
+    let mut changed_rows = [0usize; 2];
+    let mut changed_values = [0usize; 2];
     let mut branches_exact = [true; 7];
     let mut changed_sets = 0;
     for layer in 0..40 {
@@ -707,7 +734,11 @@ fn run_sequence(
                         assert_eq!(stats.0, 0, "qsa prefill input projection");
                     }
                 }
-                hist.step(&proj.weights(), &input, &mut heads, math)?;
+                if bf16_pv && pos < prompt {
+                    hist.step_four_token_prefill(&proj.weights(), &input, &mut heads, math)?;
+                } else {
+                    hist.step(&proj.weights(), &input, &mut heads, math)?;
+                }
                 if check_stages && layer == 3 && pos < 4 {
                     let want_attn = u16_file(capture.join("0-qsa-3-attn"));
                     let flat: Vec<u16> = heads.iter().flatten().copied().collect();
@@ -837,7 +868,16 @@ fn run_sequence(
             {
                 let rows = u16_file(capture.join(format!("0-prefill-{layer}-attn-out")));
                 assert_eq!(rows.len(), prompt * 2048);
-                projected.copy_from_slice(&rows[pos * 2048..(pos + 1) * 2048]);
+                let want = &rows[pos * 2048..(pos + 1) * 2048];
+                if fixed_projections {
+                    // With both branches restored, prior layers must be exact.
+                    // Count differences before cutting off their propagation.
+                    let kind = usize::from(sparse);
+                    let n = projected.iter().zip(want).filter(|(a, b)| a != b).count();
+                    changed_rows[kind] += usize::from(n != 0);
+                    changed_values[kind] += n;
+                }
+                projected.copy_from_slice(want);
             }
             inject(state, &projected, coeff);
             if check_stages && layer <= 3 {
@@ -944,6 +984,19 @@ fn run_sequence(
             }
         }
     }
+    if fixed_projections {
+        assert!(branches_exact[..=prompt].iter().all(|&v| v));
+        if bf16_pv {
+            assert!(
+                changed_rows[1] <= 1 && changed_values[1] <= 320,
+                "four-token attention projection regression"
+            );
+        }
+        assert_eq!(changed_sets, 0);
+        println!(
+            "fixed-input projection drift [GDN, attention]: rows {changed_rows:?}, BF16 values {changed_values:?}"
+        );
+    }
     if restore_carry {
         assert_eq!(
             branches_exact, [true; 7],
@@ -998,7 +1051,10 @@ fn run_sequence(
         println!(
             "pos {pos}: mixed {changed_mixed}/2048, logits rel {rel:e}, max {max:e}, exact {exact}, KL {kl:e}"
         );
-        if sequence == Sequence::DecodeReset || restore_carry {
+        if sequence == Sequence::DecodeReset
+            || restore_carry
+            || (fixed_projections && pos <= prompt)
+        {
             assert!(
                 changed_mixed == 0 && exact,
                 "expected bit-exact head at pos {pos}"
@@ -1234,16 +1290,41 @@ fn check_boundary(replacement: Replacement) {
 #[test]
 #[ignore = "diagnostic only: four-token MoE and head captures, both shards and CUDA probe"]
 fn prefill_routing_controls() {
+    routing_controls(&[
+        Replacement::DecodeRouter(Projections::Neither),
+        Replacement::DecodeRouter(Projections::Gdn),
+        Replacement::DecodeRouter(Projections::Attention),
+        Replacement::DecodeRouter(Projections::Both),
+        Replacement::BothAndRoutedSum,
+    ]);
+}
+
+#[test]
+#[ignore = "four-token MoE capture, both shards and both CUDA probes"]
+fn prefill_gemm_projection_controls() {
+    routing_controls(&[
+        Replacement::GemmRouter(Projections::Neither),
+        Replacement::GemmRouter(Projections::Gdn),
+        Replacement::GemmRouter(Projections::Attention),
+        Replacement::GemmRouter(Projections::Both),
+    ]);
+}
+
+#[test]
+#[ignore = "four-token MoE capture, both shards and both CUDA probes"]
+fn prefill_bf16_pv_controls() {
+    routing_controls(&[
+        Replacement::GemmBf16Pv(Projections::Both),
+        Replacement::GemmBf16Pv(Projections::Neither),
+        Replacement::GemmBf16Pv(Projections::Gdn),
+    ]);
+}
+
+fn routing_controls(cases: &[Replacement]) {
     let capture = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     with_probe(|math| {
-        for replace in [
-            Replacement::Neither,
-            Replacement::Gdn,
-            Replacement::Attention,
-            Replacement::Both,
-            Replacement::BothAndRoutedSum,
-        ] {
+        for &replace in cases {
             println!("replaced prefill outputs: {replace:?}");
             run_sequence(
                 &mut shard,
