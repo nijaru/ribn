@@ -1638,7 +1638,8 @@ evidence about the cause. No reference pressure or cancellation run yet.
 On 2026-12-16, a temporary change to just the branch down projection
 reduced the median warm decode interval from **80.12 to 43.44 ms**.
 This identifies a material native execution cost, not the cause of the
-entire difference from llama.cpp. No kernel change was promoted.
+entire difference from llama.cpp. The experiment was not shipped as-is;
+see the [production qualification](#width-one-projection-qualification).
 
 Ribn `d44bc16`, release CUDA, RTX 4090, driver 620.85.02, CUDA 13.4.
 Repeat the [short control](#short-endpoint-control) without recovery.
@@ -1711,9 +1712,41 @@ also varies parallelism by workload; that does not identify the kernel
 used by the reference request.
 
 This tests the projection and launch change together, not occupancy or a
-specific stall mechanism. The original numerical qualification does not
-transfer to the experiment. Require full-vocabulary reset and continuation
-checks, resource accounting and endpoint requalification before adoption.
+specific stall mechanism.
+
+### Width-one projection qualification
+
+The [production kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+`q4_hc_down_decode` uses the half-warp reduction above. The [block mixer](../crates/ribn-cuda/src/qwen4/block.rs)
+selects it only for one-row split projections. The vocabulary head still
+launches 256 output threads on the original path, not 260 outputs. No
+additional tensor storage, repacking, state or pinned memory is required.
+
+On 2026-12-16 the RTX 4090 passed the [decoder gates](#native-cuda-base-decoder)
+against the saved Seppia captures: all 4,718,080 scores at 19 positions
+matched byte for byte, including reset and continuation after 4, 33 and
+32+32 input tokens. Queued reset, capture-free greedy generation and the
+[single-lane engine test](#single-lane-serving-engine) also passed.
+
+Repeat the [short endpoint control](#short-endpoint-control) with
+`--recovery` on each release binary, baseline first, same hardware and
+toolkit as the attribution run. Each fresh process served one first request
+and ten warm trials. All passed the output checks.
+
+| Metric | Baseline `2a18085` | Dedicated decode kernel |
+| --- | ---: | ---: |
+| First request TTFT / elapsed (ms) | 144.83 / 881.54 | 141.61 / 533.50 |
+| Warm median TTFT (ms) | 118.19 | 118.34 |
+| Warm decode tokens/s, median (range) | 12.463 (12.459–12.465) | 23.003 (22.995–23.090) |
+| Warm median elapsed (ms) | 840.44 | 509.66 |
+| Whole-device peak sampled every 100 ms (MiB) | 19,316 | 19,316 |
+| Process VmHWM after recovery (KiB) | 811,328 | 813,768 |
+
+The three disconnects per arm passed cancellation, queued peer and logical
+page recovery checks. With the new kernel cancellation was observed in
+43.1–44.2 ms and the peer completed within 553 ms. Sampled peaks can miss
+transients. This qualifies the short packed path, not other checkpoints,
+physical reclamation under pressure or a matched ranking against llama.cpp.
 
 ### Single-lane serving engine
 

@@ -33,15 +33,45 @@ extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int 
         out[index+j] = __float2bfloat16_rn(x[j] * sums[0] * weight[index % 8192 + j]);
 }
 
+__device__ void hc_store(int i, float dot, BF *lo, float *inject) {
+    float x = 0.25f * dot;
+    float denom = 1.f + expf(-x);
+    if (i < 256) lo[i] = __float2bfloat16_rn(x / denom);
+    else inject[i - 256] = 2.f / denom;
+}
+
+// One row, two outputs per warp. Each half-warp evaluates the 16 splits
+// of shared_dot<256,16> concurrently, retaining its exact FP32 add order.
+extern "C" __global__ void q4_hc_down_decode(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
+    int i = blockIdx.x * 2 + threadIdx.x / 16;
+    int split = threadIdx.x % 16;
+    bank += i * 256 * 34;
+    float lanes[4] = {};
+#pragma unroll 4
+    for (int j = 0; j < 16; ++j) {
+        int t = split * 16 + j;
+        lanes[j % 4] = q8_accumulate(bank + t * 34, q[t], lanes[j % 4]);
+    }
+    float sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    float partial = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        partial += __shfl_sync(0xffffffff, sum, split % 4 + 4 * k, 16);
+    float p[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+        p[k] = __shfl_sync(0xffffffff, partial, k, 16);
+    if (split == 0)
+        hc_store(i, rounded((p[0] + p[1]) + (p[2] + p[3])), lo, inject);
+}
+
 extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, int split, BF *lo, float *inject) {
     int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (i >= 260) return;
     bank += i * 256 * 34;
     q += row * 256;
-    float x = 0.25f * (split ? shared_dot<256,16>(bank,q) : shared_dot<256,1>(bank,q));
-    float denom = 1.f + expf(-x);
-    if (i < 256) lo[row * 256 + i] = __float2bfloat16_rn(x / denom);
-    else inject[row * 4 + i - 256] = 2.f / denom;
+    float dot = split ? shared_dot<256,16>(bank,q) : shared_dot<256,1>(bank,q);
+    hc_store(i, dot, lo + row * 256, inject + row * 4);
 }
 
 __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }

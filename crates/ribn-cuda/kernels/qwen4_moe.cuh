@@ -106,6 +106,14 @@ extern "C" __global__ void q4_select(const float *scores, int prefill, Byte *ids
 
 // Q8_0 rows: four interleaved accumulators within each split. Short
 // gate/up uses eight splits, while down and longer prefill use one.
+__device__ float q8_accumulate(const Byte *b, const Q8 &q, float acc) {
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 32; ++j)
+        dot += int8_t(b[2 + j]) * q.values[j];
+    return fmaf(fp16(b) * q.scale, float(dot), acc);
+}
+
 template<int groups, int splits>
 __device__ float shared_dot(const Byte *row, const Q8 *q) {
     float partial[4] = {};
@@ -115,12 +123,7 @@ __device__ float shared_dot(const Byte *row, const Q8 *q) {
 #pragma unroll 4
         for (int i = 0; i < groups / splits; ++i) {
             int t = s * (groups / splits) + i;
-            const Byte *b = row + t * 34;
-            int dot = 0;
-#pragma unroll
-            for (int j = 0; j < 32; ++j)
-                dot += int8_t(b[2 + j]) * q[t].values[j];
-            lanes[i % 4] = fmaf(fp16(b) * q[t].scale, float(dot), lanes[i % 4]);
+            lanes[i % 4] = q8_accumulate(row + t * 34, q[t], lanes[i % 4]);
         }
         if (splits == 1) return rounded(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
         partial[s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);

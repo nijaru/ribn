@@ -93,6 +93,7 @@ struct Kernels {
     quantize: CudaFunction,
     norm: CudaFunction,
     down: CudaFunction,
+    down_decode: CudaFunction,
     mix: CudaFunction,
     input: CudaFunction,
     rates: CudaFunction,
@@ -118,6 +119,7 @@ impl Kernels {
             quantize: get("q4_quantize")?,
             norm: get("q4_hc_norm")?,
             down: get("q4_hc_down")?,
+            down_decode: get("q4_hc_down_decode")?,
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
             rates: get("q4_gdn_rates")?,
@@ -393,18 +395,34 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            launch!(
-                self,
-                down,
-                3,
-                rows,
-                128,
-                &w.down,
-                &self.q,
-                &split,
-                &mut self.lo,
-                &mut self.inject
-            );
+            if rows == 1 && split != 0 {
+                // Two half-warps per block cover exactly 260 branch outputs.
+                // The vocabulary head has only 256 and uses its own launch.
+                launch!(
+                    self,
+                    down_decode,
+                    130,
+                    1,
+                    32,
+                    &w.down,
+                    &self.q,
+                    &mut self.lo,
+                    &mut self.inject
+                );
+            } else {
+                launch!(
+                    self,
+                    down,
+                    3,
+                    rows,
+                    128,
+                    &w.down,
+                    &self.q,
+                    &split,
+                    &mut self.lo,
+                    &mut self.inject
+                );
+            }
             launch!(
                 self,
                 quantize,
