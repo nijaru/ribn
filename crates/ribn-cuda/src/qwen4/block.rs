@@ -1,4 +1,4 @@
-//! First packed decoder block. All temporaries are stream ordered and
+//! Packed GDN decoder blocks. All temporaries are stream ordered and
 //! reusable; convolution history and recurrent matrices belong to a sequence.
 use super::{Moe, PackedWeights, RoutedPhase};
 use cudarc::driver::{
@@ -18,12 +18,12 @@ const ROW_BYTES: usize = Q_BYTES
     + 4 * (4 + 32 + 32 + 4096);
 
 fn error(e: DriverError) -> RibnError {
-    RibnError::Execution(format!("Qwen4 block zero: {e}"))
+    RibnError::Execution(format!("Qwen4 GDN block: {e}"))
 }
 
 /// A single sequence's continuation. Never share these buffers across
 /// sequences, including sequences using the same block workspace.
-pub struct GdnCarry {
+struct GdnCarry {
     history: CudaSlice<f32>,
     matrix: CudaSlice<f32>,
 }
@@ -38,19 +38,24 @@ struct Mixer<'a> {
     up: CudaView<'a, u8>,
 }
 
-fn tensor<'a>(w: &'a PackedWeights, name: &str, bytes: usize) -> Result<CudaView<'a, u8>> {
-    let view = w.tensor(&format!("blk.0.{name}"))?;
+fn tensor<'a>(
+    w: &'a PackedWeights,
+    layer: usize,
+    name: &str,
+    bytes: usize,
+) -> Result<CudaView<'a, u8>> {
+    let view = w.tensor(&format!("blk.{layer}.{name}"))?;
     if view.len() != bytes {
         return Err(RibnError::TensorFormat(format!(
-            "wrong block zero {name} size"
+            "wrong block {layer} {name} size"
         )));
     }
     Ok(view)
 }
 
 impl<'a> Mixer<'a> {
-    fn load(w: &'a PackedWeights, part: &str) -> Result<Self> {
-        let get = |key, bytes| tensor(w, &format!("hc_{part}_{key}.weight"), bytes);
+    fn load(w: &'a PackedWeights, layer: usize, part: &str) -> Result<Self> {
+        let get = |key, bytes| tensor(w, layer, &format!("hc_{part}_{key}.weight"), bytes);
         Ok(Self {
             norm: get("norm", 8192 * 4)?,
             down: get("down_inject", 260 * 256 * 34)?,
@@ -70,15 +75,16 @@ struct Gdn<'a> {
 }
 
 impl<'a> Gdn<'a> {
-    fn load(w: &'a PackedWeights) -> Result<Self> {
+    fn load(w: &'a PackedWeights, layer: usize) -> Result<Self> {
+        let tensor = |name, bytes| tensor(w, layer, name, bytes);
         Ok(Self {
-            qkv: tensor(w, "attn_qkv_gate.weight", 12288 * 8 * 176)?,
-            ba: tensor(w, "ssm_beta_alpha.weight", 64 * 64 * 34)?,
-            filter: tensor(w, "ssm_conv1d.weight", 8192 * 4 * 4)?,
-            rate: tensor(w, "ssm_a", 32 * 4)?,
-            bias: tensor(w, "ssm_dt.bias", 32 * 4)?,
-            norm: tensor(w, "ssm_norm.weight", 128 * 4)?,
-            output: tensor(w, "ssm_out.weight", 2048 * 128 * 34)?,
+            qkv: tensor("attn_qkv_gate.weight", 12288 * 8 * 176)?,
+            ba: tensor("ssm_beta_alpha.weight", 64 * 64 * 34)?,
+            filter: tensor("ssm_conv1d.weight", 8192 * 4 * 4)?,
+            rate: tensor("ssm_a", 32 * 4)?,
+            bias: tensor("ssm_dt.bias", 32 * 4)?,
+            norm: tensor("ssm_norm.weight", 128 * 4)?,
+            output: tensor("ssm_out.weight", 2048 * 128 * 34)?,
         })
     }
 }
@@ -120,14 +126,26 @@ impl Kernels {
     }
 }
 
-/// One fixed packed prefill shape, plus single-token decode. The mixed
-/// rows and injection coefficients never leave the device between stages.
-pub struct BlockZero<'a> {
-    stream: Arc<CudaStream>,
-    rows: usize,
+struct Layer<'a> {
     attention: Mixer<'a>,
     ffn: Mixer<'a>,
     gdn: Gdn<'a>,
+}
+
+impl<'a> Layer<'a> {
+    fn load(weights: &'a PackedWeights, layer: usize) -> Result<Self> {
+        Ok(Self {
+            attention: Mixer::load(weights, layer, "attn")?,
+            ffn: Mixer::load(weights, layer, "ffn")?,
+            gdn: Gdn::load(weights, layer)?,
+        })
+    }
+}
+
+struct Blocks<'a> {
+    stream: Arc<CudaStream>,
+    rows: usize,
+    layers: [Layer<'a>; 3],
     moe: Moe<'a>,
     k: Kernels,
     q: CudaSlice<u8>,
@@ -160,7 +178,10 @@ macro_rules! launch {
     };
 }
 
-impl<'a> BlockZero<'a> {
+mod prefix;
+pub use prefix::{GdnPrefix, PrefixState};
+
+impl<'a> Blocks<'a> {
     /// Additional payload including the prepared `MoE`, excluding the caller's
     /// branch rows, immutable packed weights and per-sequence carry.
     pub fn device_bytes(rows: usize) -> Result<usize> {
@@ -171,7 +192,7 @@ impl<'a> BlockZero<'a> {
         let bytes = Self::device_bytes(rows)?;
         if bytes > allowance {
             return Err(RibnError::OutOfMemory(format!(
-                "Qwen4 block zero needs {bytes} bytes"
+                "Qwen4 GDN workspace needs {bytes} bytes"
             )));
         }
         let stream = weights.data.stream();
@@ -179,9 +200,11 @@ impl<'a> BlockZero<'a> {
         Ok(Self {
             stream: stream.clone(),
             rows,
-            attention: Mixer::load(weights, "attn")?,
-            ffn: Mixer::load(weights, "ffn")?,
-            gdn: Gdn::load(weights)?,
+            layers: [
+                Layer::load(weights, 0)?,
+                Layer::load(weights, 1)?,
+                Layer::load(weights, 2)?,
+            ],
             k: Kernels::load(&moe)?,
             moe,
             q: stream.alloc_zeros(rows * Q_BYTES).map_err(error)?,
@@ -214,12 +237,15 @@ impl<'a> BlockZero<'a> {
         })
     }
 
-    /// Advance a single sequence. One row is decode, otherwise the prepared
-    /// prefill length is required. The caller owns unpublished branches and
-    /// must check stream completion before committing either output. On error
-    /// discard the candidate; the consumed history cannot be retried.
-    pub fn enqueue(&mut self, mut carry: GdnCarry, state: &mut CudaSlice<u16>) -> Result<GdnCarry> {
-        if !Arc::ptr_eq(state.stream(), &self.stream)
+    // Mutate only candidate state. Prefix ownership prevents retry after errors.
+    fn enqueue(
+        &mut self,
+        layer: usize,
+        carry: &mut GdnCarry,
+        state: &mut CudaSlice<u16>,
+    ) -> Result<()> {
+        if layer >= self.layers.len()
+            || !Arc::ptr_eq(state.stream(), &self.stream)
             || !Arc::ptr_eq(carry.matrix.stream(), &self.stream)
             || (state.len() != 8192 && state.len() != self.rows * 8192)
         {
@@ -229,26 +255,37 @@ impl<'a> BlockZero<'a> {
         }
         let rows = state.len() / 8192;
         let split = i32::from(matches!(DenseBatch::for_rows(rows), DenseBatch::Short));
-        self.mix(state, rows, split, false)?;
-        self.recurrent(state, &mut carry, rows, split)?;
-        self.mix(state, rows, split, true)?;
+        self.mix(layer, state, rows, split, false)?;
+        self.recurrent(layer, state, carry, rows, split)?;
+        self.mix(layer, state, rows, split, true)?;
         let phase = if rows == 1 {
             RoutedPhase::Decode
         } else {
             RoutedPhase::Prefill
         };
         self.moe.enqueue(
-            0,
+            layer,
             phase,
             &self.mixed.slice(..rows * 2048),
             &self.inject.slice(..rows * 4),
             &mut state.slice_mut(..),
         )?;
-        Ok(carry)
+        Ok(())
     }
 
-    fn mix(&mut self, state: &CudaSlice<u16>, rows: usize, split: i32, ffn: bool) -> Result<()> {
-        let w = if ffn { &self.ffn } else { &self.attention };
+    fn mix(
+        &mut self,
+        layer: usize,
+        state: &CudaSlice<u16>,
+        rows: usize,
+        split: i32,
+        ffn: bool,
+    ) -> Result<()> {
+        let w = if ffn {
+            &self.layers[layer].ffn
+        } else {
+            &self.layers[layer].attention
+        };
         // SAFETY: four 2048-channel branches per row, validated packed banks.
         // Each quantization writes at most 256 groups per row. Only 260
         // threads write down results: 256 BF16 channels and four FP32 logits.
@@ -261,7 +298,7 @@ impl<'a> BlockZero<'a> {
                 256,
                 state,
                 &w.norm,
-                &i32::from(ffn),
+                &i32::from(ffn || layer > 1),
                 &mut self.normalized
             );
             launch!(
@@ -369,12 +406,13 @@ impl<'a> BlockZero<'a> {
 
     fn recurrent(
         &mut self,
+        layer: usize,
         state: &mut CudaSlice<u16>,
         carry: &mut GdnCarry,
         rows: usize,
         split: i32,
     ) -> Result<()> {
-        let w = &self.gdn;
+        let w = &self.layers[layer].gdn;
         // SAFETY: validated bank sizes and rows, all operands on one stream.
         // Each channel owns three history entries. Carry rows are partitioned
         // by value channel; each 32-token tile completes before the next one.
@@ -429,7 +467,7 @@ impl<'a> BlockZero<'a> {
                 32,
                 &self.core,
                 &self.qkv,
-                &self.gdn.norm,
+                &self.layers[layer].gdn.norm,
                 &mut self.heads
             );
             launch!(
@@ -448,7 +486,7 @@ impl<'a> BlockZero<'a> {
                 16,
                 rows,
                 128,
-                &self.gdn.output,
+                &self.layers[layer].gdn.output,
                 &self.q,
                 &split,
                 &self.inject,

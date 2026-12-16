@@ -6,7 +6,8 @@ use ribn_models::arch::qwen4::shard::Shard;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 mod block;
-pub use block::{BlockZero, GdnCarry};
+mod gemm;
+pub use block::{GdnPrefix, PrefixState};
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 

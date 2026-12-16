@@ -101,17 +101,23 @@ the same stream. Injection mutates those branches in place. A failed
 enqueue or completion invalidates the candidate, not the last committed
 state. No serving owner yet binds this component to request state.
 
-[Qwen4 block zero](../crates/ribn-cuda/src/qwen4/block.rs) includes the
-MoE reservation once. The block owns reusable projection and scan scratch,
-not a sequence. Each sequence supplies a separate 32 × 128 × 128 FP32
-matrix bank and three 8,192-channel FP32 convolution rows. A single
-sequence call consumes that history, updates it in place and returns a
-candidate successor. A one-row call advances decode; a prefill call must
-match the prepared length. Both use caller-owned, unpublished BF16 branch
-rows on the weight stream. Enqueue success alone cannot publish the new
-history or branches. On failure retire both after outstanding uses finish;
-there is no rollback copy. This component does not implement serving
-admission, cancellation or multi-sequence execution.
+The [Qwen4 GDN prefix](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
+reuses one projection, scan and MoE workspace across blocks 0–2. Its
+PLE and router GEMMs share the same 32 MiB scratch in stream order. Reserve
+pinned staging separately: one 8,192-byte lookup pair for decode and one
+per prepared prefill row. Each buffer waits for its previous transfer
+event before refill. Neither host table is staged in full.
+
+Each sequence owns three independent GDN histories (32 × 128 × 128 FP32
+matrix entries and three 8,192-channel FP32 convolution rows per layer),
+nine 8,192-channel FP32 PLE history rows and the host token suffix.
+One row advances decode; prefill must match the prepared length. The
+prefix consumes all histories together and updates them in place. Caller
+branches must be unpublished BF16 storage on the weight stream. The
+candidate successor may feed subsequent ordered work but enqueue success
+cannot publish it. On failure retire the branches and histories after
+outstanding uses finish; there is no rollback copy. Interleaved histories
+do not imply physical batching or serving admission.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),

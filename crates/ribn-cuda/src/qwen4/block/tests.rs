@@ -3,7 +3,7 @@ use cudarc::driver::{CudaContext, DeviceRepr};
 use ribn_models::arch::qwen4::shard::Shard;
 use std::path::{Path, PathBuf};
 
-fn check<T: DeviceRepr + Copy, const N: usize>(
+pub(super) fn check<T: DeviceRepr + Copy, const N: usize>(
     path: &Path,
     values: &CudaSlice<T>,
     n: usize,
@@ -20,9 +20,9 @@ fn check<T: DeviceRepr + Copy, const N: usize>(
 }
 
 fn step(
-    block: &mut BlockZero<'_>,
+    block: &mut Blocks<'_>,
     shard: &mut Shard,
-    carry: GdnCarry,
+    mut carry: GdnCarry,
     root: &Path,
     start: usize,
     n: usize,
@@ -37,7 +37,7 @@ fn step(
     }
     let mut state = block.stream.clone_htod(&branches).unwrap();
     block.stream.synchronize().unwrap();
-    let next = block.enqueue(carry, &mut state).unwrap();
+    block.enqueue(0, &mut carry, &mut state).unwrap();
     block.stream.synchronize().unwrap();
     let bf = |name: &str, data: &CudaSlice<u16>, width| {
         check(&root.join(name), data, n * width, |value| {
@@ -57,7 +57,7 @@ fn step(
         fp("0-prefill-0-beta", &block.beta, n * 32);
         bf("0-prefill-0-core", &block.core, 4096);
         bf("0-prefill-0-heads", &block.heads, 4096);
-        fp(&format!("{n}-state"), &next.matrix, MATRIX);
+        fp(&format!("{n}-state"), &carry.matrix, MATRIX);
         bf("0-prefill-0-attn-out", &block.projection, 2048);
         bf("0-prefill-moe-0-x", &block.mixed, 2048);
         fp("0-prefill-0-inject", &block.inject, n * 4);
@@ -66,13 +66,13 @@ fn step(
         if root.ends_with("decode") {
             bf(&format!("{start}-conv"), &block.conv, 8192);
             bf(&format!("{start}-gated"), &block.heads, 4096);
-            fp(&format!("{start}-carry"), &next.matrix, MATRIX);
+            fp(&format!("{start}-carry"), &carry.matrix, MATRIX);
             bf(&format!("{start}-0-mixed"), &block.mixed, 2048);
         }
         bf(&format!("{start}-0-projection"), &block.projection, 2048);
         bf(&format!("{start}-0-after"), &state, 8192);
     }
-    next
+    carry
 }
 
 #[test]
@@ -84,12 +84,12 @@ fn first_block() {
     let stream = ctx.new_stream().unwrap();
     let weights = PackedWeights::load(&stream, &mut shard, 19_561_755_136).unwrap();
     for rows in [4, 33] {
-        let bytes = BlockZero::device_bytes(rows).unwrap();
+        let bytes = Blocks::device_bytes(rows).unwrap();
         assert!(matches!(
-            BlockZero::new(&weights, rows, bytes - 1),
+            Blocks::new(&weights, rows, bytes - 1),
             Err(RibnError::OutOfMemory(_))
         ));
-        let mut block = BlockZero::new(&weights, rows, bytes).unwrap();
+        let mut block = Blocks::new(&weights, rows, bytes).unwrap();
         assert!(matches!(
             block.reset(GdnCarry::BYTES - 1),
             Err(RibnError::OutOfMemory(_))
@@ -97,7 +97,7 @@ fn first_block() {
         let mut wrong = stream.alloc_zeros(8191).unwrap();
         assert!(
             block
-                .enqueue(block.reset(GdnCarry::BYTES).unwrap(), &mut wrong)
+                .enqueue(0, &mut block.reset(GdnCarry::BYTES).unwrap(), &mut wrong)
                 .is_err()
         );
         let dir = root.join(rows.to_string());
