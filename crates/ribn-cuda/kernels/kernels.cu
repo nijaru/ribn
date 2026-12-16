@@ -43,7 +43,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <mma.h>
-#include "qwen4.cuh"
+#include "qwen4_moe.cuh"
 
 namespace {
 

@@ -3,7 +3,7 @@ use cudarc::driver::CudaContext;
 use ribn_models::arch::qwen4::shard::Shard;
 use std::path::PathBuf;
 
-fn words<T, const N: usize>(bytes: &[u8], decode: impl Fn([u8; N]) -> T) -> Vec<T> {
+pub(super) fn words<T, const N: usize>(bytes: &[u8], decode: impl Fn([u8; N]) -> T) -> Vec<T> {
     let (chunks, tail) = bytes.as_chunks::<N>();
     assert_eq!(tail.len(), 0);
     chunks.iter().copied().map(decode).collect()

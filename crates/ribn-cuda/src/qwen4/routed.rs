@@ -6,6 +6,9 @@ use cudarc::driver::{
 use ribn_core::{Result, RibnError};
 use std::sync::Arc;
 
+mod moe;
+pub use moe::Moe;
+
 const HIDDEN: usize = 2048;
 const INNER: usize = 512;
 const TOP: usize = 8;
@@ -33,6 +36,7 @@ pub enum RoutedPhase {
 /// One stream-ordered workspace, reused across layers. Outputs borrow it
 /// until the next call. Inputs and router slots remain on the weight stream.
 pub struct RoutedExperts<'a> {
+    module: Arc<cudarc::driver::CudaModule>,
     weights: &'a PackedWeights,
     banks: Vec<Banks<'a>>,
     quantize: CudaFunction,
@@ -95,6 +99,7 @@ impl<'a> RoutedExperts<'a> {
             prefill: [function("q4_prefill_gate")?, function("q4_prefill_down")?],
             decode: [function("q4_decode_gate")?, function("q4_decode_down")?],
             reduce: function("q4_reduce")?,
+            module,
             q: stream.alloc_zeros(capacity * Q_BYTES).map_err(error)?,
             act: stream.alloc_zeros(capacity * TOP * INNER).map_err(error)?,
             slots: stream.alloc_zeros(capacity * TOP * HIDDEN).map_err(error)?,

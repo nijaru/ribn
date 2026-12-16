@@ -6,7 +6,7 @@ use ribn_models::arch::qwen4::shard::Shard;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 mod routed;
-pub use routed::{RoutedExperts, RoutedPhase};
+pub use routed::{Moe, RoutedExperts, RoutedPhase};
 
 const STAGING: usize = 8 * 1024 * 1024;
 
