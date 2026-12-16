@@ -119,6 +119,14 @@ cannot publish it. On failure retire the branches and histories after
 outstanding uses finish; there is no rollback copy. Interleaved histories
 do not imply physical batching or serving admission.
 
+The first hybrid group adds block 3 to that same workspace. Its sequence
+owns the prefix state, a position and two fixed E4M3 arrays of 256 × 512
+bytes each. Reject a call crossing 256 tokens before lookup or device work.
+This limit follows the short decode algorithm, not the sparse read budget.
+Only the new suffix is written. The position advances with the candidate
+state, never independently of the GDN and PLE histories. No sparse index
+is retained, so the state cannot continue into sparse execution.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

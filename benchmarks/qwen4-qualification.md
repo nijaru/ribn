@@ -1416,6 +1416,42 @@ cargo test --release -p ribn-cuda --features cuda --lib --locked \
   qwen4::block::prefix::tests::gdn_prefix -- --ignored --exact --nocapture
 ```
 
+### Native CUDA first hybrid group
+
+[HybridGroup](../crates/ribn-cuda/src/qwen4/block/attention.rs) runs from
+token IDs through block 3. It reuses the GDN prefix workspace for packed
+Q8 projections, attention heads, residual injection and MoE. The
+[attention kernels](../crates/ribn-cuda/kernels/qwen4_attention.cuh)
+normalize Q and K, apply partial RoPE and store E4M3 keys and values.
+Prefill uses causal 32-key tiles with BF16 matrix products and FP32
+softmax. Single-token decode merges four independent FP32 accumulators.
+
+On the RTX 4090 the following matched pinned Seppia captures bit for bit,
+without feeding any captured intermediates to the model:
+
+- All 16 attention heads and all four output branches for 4- and 33-token
+  prefill, plus the branches at each of three continued decode steps.
+- Every populated key and value byte, attention head and output branch for
+  seven decode steps from reset, interleaved with the prefilled sequence.
+- The final branches after seven queued decode steps without per-step
+  synchronization.
+
+Each sequence adds 262,144 bytes for KV to the GDN prefix, for 7,143,424
+device bytes in total. A separate capacity test filled both histories to
+256 tokens using repeated prefill and decode. The first seven KV rows
+remained intact, the final branches were finite, and token 257 was rejected
+before lookup without changing the output. This checks the short decode
+boundary, not numerical parity at 256 tokens, longer dense decode, sparse
+selection, full-model generation or serving throughput.
+
+Use the [GDN prefix fixtures](#native-cuda-gdn-prefix), retaining block 3
+and the reset fixture's `kc`, `vc` and `attention` files.
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib --locked \
+  qwen4::block::attention::tests::hybrid_group -- --ignored --exact --nocapture
+```
+
 ### Hybrid continuation state
 
 Run the CPU checks without model files:

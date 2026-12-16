@@ -1,4 +1,4 @@
-//! Packed GDN decoder blocks. All temporaries are stream ordered and
+//! Packed hybrid decoder blocks. All temporaries are stream ordered and
 //! reusable; convolution history and recurrent matrices belong to a sequence.
 use super::{Moe, PackedWeights, RoutedPhase};
 use cudarc::driver::{
@@ -18,7 +18,7 @@ const ROW_BYTES: usize = Q_BYTES
     + 4 * (4 + 32 + 32 + 4096);
 
 fn error(e: DriverError) -> RibnError {
-    RibnError::Execution(format!("Qwen4 GDN block: {e}"))
+    RibnError::Execution(format!("Qwen4 decoder block: {e}"))
 }
 
 /// A single sequence's continuation. Never share these buffers across
@@ -103,6 +103,10 @@ struct Kernels {
     step: CudaFunction,
     gate: CudaFunction,
     output: CudaFunction,
+    qkv_dense: CudaFunction,
+    rotary: CudaFunction,
+    decode: CudaFunction,
+    prefill: CudaFunction,
 }
 
 impl Kernels {
@@ -122,6 +126,10 @@ impl Kernels {
             step: get("q4_gdn_step")?,
             gate: get("q4_gdn_gate")?,
             output: get("q4_gdn_output")?,
+            qkv_dense: get("q4_attention_input")?,
+            rotary: get("q4_attention_prepare")?,
+            decode: get("q4_attention_decode")?,
+            prefill: get("q4_attention_prefill")?,
         })
     }
 }
@@ -129,7 +137,6 @@ impl Kernels {
 struct Layer<'a> {
     attention: Mixer<'a>,
     ffn: Mixer<'a>,
-    gdn: Gdn<'a>,
 }
 
 impl<'a> Layer<'a> {
@@ -137,7 +144,6 @@ impl<'a> Layer<'a> {
         Ok(Self {
             attention: Mixer::load(weights, layer, "attn")?,
             ffn: Mixer::load(weights, layer, "ffn")?,
-            gdn: Gdn::load(weights, layer)?,
         })
     }
 }
@@ -145,7 +151,9 @@ impl<'a> Layer<'a> {
 struct Blocks<'a> {
     stream: Arc<CudaStream>,
     rows: usize,
-    layers: [Layer<'a>; 3],
+    layers: [Layer<'a>; 4],
+    gdn: [Gdn<'a>; 3],
+    dense: Attention<'a>,
     moe: Moe<'a>,
     k: Kernels,
     q: CudaSlice<u8>,
@@ -178,6 +186,9 @@ macro_rules! launch {
     };
 }
 
+mod attention;
+use attention::Attention;
+pub use attention::{GroupState, HybridGroup};
 mod prefix;
 pub use prefix::{GdnPrefix, PrefixState};
 
@@ -204,7 +215,14 @@ impl<'a> Blocks<'a> {
                 Layer::load(weights, 0)?,
                 Layer::load(weights, 1)?,
                 Layer::load(weights, 2)?,
+                Layer::load(weights, 3)?,
             ],
+            gdn: [
+                Gdn::load(weights, 0)?,
+                Gdn::load(weights, 1)?,
+                Gdn::load(weights, 2)?,
+            ],
+            dense: Attention::load(weights, 3)?,
             k: Kernels::load(&moe)?,
             moe,
             q: stream.alloc_zeros(rows * Q_BYTES).map_err(error)?,
@@ -244,7 +262,7 @@ impl<'a> Blocks<'a> {
         carry: &mut GdnCarry,
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
-        if layer >= self.layers.len()
+        if layer >= self.gdn.len()
             || !Arc::ptr_eq(state.stream(), &self.stream)
             || !Arc::ptr_eq(carry.matrix.stream(), &self.stream)
             || (state.len() != 8192 && state.len() != self.rows * 8192)
@@ -256,7 +274,49 @@ impl<'a> Blocks<'a> {
         let rows = state.len() / 8192;
         let split = i32::from(matches!(DenseBatch::for_rows(rows), DenseBatch::Short));
         self.mix(layer, state, rows, split, false)?;
-        self.recurrent(layer, state, carry, rows, split)?;
+        self.recurrent(layer, carry, rows, split)?;
+        self.finish(layer, state, rows, split)
+    }
+
+    fn finish(
+        &mut self,
+        layer: usize,
+        state: &mut CudaSlice<u16>,
+        rows: usize,
+        split: i32,
+    ) -> Result<()> {
+        let bank = if layer == 3 {
+            &self.dense.output
+        } else {
+            &self.gdn[layer].output
+        };
+        // SAFETY: both mixers produce 4096 head channels per row and
+        // bind a 4096 x 2048 Q8 output bank. Four branches per token.
+        unsafe {
+            launch!(
+                self,
+                quantize,
+                rows * 128,
+                1,
+                32,
+                &self.heads,
+                &mut self.q,
+                &0i32
+            );
+            launch!(
+                self,
+                output,
+                16,
+                rows,
+                128,
+                bank,
+                &self.q,
+                &split,
+                &self.inject,
+                &mut self.projection,
+                &mut *state
+            );
+        }
         self.mix(layer, state, rows, split, true)?;
         let phase = if rows == 1 {
             RoutedPhase::Decode
@@ -407,12 +467,11 @@ impl<'a> Blocks<'a> {
     fn recurrent(
         &mut self,
         layer: usize,
-        state: &mut CudaSlice<u16>,
         carry: &mut GdnCarry,
         rows: usize,
         split: i32,
     ) -> Result<()> {
-        let w = &self.layers[layer].gdn;
+        let w = &self.gdn[layer];
         // SAFETY: validated bank sizes and rows, all operands on one stream.
         // Each channel owns three history entries. Carry rows are partitioned
         // by value channel; each 32-token tile completes before the next one.
@@ -467,31 +526,8 @@ impl<'a> Blocks<'a> {
                 32,
                 &self.core,
                 &self.qkv,
-                &self.layers[layer].gdn.norm,
+                &self.gdn[layer].norm,
                 &mut self.heads
-            );
-            launch!(
-                self,
-                quantize,
-                rows * 128,
-                1,
-                32,
-                &self.heads,
-                &mut self.q,
-                &0i32
-            );
-            launch!(
-                self,
-                output,
-                16,
-                rows,
-                128,
-                &self.layers[layer].gdn.output,
-                &self.q,
-                &split,
-                &self.inject,
-                &mut self.projection,
-                state
             );
         }
         Ok(())

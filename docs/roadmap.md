@@ -736,11 +736,13 @@ The [native CUDA weight gate](../benchmarks/qwen4-qualification.md#native-cuda-b
 verified 18.22 GiB of resident packed base weights on the 4090. The
 [packed MoE](../benchmarks/qwen4-qualification.md#native-cuda-packed-moe)
 now computes routing and both expert branches from fixed mixed rows.
-The [native GDN prefix](../benchmarks/qwen4-qualification.md#native-cuda-gdn-prefix)
+The [first native hybrid group](../benchmarks/qwen4-qualification.md#native-cuda-first-hybrid-group)
 matches reset decode and 4- and 33-row prefill followed by continued decode
-through blocks 0–2, including PLE. Next connect block 3's dense attention
-with bounded KV storage. Check the same uninterrupted histories before
-expanding model-wide; dense parity does not qualify sparse selection. Budget host
+through blocks 0–3, including PLE and dense attention. Next reuse the same
+workspace across all ten groups with separate per-layer histories, then
+check the final mixer and full-vocabulary logits on those schedules. Keep
+the 256-token short decode bound until the longer path is qualified;
+dense parity does not qualify sparse selection. Budget host
 lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
 and scratch alongside weights; measure peaks during execution before claiming
 a fit. Show how the backend owns buffers through completion and how the engine
