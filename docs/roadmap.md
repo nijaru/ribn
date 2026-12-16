@@ -104,9 +104,12 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    cut median decode from 2.02 to 1.13 s at 1.45 GiB additional peak RSS.
    [Batched GDN math](../benchmarks/qwen4-qualification.md#batched-gdn-pointwise-math)
    removed 3,750 probe calls per decode step but cut ten-token wall time
-   by only 2.5%. Next measure routed expert reuse and read cost across
-   real token histories before reserving memory for expert weights.
-   Keep both head-only schedules exact. External probes still block serving.
+   by only 2.5%. [Grouping prompt rows by expert](../benchmarks/qwen4-qualification.md#routed-expert-reuse)
+   removed 36–64% of expert loads on three short prompts without establishing
+   an end-to-end speedup. Leave decode experts uncached. Next test a packed
+   CUDA routed-expert projection against the fixed-input controls, including
+   operand transfer cost. Keep both head-only schedules exact before using
+   it in the reference runner. External probes still block serving.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

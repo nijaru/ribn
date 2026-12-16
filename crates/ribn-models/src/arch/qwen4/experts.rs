@@ -1,4 +1,4 @@
-//! Single-token CPU reference for the pinned GGUF feed-forward path.
+//! CPU reference for the pinned GGUF feed-forward path.
 //! Packed matrices stay in GGML row order. Only the selected expert slices
 //! need to be accessible together with the shared and hyper-connection weights.
 use super::packed::{
@@ -474,6 +474,64 @@ pub fn prefill_routed_update(
     prefill_routed(slots.as_slice().try_into().unwrap(), &weights)
 }
 
+// Group only the evaluation order. Each result returns to its original
+// (token, rank) slot before any weighted sum, including when ranks change.
+fn expert_groups(routes: &[Routing]) -> Vec<Vec<(usize, usize)>> {
+    let mut groups = vec![Vec::new(); 256];
+    for (row, route) in routes.iter().enumerate() {
+        for (rank, (id, _)) in route.experts.into_iter().enumerate() {
+            groups[id].push((row, rank));
+        }
+    }
+    groups
+}
+
+/// One packed expert at a time, plus eight BF16 rows per prompt token
+/// (2 MiB of slots at the 64-token reference limit).
+pub(super) fn prefill_grouped(
+    inputs: &[Hidden],
+    routes: &[Routing],
+    math: &mut Math<'_>,
+    mut load: impl FnMut(usize) -> Result<Expert>,
+) -> Result<Vec<Hidden>> {
+    assert_eq!(inputs.len(), routes.len());
+    let mut slots = vec![[0u16; 2048]; routes.len() * 8];
+    for (id, group) in expert_groups(routes).into_iter().enumerate() {
+        if group.is_empty() {
+            continue;
+        }
+        let expert = load(id)?;
+        for (row, rank) in group {
+            let values = expert.routed_prefill(&inputs[row], math)?;
+            slots[row * 8 + rank] = std::array::from_fn(|i| bits(values[i]));
+        }
+    }
+    slots
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(routes)
+        .map(|(rows, route)| prefill_routed(rows, &route.experts.map(|(_, weight)| weight)))
+        .collect()
+}
+
+#[test]
+fn grouping_preserves_token_and_rank_for_reused_experts() {
+    let route = |ids: [usize; 8]| Routing {
+        experts: ids.map(|id| (id, 0.125)),
+        shared_logit: 0.,
+    };
+    let groups = expert_groups(&[
+        route([255, 2, 3, 4, 5, 6, 7, 8]),
+        route([8, 0, 255, 3, 4, 5, 6, 7]),
+    ]);
+    assert_eq!(groups.iter().filter(|g| !g.is_empty()).count(), 9);
+    assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 16);
+    assert_eq!(groups[255], [(0, 0), (1, 2)]);
+    assert_eq!(groups[8], [(0, 7), (1, 0)]);
+    assert_eq!(groups[0], [(1, 1)]);
+}
+
 /// Full prefill mixture-of-experts update before branch injection. Shared and routed terms
 /// are combined once in order with the prefill kernel's rounding.
 pub fn combine_prefill(
@@ -484,8 +542,19 @@ pub fn combine_prefill(
     math: &mut Math<'_>,
     mut load: impl FnMut(usize) -> Result<Expert>,
 ) -> Result<Hidden> {
-    let shared_out = shared.forward(&quantize(x)?, Some(batch), math)?;
     let routed = prefill_routed_update(x, routing, math, &mut load)?;
+    add_shared(x, batch, routing, shared, &routed, math)
+}
+
+pub(super) fn add_shared(
+    x: &Hidden,
+    batch: DenseBatch,
+    routing: &Routing,
+    shared: &Expert,
+    routed: &Hidden,
+    math: &mut Math<'_>,
+) -> Result<Hidden> {
+    let shared_out = shared.forward(&quantize(x)?, Some(batch), math)?;
     let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit);
     Ok(std::array::from_fn(|i| {
         bits(gate.mul_add(shared_out[i], bf(routed[i])))
