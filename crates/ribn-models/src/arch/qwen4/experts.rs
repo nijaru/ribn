@@ -404,6 +404,11 @@ impl Expert {
         }
     }
 
+    /// Single routed decode expert, before weighting and rank reduction.
+    pub fn routed_decode(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<f32>> {
+        self.forward(&quantize_with(x, true)?, None, math)
+    }
+
     /// Prefill routed gate/up activation on a decoded hidden row.
     pub fn routed_prefill_activation(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<u16>> {
         let input = quantize(x)?;
@@ -561,6 +566,11 @@ pub(super) fn add_shared(
     }))
 }
 
+/// A complete routed expert on one decode row, before rank reduction.
+pub trait DecodeExpert {
+    fn project(&mut self, expert: &Expert, x: &Hidden) -> Result<Hidden>;
+}
+
 pub fn combine(
     x: &Hidden,
     routing: &Routing,
@@ -568,12 +578,24 @@ pub fn combine(
     math: &mut Math<'_>,
     mut load: impl FnMut(usize) -> Result<Expert>,
 ) -> Result<Hidden> {
+    let act = quantize_with(x, true)?;
+    combine_with(x, routing, shared, math, |id, math| {
+        load(id)?.forward(&act, None, math)
+    })
+}
+
+pub(super) fn combine_with<Row: IntoIterator<Item = f32>>(
+    x: &Hidden,
+    routing: &Routing,
+    shared: &Expert,
+    math: &mut Math<'_>,
+    mut project: impl FnMut(usize, &mut Math<'_>) -> Result<Row>,
+) -> Result<Hidden> {
     let act = quantize(x)?;
     let shared = shared.forward(&act, Some(DenseBatch::Short), math)?;
-    let act = quantize_with(x, true)?;
     let mut routed = [[0.; 2048]; 2];
     for (rank, (id, weight)) in routing.experts.into_iter().enumerate() {
-        let values = load(id)?.forward(&act, None, math)?;
+        let values = project(id, math)?;
         for (dst, v) in routed[rank % 2].iter_mut().zip(values) {
             *dst += weight * v;
         }

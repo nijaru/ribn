@@ -1104,6 +1104,63 @@ would retain up to 1.02 GiB of packed data. Of 4,800 decode selections,
 sum to only 48, 35 and 58 ms per step on average. These are trace estimates,
 not measured savings. Revisit for longer histories or a different placement.
 
+### Packed CUDA decode expert
+
+The [CUDA helper](qwen4_expert.cu) quantizes a BF16 row, projects packed
+IQ4_XS gate and up weights, applies SwiGLU and projects Q4_K down. The
+model still selects experts and combines their BF16 outputs in rank order.
+This is **decode only**. Prefill uses different rounding and reductions.
+
+Set the shard and pointwise variables as above. For the fixed-input test
+use the reset decode capture containing `{position}-{layer}-mixed` files:
+
+```sh
+nvcc -O3 -std=c++17 -arch=sm_89 benchmarks/qwen4_expert.cu -o /tmp/qwen4-expert
+export RIBN_QWEN4_EXPERT=/tmp/qwen4-expert
+RIBN_QWEN4_CAPTURE="$decode_capture" cargo test --release --locked \
+  -p ribn-models --test qwen4_prefill decode_expert::packed_decode -- \
+  --ignored --exact --nocapture
+```
+
+With the variable exported, the greedy example and the `split_then_decode`
+and `chunk_then_decode` head tests use the same adapter. Unset it for
+CPU expert projections. On the RTX 4090 both 32+32 and 64-row schedules
+matched all four heads exactly (KL 0), without intermediate substitutions.
+
+At positions 0, 3 and 6, all eight selected experts across all 40 layers
+matched Rust bit for bit (960 calls, 1,966,080 BF16 outputs per run).
+The helper receives operands only. Across three release runs, excluding
+each first call, median per-expert times ranged as follows:
+
+| Measurement | µs |
+| --- | ---: |
+| Rust packed projections plus CUDA sigmoid | 1,769–1,904 |
+| CUDA helper including pipes and transfers | 659–686 |
+| Host to device (CUDA events) | 75–76 |
+| Quantization, SwiGLU and down kernels (CUDA events) | 20–21 |
+| Device to host (CUDA events) | 6.6–6.7 |
+
+These timings start after loading the expert. The isolated Rust call
+quantizes once per expert; the CPU runner shares that work across eight.
+The helper receives 1,703,936 packed weight bytes plus a 4,096-byte input
+over a pipe on every call, or 545,259,520 weight bytes per decode step.
+Device events do not measure that pipe traffic.
+
+**Keep opt-in.** Time the ten-token France example above from process
+start to exit, alternating CPU and CUDA experts in order A B B A A B.
+All runs returned the same IDs. On the i9-13900KF, results depended on
+the CPU set inherited by the runner and helpers:
+
+| CPU affinity | CPU experts (s) | CUDA experts (s) | Median change |
+| --- | --- | --- | ---: |
+| Unrestricted | 30.92, 20.77, 20.09 | 26.39, 25.61, 26.12 | +26% |
+| `taskset -c 0-15` | 18.44, 16.41, 16.40 | 15.20, 15.22, 15.19 | −7% |
+
+CPUs 0–15 were the eight performance cores and their siblings on this
+host. Affinity also affects the default Rayon pool; these runs do not
+isolate the cause of the reversal. The example sets neither policy.
+This is not a serving speedup or a reason to select CUDA automatically.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

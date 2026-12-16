@@ -20,6 +20,8 @@ use ribn_models::arch::qwen4::{
 use std::path::PathBuf;
 #[path = "qwen4_prefill/chunk.rs"]
 mod chunk;
+#[path = "qwen4_prefill/decode_expert.rs"]
+mod decode_expert;
 #[path = "../examples/qwen4_greedy/probes.rs"]
 mod probes;
 use probes::{RouterGemm, fp8, ple_table, with_probe};
@@ -1785,13 +1787,22 @@ fn check_model(capture: &std::path::Path, schedule: &[usize]) {
                 );
             }
         }
+        let mut expert = probes::expert::Probe::configured().unwrap();
         for pos in prompt..prompt + 3 {
-            let (next, head) = model.decode(seq_token(pos), math).unwrap();
+            let (next, head) = if let Some(kernel) = &mut expert {
+                model.decode_with(seq_token(pos), kernel, math)
+            } else {
+                model.decode(seq_token(pos), math)
+            }
+            .unwrap();
             model = next;
             assert_eq!(model.position(), pos + 1);
             assert!(
                 check_head(capture, prompt, pos, &head.mixed, &head.logits, true).unwrap() < 0.001
             );
+        }
+        if let Some(kernel) = expert {
+            kernel.finish().unwrap();
         }
     });
 }

@@ -55,13 +55,21 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let table = probes::ple_table()?;
     let mut weights = Model::load(shard, table)?;
     let model = weights.sequence();
+    let mut expert = probes::expert::Probe::configured()?;
     let ids = probes::with_probe(|math| {
         let (model, head) = probes::prefill(model, &tokens, math)?;
         generate((model, head.logits), limit, |model, token| {
-            let (next, head) = model.decode(token, math)?;
+            let (next, head) = if let Some(kernel) = &mut expert {
+                model.decode_with(token, kernel, math)?
+            } else {
+                model.decode(token, math)?
+            };
             Ok((next, head.logits))
         })
     })?;
+    if let Some(kernel) = expert {
+        kernel.finish()?;
+    }
     println!("{}", serde_json::to_string(&ids)?);
     Ok(())
 }

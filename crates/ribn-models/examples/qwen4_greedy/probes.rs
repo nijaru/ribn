@@ -8,6 +8,8 @@ use ribn_models::arch::qwen4::{
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
+#[path = "expert.rs"]
+pub(super) mod expert;
 #[path = "fp8.rs"]
 pub(super) mod fp8;
 

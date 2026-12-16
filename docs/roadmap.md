@@ -106,10 +106,13 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    removed 3,750 probe calls per decode step but cut ten-token wall time
    by only 2.5%. [Grouping prompt rows by expert](../benchmarks/qwen4-qualification.md#routed-expert-reuse)
    removed 36–64% of expert loads on three short prompts without establishing
-   an end-to-end speedup. Leave decode experts uncached. Next test a packed
-   CUDA routed-expert projection against the fixed-input controls, including
-   operand transfer cost. Keep both head-only schedules exact before using
-   it in the reference runner. External probes still block serving.
+   an end-to-end speedup. Leave decode experts uncached. The opt-in
+   [CUDA decode expert](../benchmarks/qwen4-qualification.md#packed-cuda-decode-expert)
+   matched both head-only schedules but lost with unrestricted CPU affinity.
+   Next remove the 545 MB of packed weight traffic through the helper pipe
+   per decode step. Compare in-process execution against both paths with
+   matched CPU affinity, including loading and transfers. External probes
+   still block serving.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.
