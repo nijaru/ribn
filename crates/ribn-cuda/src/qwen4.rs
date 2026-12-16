@@ -8,13 +8,15 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 mod block;
 mod gemm;
 pub use block::{Decoder, DecoderState, GdnPrefix, GroupState, HybridGroup, PrefixState};
+mod runner;
+pub use runner::ServingWeights;
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 
 const STAGING: usize = 8 * 1024 * 1024;
 
 fn upload_error(err: DriverError) -> RibnError {
-    let message = format!("Qwen4 packed upload: {err}");
+    let message = format!("Qwen4 CUDA: {err}");
     if err.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY {
         RibnError::OutOfMemory(message)
     } else {

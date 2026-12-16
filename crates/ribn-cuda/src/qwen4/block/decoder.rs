@@ -56,7 +56,7 @@ impl DecoderState {
     }
 }
 
-/// One prepared prefill shape and single-token decode. No sampling or
+/// Prefill up to the prepared capacity and single-token decode. No sampling or
 /// vocabulary copies are implicit. The caller owns both output buffers.
 pub struct Decoder<'a> {
     first: HybridGroup<'a>,

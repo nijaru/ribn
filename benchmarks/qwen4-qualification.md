@@ -3,8 +3,9 @@
 Qwen4-35B-A3B is Ribn's lead integration workload, not a supported model yet.
 The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
-scores match Seppia on the tested short histories. This is not a registered
-serving path. The first target is bounded text inference without speculation. Keep Qwen3.8 and Gemma 4 as separate
+scores match Seppia on the tested short histories. The [single-lane engine
+gate](#single-lane-serving-engine) accepts token IDs and streams decoded output.
+Text encoding, chat templates and `ribn serve` registration remain open. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -37,7 +38,7 @@ loads, fits or runs at a particular speed in llama.cpp.
 
 The [released config](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/config.json)
 is `qwen4_moe` (`qwen4_moe_text`), not the `qwen35` GGUF architecture
-accepted by the retired Qwen loader. The current server has no Qwen loader.
+accepted by the retired Qwen loader. The CLI does not yet load Qwen checkpoints.
 The model combines 30 Gated DeltaNet layers and 10 sparse-attention layers,
 256 routed experts (8 selected per token, plus a shared expert), four residual
 branches, and a bigram/trigram per-layer embedding (PLE) at layer 2. The
@@ -607,7 +608,7 @@ states, final mixed rows and 1,738,240 logits bit for bit over positions
 0–6. It uses the seven-position decode capture, not the five-position cold
 fixture. That control bypasses prefill and cannot qualify continuation.
 Neither the cause of the larger gap at 33 tokens nor performance on real
-prompts is established. Qwen4 remains unregistered and unserved.
+prompts is established by this control.
 
 ### Prefill routing controls
 
@@ -1502,10 +1503,53 @@ cargo test --release -p ribn-cuda --features cuda --lib --locked \
   qwen4::block::decoder::tests::greedy -- --ignored --exact --nocapture
 ```
 
-The prepared prefill size is fixed at 2–33 rows. A single 64-token call
+The decoder prepares prefill sizes from two rows up to its capacity (at most 33).
+A single 64-token call
 is not interchangeable with 32+32. The 256-token capacity limit is not
 a parity claim at every length. Sparse selection, speculation, physical
 batching, server integration and competitive performance remain unqualified.
+
+### Single-lane serving engine
+
+The [engine integration test](../crates/ribn-cli/tests/qwen4_engine.rs)
+runs the native [CUDA runner](../crates/ribn-cuda/src/qwen4/runner.rs)
+through `ServingEngine` on the RTX 4090. It uses the existing admission,
+scheduler, host sampler, output stream and drain. No HTTP route or CLI
+model selection is involved.
+
+The [checkpoint loader](../crates/ribn-models/src/arch/qwen4/shard/checkpoint.rs)
+checks both complete SHA-256 digests before uploading, retaining the same
+file handles. Input is a nonempty sequence of raw vocabulary IDs. Output
+uses the pinned GGUF byte alphabet and suppresses control and unused rows.
+Only 248046 ends generation. The 248044 PLE boundary is not an EOS.
+The bridge rejects text rather than substituting another model's processor.
+
+The runner permits one active sequence and 256 total tokens including
+the requested output. A step consumes at most 32 tokens. Shorter chunks
+use their own prepared GEMM layouts without padding; a one-row tail uses
+decode arithmetic. The decoder gate above also matched all 19 vocabulary
+rows with one 33-row workspace shared across its different prompt lengths.
+
+- After the first streamed token of a 128-token request, dropping the
+  receiver cancelled generation. A fresh request reproduced all ten greedy
+  IDs and the decoded text “ Paris. The capital of Germany is Berlin. The”.
+  Each token carried a finite sampled log probability and two alternatives.
+- A 64-token prompt ran in two scheduler steps and emitted ID 6, matching
+  the split reference's first prediction. A subsequent five-token prompt
+  again emitted 11751. Invalid IDs, excessive context and unencoded text
+  were rejected without stopping the worker.
+- Drain reported three completions, one cancellation and all 1,050 logical
+  pages free, none pending. The requested payload was 19,777,618,240 device
+  bytes and 270,336 pinned bytes, including room for one history. This
+  is not a measured memory peak or a performance comparison.
+
+Set `RIBN_QWEN4_SHARD` and `RIBN_PLE_SHARD` to the pinned local pair.
+No captures or external numerical helpers are required.
+
+```sh
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
+  single_lane -- --ignored --exact --nocapture
+```
 
 ### Hybrid continuation state
 

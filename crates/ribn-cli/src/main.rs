@@ -544,7 +544,7 @@ fn build_runner(
     provider: ribn_core::SafeTensorsProvider,
     quantize_fp8: bool,
     timer: &mut PhaseTimer,
-) -> std::result::Result<Box<dyn ribn_core::ModelRunner>, CliError> {
+) -> std::result::Result<Box<dyn ribn_core::ModelRunner + Send>, CliError> {
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
         result.map_err(|err| CliError(err.to_string()))
     }

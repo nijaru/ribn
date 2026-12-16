@@ -63,13 +63,16 @@ pub(super) struct Gemm<T> {
     handle: Handle,
     op: Op,
     w: Layout,
-    x: Layout,
-    y: Layout,
-    algo: sys::cublasLtMatmulAlgo_t,
+    shapes: Vec<Shape>,
     output: std::marker::PhantomData<T>,
     cols: usize,
     stream: Arc<CudaStream>,
-    rows: usize,
+}
+
+struct Shape {
+    x: Layout,
+    y: Layout,
+    algo: sys::cublasLtMatmulAlgo_t,
 }
 
 impl<T: Output> Gemm<T> {
@@ -91,14 +94,12 @@ impl<T: Output> Gemm<T> {
                 .map_err(blas)
         };
         let w = layout(CUDA_R_16BF, 2048, cols as u64)?;
-        let x = layout(CUDA_R_16BF, 2048, rows as u64)?;
-        let y = layout(T::TYPE, cols as u64, rows as u64)?;
         let pref = Preference(lt::create_matmul_pref().map_err(blas)?);
         let transpose = cublasOperation_t::CUBLAS_OP_T;
         let reduction =
             sys::cublasLtReductionScheme_t::CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE as u32;
         // SAFETY: live descriptors, attributes use the indicated C scalar types.
-        let choice = unsafe {
+        unsafe {
             lt::set_matmul_desc_attribute(
                 op.0,
                 sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
@@ -120,20 +121,32 @@ impl<T: Output> Gemm<T> {
                 size_of::<usize>(),
             )
             .map_err(blas)?;
-            lt::get_matmul_algo_heuristic(handle.0, op.0, w.0, x.0, y.0, y.0, pref.0)
-                .map_err(blas)?
-        };
+        }
+        // The scheduler may end a prefill with any shorter chunk. Bind
+        // exact layouts in advance; padding would change the reduction path.
+        let mut shapes = Vec::with_capacity(rows - 1);
+        for n in 2..=rows {
+            let x = layout(CUDA_R_16BF, 2048, n as u64)?;
+            let y = layout(T::TYPE, cols as u64, n as u64)?;
+            // SAFETY: all descriptors are live and use the checked dimensions.
+            let choice = unsafe {
+                lt::get_matmul_algo_heuristic(handle.0, op.0, w.0, x.0, y.0, y.0, pref.0)
+                    .map_err(blas)?
+            };
+            shapes.push(Shape {
+                x,
+                y,
+                algo: choice.algo,
+            });
+        }
         Ok(Self {
             handle,
             op,
             w,
-            x,
-            y,
-            algo: choice.algo,
+            shapes,
             output: std::marker::PhantomData,
             stream: stream.clone(),
             cols,
-            rows,
         })
     }
 
@@ -165,9 +178,14 @@ impl<T: Output> Gemm<T> {
         let (x, _x) = input.device_ptr(&stream);
         let (y, _y) = output.device_ptr_mut(&stream);
         let (scratch, _scratch) = workspace.device_ptr_mut(&stream);
+        let rows = input.len() / HIDDEN;
+        let shape = self
+            .shapes
+            .get(rows.wrapping_sub(2))
+            .ok_or_else(|| RibnError::InvalidArgument("unprepared Qwen4 GEMM rows".into()))?;
         if matrix.len() < HIDDEN * self.cols
-            || input.len() != self.rows * HIDDEN
-            || output_len < self.rows * self.cols
+            || input.len() != rows * HIDDEN
+            || output_len < rows * self.cols
             || (w | x | y) % 256 != 0
         {
             return Err(RibnError::InvalidArgument(
@@ -186,12 +204,12 @@ impl<T: Output> Gemm<T> {
                 w as _,
                 self.w.0,
                 x as _,
-                self.x.0,
+                shape.x.0,
                 y as _,
-                self.y.0,
+                shape.y.0,
                 y as _,
-                self.y.0,
-                &raw const self.algo,
+                shape.y.0,
+                &raw const shape.algo,
                 scratch as _,
                 WORKSPACE,
                 stream.cu_stream().cast(),

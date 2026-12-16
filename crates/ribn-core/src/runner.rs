@@ -372,7 +372,19 @@ pub struct StepOutput {
 /// means all reads and writes for this step are complete. No other operation
 /// may reuse plan storage on failure: the owner must stop and drop the runner.
 /// An asynchronous backend needs a different completion contract.
-pub trait ModelRunner: Send {
+/// Runners prepared in place may borrow worker-owned storage or hold
+/// thread-affine handles. Require `Send` only when transferring a runner.
+pub trait ModelRunner {
+    /// Reject serving configurations that can plan work outside this
+    /// runner's prepared shapes or physical state before publishing readiness.
+    fn validate_binding(
+        &self,
+        _config: &crate::SchedulerConfig,
+        _arena: &crate::PageArena,
+        _tokenizer: &dyn crate::TokenizerBridge,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn state_layout(&self) -> &StateLayout;
     fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput>;
     /// Install the shared grammar-mask registry consulted for sequences

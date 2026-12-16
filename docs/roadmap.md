@@ -735,17 +735,15 @@ Do not copy Qwen3.8's physical width, reuse policy, or numerical limits.
 The [native CUDA base decoder](../benchmarks/qwen4-qualification.md#native-cuda-base-decoder)
 runs all 40 blocks on the packed GGUF on the RTX 4090. It matches full
 vocabulary scores for reset decode and 4-, 33- and 32+32-token prefill
-followed by continued decode. Next connect this decoder to the existing
-execution owner for one bounded text sequence. Verify model and token
-identity, supported prompt shapes, completion, cancellation and subsequent
-reuse before advertising a serving path. Keep the 256-token short decode
-bound until the longer path is qualified; dense parity does not qualify
-sparse selection. Budget host
-lookups, [continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
-and scratch alongside weights; measure peaks during execution before claiming
-a fit. Show how the backend owns buffers through completion and how the engine
-retires a request after success or cancellation. Keep the greedy example and probes as numerical
-controls. Change them when a missing check blocks integration or the work
+followed by continued decode. The [single-lane engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
+now checks token-ID submission, streaming, cancellation, reuse and drain.
+Next qualify text encoding and special-token handling against the pinned
+processor before exposing raw text completions through `ribn serve`.
+Verify chat rendering separately. Keep the 256-token short decode bound
+until the longer path is qualified; dense parity does not qualify sparse
+selection. Measure memory peaks and matched endpoint performance before
+making capacity or competitive claims. Keep the greedy example and probes
+as numerical controls. Change them when a missing check blocks integration or the work
 transfers to the model-wide path, not to improve standalone timings.
 
 If multi-sequence work still launches serial model forwards, fix

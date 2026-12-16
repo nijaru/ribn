@@ -46,6 +46,17 @@ impl HostTable {
         [rows, cols]: [usize; 2],
         total_tensors: i32,
     ) -> Result<Self> {
+        Self::from_iq4_nl_file(File::open(path)?, name, [rows, cols], total_tensors)
+    }
+
+    /// Bind an already opened shard, retaining the file verified by the loader.
+    pub fn from_iq4_nl_file(
+        mut file: File,
+        name: &str,
+        [rows, cols]: [usize; 2],
+        total_tensors: i32,
+    ) -> Result<Self> {
+        use std::io::Seek;
         if !(1..=64).contains(&name.len())
             || total_tensors < 2
             || rows == 0
@@ -85,7 +96,7 @@ impl HostTable {
             .checked_mul(row_bytes)
             .and_then(|n| base.checked_add(n))
             .ok_or_else(|| RibnError::TensorFormat("IQ4_NL shard size overflow".into()))?;
-        let mut file = File::open(path)?;
+        file.rewind()?;
         let mut actual = vec![0; directory.len()];
         file.read_exact(&mut actual)?;
         if actual != directory || file.metadata()?.len() != size as u64 {

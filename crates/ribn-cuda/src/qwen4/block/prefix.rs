@@ -214,7 +214,7 @@ impl<'a> Ple<'a> {
     }
 }
 
-/// One prepared prefill length and one-token decode. The first shard and
+/// Bounded prefill chunks and one-token decode. The first shard and
 /// PLE table stay host-side for bounded lookup; projection weights are resident.
 pub struct GdnPrefix<'a> {
     pub(super) blocks: Blocks<'a>,
@@ -314,7 +314,7 @@ impl<'a> GdnPrefix<'a> {
     ) -> Result<PrefixState> {
         let rows = tokens.len();
         let stream = &self.blocks.stream;
-        if (rows != 1 && rows != self.blocks.rows)
+        if !(1..=self.blocks.rows).contains(&rows)
             || state.len() != rows * BRANCHES
             || !Arc::ptr_eq(stream, state.stream())
             || !Arc::ptr_eq(stream, prior.history.stream())

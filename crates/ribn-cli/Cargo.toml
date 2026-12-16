@@ -26,5 +26,8 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 ribn-metal = { path = "../ribn-metal" }
 
+[dev-dependencies]
+tokio-stream = "0.1"
+
 [lints]
 workspace = true
