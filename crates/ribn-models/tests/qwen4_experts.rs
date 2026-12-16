@@ -267,6 +267,7 @@ fn cuda_replay(mode: Replay) {
             Pointwise::Softplus => 5,
             Pointwise::Sin => 6,
             Pointwise::Cos => 7,
+            Pointwise::FastRecip => 8,
         };
         bytes.clear();
         bytes.extend(tag.to_le_bytes());

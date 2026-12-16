@@ -1,20 +1,21 @@
 //! Compare split-half and recurrent arithmetic on identical convolution and gates.
 use super::{Capture, GdnProjections, Heads, Hidden, Math, Matrix, bf};
 use ribn_models::arch::qwen4::decode::{convolve, gate_core};
-use ribn_models::arch::qwen4::prefill::{GdnRow, four_token_gdn};
+use ribn_models::arch::qwen4::prefill::{GdnRow, chunked_gdn};
 
 pub(super) fn project(
     proj: &GdnProjections,
-    inputs: &[(Hidden, [f32; 4]); 4],
+    inputs: &[(Hidden, [f32; 4])],
     history: &mut [[f32; 8192]; 3],
     carry: &mut [Matrix; 32],
     math: &mut Math<'_>,
 ) -> ribn_core::Result<Vec<Hidden>> {
     let weights = proj.weights();
-    let mut rows = Vec::with_capacity(4);
-    let mut gates = Vec::with_capacity(4);
+    let batch = super::DenseBatch::for_rows(inputs.len());
+    let mut rows = Vec::with_capacity(inputs.len());
+    let mut gates = Vec::with_capacity(inputs.len());
     for (x, _) in inputs {
-        let projected = proj.input(x)?;
+        let projected = proj.input_batch(x, batch)?;
         let input = projected.input();
         let mut conv = [[0; 128]; 64];
         convolve(&weights, &input, history, &mut conv, math);
@@ -26,14 +27,13 @@ pub(super) fn project(
         });
         gates.push(*input.z);
     }
-    let mut cores = [[[0; 128]; 32]; 4];
-    four_token_gdn(rows.as_slice().try_into().unwrap(), carry, &mut cores, math);
+    let mut cores = chunked_gdn(&rows, carry, math);
     cores
         .iter_mut()
         .zip(&gates)
         .map(|(core, z)| {
             gate_core(weights.norm, z, core, math);
-            proj.output(core)
+            proj.output_batch(core, batch)
         })
         .collect()
 }
@@ -53,22 +53,17 @@ impl Comparison {
         &mut self,
         layer: usize,
         capture: &Capture,
-        rows: &[GdnRow; 4],
-        recurrent: &[Heads; 4],
+        rows: &[GdnRow],
+        recurrent: &[Heads],
         state: &[Matrix],
         math: &mut Math<'_>,
     ) {
-        let mut chunk = [[[0; 128]; 32]; 4];
+        let n = rows.len();
         let mut carry = vec![[[0.; 128]; 128]; 32];
-        four_token_gdn(
-            rows,
-            carry.as_mut_slice().try_into().unwrap(),
-            &mut chunk,
-            math,
-        );
+        let chunk = chunked_gdn(rows, carry.as_mut_slice().try_into().unwrap(), math);
         let expected = capture.read(
             &format!("prefill-{layer}-core"),
-            4 * 4096,
+            n * 4096,
             u16::from_le_bytes,
         );
         let prefix = if layer == 0 {
@@ -76,7 +71,7 @@ impl Comparison {
         } else {
             format!("{layer}-")
         };
-        let bytes = std::fs::read(capture.0.join(format!("4-{prefix}state"))).unwrap();
+        let bytes = std::fs::read(capture.0.join(format!("{n}-{prefix}state"))).unwrap();
         assert_eq!(bytes.len(), 32 * 128 * 128 * 4);
         let mut changes = [0usize; 2];
         let mut error = [0.; 2];

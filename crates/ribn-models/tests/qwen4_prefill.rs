@@ -8,6 +8,7 @@
 )]
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
 use ribn_models::arch::qwen4::prefill::GdnRow;
+use ribn_models::arch::qwen4::projections::DenseBatch;
 use ribn_models::arch::qwen4::{
     Pointwise,
     experts::{
@@ -345,9 +346,14 @@ fn multi_token_block_zero_moe() {
             bits(&want_out),
             "token {t} rust prefill update"
         );
-        let combined = combine_prefill(&xr, &routing, &shared_expert, &mut math, |id| {
-            shard.expert(0, Some(id))
-        })
+        let combined = combine_prefill(
+            &xr,
+            DenseBatch::Short,
+            &routing,
+            &shared_expert,
+            &mut math,
+            |id| shard.expert(0, Some(id)),
+        )
         .unwrap();
         let mut branches: [[u16; 2048]; 4] = residual[t * 8192..(t + 1) * 8192]
             .as_chunks::<2048>()
@@ -565,7 +571,7 @@ fn read_hidden(capture: &std::path::Path, layer: usize, pos: usize, name: &str) 
 enum Sequence {
     DecodeReset,
     FourTokenStages,
-    FourTokenChunk,
+    Chunk { prompt: usize },
     RoutingControl(Replacement),
     Heads { prompt: usize, gemm: bool },
 }
@@ -614,14 +620,21 @@ fn run_sequence(
     let check_stages = sequence == Sequence::FourTokenStages;
     let prompt = match sequence {
         Sequence::DecodeReset => 0,
-        Sequence::FourTokenStages | Sequence::FourTokenChunk | Sequence::RoutingControl(_) => 4,
-        Sequence::Heads { prompt, .. } => prompt,
+        Sequence::FourTokenStages | Sequence::RoutingControl(_) => 4,
+        Sequence::Chunk { prompt } | Sequence::Heads { prompt, .. } => prompt,
     };
     let restore_core = matches!(
         sequence,
         Sequence::RoutingControl(Replacement::GdnCore | Replacement::GdnCoreAndCarry)
     );
-    let chunk = sequence == Sequence::FourTokenChunk;
+    let chunk = matches!(sequence, Sequence::Chunk { .. });
+    let batch = |pos: usize| {
+        if chunk && pos < prompt {
+            DenseBatch::for_rows(prompt)
+        } else {
+            DenseBatch::Short
+        }
+    };
     let mma_attention =
         chunk || restore_core || sequence == Sequence::RoutingControl(Replacement::MmaAttention);
     let gemm_control = matches!(
@@ -711,22 +724,38 @@ fn run_sequence(
         let mut inputs = Vec::with_capacity(count);
         let mut coefficients = Vec::with_capacity(count);
         let mut mixed_rows = Vec::with_capacity(count);
+        let ple_rows = if layer == 1 && batch(0) == DenseBatch::Unsplit {
+            prompt
+        } else {
+            0
+        };
+        if ple_rows > 0 {
+            let tokens: Vec<_> = (0..ple_rows).map(seq_token).collect();
+            ple.prefill(
+                &table,
+                &mut ple_state,
+                &tokens,
+                &mut states[..ple_rows],
+                math,
+                ple_gemm,
+            )?;
+        }
         for (pos, state) in states.iter_mut().enumerate() {
-            if layer == 1 {
-                ple.step(&table, &mut ple_state, seq_token(pos), state)?;
+            if layer == 1 && pos >= ple_rows {
+                ple.step_with(&table, &mut ple_state, seq_token(pos), state, math)?;
             }
             if check_stages && layer <= 3 {
                 let want = read_state(capture, layer, pos, "before");
                 compare_state(&format!("layer {layer} pos {pos} before"), state, &want);
             }
-            mixed_rows.push(attn_mix.mix_with(state, math)?);
+            mixed_rows.push(attn_mix.mix_batch(state, batch(pos), math)?);
         }
         // Only prompt rows enter the parallel scan. The continuation consumes
         // the resulting convolution history and carry through ordinary decode.
         let chunk_outputs = if chunk && let Some(proj) = gdn_proj.as_ref() {
             chunk::project(
                 proj,
-                mixed_rows[..4].try_into().unwrap(),
+                &mixed_rows[..prompt],
                 gdn_hist.as_mut_slice().try_into().unwrap(),
                 gdn_carry.as_mut_slice().try_into().unwrap(),
                 math,
@@ -762,7 +791,7 @@ fn run_sequence(
                     }
                 }
                 if mma_attention && pos < prompt {
-                    hist.step_four_token_prefill(&proj.weights(), &input, &mut heads, math)?;
+                    hist.step_dense_prefill(&proj.weights(), &input, &mut heads, math)?;
                 } else {
                     hist.step(&proj.weights(), &input, &mut heads, math)?;
                 }
@@ -782,7 +811,7 @@ fn run_sequence(
                         assert!(stats.1 <= 4e-3, "qsa prefill attention deviation");
                     }
                 }
-                proj.output(&heads)?
+                proj.output_batch(&heads, batch(pos))?
             } else {
                 let proj = gdn_proj.as_mut().unwrap();
                 let mut conv = [[0u16; 128]; 64];
@@ -908,7 +937,7 @@ fn run_sequence(
                 let want = read_state(capture, layer, pos, "residual");
                 compare_state(&format!("layer {layer} pos {pos} residual"), state, &want);
             }
-            let (mixed, add) = ffn_mix.mix_with(state, math)?;
+            let (mixed, add) = ffn_mix.mix_batch(state, batch(pos), math)?;
             if check_stages && layer <= 3 {
                 let want = read_hidden(capture, layer, pos, "mixed");
                 compare_hidden(&format!("layer {layer} pos {pos} mixed"), &mixed, &want);
@@ -957,7 +986,7 @@ fn run_sequence(
                 math(Pointwise::Sigmoid, &mut gate);
                 std::array::from_fn(|i| bits(gate[0].mul_add(shared[i], bf(rows[pos * 2048 + i]))))
             } else if pos < prompt {
-                combine_prefill(&mixed, &routing, &shared_expert, math, |id| {
+                combine_prefill(&mixed, batch(pos), &routing, &shared_expert, math, |id| {
                     shard.expert(layer, Some(id))
                 })?
             } else {
@@ -1088,6 +1117,34 @@ fn run_sequence(
     Ok(worst_kl)
 }
 
+fn ple_gemm(weights: &[Hidden], inputs: &[Hidden]) -> Vec<u16> {
+    let mut child = Command::new(std::env::var_os("RIBN_QWEN4_ROUTER_GEMM").unwrap())
+        .arg(weights.len().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut writer = std::io::BufWriter::new(child.stdin.take().unwrap());
+    writer
+        .write_all(&u32::try_from(inputs.len()).unwrap().to_le_bytes())
+        .unwrap();
+    for value in weights.iter().chain(inputs).flatten() {
+        writer.write_all(&value.to_le_bytes()).unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 2 * weights.len() * inputs.len());
+    output
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&x| u16::from_le_bytes(x))
+        .collect()
+}
+
 struct RouterGemm {
     child: std::process::Child,
     prompt: usize,
@@ -1164,6 +1221,7 @@ fn with_probe<T>(run: impl FnOnce(&mut Math<'_>) -> T) -> T {
                 Pointwise::Softplus => 5,
                 Pointwise::Sin => 6,
                 Pointwise::Cos => 7,
+                Pointwise::FastRecip => 8,
             };
             bytes.clear();
             bytes.extend(tag.to_le_bytes());
@@ -1367,9 +1425,11 @@ fn run_sequence_with_probe(capture: &std::path::Path, sequence: Sequence) {
 }
 
 #[test]
-#[ignore = "four-token --prefill-moe stage capture, first shard and CUDA pointwise probe"]
+#[ignore = "--prefill-moe stage capture, first shard and CUDA pointwise probe"]
 fn prefill_projection_stages() {
-    let capture = Capture(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap().into());
+    let (path, prompt) = prompt_capture();
+    let capture = Capture(path);
+    let batch = DenseBatch::for_rows(prompt);
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     with_probe(|math| {
         let mut comparison = chunk::Comparison::default();
@@ -1378,8 +1438,9 @@ fn prefill_projection_stages() {
         let mut output_changes = [0usize; 2];
         for layer in 0..40 {
             let name = |stage: &str| format!("prefill-{layer}-{stage}");
-            let read =
-                |stage, width: usize| capture.read(&name(stage), 4 * width, u16::from_le_bytes);
+            let read = |stage, width: usize| {
+                capture.read(&name(stage), prompt * width, u16::from_le_bytes)
+            };
             let inputs = read("attn-input", 2048);
             let heads = read("heads", 4096);
             let outputs = read("attn-out", 2048);
@@ -1407,7 +1468,7 @@ fn prefill_projection_stages() {
                     let rows = proj.input(x).unwrap();
                     let mut got = [[0; 256]; 16];
                     cache
-                        .step_four_token_prefill(&proj.weights(), &rows.input(), &mut got, math)
+                        .step_dense_prefill(&proj.weights(), &rows.input(), &mut got, math)
                         .unwrap();
                     let want = heads.as_chunks::<4096>().0[pos]
                         .as_chunks::<256>()
@@ -1417,8 +1478,27 @@ fn prefill_projection_stages() {
                     check(
                         pos,
                         got.as_flattened(),
-                        &proj.output(&got).unwrap(),
-                        &proj.output(want).unwrap(),
+                        &proj.output_batch(&got, batch).unwrap(),
+                        &proj.output_batch(want, batch).unwrap(),
+                    );
+                }
+                for pos in prompt..prompt + 3 {
+                    let x = read_hidden(&capture.0, layer, pos, "attn-input");
+                    let rows = proj.input(x.as_slice().try_into().unwrap()).unwrap();
+                    let mut got = [[0; 256]; 16];
+                    cache
+                        .step(&proj.weights(), &rows.input(), &mut got, math)
+                        .unwrap();
+                    let expected = read_hidden(&capture.0, layer, pos, "attn-out");
+                    let actual = proj.output(&got).unwrap();
+                    assert_eq!(
+                        compare_hidden(
+                            &format!("layer {layer} pos {pos} continued attention"),
+                            &actual,
+                            &expected
+                        )
+                        .0,
+                        0
                     );
                 }
             } else {
@@ -1426,14 +1506,14 @@ fn prefill_projection_stages() {
                 let weights = proj.weights();
                 let mut history = vec![[0.; 8192]; 3];
                 let mut carry = vec![[[0.; 128]; 128]; 32];
-                let mut chunk_rows = Vec::with_capacity(4);
-                let mut recurrent = [[[0; 128]; 32]; 4];
+                let mut chunk_rows = Vec::with_capacity(prompt);
+                let mut recurrent = vec![[[0; 128]; 32]; prompt];
                 let conv = read("conv", 8192);
                 let core = read("core", 4096);
-                let g = capture.row(&name("g"), 128, true);
-                let beta = capture.row(&name("beta"), 128, true);
+                let g = capture.row(&name("g"), prompt * 32, true);
+                let beta = capture.row(&name("beta"), prompt * 32, true);
                 for (pos, x) in inputs.as_chunks::<2048>().0.iter().enumerate() {
-                    let rows = proj.input(x).unwrap();
+                    let rows = proj.input_batch(x, batch).unwrap();
                     let input = rows.input();
                     let (actual_g, actual_beta) = weights.gates(&input, math);
                     for (label, got, want) in [("g", actual_g, &g), ("beta", actual_beta, &beta)] {
@@ -1486,25 +1566,18 @@ fn prefill_projection_stages() {
                     check(
                         pos,
                         got.as_flattened(),
-                        &proj.output(&got).unwrap(),
-                        &proj.output(&restored).unwrap(),
+                        &proj.output_batch(&got, batch).unwrap(),
+                        &proj.output_batch(&restored, batch).unwrap(),
                     );
                 }
-                comparison.check(
-                    layer,
-                    &capture,
-                    chunk_rows.as_slice().try_into().unwrap(),
-                    &recurrent,
-                    &carry,
-                    math,
-                );
+                comparison.check(layer, &capture, &chunk_rows, &recurrent, &carry, math);
             }
         }
         println!(
             "GDN core changes {core_changes}; [GDN, attention] heads {head_changes:?}, outputs {output_changes:?}"
         );
-        assert_eq!((head_changes[1], output_changes[1]), (0, 0));
         comparison.verify();
+        assert_eq!((head_changes[1], output_changes[1]), (0, 0));
     });
 }
 
@@ -1666,11 +1739,11 @@ fn prompt_gemm_then_decode_heads() {
 }
 
 #[test]
-#[ignore = "four-token head capture, both shards and both CUDA probes"]
-fn four_token_chunk_then_decode() {
+#[ignore = "four- or 33-token head capture, both shards and both CUDA probes"]
+fn chunk_then_decode() {
     let (capture, prompt) = prompt_capture();
-    assert_eq!(prompt, 4);
-    run_sequence_with_probe(&capture, Sequence::FourTokenChunk);
+    assert!(matches!(prompt, 4 | 33));
+    run_sequence_with_probe(&capture, Sequence::Chunk { prompt });
 }
 
 fn prompt_capture() -> (PathBuf, usize) {

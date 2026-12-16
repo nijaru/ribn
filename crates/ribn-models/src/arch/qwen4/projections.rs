@@ -52,18 +52,34 @@ pub(super) fn int8_project<const N: usize>(rows: &[Int8Row], x: &Hidden) -> Resu
         return Err(RibnError::TensorFormat("wrong index row count".into()));
     }
     for (y, row) in out.iter_mut().zip(rows) {
-        let sum = row
-            .codes
-            .iter()
-            .zip(x)
-            .map(|(&w, &v)| f32::from(w) * bf(v))
-            .sum::<f32>();
+        // Decode interleaves the two halves of each 16-column vector,
+        // then reduces the 16 lane totals before applying the row scale.
+        let lanes: [f32; 16] = std::array::from_fn(|lane| {
+            let mut sum = 0.;
+            for base in (lane * 16..2048).step_by(256) {
+                for j in base..base + 8 {
+                    for i in [j, j + 8] {
+                        sum = f32::from(row.codes[i]).mul_add(bf(x[i]), sum);
+                    }
+                }
+            }
+            sum
+        });
+        let sum = super::packed::tree_sum(lanes);
         *y = bits(sum * row.scale);
         if !bf(*y).is_finite() {
             return Err(RibnError::Execution("non-finite INT8 projection".into()));
         }
     }
     Ok(out)
+}
+
+// Beyond the decode batch the dense path expands INT8 rows to BF16
+// before the matrix product, rather than scaling the dot product.
+pub(super) fn expanded(rows: &[Int8Row]) -> Vec<Hidden> {
+    rows.iter()
+        .map(|r| r.codes.map(|code| bits(f32::from(code) * r.scale)))
+        .collect()
 }
 
 pub struct GdnProjections {
@@ -97,6 +113,28 @@ impl GdnRows {
     }
 }
 
+/// Reduction used by the packed dense kernels in the numerical replay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DenseBatch {
+    Short,
+    Unsplit,
+}
+
+impl DenseBatch {
+    #[must_use]
+    pub fn for_rows(rows: usize) -> Self {
+        if rows <= 8 {
+            Self::Short
+        } else {
+            Self::Unsplit
+        }
+    }
+
+    pub(super) fn q8(self, short_splits: usize) -> Format {
+        Format::Q8(if self == Self::Short { short_splits } else { 1 })
+    }
+}
+
 impl GdnProjections {
     pub fn load(shard: &mut Shard, layer: usize) -> Result<Self> {
         Ok(Self {
@@ -119,18 +157,20 @@ impl GdnProjections {
         }
     }
     pub fn input(&self, x: &Hidden) -> Result<GdnRows> {
+        self.input_batch(x, DenseBatch::Short)
+    }
+    pub fn input_batch(&self, x: &Hidden, batch: DenseBatch) -> Result<GdnRows> {
         let q = quantize(x)?;
         Ok(GdnRows {
             qkv_z: project(Format::Q5K, &self.qkv_z, &q)?,
-            beta_alpha: project(Format::Q8(16), &self.beta_alpha, &q)?,
+            beta_alpha: project(batch.q8(16), &self.beta_alpha, &q)?,
         })
     }
     pub fn output(&self, heads: &Heads) -> Result<Hidden> {
-        project(
-            Format::Q8(2),
-            &self.output,
-            &quantize(heads.as_flattened())?,
-        )
+        self.output_batch(heads, DenseBatch::Short)
+    }
+    pub fn output_batch(&self, heads: &Heads, batch: DenseBatch) -> Result<Hidden> {
+        project(batch.q8(2), &self.output, &quantize(heads.as_flattened())?)
     }
 }
 
@@ -213,11 +253,10 @@ impl AttentionProjections {
         })
     }
     pub fn output(&self, heads: &AttentionHeads) -> Result<Hidden> {
-        project(
-            Format::Q8(2),
-            &self.output,
-            &quantize(heads.as_flattened())?,
-        )
+        self.output_batch(heads, DenseBatch::Short)
+    }
+    pub fn output_batch(&self, heads: &AttentionHeads, batch: DenseBatch) -> Result<Hidden> {
+        project(batch.q8(2), &self.output, &quantize(heads.as_flattened())?)
     }
 }
 

@@ -19,6 +19,7 @@ __global__ void activate(float* row, uint32_t op, uint32_t n) {
     }
     case 4: row[i] = expf(x); break;
     case 5: row[i] = x > 20.f ? x : log1pf(expf(x)); break;
+    case 8: row[i] = __fdividef(1.f, x); break;
     case 6:
     case 7: {
         float s, c;
@@ -40,7 +41,7 @@ int main() {
         if (!bytes && std::feof(stdin)) break;
         if (bytes != sizeof(header)) return 1;
         const auto [op, n] = header;
-        if (op > 7 || !n || n > 8192) return 1;
+        if (op > 8 || !n || n > 8192) return 1;
         if (std::fread(row, sizeof(float), n, stdin) != n) return 1;
         activate<<<(n + 255) / 256, 256>>>(row, op, n);
         if (cudaDeviceSynchronize() != cudaSuccess) return 1;

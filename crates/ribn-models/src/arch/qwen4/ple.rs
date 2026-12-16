@@ -1,9 +1,9 @@
 //! Per-layer n-gram embedding update before block 1's attention mixer.
 use super::{
-    PleHistory,
-    experts::{Branches, Hidden, normalize},
+    Math, PleHistory, Pointwise,
+    experts::{Branches, Hidden, normalize_with},
     packed::tree_sum,
-    projections::{Int8Row, int8_project, int8_rows},
+    projections::{Int8Row, expanded, int8_project, int8_rows},
     shard::{Kind, Shard},
 };
 use ribn_core::{
@@ -50,7 +50,7 @@ impl PleState {
     }
 }
 
-fn gate(k: &Hidden, q: &Hidden) -> f32 {
+fn gate(k: &Hidden, q: &Hidden, math: &mut Math<'_>) -> f32 {
     let warps: [f32; 8] = std::array::from_fn(|w| {
         let lanes: [f32; 32] = std::array::from_fn(|lane| {
             (w * 32 + lane..2048)
@@ -65,13 +65,12 @@ fn gate(k: &Hidden, q: &Hidden) -> f32 {
     } else {
         score.abs().max(1e-6).sqrt().copysign(score)
     };
-    1. / (1. + (-logit).exp())
+    Pointwise::Sigmoid.scalar(math, logit)
 }
 
 fn convolve(w: [f32; 4], prior: &[[f32; 8192]], i: usize, x: f32) -> f32 {
     let early = w[1].mul_add(prior[3][i], w[0] * prior[0][i]);
-    let z = w[3].mul_add(x, w[2].mul_add(prior[6][i], early));
-    z / (1. + (-z).exp())
+    w[3].mul_add(x, w[2].mul_add(prior[6][i], early))
 }
 
 impl Ple {
@@ -103,28 +102,97 @@ impl Ple {
         token: u32,
         branches: &mut Branches,
     ) -> Result<()> {
+        self.step_with(table, state, token, branches, &mut Pointwise::host)
+    }
+
+    pub fn step_with(
+        &self,
+        table: &HostTable,
+        state: &mut PleState,
+        token: u32,
+        branches: &mut Branches,
+        math: &mut Math<'_>,
+    ) -> Result<()> {
         let mut next = state.tokens;
+        let x = Self::gather(&mut next, table, token)?;
+        self.update(
+            state,
+            next,
+            branches,
+            &int8_project(&self.key, &x)?,
+            &int8_project(&self.value, &x)?,
+            math,
+        )
+    }
+
+    fn gather(next: &mut PleHistory, table: &HostTable, token: u32) -> Result<Hidden> {
         let mut rows = [[0.; 128]; 16];
         next.gather(token, table, &mut rows)?;
-        let x: Hidden = std::array::from_fn(|i| bits(rows.as_flattened()[i]));
-        let key = int8_project::<8192>(&self.key, &x)?;
-        let val: Hidden = int8_project(&self.value, &x)?;
-        let k = normalize(
+        Ok(std::array::from_fn(|i| bits(rows.as_flattened()[i])))
+    }
+
+    /// Replay a dense prefill batch with a BF16 GEMM over expanded weights.
+    /// Gather on a private history; publish each row only after its update.
+    pub fn prefill(
+        &self,
+        table: &HostTable,
+        state: &mut PleState,
+        tokens: &[u32],
+        branches: &mut [Branches],
+        math: &mut Math<'_>,
+        mut gemm: impl FnMut(&[Hidden], &[Hidden]) -> Vec<u16>,
+    ) -> Result<()> {
+        assert_eq!(tokens.len(), branches.len());
+        let mut next = state.tokens;
+        let mut history = Vec::with_capacity(tokens.len());
+        let mut inputs = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            inputs.push(Self::gather(&mut next, table, token)?);
+            history.push(next);
+        }
+        let keys = gemm(&expanded(&self.key), &inputs);
+        let values = gemm(&expanded(&self.value), &inputs);
+        assert_eq!(keys.len(), tokens.len() * 8192);
+        assert_eq!(values.len(), tokens.len() * 2048);
+        for (i, branch) in branches.iter_mut().enumerate() {
+            self.update(
+                state,
+                history[i],
+                branch,
+                &keys.as_chunks::<8192>().0[i],
+                &values.as_chunks::<2048>().0[i],
+                math,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn update(
+        &self,
+        state: &mut PleState,
+        next: PleHistory,
+        branches: &mut Branches,
+        key: &[u16; 8192],
+        val: &Hidden,
+        math: &mut Math<'_>,
+    ) -> Result<()> {
+        let k = normalize_with(
             key.as_chunks::<2048>().0.try_into().unwrap(),
             &self.norm_key,
+            math,
         );
-        let q = normalize(branches, &self.norm_query);
+        let q = normalize_with(branches, &self.norm_query, math);
         let mut gated = [[0; 2048]; 4];
         for ((dst, k), q) in gated
             .iter_mut()
             .zip(k.as_chunks::<2048>().0)
             .zip(q.as_chunks::<2048>().0)
         {
-            let g = gate(k, q);
+            let g = gate(k, q, math);
             *dst = val.map(|v| bits(bf(v) * g));
         }
-        let normalized = normalize(&gated, &self.norm_conv);
-        state.apply(next, branches, &gated, &normalized, &self.filter)
+        let normalized = normalize_with(&gated, &self.norm_conv, math);
+        state.apply(next, branches, &gated, &normalized, &self.filter, math)
     }
 }
 
@@ -138,11 +206,15 @@ impl PleState {
         gated: &Branches,
         normalized: &[u16],
         filter: &[[f32; 4]],
+        math: &mut Math<'_>,
     ) -> Result<()> {
         let mut output = *branches;
+        let mut conv: Vec<_> = (0..8192)
+            .map(|i| convolve(filter[i], &self.history, i, bf(normalized[i])))
+            .collect();
+        math(Pointwise::Silu, &mut conv);
         for (i, v) in output.as_flattened_mut().iter_mut().enumerate() {
-            let conv = convolve(filter[i], &self.history, i, bf(normalized[i]));
-            *v = bits(bf(*v) + bf(gated.as_flattened()[i]) + conv);
+            *v = bits(bf(*v) + bf(gated.as_flattened()[i]) + conv[i]);
             if !bf(*v).is_finite() {
                 return Err(RibnError::Execution("non-finite PLE output".into()));
             }
@@ -179,7 +251,14 @@ mod tests {
                 filters[8191][3] = f32::NAN;
                 assert!(
                     state
-                        .apply(next, &mut branches, &gated, &normalized, &filters)
+                        .apply(
+                            next,
+                            &mut branches,
+                            &gated,
+                            &normalized,
+                            &filters,
+                            &mut Pointwise::host
+                        )
                         .is_err()
                 );
                 assert!(branches.as_flattened().iter().all(|&v| v == 0));
@@ -188,7 +267,14 @@ mod tests {
                 filters[8191][3] = 8.;
             }
             state
-                .apply(next, &mut branches, &gated, &normalized, &filters)
+                .apply(
+                    next,
+                    &mut branches,
+                    &gated,
+                    &normalized,
+                    &filters,
+                    &mut Pointwise::host,
+                )
                 .unwrap();
             let lag = |d| step.saturating_sub(d) as f32;
             let x = lag(9) + 2. * lag(6) + 4. * lag(3) + 8. * lag(0);
@@ -207,12 +293,15 @@ mod tests {
             row[7] = i as f32 + 1.;
         }
         let y = convolve([1., -1., 1., -1.], &state.history, 7, 3.);
-        assert!((y - 0.731_058_6).abs() < 1e-6);
+        assert!((y - 1.).abs() < 1e-6);
         let mut k = [0; 2048];
         let q = [bits(1.); 2048];
-        assert_eq!(gate(&k, &q).to_bits(), 0.5f32.to_bits());
+        assert_eq!(
+            gate(&k, &q, &mut Pointwise::host).to_bits(),
+            0.5f32.to_bits()
+        );
         k[2047] = bits(-1.);
-        assert!(gate(&k, &q) < 0.5);
+        assert!(gate(&k, &q, &mut Pointwise::host) < 0.5);
         assert!(PleState::restore(PleHistory::default(), vec![]).is_err());
     }
 }

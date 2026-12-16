@@ -195,6 +195,19 @@ pub struct AttentionHistory {
 
 // Model the warp MMA's eight-product groups: align to a shared exponent,
 // truncate shifted mantissas and normalize the sum toward zero.
+// Tensor cores align the operands' exponent sums before normalization.
+fn prefill_mma(acc: f32, pairs: [(f32, f32); 8]) -> f32 {
+    let exponent = |x: f32| (x.abs().to_bits() >> 23).cast_signed() - 127;
+    let mut largest = exponent(acc);
+    let products = pairs.map(|(a, b)| {
+        if a != 0. && b != 0. {
+            largest = largest.max(exponent(a).max(-126) + exponent(b).max(-126));
+        }
+        a * b
+    });
+    aligned_sum(acc, products, largest)
+}
+
 fn mma8(acc: f32, products: [f32; 8]) -> f32 {
     let max = products.iter().map(|p| p.abs()).fold(acc.abs(), f32::max);
     aligned_sum(acc, products, (max.to_bits() >> 23).cast_signed() - 127)
@@ -272,17 +285,17 @@ impl AttentionHistory {
         self.step_inner(weights, input, out, math, false)
     }
 
-    /// Dense four-token prefill control: BF16 matrix products and FP32 softmax.
-    pub fn step_four_token_prefill(
+    /// Dense prefill control: BF16 matrix products and tiled FP32 softmax.
+    pub fn step_dense_prefill(
         &mut self,
         weights: &AttentionWeights<'_>,
         input: &AttentionInput<'_>,
         out: &mut AttentionHeads,
         math: &mut Math<'_>,
     ) -> Result<()> {
-        if self.keys.len() >= 4 {
+        if self.keys.len() >= 2048 {
             return Err(RibnError::InvalidArgument(
-                "four-token attention control requires at most four keys".into(),
+                "dense attention control requires at most 2048 keys".into(),
             ));
         }
         self.step_inner(weights, input, out, math, true).map(|_| ())
@@ -340,7 +353,7 @@ impl AttentionHistory {
             let q = prepare(raw, weights.query, &rotation, math).map(bf);
             let group = h / 8;
             let (sums, denom) = if prefill {
-                self.attend_four(&q, group, math)
+                self.attend_prefill(&q, group, math)
             } else if n <= 256 {
                 self.attend_short(&q, group, math)
             } else {
@@ -350,45 +363,62 @@ impl AttentionHistory {
             let mut exp: [f32; 256] =
                 std::array::from_fn(|j| -bf(gate[j]) * std::f32::consts::LOG2_E);
             math(Pointwise::Exp2, &mut exp);
-            *head = std::array::from_fn(|j| bits(sums[j] * denom.recip() * (1. + exp[j]).recip()));
+            let inv = Pointwise::FastRecip.scalar(math, denom);
+            *head = std::array::from_fn(|j| bits(sums[j] * inv * (1. + exp[j]).recip()));
         }
         Ok(selected)
     }
 
-    // The causal prefix fits one score tile. Accumulate QK in eight-product
-    // groups, sum adjacent pairs in FP32 and round only the weights fed to PV.
-    fn attend_four(
+    // Dense prefill traverses 32-key tiles. Rescale the running numerator
+    // and four partial masses together when a new tile raises the maximum.
+    fn attend_prefill(
         &self,
         query: &[f32; 256],
         group: usize,
         math: &mut Math<'_>,
     ) -> ([f32; 256], f32) {
-        let mut p = [0.; 4];
-        let active = &mut p[..self.keys.len()];
-        for (score, keys) in active.iter_mut().zip(&self.keys) {
-            let dot = (0..256).step_by(8).fold(0., |acc, j| {
-                mma8(
-                    acc,
-                    std::array::from_fn(|i| query[j + i] * fp8_e4m3_to_f32(keys[group][j + i])),
-                )
-            });
-            *score = dot * (std::f32::consts::LOG2_E / 16.);
-        }
-        let peak = active.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        for score in &mut *active {
-            *score -= peak;
-        }
-        math(Pointwise::Exp2, active);
-        let mass = (p[0] + p[1]) + (p[2] + p[3]);
-        let weights = p.map(|x| bf(bits(x)));
-        let sums = std::array::from_fn(|j| {
-            let mut products = [0.; 8];
-            for (t, values) in self.values.iter().enumerate() {
-                products[t] = weights[t] * fp8_e4m3_to_f32(values[group][j]);
+        let mut sums = [0.; 256];
+        let mut masses = [0.; 4];
+        let mut peak = f32::NEG_INFINITY;
+        for (keys, values) in self.keys.chunks(32).zip(self.values.chunks(32)) {
+            let mut p = [0.; 32];
+            let active = &mut p[..keys.len()];
+            for (score, key) in active.iter_mut().zip(keys) {
+                let dot = (0..256).step_by(8).fold(0., |acc, j| {
+                    prefill_mma(
+                        acc,
+                        std::array::from_fn(|i| (query[j + i], fp8_e4m3_to_f32(key[group][j + i]))),
+                    )
+                });
+                *score = dot * (std::f32::consts::LOG2_E / 16.);
             }
-            mma8(0., products)
-        });
-        (sums, mass)
+            let next = active.iter().copied().fold(peak, f32::max);
+            let alpha = Pointwise::Exp2.scalar(math, peak - next);
+            peak = next;
+            for score in &mut *active {
+                *score -= peak;
+            }
+            math(Pointwise::Exp2, active);
+            for (lane, mass) in masses.iter_mut().enumerate() {
+                *mass *= alpha;
+                for base in [0, 16] {
+                    let i = base + 2 * lane;
+                    *mass += p[i] + p[i + 1] + p[i + 8] + p[i + 9];
+                }
+            }
+            let weights = p.map(|x| bf(bits(x)));
+            for (j, sum) in sums.iter_mut().enumerate() {
+                *sum *= alpha;
+                for (tile, rows) in values.chunks(8).enumerate() {
+                    let mut pairs = [(0., 0.); 8];
+                    for (i, row) in rows.iter().enumerate() {
+                        pairs[i] = (weights[tile * 8 + i], fp8_e4m3_to_f32(row[group][j]));
+                    }
+                    *sum = prefill_mma(*sum, pairs);
+                }
+            }
+        }
+        (sums, (masses[0] + masses[1]) + (masses[2] + masses[3]))
     }
 
     // The short FP8 path distributes tokens over four warps. Each keeps
@@ -572,11 +602,29 @@ mod tests {
         keys[3][0][0] = pack(1.);
         values[1][0][0] = pack(1.);
         let history = AttentionHistory::restore(keys, values, vec![[0; 128]], &[]).unwrap();
-        let (prefill, mass) = history.attend_four(&q, 0, &mut Pointwise::host);
+        let (prefill, mass) = history.attend_prefill(&q, 0, &mut Pointwise::host);
         let p = (-std::f32::consts::LOG2_E).exp2();
         assert_eq!(mass.to_bits(), ((p + p) + (p + 1.)).to_bits());
         assert_ne!(p.to_bits(), prefill[0].to_bits());
         assert_eq!(prefill[0].to_bits(), bf(bits(p)).to_bits());
+    }
+
+    #[test]
+    fn second_prefill_tile_rescales_prior_values_and_mass() {
+        let mut keys = vec![[[0; 256]; 2]; 33];
+        let mut values = keys.clone();
+        let mut q = [0.; 256];
+        q[0] = 16.;
+        keys[32][0][0] = pack(1.);
+        values[0][0][0] = pack(1.);
+        values[32][0][1] = pack(1.);
+        let history =
+            AttentionHistory::restore(keys, values, vec![[0; 128]; 8], &[[0.; 128]]).unwrap();
+        let (sum, mass) = history.attend_prefill(&q, 0, &mut Pointwise::host);
+        let p = (-std::f32::consts::LOG2_E).exp2();
+        assert!((sum[0] - p).abs() < 1e-7);
+        assert_eq!(sum[1].to_bits(), 1f32.to_bits());
+        assert!((mass - (32. * p + 1.)).abs() < 2e-6);
     }
 
     #[test]
