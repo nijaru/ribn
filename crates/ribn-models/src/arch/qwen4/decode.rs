@@ -225,6 +225,34 @@ impl AttentionHistory {
         out: &mut AttentionHeads,
         math: &mut Math<'_>,
     ) -> Result<Vec<usize>> {
+        self.step_inner(weights, input, out, math, false)
+    }
+
+    /// Four-token prefill control only. With one token per warp, each merge
+    /// factor is an unnormalized softmax weight. Round only the P*V operand.
+    pub fn step_four_token_prefill(
+        &mut self,
+        weights: &AttentionWeights<'_>,
+        input: &AttentionInput<'_>,
+        out: &mut AttentionHeads,
+        math: &mut Math<'_>,
+    ) -> Result<()> {
+        if self.keys.len() >= 4 {
+            return Err(RibnError::InvalidArgument(
+                "four-token attention control requires at most four keys".into(),
+            ));
+        }
+        self.step_inner(weights, input, out, math, true).map(|_| ())
+    }
+
+    fn step_inner(
+        &mut self,
+        weights: &AttentionWeights<'_>,
+        input: &AttentionInput<'_>,
+        out: &mut AttentionHeads,
+        math: &mut Math<'_>,
+        bf16_pv: bool,
+    ) -> Result<Vec<usize>> {
         let pos = self.keys.len();
         if pos >= 262_144 {
             return Err(RibnError::CapacityExceeded(
@@ -269,7 +297,7 @@ impl AttentionHistory {
             let q = prepare(raw, weights.query, &rotation, math).map(bf);
             let group = h / 8;
             let (sums, denom) = if n <= 256 {
-                self.attend_short(&q, group, math)
+                self.attend_short(&q, group, math, bf16_pv)
             } else {
                 self.attend(&q, group, &positions, math)
             };
@@ -283,13 +311,15 @@ impl AttentionHistory {
     }
 
     // The short FP8 path distributes tokens over four warps. Each keeps
-    // its own online softmax in FP32, with no half-rounded probabilities.
+    // its own online softmax in FP32. Decode keeps the merge in FP32 too.
     fn attend_short(
         &self,
         query: &[f32; 256],
         group: usize,
         math: &mut Math<'_>,
+        bf16_pv: bool,
     ) -> ([f32; 256], f32) {
+        debug_assert!(!bf16_pv || self.keys.len() <= 4);
         let mut peaks = [f32::NEG_INFINITY; 4];
         // Running peaks depend only on scores. Batch the independent exp2
         // operands before accumulating values in the original warp order.
@@ -326,6 +356,7 @@ impl AttentionHistory {
         let mut denom = 0.;
         for ((weight, mass), row) in factors.into_iter().zip(masses).zip(sums) {
             denom = weight.mul_add(mass, denom);
+            let weight = if bf16_pv { bf(bits(weight)) } else { weight };
             for (dst, v) in total.iter_mut().zip(row) {
                 *dst = weight.mul_add(v, *dst);
             }
@@ -446,12 +477,28 @@ mod tests {
         values[1][1][1] = pack(1.);
         let history =
             AttentionHistory::restore(keys, values, vec![[0; 128]], &[[0.; 128]]).unwrap();
-        let (sum, mass) = history.attend_short(&q, 1, &mut Pointwise::host);
+        let (sum, mass) = history.attend_short(&q, 1, &mut Pointwise::host, false);
         // Token 4 raises warp 0's maximum. Token 1 rescales only at merge.
         let p = (-1f32).exp();
         assert!((sum[0] - p).abs() < 1e-7);
         assert!((sum[1] - p).abs() < 1e-7);
         assert!((mass - (1. + 4. * p)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn four_token_prefill_rounds_the_numerator_but_not_the_mass() {
+        let mut keys = vec![[[0; 256]; 2]; 4];
+        let mut values = keys.clone();
+        let mut q = [0.; 256];
+        q[0] = 16.;
+        keys[3][0][0] = pack(1.);
+        values[1][0][0] = pack(1.);
+        let history = AttentionHistory::restore(keys, values, vec![[0; 128]], &[]).unwrap();
+        let (decode, mass) = history.attend_short(&q, 0, &mut Pointwise::host, false);
+        let (prefill, kept) = history.attend_short(&q, 0, &mut Pointwise::host, true);
+        assert_eq!(kept.to_bits(), mass.to_bits());
+        assert_ne!(decode[0].to_bits(), prefill[0].to_bits());
+        assert_eq!(prefill[0].to_bits(), bf(bits(decode[0])).to_bits());
     }
 
     #[test]

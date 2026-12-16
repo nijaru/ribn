@@ -699,6 +699,43 @@ parity was not tested at 33 tokens.
 | 4 | 0.03858 | 0.01859 | 0.01783 | 0.03944 | 0.05763 |
 | 33 | 0.23269 | 0.05703 | 0.08662 | 0.02966 | 0.11011 |
 
+### Projection controls with batched routing
+
+With the four-token `--prefill-moe` capture, both shards and both CUDA probes
+from the batched replay above, run:
+
+```sh
+cargo test --release --locked -p ribn-models --test qwen4_prefill -- \
+  --ignored --nocapture --test-threads=1 prefill_gemm_projection_controls prefill_bf16_pv_controls
+```
+
+These controls replace only the listed prompt projections. Ribn computes
+all routed sums and keeps its own GDN carry and KV. On the RTX 4090, the
+first branch mismatch without substitutions was at GDN layer 1, position 2
+(10 of 8,192 values). The first changed expert set was at layer 3, position 3.
+
+| Attention P×V weights | Restored projections | Changed sets / 160 | Prefill KL | Decode +1 | +2 | +3 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| FP32 | None | 52 | 0.01859 | 0.01783 | 0.03944 | 0.05763 |
+| FP32 | GDN | 37 | 0.00441 | 0.00768 | 0.00879 | 0.01558 |
+| FP32 | Attention | 51 | 0.01562 | 0.00908 | 0.01265 | 0.02706 |
+| Either | Both | 0 | 0 | 0 | 0.00743 | 0.01225 |
+| BF16 | None | 47 | 0.02513 | 0.01139 | 0.04569 | 0.04081 |
+| BF16 | GDN | 4 | 0.001016 | 0.001167 | 0.00887 | 0.01172 |
+
+Restoring both projections keeps all prompt branches exact. Before replacing
+those outputs, 1,892 GDN values differed across 12/120 rows. Attention
+differed in 44,195 values across 30/40 rows with FP32 weights, versus 320
+values in one row with BF16 weights. With GDN restored, the latter first
+diverged at layer 27, position 2 and changed expert selection at layer 32.
+
+The BF16 control rounds the unnormalized numerator weights only. The short
+decode algorithm assigns tokens to four warps, so the merge weights represent
+individual tokens only through four keys. This control rejects longer histories
+and leaves decode unchanged. It still misses KL < 0.001 even at prefill with
+GDN restored. Neither the smaller fixed-input error nor the exact first two
+heads with both projections restored qualifies a sequence.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**
