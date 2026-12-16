@@ -127,6 +127,14 @@ Only the new suffix is written. The position advances with the candidate
 state, never independently of the GDN and PLE histories. No sparse index
 is retained, so the state cannot continue into sparse execution.
 
+The packed base decoder advances all ten groups under one position. Its
+per-sequence allowance covers 30 recurrent histories, ten KV pairs and
+one PLE history. All groups reuse the same physical scratch. The caller
+supplies branch rows and one unpublished FP32 vocabulary row on the weight
+stream. The head reads only the last branch row, including after a prefill
+chunk. Neither the logits nor the in-place continuation are committed by
+enqueue. The caller must observe successful completion before publication.
+
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),
 [engine contracts](../crates/ribn-server/tests/server_contract.rs) and

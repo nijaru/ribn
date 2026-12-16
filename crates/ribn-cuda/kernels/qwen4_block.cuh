@@ -48,20 +48,23 @@ __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); 
 
 // One Q6_K block per gate. Each half of a Q8 group gets its own
 // binary16-rounded scale before the two integer dots are combined.
+__device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
+    int dots[2] = {};
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        int lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
+        int hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
+        dots[j / 16] += q[g].values[j] * ((lo | (hi << 4)) - 32);
+    }
+    float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
+    float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
+    return fmaf(q[g].scale, fmaf(a, float(dots[0]), c * dots[1]), acc);
+}
+
 __device__ float hc_gate(const Byte *b, const Q8 *q) {
     float acc = 0;
-    for (int g = 0; g < 8; ++g) {
-        int dots[2] = {};
-#pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            int lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
-            int hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
-            dots[j / 16] += q[g].values[j] * ((lo | (hi << 4)) - 32);
-        }
-        float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
-        float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
-        acc = fmaf(q[g].scale, fmaf(a, float(dots[0]), c * dots[1]), acc);
-    }
+    for (int g = 0; g < 8; ++g)
+        acc = q6_accumulate(b, q, g, acc);
     return 1.f / (1.f + expf(-rounded(acc)));
 }
 
@@ -181,5 +184,42 @@ extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int spli
         int j = (row * 4 + b) * Hidden + i;
         state[j] = __float2bfloat16_rn(fmaf(inject[row * 4 + b], v, __bfloat162float(state[j])));
     }
+}
+// The final mixer has no injection logits and its Q8 up projection
+// accumulates eight groups in order, unlike split Q8 block projections.
+extern "C" __global__ void q4_head_mix(const Byte *up, const Q8 *q, const BF *norm, BF *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float v[4];
+    for (int b = 0; b < 4; ++b) {
+        int j = b * Hidden + i;
+        float acc = 0;
+        for (int g = 0; g < 8; ++g) {
+            const Byte *w = up + (j * 8 + g) * 34;
+            int dot = 0;
+#pragma unroll
+            for (int t = 0; t < 32; ++t)
+                dot += int8_t(w[2 + t]) * q[g].values[t];
+            acc = fmaf(q[g].scale * fp16(w), float(dot), acc);
+        }
+        float gate = 1.f / (1.f + expf(-rounded(acc)));
+        v[b] = __fmul_rn(__bfloat162float(norm[j]), gate);
+    }
+    out[i] = __float2bfloat16_rn(((v[0] + v[1]) + (v[2] + v[3])) * 0.25f);
+}
+
+// Four interleaved partials per vocabulary row. Add in lane order before
+// rounding to BF16 and widening to the public FP32 score representation.
+extern "C" __global__ void q4_vocab(const Byte *weights, const Q8 *q, float *out) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x, row = tid / 4, lane = tid % 4;
+    float acc = 0;
+    for (int k = 0; k < 8; ++k) {
+        const Byte *w = weights + (row * 8 + k) * 210;
+        acc = q6_accumulate(w, q + 8*k, lane, acc);
+        acc = q6_accumulate(w, q + 8*k, lane+4, acc);
+    }
+    float total = acc;
+    for (int i = 1; i < 4; ++i)
+        total += __shfl_sync(0xffffffff, acc, i, 4);
+    if (!lane) out[row] = rounded(total);
 }
 } // namespace qwen4

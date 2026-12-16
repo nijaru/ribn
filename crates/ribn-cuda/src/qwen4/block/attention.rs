@@ -32,16 +32,29 @@ impl<'a> Attention<'a> {
     }
 }
 
+pub(super) struct Kv {
+    keys: CudaSlice<u8>,
+    values: CudaSlice<u8>,
+}
+impl Kv {
+    pub(super) const BYTES: usize = 2 * KV;
+    pub(super) fn new(blocks: &Blocks<'_>) -> Result<Self> {
+        Ok(Self {
+            keys: blocks.stream.alloc_zeros(KV).map_err(error)?,
+            values: blocks.stream.alloc_zeros(KV).map_err(error)?,
+        })
+    }
+}
+
 /// One private candidate history. Position counts complete rows, not bytes.
 pub struct GroupState {
     prefix: PrefixState,
-    keys: CudaSlice<u8>,
-    values: CudaSlice<u8>,
+    kv: Kv,
     position: usize,
 }
 
 impl GroupState {
-    pub const DEVICE_BYTES: usize = PrefixState::DEVICE_BYTES + 2 * KV;
+    pub const DEVICE_BYTES: usize = PrefixState::DEVICE_BYTES + Kv::BYTES;
     #[must_use]
     pub fn position(&self) -> usize {
         self.position
@@ -67,17 +80,22 @@ impl<'a> HybridGroup<'a> {
         Self(prefix)
     }
 
+    pub(super) fn blocks(&self) -> &Blocks<'a> {
+        &self.0.blocks
+    }
+    pub(super) fn blocks_mut(&mut self) -> &mut Blocks<'a> {
+        &mut self.0.blocks
+    }
+
     pub fn reset(&self, allowance: usize) -> Result<GroupState> {
         if allowance < GroupState::DEVICE_BYTES {
             return Err(RibnError::OutOfMemory(
                 "insufficient Qwen4 group history allowance".into(),
             ));
         }
-        let stream = &self.0.blocks.stream;
         Ok(GroupState {
             prefix: self.0.reset(PrefixState::DEVICE_BYTES)?,
-            keys: stream.alloc_zeros(KV).map_err(error)?,
-            values: stream.alloc_zeros(KV).map_err(error)?,
+            kv: Kv::new(&self.0.blocks)?,
             position: 0,
         })
     }
@@ -92,23 +110,28 @@ impl<'a> HybridGroup<'a> {
     ) -> Result<GroupState> {
         let end = end_position(prior.position, tokens.len())?;
         prior.prefix = self.0.enqueue(prior.prefix, tokens, branches)?;
-        self.0.blocks.attend(&mut prior, branches, tokens.len())?;
+        self.0
+            .blocks
+            .attend(0, &mut prior.kv, prior.position, branches)?;
         prior.position = end;
         Ok(prior)
     }
 }
 
 impl Blocks<'_> {
-    fn attend(
+    pub(super) fn attend(
         &mut self,
-        history: &mut GroupState,
+        group: usize,
+        history: &mut Kv,
+        position: usize,
         state: &mut CudaSlice<u16>,
-        rows: usize,
     ) -> Result<()> {
+        let rows = state.len() / 8192;
+        let layer = group * 4 + 3;
         let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
-        self.mix(3, state, rows, split, false)?;
-        let w = &self.dense;
-        let start = i32::try_from(history.position).unwrap();
+        self.mix(layer, state, rows, split, false)?;
+        let w = &self.banks[group].dense;
+        let start = i32::try_from(position).unwrap();
         let n = i32::try_from(rows).unwrap();
         // SAFETY: prefix validated the row count and stream of the inseparable
         // history and branches. 9216 projected elements fit the GDN workspace
@@ -183,7 +206,7 @@ impl Blocks<'_> {
                 );
             }
         }
-        self.finish(3, state, rows, split)
+        self.finish(layer, state, rows, split)
     }
 }
 

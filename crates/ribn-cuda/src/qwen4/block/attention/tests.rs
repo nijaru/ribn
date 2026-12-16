@@ -31,7 +31,7 @@ fn step(engine: &mut HybridGroup<'_>, prior: GroupState, dir: &Path, n: usize) -
     assert_eq!(next.position(), start + n);
     let heads = &engine.0.blocks.heads;
     if dir.ends_with("decode") {
-        for (name, buf) in [("kc", &next.keys), ("vc", &next.values)] {
+        for (name, buf) in [("kc", &next.kv.keys), ("vc", &next.kv.values)] {
             check(
                 &dir.join(format!("{start}-{name}")),
                 buf,
@@ -76,13 +76,13 @@ fn fill_context(engine: &mut HybridGroup<'_>, mut state: GroupState, root: &Path
     stream.synchronize().unwrap();
     check(
         &root.join("decode/6-kc"),
-        &state.keys,
+        &state.kv.keys,
         7 * 512,
         u8::to_le_bytes,
     );
     check(
         &root.join("decode/6-vc"),
-        &state.values,
+        &state.kv.values,
         7 * 512,
         u8::to_le_bytes,
     );
