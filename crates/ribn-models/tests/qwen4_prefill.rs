@@ -1724,11 +1724,13 @@ fn split_then_decode() {
 #[test]
 #[ignore = "both packed shards; host math only"]
 fn failed_prefill_discards_partial_history() {
-    use ribn_models::arch::qwen4::sequence::{PrefillKernels, Sequence};
-    struct MissingScores;
+    use ribn_models::arch::qwen4::sequence::{Model, PrefillKernels};
+    #[derive(Default)]
+    struct MissingScores(Vec<Hidden>);
     impl PrefillKernels for MissingScores {
-        fn router(&mut self, _: &Router, _: &[Hidden]) -> Vec<[f32; 256]> {
+        fn router(&mut self, _: &Router, inputs: &[Hidden]) -> Vec<[f32; 256]> {
             // Layer zero has already written its convolution and GDN state.
+            self.0.extend_from_slice(inputs);
             vec![]
         }
         fn ple(&mut self, _: &[Hidden], _: &[Hidden]) -> Vec<u16> {
@@ -1738,27 +1740,36 @@ fn failed_prefill_discards_partial_history() {
             unreachable!()
         }
     }
-    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
-    let table = ple_table().unwrap();
-    let model = Sequence::new(&mut shard, &table).unwrap();
-    let err = model
-        .prefill(&[100, 297], &mut MissingScores, &mut Pointwise::host)
-        .err()
-        .unwrap();
+    let shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let mut weights = Model::load(shard, ple_table().unwrap()).unwrap();
+    let mut attempt = || {
+        let sequence = weights.sequence();
+        assert_eq!(sequence.position(), 0);
+        let mut probe = MissingScores::default();
+        let err = sequence
+            .prefill(&[100, 297], &mut probe, &mut Pointwise::host)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(err, ribn_core::RibnError::InvalidArgument(ref msg) if msg.contains("router row count"))
+        );
+        assert_eq!(probe.0.len(), 2);
+        probe.0
+    };
+    let first = attempt();
     assert!(
-        matches!(err, ribn_core::RibnError::InvalidArgument(ref msg) if msg.contains("router row count"))
+        first == attempt(),
+        "partial GDN history leaked into the next request"
     );
-    let reset = Sequence::new(&mut shard, &table).unwrap();
-    assert_eq!(reset.position(), 0);
 }
 
 fn check_model(capture: &std::path::Path, schedule: &[usize]) {
-    use ribn_models::arch::qwen4::sequence::Sequence;
-    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
-    let table = ple_table().unwrap();
+    use ribn_models::arch::qwen4::sequence::Model;
+    let shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let mut weights = Model::load(shard, ple_table().unwrap()).unwrap();
     let prompt: usize = schedule.iter().sum();
     with_probe(|math| {
-        let mut model = Sequence::new(&mut shard, &table).unwrap();
+        let mut model = weights.sequence();
         let mut pos = 0;
         for &n in schedule {
             let tokens: Vec<_> = (pos..pos + n).map(seq_token).collect();

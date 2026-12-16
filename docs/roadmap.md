@@ -100,9 +100,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    one-shot 64-row reference differs. A [capture-free example](../benchmarks/qwen4-qualification.md#capture-free-greedy-generation)
    now generates raw token IDs from the packed shards. [Parallel CPU projections](../benchmarks/qwen4-qualification.md#packed-cpu-projection-timing)
    reduced the ten-token example's median wall time from 46.22 to 26.82 s.
-   Next test retaining non-routed layer weights across calls, measuring
-   startup, memory and decode time against the schedule-matched head-only
-   gate. Per-call loading and external CUDA probes still block serving.
+   [Resident block weights](../benchmarks/qwen4-qualification.md#resident-block-weights)
+   cut median decode from 2.02 to 1.13 s at 1.45 GiB additional peak RSS.
+   Next batch independent GDN head operations to reduce synchronous
+   pointwise probe calls. Measure decode time and keep both head-only
+   schedules exact. Routed expert reads and external probes remain.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

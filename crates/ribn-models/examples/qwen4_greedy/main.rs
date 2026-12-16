@@ -2,7 +2,7 @@
 mod probes;
 
 use ribn_core::{Result, RibnError, SamplingParams, sample_from_logits};
-use ribn_models::arch::qwen4::{sequence::Sequence, shard::Shard};
+use ribn_models::arch::qwen4::{sequence::Model, shard::Shard};
 use std::num::NonZeroUsize;
 
 // tokenizer.ggml.eos_token_id, not the PLE n-gram boundary.
@@ -50,10 +50,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if tokens.len() == 64 {
         std::env::var_os("RIBN_QWEN4_FP8").ok_or("missing RIBN_QWEN4_FP8")?;
     }
-    let mut shard =
+    let shard =
         Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").ok_or("missing RIBN_QWEN4_SHARD")?)?;
     let table = probes::ple_table()?;
-    let model = Sequence::new(&mut shard, &table)?;
+    let mut weights = Model::load(shard, table)?;
+    let model = weights.sequence();
     let ids = probes::with_probe(|math| {
         let (model, head) = probes::prefill(model, &tokens, math)?;
         generate((model, head.logits), limit, |model, token| {

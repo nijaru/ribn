@@ -5,7 +5,7 @@ use super::{
     Math, Pointwise,
     decode::{AttentionHistory, Matrix, convolve, gate_core, recurrent},
     experts::{
-        Branches, Hidden, Mixer, OutputHead, Router, combine, combine_prefill, inject,
+        Branches, Expert, Hidden, Mixer, OutputHead, Router, combine, combine_prefill, inject,
         prefill_routed_update,
     },
     ple::{Ple, PleState},
@@ -30,12 +30,26 @@ pub struct Head {
     pub logits: Vec<f32>,
 }
 
-enum Layer {
+struct Block {
+    attention: Mixer,
+    feed_forward: Mixer,
+    router: Router,
+    shared: Expert,
+    projection: Projection,
+}
+
+enum Projection {
+    Gdn(GdnProjections),
+    Attention(AttentionProjections),
+}
+
+enum Layer<'a> {
     Gdn {
+        proj: &'a GdnProjections,
         history: Box<[[f32; 8192]; 3]>,
         carry: Box<[Matrix; 32]>,
     },
-    Attention(Box<AttentionHistory>),
+    Attention(&'a AttentionProjections, Box<AttentionHistory>),
 }
 
 // Construct one row at a time: a layer's carry alone is 2 MiB.
@@ -48,38 +62,81 @@ fn boxed_rows<T, const N: usize>(row: impl FnMut() -> T) -> Box<[T; N]> {
         .unwrap()
 }
 
-pub struct Sequence<'a> {
-    shard: &'a mut Shard,
-    table: &'a HostTable,
+/// Resident non-routed weights for the pinned pair. Token embeddings and
+/// selected experts are still read from the shard as needed.
+pub struct Model {
+    shard: Shard,
+    table: HostTable,
     ple: Ple,
-    ple_state: PleState,
     head: OutputHead,
-    layers: [Layer; 40],
-    position: usize,
+    blocks: Vec<Block>,
 }
 
-impl<'a> Sequence<'a> {
-    pub fn new(shard: &'a mut Shard, table: &'a HostTable) -> Result<Self> {
+impl Model {
+    pub fn load(mut shard: Shard, table: HostTable) -> Result<Self> {
+        let mut blocks = Vec::with_capacity(40);
+        for layer in 0..40 {
+            blocks.push(Block {
+                attention: Mixer::attention(&mut shard, layer)?,
+                feed_forward: Mixer::feed_forward(&mut shard, layer)?,
+                router: Router::load(&mut shard, layer)?,
+                shared: shard.expert(layer, None)?,
+                projection: if layer % 4 == 3 {
+                    Projection::Attention(AttentionProjections::load(&mut shard, layer)?)
+                } else {
+                    Projection::Gdn(GdnProjections::load(&mut shard, layer)?)
+                },
+            });
+        }
         Ok(Self {
-            ple: Ple::load(shard)?,
-            head: OutputHead::load(shard)?,
+            ple: Ple::load(&mut shard)?,
+            head: OutputHead::load(&mut shard)?,
             shard,
             table,
-            ple_state: PleState::default(),
-            layers: std::array::from_fn(|i| {
-                if i % 4 == 3 {
-                    Layer::Attention(Box::default())
-                } else {
-                    Layer::Gdn {
-                        history: boxed_rows(|| std::array::from_fn(|_| 0.)),
-                        carry: boxed_rows(|| std::array::from_fn(|_| [0.; 128])),
-                    }
-                }
-            }),
-            position: 0,
+            blocks,
         })
     }
 
+    /// Start from empty histories, including after a failed forward. The
+    /// mutable shard cursor permits one live request at a time.
+    pub fn sequence(&mut self) -> Sequence<'_> {
+        Sequence {
+            shard: &mut self.shard,
+            table: &self.table,
+            ple: &self.ple,
+            head: &self.head,
+            ple_state: PleState::default(),
+            layers: self
+                .blocks
+                .iter()
+                .map(|block| {
+                    let cache = match &block.projection {
+                        Projection::Attention(proj) => Layer::Attention(proj, Box::default()),
+                        Projection::Gdn(proj) => Layer::Gdn {
+                            proj,
+                            history: boxed_rows(|| std::array::from_fn(|_| 0.)),
+                            carry: boxed_rows(|| std::array::from_fn(|_| [0.; 128])),
+                        },
+                    };
+                    (block, cache)
+                })
+                .collect(),
+            position: 0,
+        }
+    }
+}
+
+pub struct Sequence<'a> {
+    shard: &'a mut Shard,
+    table: &'a HostTable,
+    ple: &'a Ple,
+    ple_state: PleState,
+    head: &'a OutputHead,
+    layers: Vec<(&'a Block, Layer<'a>)>,
+    position: usize,
+}
+
+impl Sequence<'_> {
     #[must_use]
     pub fn position(&self) -> usize {
         self.position
@@ -117,7 +174,7 @@ impl<'a> Sequence<'a> {
             .iter()
             .map(|&token| Ok([self.shard.embedding(token)?; 4]))
             .collect::<Result<_>>()?;
-        for (layer, cache) in self.layers.iter_mut().enumerate() {
+        for (layer, (block, cache)) in self.layers.iter_mut().enumerate() {
             if layer == 1 {
                 if let Some(k) = &mut kernels
                     && batch == DenseBatch::Unsplit
@@ -137,25 +194,19 @@ impl<'a> Sequence<'a> {
                     }
                 }
             }
-            let (inputs, injects) =
-                mix(&Mixer::attention(self.shard, layer)?, &states, batch, math)?;
+            let (inputs, injects) = mix(&block.attention, &states, batch, math)?;
             let fp8 = kernels
                 .as_mut()
                 .filter(|_| tokens.len() == 64)
                 .map(|k| k.fp8());
-            let updates = cache.project(self.shard, layer, &inputs, fp8, math)?;
+            let updates = cache.project(&inputs, fp8, math)?;
             for ((state, output), add) in states.iter_mut().zip(&updates).zip(injects) {
                 inject(state, output, add);
             }
-            let (inputs, injects) = mix(
-                &Mixer::feed_forward(self.shard, layer)?,
-                &states,
-                batch,
-                math,
-            )?;
-            let router = Router::load(self.shard, layer)?;
-            let shared = self.shard.expert(layer, None)?;
-            let scores = kernels.as_mut().map(|k| k.router(&router, &inputs));
+            let (inputs, injects) = mix(&block.feed_forward, &states, batch, math)?;
+            let router = &block.router;
+            let shared = &block.shared;
+            let scores = kernels.as_mut().map(|k| k.router(router, &inputs));
             if let Some(rows) = &scores
                 && rows.len() != inputs.len()
             {
@@ -176,11 +227,11 @@ impl<'a> Sequence<'a> {
                         let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit());
                         std::array::from_fn(|j| bits(gate.mul_add(bf(shared[i][j]), bf(update[j]))))
                     } else {
-                        combine_prefill(x, batch, &routing, &shared, math, load)?
+                        combine_prefill(x, batch, &routing, shared, math, load)?
                     }
                 } else {
                     let routing = router.dispatch(x, math)?;
-                    combine(x, &routing, &shared, math, load)?
+                    combine(x, &routing, shared, math, load)?
                 };
                 inject(state, &update, add);
             }
@@ -207,19 +258,20 @@ fn mix(
         .collect()
 }
 
-impl Layer {
+impl Layer<'_> {
     fn project(
         &mut self,
-        shard: &mut Shard,
-        layer: usize,
         inputs: &[Hidden],
         mut fp8: Option<&mut dyn Gemm>,
         math: &mut Math<'_>,
     ) -> Result<Vec<Hidden>> {
         let batch = DenseBatch::for_rows(inputs.len());
         match self {
-            Self::Gdn { history, carry } => {
-                let proj = GdnProjections::load(shard, layer)?;
+            Self::Gdn {
+                proj,
+                history,
+                carry,
+            } => {
                 if let [x] = inputs {
                     let mut heads = [[0; 128]; 32];
                     recurrent(
@@ -233,11 +285,10 @@ impl Layer {
                     );
                     Ok(vec![proj.output(&heads)?])
                 } else {
-                    gdn_prefill(&proj, inputs, history, carry, math, fp8)
+                    gdn_prefill(proj, inputs, history, carry, math, fp8)
                 }
             }
-            Self::Attention(hist) => {
-                let proj = AttentionProjections::load(shard, layer)?;
+            Self::Attention(proj, hist) => {
                 let rows = if let Some(gemm) = &mut fp8 {
                     proj.fp8_inputs(*gemm, inputs)?
                 } else {

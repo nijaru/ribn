@@ -936,9 +936,9 @@ The synchronous sequence owns all 30 GDN carries and convolution histories,
 ten attention histories, PLE history and position. Each call consumes the
 old sequence and returns its successor only on success. The host-only
 failure check supplies missing router rows after layer zero updates its
-GDN state, then opens a fresh sequence at position zero. This is not a
-serving executor: it reloads layer weights on each call and still relies
-on external probes for device arithmetic.
+GDN state, then opens a fresh sequence on the same loaded model. It checks
+that the position resets and the two first-layer router inputs repeat
+exactly. The model still relies on external probes for device arithmetic.
 
 ### Capture-free greedy generation
 
@@ -1004,10 +1004,37 @@ totals or a serving latency prediction.
 Each step issued 750 non-routed matrix reads (1,649,676,800 bytes) and
 960 routed reads (545,259,520 bytes). These are requested bytes, not
 physical disk traffic. The 5,581 pointwise calls per step include device
-work, not just IPC. Neither count includes initial loading. Test retaining
-the non-routed matrices before caching experts: the former repeat on every
-step, while the expert set depends on the token. Measure memory and startup
-cost as well as decode time.
+work, not just IPC. Neither count includes initial loading.
+
+### Resident block weights
+
+[Model::load](../crates/ribn-models/src/arch/qwen4/sequence.rs) reads the
+40 blocks' mixers, projections, routers and shared experts once. Each
+`Model::sequence` borrows those weights and starts with empty histories.
+The shard cursor permits one sequence at a time. Token embeddings, PLE
+table rows and selected experts remain on demand. This moves 750 matrix
+reads (1.65 GB requested) per forward call to model loading; it does not
+remove the 960 routed reads per decode step.
+
+Repeat the ten-token timing above against `e9758fc` on the same host.
+Three interleaved release runs per version produced identical IDs. Median
+process time fell **from 27.15 to 19.92 s** (ranges 24.66–31.39 and
+19.84–20.66 s). Median Linux peak RSS from `wait4` rose from 0.51 to
+1.96 GiB. This is not aggregate machine memory, filesystem cache or VRAM.
+The 32+32 and one-shot 64-row schedules each retained exact mixed rows
+and all 993,280 logits.
+
+Separate runs with monotonic timers in the example measured these medians:
+
+| Interval | Reload per call | Resident |
+| --- | ---: | ---: |
+| Main entry to empty sequence ready (3 runs) | 0.245 s | 0.762 s |
+| Main entry to first prefill head (3 runs) | 10.34 s | 10.13 s |
+| Individual decode call (27 steps) | 2.02 s | 1.13 s |
+
+The extra upfront loading was visible before starting the probes. The
+small first-head difference does not establish a prefill speedup. These
+are single-request reference timings, not server throughput.
 
 ### Fixed-input boundary replay
 
