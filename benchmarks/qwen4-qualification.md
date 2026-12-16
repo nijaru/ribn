@@ -972,6 +972,43 @@ cover feedback, ties, budget and EOS. The 32+32 teacher-forced regression
 remained bit-exact with the shared adapters; the free-running text was
 not compared against an independent generator.
 
+### Packed CPU projection timing
+
+On the i9-13900KF and RTX 4090, parallelizing independent packed output
+rows cut median process time from **46.22 to 26.82 seconds** for the
+ten-token example above. This uses more CPU parallelism, not faster GPU
+kernels. Each dot keeps its original accumulation order. Both the 32+32
+and one-shot 64-row checks still matched every mixed row and logit.
+
+Build the release example at `2b2d7c8` and with the indexed Rayon row
+collection, using the same shards and probes. Run the executable directly
+with `10 760 6511 314 9338 369`, leaving `RAYON_NUM_THREADS` unset.
+Time process launch through exit, including loading, prefill, nine decode
+calls and probe teardown. Check all ten output IDs. Runs were serialized
+and interleaved on the same host without flushing the filesystem cache.
+Serial times were 48.65, 46.22 and 46.03 s; parallel times were 26.82,
+33.21 and 26.73 s. Two additional eight-thread runs took 27.61 and
+24.22 s, too little evidence to prescribe a pool size.
+
+Separate instrumented runs timed the synchronous calls inside each of
+nine decode steps. The table reports medians in milliseconds, not additive
+totals or a serving latency prediction.
+
+| Timed region | Serial | Parallel |
+| --- | ---: | ---: |
+| Entire model decode call | 3,664 | 1,983 |
+| Packed projections, including routed Q4 down | 2,752 | 867 |
+| Matrix seek, allocation and read | 368 | 469 |
+| Pointwise callback, including pipe round trip | 249 | 203 |
+
+Each step issued 750 non-routed matrix reads (1,649,676,800 bytes) and
+960 routed reads (545,259,520 bytes). These are requested bytes, not
+physical disk traffic. The 5,581 pointwise calls per step include device
+work, not just IPC. Neither count includes initial loading. Test retaining
+the non-routed matrices before caching experts: the former repeat on every
+step, while the expert set depends on the token. Measure memory and startup
+cost as well as decode time.
+
 ### Fixed-input boundary replay
 
 To isolate state propagation, start each layer from its captured **input**

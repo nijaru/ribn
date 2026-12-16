@@ -18,6 +18,7 @@ license = "Apache-2.0"
 repository = "https://github.com/nijaru/ribn"
 
 [workspace.dependencies]
+rayon = "1.12"
 llguidance = "1.9.1"
 safetensors = { version = "0.8.0", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -98,10 +98,11 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    [32+32 prefill calls](../benchmarks/qwen4-qualification.md#separate-prefill-calls)
    and three decode calls matched the same-split reference exactly. The
    one-shot 64-row reference differs. A [capture-free example](../benchmarks/qwen4-qualification.md#capture-free-greedy-generation)
-   now generates raw token IDs from the packed shards. Next measure repeated
-   weight reads and probe traffic during decode to choose the first loading
-   or in-process execution change. Keep the schedule-matched head-only gate.
-   Layer loading per call and external CUDA probes still block serving.
+   now generates raw token IDs from the packed shards. [Parallel CPU projections](../benchmarks/qwen4-qualification.md#packed-cpu-projection-timing)
+   reduced the ten-token example's median wall time from 46.22 to 26.82 s.
+   Next test retaining non-routed layer weights across calls, measuring
+   startup, memory and decode time against the schedule-matched head-only
+   gate. Per-call loading and external CUDA probes still block serving.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

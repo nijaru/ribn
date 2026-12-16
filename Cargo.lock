@@ -1109,6 +1109,7 @@ dependencies = [
 name = "ribn-models"
 version = "0.0.0"
 dependencies = [
+ "rayon",
  "ribn-core",
  "serde",
  "serde_json",
