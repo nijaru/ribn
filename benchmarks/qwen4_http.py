@@ -5,7 +5,19 @@ from http.client import HTTPConnection
 
 PROMPT = "The capital of France is"
 IDS = [760, 6511, 314, 9338, 369]
-EXPECTED = " Paris. The capital of Germany is Berlin. The"
+PIECES = [
+    " Paris",
+    ".",
+    " The",
+    " capital",
+    " of",
+    " Germany",
+    " is",
+    " Berlin",
+    ".",
+    " The",
+]
+EXPECTED = "".join(PIECES)
 
 
 def post(prompt, *, path="completions", status=200, **options):
