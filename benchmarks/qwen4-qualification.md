@@ -777,7 +777,7 @@ position; this control does not cover 33-token prefill.
 ### Four-token chunk replay
 
 **Passed without intermediate substitutions.** On the same RTX 4090 with
-CUDA 13.4.92, `four_token_chunk_then_decode` matched all four mixed rows
+CUDA 13.4.92, `chunk_then_decode` matched all four mixed rows
 and all 993,280 logits bit for bit (KL 0 at positions 3–6). The capture
 directory contained only `input.json`, four reference mixed rows and four
 logit rows. Ribn started from empty state, used the batched router and
@@ -793,7 +793,7 @@ use the four-token `forward` settings (`--prefill-tail 4`).
 cargo test --release --locked -p ribn-models --test qwen4_prefill \
   prefill_projection_stages -- --ignored --exact --nocapture
 cargo test --release --locked -p ribn-models --test qwen4_prefill \
-  four_token_chunk_then_decode -- --ignored --exact --nocapture
+  chunk_then_decode -- --ignored --exact --nocapture
 ```
 
 The [chunk calculation](../crates/ribn-models/src/arch/qwen4/prefill.rs)
@@ -812,6 +812,42 @@ in 113 cases and the chunk replay in 16. Worst per-layer carry relative L2
 against FP64 was 1.12e-7 for recurrence and 4.39e-7 for the chunk. Retain
 the recurrent accuracy oracle. The chunk result covers a single four-token
 prompt from reset, not a second chunk, general generation or throughput.
+
+### Crossing the 32-token chunk boundary
+
+**Passed without intermediate substitutions.** On the same pinned GGUF,
+RTX 4090 and CUDA 13.4.92, `chunk_then_decode` matched all four mixed rows
+and 993,280 logits bit for bit (KL 0 at positions 32–35). Ribn started from
+reset and used only the token history and expected heads. The independent
+33-token stage capture reproduced those same heads byte for byte. The
+four-token regression passed again with the same binaries.
+
+To reproduce, rebuild both CUDA probes and repeat the two commands above.
+Use `--prefill-moe 33` for `prefill_projection_stages` and `--prompt-tokens 33`
+for `chunk_then_decode`, each on a fresh pinned source tree with
+`--prefill-tail 4`. The GEMM probe now also takes BF16 inputs and expanded
+PLE weights for the 8,192-row key and 2,048-row value projections. It does
+not read model files or captures.
+
+- **GDN:** The one-token tail uses the first chunk's carry for both key
+  prediction and query readout. All 4,055,040 BF16 core values and
+  15,728,640 FP32 terminal carry values matched on fixed inputs.
+- **Attention:** The second 32-key tile rescales the running numerator and
+  softmax mass together. Using the device fast reciprocal removed the last
+  three BF16 head differences. All ten layers matched both the prompt heads
+  and projections and the three continued projections.
+- **Dense projections and PLE:** The 33-row batch uses unsplit Q8 reductions
+  and BF16 GEMMs for PLE rather than the short-batch projection order.
+  With sequential INT8 accumulation in decode, positions 32–34 matched but
+  position 35 failed (KL 0.0498). The first difference was 11 branch values
+  after PLE, before layer 1 attention. Interleaving each vector's two halves
+  and reducing 16 lane totals before scaling closed the gap.
+
+The recurrent oracle was closer to FP64 for 1,862 of 2,077 disputed core
+values, the chunk path for 215. Worst per-layer carry relative L2 was
+4.55e-7 and 7.04e-7 respectively. Keep recurrence as the accuracy oracle.
+This test covers one full chunk and a one-token tail, not a second full
+chunk, sparse attention, independent model accuracy or serving readiness.
 
 ### Fixed-input boundary replay
 

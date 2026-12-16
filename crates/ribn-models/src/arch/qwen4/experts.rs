@@ -5,6 +5,7 @@ use super::packed::{
     Activation, Format, down_q4, prefill_down_q4, prefill_iq4_xs, quantize, quantize_with, round,
     tree_sum,
 };
+use super::projections::DenseBatch;
 use super::shard::{Kind, Shard};
 use super::{Math, Pointwise};
 use ribn_core::dtype::{bf16_to_f32 as bf, f32_to_bf16 as bits};
@@ -22,11 +23,7 @@ pub fn inject(state: &mut Branches, update: &Hidden, weights: [f32; 4]) {
     }
 }
 
-pub(super) fn normalize(state: &Branches, weights: &[f32]) -> Vec<u16> {
-    normalize_with(state, weights, &mut Pointwise::host)
-}
-
-fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<'_>) -> Vec<u16> {
+pub(super) fn normalize_with(state: &Branches, weights: &[f32], math: &mut Math<'_>) -> Vec<u16> {
     let mut inv = state.each_ref().map(|branch| {
         // Match the grouped RMS reduction before BF16 and Q8 rounding:
         // eight channels per lane, 32 lanes per warp, then four warp pairs.
@@ -104,8 +101,19 @@ impl Mixer {
     }
 
     pub fn mix_with(&self, state: &Branches, math: &mut Math<'_>) -> Result<(Hidden, [f32; 4])> {
+        self.mix_batch(state, DenseBatch::Short, math)
+    }
+
+    pub fn mix_batch(
+        &self,
+        state: &Branches,
+        batch: DenseBatch,
+        math: &mut Math<'_>,
+    ) -> Result<(Hidden, [f32; 4])> {
         let normalized = normalize_with(state, &self.norm, math);
-        let raw = Format::Q8(16).project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
+        let raw = batch
+            .q8(16)
+            .project(&self.down_inject_q8, &quantize(&normalized)?, 260)?;
         let mut inject = std::array::from_fn(|i| raw[256 + i] * 0.25);
         math(Pointwise::Sigmoid, &mut inject);
         let inject = inject.map(|x| 2. * x);
@@ -337,8 +345,14 @@ pub struct Expert {
     pub down: Vec<u8>,
 }
 impl Expert {
-    fn forward(&self, x: &[Activation], shared: bool, math: &mut Math<'_>) -> Result<Vec<f32>> {
-        let first = if shared { Format::Q8(8) } else { Format::Iq4Xs };
+    fn forward(
+        &self,
+        x: &[Activation],
+        shared_batch: Option<DenseBatch>,
+        math: &mut Math<'_>,
+    ) -> Result<Vec<f32>> {
+        let shared = shared_batch.is_some();
+        let first = shared_batch.map_or(Format::Iq4Xs, |batch| batch.q8(8));
         let mut gate = first.project(&self.gate, x, 512)?;
         let up = first.project(&self.up, x, 512)?;
         // Shared dense SiLU divides directly. Routed SwiGLU rounds the
@@ -382,7 +396,7 @@ impl Expert {
     /// Prefill shared expert on a decoded hidden row.
     pub fn shared_prefill(&self, x: &Hidden, math: &mut Math<'_>) -> Result<Vec<f32>> {
         let activation = quantize(x)?;
-        self.forward(&activation, true, math)
+        self.forward(&activation, Some(DenseBatch::Short), math)
     }
 
     /// Decode a routed expert's BF16 activation with the direct `Q4_K` kernel arithmetic.
@@ -434,12 +448,13 @@ pub fn prefill_routed_update(
 /// are combined once in order with the prefill kernel's rounding.
 pub fn combine_prefill(
     x: &Hidden,
+    batch: DenseBatch,
     routing: &Routing,
     shared: &Expert,
     math: &mut Math<'_>,
     mut load: impl FnMut(usize) -> Result<Expert>,
 ) -> Result<Hidden> {
-    let shared_out = shared.shared_prefill(x, math)?;
+    let shared_out = shared.forward(&quantize(x)?, Some(batch), math)?;
     let routed = prefill_routed_update(x, routing, math, &mut load)?;
     let gate = Pointwise::Sigmoid.scalar(math, routing.shared_logit);
     Ok(std::array::from_fn(|i| {
@@ -455,11 +470,11 @@ pub fn combine(
     mut load: impl FnMut(usize) -> Result<Expert>,
 ) -> Result<Hidden> {
     let act = quantize(x)?;
-    let shared = shared.forward(&act, true, math)?;
+    let shared = shared.forward(&act, Some(DenseBatch::Short), math)?;
     let act = quantize_with(x, true)?;
     let mut routed = [[0.; 2048]; 2];
     for (rank, (id, weight)) in routing.experts.into_iter().enumerate() {
-        let values = load(id)?.forward(&act, false, math)?;
+        let values = load(id)?.forward(&act, None, math)?;
         for (dst, v) in routed[rank % 2].iter_mut().zip(values) {
             *dst += weight * v;
         }

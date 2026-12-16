@@ -88,16 +88,15 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
    matches shared outputs, expert rows and routed sums with captured routing
    across all 40 layers. Decode from reset matches branch states and all
    1,738,240 logits at seven positions exactly with CUDA pointwise math.
-   [Four-token chunk replay](../benchmarks/qwen4-qualification.md#four-token-chunk-replay)
-   now matches 993,280 logits at prefill and three teacher-forced positions
-   without restoring intermediate values. This depends on CUDA pointwise math,
-   cuBLASLt routing and matching the reference's split-FP16 arithmetic. The
-   recurrent oracle stays authoritative: it was closer to FP64 for 113 of
-   129 disputed core values. The [33-token control](../benchmarks/qwen4-qualification.md#batched-prefill-router-replay)
-   still fails with recurrent GDN and decode attention. Next cross the 32-token
-   chunk boundary: check nonzero incoming carry, the partial final tile and
-   dense prefill attention before rerunning all four heads. Keep the strict
-   sequence gate and separate compatibility from accuracy.
+   [Four-token](../benchmarks/qwen4-qualification.md#four-token-chunk-replay)
+   and [33-token chunk replay](../benchmarks/qwen4-qualification.md#crossing-the-32-token-chunk-boundary)
+   each match 993,280 logits at prefill and three teacher-forced positions
+   without restoring intermediate values. The latter crosses the 32-token
+   boundary with a one-token tail. Both use CUDA pointwise math, cuBLASLt
+   and split-FP16 GDN. Keep recurrence as the accuracy oracle: it was closer
+   to FP64 for 1,862 of 2,077 disputed 33-token core values. Next check a
+   full second chunk with nonzero incoming carry and multiple interacting
+   updates, retaining the strict sequence gate.
    Require sequence parity and verify serving ownership/loading before
    claiming support.
    Do not enable hybrid prefix reuse without complete state restoration.

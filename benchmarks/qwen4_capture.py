@@ -256,14 +256,14 @@ MOE_HOOK = r"""
 """
 
 
-# MOE_HOOK reports per-token byte counts. The four-token capture saves
+# MOE_HOOK reports per-token byte counts. The stage capture saves
 # contiguous rows for every layer and the block-zero injection operands.
 PREFILL_MOE_HOOKS = {
     878: r"""
-    if (!c.is_measuring() && !is_prefill && tokens == 1 && ribn_position(state_->dev_pos) == 4) {
+    if (!c.is_measuring() && !is_prefill && tokens == 1 && ribn_position(state_->dev_pos) == @PROMPT@) {
         if (use_deferred) throw std::runtime_error("expected materialized GDN carry");
         const std::string prefix = lw.idx == 0 ? "" : std::to_string(lw.idx) + "-";
-        ribn_save(4, prefix + "state", rec_s, 32*128*128*4);
+        ribn_save(@PROMPT@, prefix + "state", rec_s, 32*128*128*4);
     }
 """,
     1604: r"""
@@ -272,7 +272,7 @@ PREFILL_MOE_HOOKS = {
     const auto coupled_name = std::to_string(layer_idx) + "-";
 """,
     951: r"""
-            if (!c.is_measuring() && is_prefill && tokens == 4) {
+            if (!c.is_measuring() && is_prefill && tokens == @PROMPT@) {
                 const auto prefix = "prefill-" + std::to_string(lw.idx) + "-";
                 ribn_save(0, prefix + "conv", qkv_conv.data, tokens*qkv_dim*2);
                 ribn_save(0, prefix + "g", g_buf.data, tokens*shape.v_heads*4);
@@ -281,30 +281,30 @@ PREFILL_MOE_HOOKS = {
             }
 """,
     975: r"""
-    if (!c.is_measuring() && is_prefill && tokens == 4)
+    if (!c.is_measuring() && is_prefill && tokens == @PROMPT@)
         ribn_save(0, "prefill-" + std::to_string(lw.idx) + "-heads", core_out.data, tokens*val_dim*2);
 """,
     1395: r"""
-    if (!c.is_measuring() && is_prefill && tokens == 4)
+    if (!c.is_measuring() && is_prefill && tokens == @PROMPT@)
         ribn_save(0, "prefill-" + std::to_string(lw.idx) + "-heads", attn_out.data,
                   tokens*q_heads*head_dim*2);
 """,
     1629: HOOKS[1629]
     + r"""
-        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+        if (!c.is_measuring() && is_prefill && tokens == @PROMPT@ && pos0 == 0)
             ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-attn-input", x.data, tokens*hidden*2);
 """,
     1635: HOOKS[1635],
     1662: HOOKS[1662],
     1576: r"""
-    const bool trace_moe = !c.is_measuring() && tokens == 4;
+    const bool trace_moe = !c.is_measuring() && tokens == @PROMPT@;
     if (trace_moe) {
         if (cache.active() || cvec_dir || shape.top_k != 8 || shape.inter != 512 || hidden != 2048)
             throw std::runtime_error("unsupported prefill MoE capture");
         static thread_local int layer;
         layer = lw.idx;
         ribn_moe_save = [](const char* name, const void* data, std::size_t row_bytes) {
-            ribn_save(0, "prefill-moe-" + std::to_string(layer) + "-" + name, data, 4*row_bytes);
+            ribn_save(0, "prefill-moe-" + std::to_string(layer) + "-" + name, data, @PROMPT@*row_bytes);
         };
         ribn_moe_save("x", x.data, 2048*2);
         ribn_moe_save("shared", shared_out.data, 2048*2);
@@ -317,18 +317,18 @@ PREFILL_MOE_HOOKS = {
     }
 """,
     1636: r"""
-        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+        if (!c.is_measuring() && is_prefill && tokens == @PROMPT@ && pos0 == 0)
             ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-attn-out", attn_out.data,
                       tokens * hidden * 2);
 """,
     1657: r"""
-        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0 && layer_idx == 0) {
+        if (!c.is_measuring() && is_prefill && tokens == @PROMPT@ && pos0 == 0 && layer_idx == 0) {
             ribn_save(0, "prefill-0-residual", hc_state.data, tokens*hidden*hc_count*2);
             ribn_save(0, "prefill-0-inject", inj.data, tokens*hc_count*4);
         }
 """,
     1663: r"""
-        if (!c.is_measuring() && is_prefill && tokens == 4 && pos0 == 0)
+        if (!c.is_measuring() && is_prefill && tokens == @PROMPT@ && pos0 == 0)
             ribn_save(0, "prefill-" + std::to_string(layer_idx) + "-after", hc_state.data,
                       tokens*hidden*hc_count*2);
 """,
@@ -356,8 +356,11 @@ def main():
     )
     mode.add_argument(
         "--prefill-moe",
-        action="store_true",
-        help="capture four-token MoE stages for all layers (--prefill-tail 4)",
+        nargs="?",
+        type=int,
+        choices=(4, 33),
+        const=4,
+        help="capture prefill stages for all layers (default 4 tokens; --prefill-tail 4)",
     )
     args = parser.parse_args()
     path = args.source / "src/models/qwen4/forward.cpp"
@@ -398,8 +401,11 @@ def main():
     hooks = HOOKS | COLD_HOOKS if args.cold else HOOKS
     count = 6 if args.cold else 2055
     if args.prefill_moe:
-        count = 8
-        hooks = PREFILL_MOE_HOOKS
+        count = args.prefill_moe + 4
+        hooks = {
+            line: hook.replace("@PROMPT@", str(args.prefill_moe))
+            for line, hook in PREFILL_MOE_HOOKS.items()
+        }
     if args.boundary:
         # Same short, dense attention as --cold, but leave the ppl prefill intact.
         count = 8

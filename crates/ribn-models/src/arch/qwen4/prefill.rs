@@ -1,4 +1,4 @@
-//! Differential GDN replay for a four-token prompt starting at empty state.
+//! Differential GDN replay for short prompts in 32-token chunks.
 //! This models a split-FP16 tensor-core evaluation, not the accuracy oracle.
 use super::decode::{Heads, Matrix, aligned_sum};
 use super::{EPS, Math, Pointwise, SCALE, warp_dot};
@@ -37,7 +37,7 @@ fn scale(values: &[f32]) -> f32 {
 }
 
 // Each 16-column product contributes low-high, high-low and high-high in
-// that order. The four-token tile has only one nonzero group of eight.
+// that order. Inactive columns in a partial tile contribute zero.
 fn product<const N: usize>(a: &[Split; N], b: &[Split; N]) -> f32 {
     let mut sum = 0f32;
     for start in (0..N).step_by(16) {
@@ -73,76 +73,142 @@ fn normalized(x: &[u16; 128], gain: f32, math: &mut Math<'_>) -> [Split; 128] {
     row.map(|v| split(v * inv))
 }
 
-// Multiply 16 value channels by the same time mixing matrix. Each input
-// channel is a row of four time steps. Output has the same layout.
-fn mix(x: &[[f32; 4]; 16], matrix: &[[f32; 4]; 4]) -> [[f32; 4]; 16] {
+const TILE: usize = 32;
+const K: f32 = 16_384.;
+const Q: f32 = 131_072.;
+type TimeRows = [[f32; TILE]; 16];
+
+// Multiply 16 value channels by the same time mixing matrix.
+fn mix(x: &TimeRows, matrix: &[[f32; TILE]; TILE]) -> TimeRows {
     let sx = scale(x.as_flattened());
     let sm = scale(matrix.as_flattened());
     let m = matrix.map(|row| row.map(|v| split(v * sm)));
     x.map(|row| {
         let a = row.map(|v| split(v * sx));
-        m.map(|b| product(&a, &b) * (sx.recip() * sm.recip()))
+        m.each_ref()
+            .map(|b| product(&a, b) * (sx.recip() * sm.recip()))
     })
 }
 
-/// Compute all four pre-gate cores and overwrite the final `[value, key]`
-/// carry. No prior state participates. Query and key heads repeat twice.
-pub fn four_token_gdn(
-    rows: &[GdnRow; 4],
-    carry: &mut [Matrix; 32],
-    cores: &mut [Heads; 4],
+// Scale 16 x 64 carry tiles independently. Combine the two partial dots
+// only after undoing both operand scales.
+fn incoming(
+    block: &[[f32; 128]; 16],
+    k: &[[Split; 128]],
+    q: &[[Split; 128]],
+) -> (TimeRows, TimeRows) {
+    let mut prediction = [[0.; TILE]; 16];
+    let mut readout = [[0.; TILE]; 16];
+    for start in [0, 64] {
+        let half =
+            |row: &[Split; 128]| -> [Split; 64] { row[start..start + 64].try_into().unwrap() };
+        let peak = block
+            .iter()
+            .flat_map(|row| &row[start..start + 64])
+            .copied()
+            .map(f32::abs)
+            .fold(0., f32::max);
+        let factor = scale(&[peak]);
+        for (i, row) in block.iter().enumerate() {
+            let state = std::array::from_fn(|j| split(row[start + j] * factor));
+            for t in 0..k.len() {
+                prediction[i][t] += product(&state, &half(&k[t])) * (factor.recip() / K);
+                readout[i][t] += product(&state, &half(&q[t])) * (factor.recip() / Q);
+            }
+        }
+    }
+    (prediction, readout)
+}
+
+/// Compute pre-gate cores from reset and overwrite the final `[value, key]`
+/// carry. Only the first chunk starts empty. Query and key heads repeat twice.
+pub fn chunked_gdn(rows: &[GdnRow], carry: &mut [Matrix; 32], math: &mut Math<'_>) -> Vec<Heads> {
+    let mut cores = vec![[[0; 128]; 32]; rows.len()];
+    carry.as_flattened_mut().as_flattened_mut().fill(0.);
+    for (index, (chunk, out)) in rows.chunks(TILE).zip(cores.chunks_mut(TILE)).enumerate() {
+        for (h, state) in carry.iter_mut().enumerate() {
+            scan_head(chunk, out, state, h, index != 0, math);
+        }
+    }
+    cores
+}
+
+fn scan_head(
+    rows: &[GdnRow],
+    cores: &mut [Heads],
+    state: &mut Matrix,
+    h: usize,
+    has_prior: bool,
     math: &mut Math<'_>,
 ) {
-    const K: f32 = 16384.;
-    const Q: f32 = 131_072.;
-    for (h, state) in carry.iter_mut().enumerate() {
-        let q: [_; 4] = std::array::from_fn(|t| normalized(&rows[t].conv[h % 16], Q * SCALE, math));
-        let k: [_; 4] = std::array::from_fn(|t| normalized(&rows[t].conv[16 + h % 16], K, math));
-        let g = rows.each_ref().map(|row| row.log_decay[h]);
-        // Inclusive parallel scan, including the order at the fourth token.
-        let prefix = [
-            g[0],
-            g[1] + g[0],
-            (g[2] + g[1]) + g[0],
-            (g[3] + g[2]) + (g[1] + g[0]),
-        ];
-        let mut decay = prefix.map(|end| prefix.map(|start| (end - start).min(0.)));
-        math(Pointwise::Exp, decay.as_flattened_mut());
-
-        // Invert the unit lower triangular system for the delta corrections.
-        let mut inverse = [[0f32; 4]; 4];
-        let mut readout = [[0f32; 4]; 4];
-        for t in 0..4 {
-            inverse[t][t] = 1.;
-            for j in 0..=t {
-                readout[t][j] = decay[t][j] * (product(&q[t], &k[j]) / (Q * K));
-                if j < t {
-                    let factor = rows[t].beta[h] * decay[t][j] * (product(&k[t], &k[j]) / (K * K));
-                    for i in 0..=j {
-                        inverse[t][i] = (-factor).mul_add(inverse[j][i], inverse[t][i]);
-                    }
+    let n = rows.len();
+    let q: Vec<_> = rows
+        .iter()
+        .map(|r| normalized(&r.conv[h % 16], Q * SCALE, math))
+        .collect();
+    let k: Vec<_> = rows
+        .iter()
+        .map(|r| normalized(&r.conv[16 + h % 16], K, math))
+        .collect();
+    // Inclusive parallel scan. Descending indices preserve the previous round.
+    let mut prefix = [0.; TILE];
+    for (t, row) in rows.iter().enumerate() {
+        prefix[t] = row.log_decay[h];
+    }
+    for stride in [1, 2, 4, 8, 16] {
+        for t in (stride..n).rev() {
+            prefix[t] += prefix[t - stride];
+        }
+    }
+    let mut decay = [[0.; TILE]; TILE];
+    for t in 0..n {
+        for j in 0..=t {
+            decay[t][j] = prefix[t] - prefix[j];
+        }
+    }
+    math(Pointwise::Exp, decay.as_flattened_mut());
+    math(Pointwise::Exp, &mut prefix[..n]);
+    // Invert the unit lower triangular system for the delta corrections.
+    let mut inverse = [[0f32; TILE]; TILE];
+    let mut readout = [[0f32; TILE]; TILE];
+    for t in 0..n {
+        inverse[t][t] = 1.;
+        for j in 0..=t {
+            readout[t][j] = decay[t][j] * (product(&q[t], &k[j]) / (Q * K));
+            if j < t {
+                let factor = rows[t].beta[h] * decay[t][j] * (product(&k[t], &k[j]) / (K * K));
+                for i in 0..=j {
+                    inverse[t][i] = (-factor).mul_add(inverse[j][i], inverse[t][i]);
                 }
             }
         }
-        for (tile, block) in state.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let values = std::array::from_fn(|i| {
-                rows.each_ref()
-                    .map(|row| row.beta[h] * bf(row.conv[32 + h][tile * 16 + i]))
-            });
-            let updates = mix(&values, &inverse);
-            let output = mix(&updates, &readout);
-            let weighted =
-                updates.map(|row| std::array::from_fn::<_, 4, _>(|t| row[t] * decay[3][t]));
-            let factor = scale(weighted.as_flattened());
-            for i in 0..16 {
-                for t in 0..4 {
-                    cores[t][h][tile * 16 + i] = bits(output[i][t]);
-                }
-                let delta = weighted[i].map(|x| split(x * factor));
-                block[i] = std::array::from_fn(|j| {
-                    let column = std::array::from_fn(|t| k[t][j]);
-                    product(&delta, &column) * (factor.recip() / K)
-                });
+    }
+    for (tile, block) in state.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let (mut values, prior) = if has_prior {
+            incoming(block, &k, &q)
+        } else {
+            ([[0.; TILE]; 16], [[0.; TILE]; 16])
+        };
+        for (i, channel) in values.iter_mut().enumerate() {
+            for (t, row) in rows.iter().enumerate() {
+                let value = bf(row.conv[32 + h][tile * 16 + i]);
+                channel[t] = row.beta[h] * (-prefix[t]).mul_add(channel[t], value);
+            }
+        }
+        let mut updates = mix(&values, &inverse);
+        let output = mix(&updates, &readout);
+        for i in 0..16 {
+            for t in 0..n {
+                cores[t][h][tile * 16 + i] = bits(output[i][t] + prefix[t] * prior[i][t]);
+                updates[i][t] *= decay[n - 1][t];
+            }
+        }
+        let factor = scale(updates.as_flattened());
+        for (i, channel) in block.iter_mut().enumerate() {
+            let delta = updates[i].map(|x| split(x * factor));
+            for (j, cell) in channel.iter_mut().enumerate() {
+                let column = std::array::from_fn(|t| if t < n { k[t][j] } else { split(0.) });
+                *cell = product(&delta, &column).mul_add(factor.recip() / K, *cell * prefix[n - 1]);
             }
         }
     }
@@ -151,6 +217,46 @@ pub fn four_token_gdn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_reads_and_corrects_the_previous_chunk() {
+        let mut rows: Vec<_> = (0..33)
+            .map(|_| GdnRow {
+                conv: [[0; 128]; 64],
+                log_decay: [0.; 32],
+                beta: [0.; 32],
+            })
+            .collect();
+        for row in &mut rows {
+            row.conv[0][0] = bits(1.);
+            row.conv[16][0] = bits(1.);
+        }
+        rows[31].beta[0] = 1.;
+        rows[31].conv[32][0] = bits(2.);
+        rows[32].beta[0] = 0.5;
+        let mut state = vec![[0.; 128]; 128];
+        let state: &mut Matrix = state.as_mut_slice().try_into().unwrap();
+        let mut cores = vec![[[0; 128]; 32]; 33];
+        scan_head(
+            &rows[..32],
+            &mut cores[..32],
+            state,
+            0,
+            false,
+            &mut Pointwise::host,
+        );
+        scan_head(
+            &rows[32..],
+            &mut cores[32..],
+            state,
+            0,
+            true,
+            &mut Pointwise::host,
+        );
+        assert_eq!(cores[31][0][0], bits(2. * SCALE));
+        assert_eq!(cores[32][0][0], bits(SCALE));
+        assert!((state[0][0] - 1.).abs() < 1e-5);
+    }
 
     #[test]
     fn fp16_alignment_precedes_normalizing_the_product() {
