@@ -60,13 +60,13 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify sparse Qwen4 prefill (Sprint 4).**
-The [native sparse transition](../benchmarks/qwen4-qualification.md#sparse-transition)
-passed from dense prefill through 2,052 keys in the direct decoder.
-Now compare a 32-row chunk crossing the boundary and one entirely beyond
-it against isolated captures. Each query must see only its own complete
-blocks and raw tail. Require full-score parity, explicit storage bounds,
-reset, cancellation and grant reuse before expanding serving.
+**Next: qualify sparse Qwen4 request ownership (Sprint 4).**
+[Direct prefill and continuation](../benchmarks/qwen4-qualification.md#sparse-prefill)
+matched through 2,112 keys. Fixed 32-row chunks land on 2,048 exactly;
+the 31-row diagnostic crossed it. Before changing serving, budget indexed
+slots and scratch, exercise short final chunks, then cancel and reuse a
+grant while a peer continues across the boundary. Verify reset, overflow,
+drain and endpoint parity without changing isolated chunk boundaries.
 
 The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
 found and fixed peer-dependent prompt splits. Keep one lane as the default.
@@ -87,8 +87,8 @@ checks literal text against token-ID submission, streaming, cancellation,
 reuse and drain. [Single-turn chat](../benchmarks/qwen4-qualification.md#single-turn-chat)
 uses structural IDs and separates reasoning from answers. History, tools
 and media remain outside that gate.
-Keep the 2,048-token combined prompt and output limit until longer histories pass;
-single-token sparse continuation does not qualify sparse prefill. Measure memory peaks and
+Keep the 2,048-token combined prompt and output limit until indexed
+request histories pass the engine and endpoint gates. Measure memory peaks and
 matched endpoint performance before making capacity or competitive claims.
 
 Compare the same prompt splits: [32+32 and one-shot 64](../benchmarks/qwen4-qualification.md#separate-prefill-calls)

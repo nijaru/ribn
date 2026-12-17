@@ -351,8 +351,11 @@ def main():
     )
     mode.add_argument(
         "--sparse-transition",
-        action="store_true",
-        help="capture 2048 dense rows and four sparse decode steps (--prefill-tail 5)",
+        nargs="?",
+        type=int,
+        const=2048,
+        metavar="PROMPT",
+        help="capture indexed prefill and four sparse decode steps (--prefill-tail 5)",
     )
     mode.add_argument(
         "--cold",
@@ -428,12 +431,14 @@ def main():
             parser.error("expected a dense prompt of 2–2045 tokens")
         count = args.prompt_tokens + 4
         hooks = {}
-    if args.sparse_transition:
-        count = 2048 + 5
+    if args.sparse_transition is not None:
+        if not 2048 <= args.sparse_transition <= 2108:
+            parser.error("sparse prompt must contain 2048..2108 tokens")
+        count = args.sparse_transition + 5
         hooks = {
             1315: r"""
             const int pos = ribn_position(state_->dev_pos);
-            if (pos < 2048 || pos > 2051 || tokens != 1 || !use_sparse ||
+            if (pos < 2048 || pos > 2111 || tokens != 1 || !use_sparse ||
                 state_->kv_fmt != kv::Format::fp8 || deferred)
                 throw std::runtime_error("expected sparse continuation");
             const auto prefix = std::to_string(lw.idx) + "-";
@@ -444,6 +449,16 @@ def main():
             save("index-query",q_idx.data,512*2);
             save("pool",state_->qsa_k_pool[full_idx],((pos+1)/4)*128);
             save("blocks",sel_blocks.data,512*4);
+""",
+            1394: r"""
+            if (use_sparse) {
+                const auto prefix = std::to_string(lw.idx) + "-";
+                const int skip = std::max(0,2048-pos0);
+                ribn_save(pos0, prefix+"prefill-blocks", sel_blocks.data+skip*512,
+                          (tokens-skip)*512*4);
+                ribn_save(pos0, prefix+"prefill-pool", state_->qsa_k_pool[full_idx],
+                          ((pos0+tokens)/4)*128);
+            }
 """,
         }
     if args.prompt_tokens is not None or args.prefill_moe or args.sparse_transition:

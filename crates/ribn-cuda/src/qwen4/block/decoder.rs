@@ -95,8 +95,7 @@ impl<'a> Decoder<'a> {
         Ok(Self::device_bytes(rows)? + Sparse::bytes(rows))
     }
 
-    /// Experimental direct continuation only. Prefill at most 2,048 keys,
-    /// then advance one row per lane through key 2,052. Not used by serving.
+    /// Direct indexed prefill and decode through key 2,112. Not used by serving.
     pub fn new_sparse(
         weights: &'a PackedWeights,
         shard: Shard,
