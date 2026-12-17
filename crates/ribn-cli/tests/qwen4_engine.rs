@@ -74,7 +74,7 @@ fn single_lane() {
     assert_eq!(vocab.token_bytes(11751).unwrap(), b" Paris");
     assert_eq!(vocab.token_bytes(248_044).unwrap(), b"");
     eprintln!("verified both shards and vocabulary");
-    let lanes = ServingLanes::One;
+    let lanes = ServingLanes::One.dense();
     let device = lanes.device_bytes().unwrap();
     let pinned = lanes.pinned_bytes().unwrap();
     let weights = lanes.load(checkpoint, device, pinned).unwrap();
@@ -194,6 +194,90 @@ async fn check_chat(engine: &ServingEngine) {
     }
 }
 
+#[test]
+#[ignore = "requires pinned Qwen4 shards and an idle CUDA device"]
+fn indexed_grant_reuse() {
+    use ribn_core::{PrefixNamespace, RequestId, RequestSpec, Scheduler};
+    let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let (checkpoint, vocab) =
+        Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
+    let plan = ServingLanes::Two.indexed();
+    let mut weights = plan
+        .load(
+            checkpoint,
+            plan.device_bytes().unwrap(),
+            plan.pinned_bytes().unwrap(),
+        )
+        .unwrap();
+    let mut runner = weights.bind().unwrap();
+    let config = plan.scheduler_config();
+    let arena = plan.arena().unwrap();
+    runner.validate_binding(&config, &arena, &vocab).unwrap();
+    assert!(
+        runner
+            .validate_binding(&config, &ServingLanes::Two.dense().arena().unwrap(), &vocab)
+            .is_err()
+    );
+    assert_eq!(arena.total_pages, 2700);
+    let mut scheduler = Scheduler::new(config, runner.state_layout().clone(), arena).unwrap();
+    for (id, len) in [(1, 2053), (2, 5), (3, 5), (4, 2053)] {
+        scheduler
+            .enqueue(RequestSpec {
+                req_id: RequestId(id),
+                namespace: PrefixNamespace {
+                    model_id: 1,
+                    adapter_id: None,
+                    tenant_salt: 0,
+                },
+                prompt: (0..len).map(|i| 100 + (i * 197 + i / 19) % 30000).collect(),
+                sampling: SamplingParams {
+                    max_tokens: 6,
+                    top_logprobs: Some(2),
+                    ..Default::default()
+                },
+                eos_token_ids: vec![],
+                grammar_mask: None,
+            })
+            .unwrap();
+    }
+    let mut reports = [const { Vec::new() }; 4];
+    let mut cancelled = false;
+    let mut recycled = false;
+    while scheduler.running_len() + scheduler.waiting_len() > 0 {
+        let step = scheduler.plan_step().unwrap().unwrap();
+        if let [survivor, fresh] = step.seqs.as_slice()
+            && fresh.req_id == 3
+            && fresh.position_offset == 0
+        {
+            assert!(cancelled);
+            assert_eq!((survivor.req_id, survivor.position_offset), (2, 6));
+            assert_eq!(survivor.recurrent_pages[0].0, 1350);
+            assert_eq!(fresh.recurrent_pages[0].0, 0);
+            // A stale continuation must fail before consuming the surviving slot.
+            let mut stale = (*step).clone();
+            stale.seqs[1].position_offset = 2054;
+            assert!(runner.execute_step(&stale).is_err());
+            recycled = true;
+        }
+        let output = runner.execute_step(&step).unwrap();
+        for (id, report) in output.top_logprobs.iter().flatten() {
+            reports[*id as usize - 1].push(report.clone());
+        }
+        scheduler.complete_step(output).unwrap();
+        if !cancelled && reports[0].len() == 2 {
+            scheduler.cancel_request(RequestId(1)).unwrap().unwrap();
+            cancelled = true;
+        }
+    }
+    assert!(recycled);
+    assert_eq!(reports[1].len(), 6);
+    assert_eq!(reports[1], reports[2]);
+    assert_eq!(reports[3].len(), 6);
+    assert_eq!(reports[0], reports[3][..2]);
+    assert_eq!(scheduler.arena().free_pages(), 2700);
+    assert_eq!(scheduler.arena().pending_free_pages(), 0);
+}
+
 fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
     use ribn_core::{PrefixNamespace, RequestId, RequestSpec};
     for (id, len) in [(1, 5), (2, 9), (3, 17), (4, 64)] {
@@ -233,7 +317,7 @@ fn two_lanes() {
     let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
     let (checkpoint, vocab) =
         Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
-    let lanes = ServingLanes::Two;
+    let lanes = ServingLanes::Two.dense();
     let mut weights = lanes
         .load(
             checkpoint,

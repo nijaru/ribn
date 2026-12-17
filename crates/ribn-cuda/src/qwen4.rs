@@ -10,7 +10,7 @@ mod gemm;
 pub use block::{Decoder, DecoderState, GdnPrefix, GroupState, HybridGroup, PrefixState};
 const DENSE_CONTEXT: usize = 2048;
 mod runner;
-pub use runner::{ServingLanes, ServingWeights};
+pub use runner::{ServingLanes, ServingPlan, ServingWeights};
 mod routed;
 pub use routed::{Moe, RoutedExperts, RoutedPhase};
 

@@ -28,20 +28,63 @@ extern "C" __global__ void q4_int8_pack(const BF *source, int8_t *codes, float *
     }
 }
 
+// Short prefill accumulates four contiguous 512-channel dot products.
+// Within each 64-channel stripe, four lanes contribute four values each
+// from their own 16-channel slice to each BF16 tensor-core instruction.
+__device__ void int8_prefill(const int8_t *codes, const float *scales, const BF *input, BF *output,
+                             int rows) {
+    __shared__ float partial[4][8][16];
+    int split = threadIdx.x / 32, lane = threadIdx.x % 32, r = lane / 4, col = lane % 4;
+    int first = blockIdx.x * 16;
+    float acc[4] = {};
+    for (int stripe = 0; stripe < 512; stripe += 64) {
+#pragma unroll
+        for (int step = 0; step < 16; step += 4) {
+            int k = split * 512 + stripe + col * 16 + step;
+            auto pack = [](BF a, BF b) {
+                return unsigned(__bfloat16_as_ushort(a)) |
+                       (unsigned(__bfloat16_as_ushort(b)) << 16);
+            };
+            auto weight = [&](int c, int i) {
+                const auto *p = codes + (first + c) * Hidden + k + i;
+                return pack(BF(float(p[0])), BF(float(p[1])));
+            };
+            const BF *x = input + (r < rows ? r : 0) * Hidden + k;
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                : "r"(weight(r, 0)), "r"(weight(r + 8, 0)), "r"(weight(r, 2)),
+                  "r"(weight(r + 8, 2)), "r"(pack(x[0], x[1])), "r"(pack(x[2], x[3])));
+        }
+    }
+    for (int i = 0; i < 4; ++i) partial[split][col * 2 + i % 2][r + i / 2 * 8] = acc[i];
+    __syncthreads();
+    int row = threadIdx.x / 16, c = threadIdx.x % 16;
+    if (row < rows) {
+        float total = 0;
+        for (int i = 0; i < 4; ++i) total += partial[i][row][c];
+        output[row * gridDim.x * 16 + first + c] = BF(total * scales[first + c]);
+    }
+}
+
 extern "C" __global__ void q4_int8_project(const int8_t *codes, const float *scales,
-                                          const BF *input, BF *output) {
+                                           const BF *input, BF *output, int rows) {
+    if (blockDim.x == 128) return int8_prefill(codes, scales, input, output, rows);
     int channel = blockIdx.x, row = blockIdx.y;
     float sum = 0;
     for (int base = threadIdx.x * 16; base < Hidden; base += 256) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             int i = base + j;
-            sum = fmaf(float(codes[channel*Hidden+i]), __bfloat162float(input[row*Hidden+i]), sum);
-            sum = fmaf(float(codes[channel*Hidden+i+8]), __bfloat162float(input[row*Hidden+i+8]), sum);
+            sum = fmaf(float(codes[channel * Hidden + i]),
+                       __bfloat162float(input[row * Hidden + i]), sum);
+            sum = fmaf(float(codes[channel * Hidden + i + 8]),
+                       __bfloat162float(input[row * Hidden + i + 8]), sum);
         }
     }
     for (int d = 8; d; d >>= 1) sum += __shfl_down_sync(0xffff, sum, d, 16);
-    if (!threadIdx.x) output[row*gridDim.x+channel] = __float2bfloat16_rn(sum * scales[channel]);
+    if (!threadIdx.x)
+        output[row * gridDim.x + channel] = __float2bfloat16_rn(sum * scales[channel]);
 }
 
 extern "C" __global__ void q4_ple_gate(const BF *key, const BF *query, const BF *value, BF *gated) {

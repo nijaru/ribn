@@ -156,11 +156,14 @@ first, but query position `p` ranks only the first `floor((p+1)/4)` entries.
 Rows through key 2,048 use dense attention. Each later row owns 512
 scratch IDs until its attention finishes. Decode lanes reuse the same
 scratch in stream order. Reject a history from the other layout or any
-call ending past 2,112 before lookup. The larger state has no serving grant or prefix identity.
+call ending past 2,112 before lookup. Neither layout supports prefix reuse.
 
-The Qwen4 runner reserves one or two whole non-cacheable slots, including
-dense KV. Each slot has an exact contiguous grant of 1,330 pages starting
-at 0 or 1,330 in a dedicated arena. These are exclusive grants, not CUDA
+The Qwen4 serving plan fixes the layout for all lanes before loading.
+The default dense slot costs 1,330 logical pages. An indexed slot costs
+1,350, including the entire KV, index pool and partial sums in the same
+non-cacheable grant as GDN and PLE. The scheduler never grants separate
+index pages for this layout. Each slot starts at its slot number times
+its page count in a dedicated arena. These are exclusive grants, not CUDA
 addresses. Validate the whole step, including distinct requests and slots,
 before taking any history. A missing row does not release its slot. The
 32-token budget covers both rows. Preserve the isolated prefill schedule:

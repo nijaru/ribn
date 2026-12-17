@@ -1512,7 +1512,7 @@ direct decode. Speculation and competitive performance remain unqualified.
 
 ### Dense continuation
 
-The packed CUDA engine now permits **2,048 combined prompt and output
+The default dense CUDA engine permits **2,048 combined prompt and output
 tokens** in either lane configuration. A history reserves 87,130,112
 device bytes (1,330 logical 64 KiB pages). Ten FP8 KV pairs account for
 20,971,520 bytes. The requested device payload is 19,795,968,320 bytes
@@ -1575,9 +1575,9 @@ This gate stops before sparse selection.
 
 On the RTX 4090, 2026-12-16, the packed CUDA decoder matched the pinned
 reference from a 2,048-token prompt through four teacher-forced sparse
-decode steps. This is **direct execution only**. CLI and HTTP serving
-remain at 2,048 combined tokens. See [sparse prefill](#sparse-prefill)
-for the extended direct path. Neither gate qualifies throughput or the
+decode steps. This test exercises the direct decoder.
+See [indexed serving](#indexed-serving) for opt-in request execution and
+[sparse prefill](#sparse-prefill) for the extended direct path. Neither gate qualifies throughput or the
 BF16 or FP8 checkpoints.
 
 `Decoder::new_sparse` prepares the index projections and selection scratch
@@ -1622,19 +1622,20 @@ The direct packed CUDA decoder on the RTX 4090 now accepts indexed
 histories through 2,112 keys. The 32-row workspace adds 40,412,160
 device bytes over dense execution, including the expanded index query
 weights and 512 selected IDs per row per attention layer. Each history
-uses 88,466,432 bytes. The runner still prepares dense slots only.
+uses 88,466,432 bytes. The runner defaults to dense slots.
 
 | Prompt | Chunk width | Last prefill calls (offset + rows) | Last continued key |
 | ---: | ---: | --- | ---: |
 | 2,108 | 32 | 2,048 + 32, 2,080 + 28 | 2,112 |
 | 2,077 | 31 | 2,046 + 31 | 2,081 |
+| 2,053 | 32 | 2,048 + 5 | 2,057 |
 
 The production width lands exactly on the boundary. The second schedule
 is diagnostic: two queries stay dense and the next 29 gather their own
-ranked blocks. Neither schedule is a substitute for the other. Across
-both, the test compares populated pools and all 496,640 ordered IDs for
-89 sparse prompt rows and eight decode rows across ten layers. The two
-prompt heads and eight continuations matched all 2,483,200 FP32 scores
+ranked blocks. The five-row tail exercises short projections and scalar
+index scoring. Across all three, the test compares populated pools and
+542,720 ordered IDs for 94 sparse prompt rows and 12 decode rows across
+ten layers. The three prompt heads and 12 continuations matched 3,724,800 FP32 scores
 byte-for-byte. An invalid token at key 2,113 must fail for capacity
 before lookup and leave the last score row unchanged.
 
@@ -1645,13 +1646,48 @@ at layer 31. Decode uses a different reduction.
 
 Repeat the [transition recipe](#sparse-transition) from clean sources for
 each row of the table. Pass the prompt length after `--sparse-transition`
-and use the corresponding `--prefill-chunk` width. Put the two capture
-directories under `$RIBN_QWEN4_CAPTURE/{32,31}`, named by width, and run:
+and use the corresponding `--prefill-chunk` width. Place the captures in table order under
+`$RIBN_QWEN4_CAPTURE/{32,31,short}` and run:
 
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib \
   sparse_prefill -- --ignored --nocapture
 ```
+
+### Indexed serving
+
+On the RTX 4090, packed Qwen4 accepts `--max-model-len 2112` with one
+or two lanes. The default remains 2,048. In Rust, choose
+`ServingLanes::One.indexed()` or `ServingLanes::Two.indexed()` before
+loading. The plan reserves one shared workspace plus 1,350 logical
+64 KiB pages per indexed history. This adds 40,412,160 device bytes
+once and 1,336,320 per lane over dense execution, not allocator overhead.
+
+The five-row prefill first disagreed at layer 27 on two ranks despite
+matching attention outputs. Short multi-row INT8 projections require
+four ordered 512-channel BF16 tensor-core partials, not the single-row
+vector reduction. Independent decode rows still use the vector path.
+The [sparse prefill gate](#sparse-prefill) and the 4-, 33- and 32+32-row
+decoder fixtures passed after correcting the shared PLE/index projection.
+
+With the shard variables set, run:
+
+```sh
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
+  indexed_grant_reuse -- --ignored --nocapture
+```
+
+The scheduler cancelled a 2,053-token request after two outputs. A fresh
+prompt took its grant while the other lane decoded. A stale nonzero
+position failed without consuming the peer. Both short requests matched
+on all six token reports, the repeated long prompt matched its predecessor's
+two reports, and all 2,700 pages returned with none pending. This tests
+logical reuse, not allocator reclamation.
+
+Against an isolated indexed server on loopback port 18080, run
+`PYTHONPATH=benchmarks python3 -c 'from qwen4_http import indexed_boundary; indexed_boundary()'`.
+Both lane counts returned ` 201` for 2,108 prompt tokens plus four outputs
+and rejected five requested outputs. This is not a throughput gate.
 
 ### Literal text processor
 

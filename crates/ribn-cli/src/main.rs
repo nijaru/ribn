@@ -224,11 +224,11 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
             || parsed
                 .max_concurrency
                 .is_some_and(|n| !(1..=2).contains(&n))
-            || parsed.max_model_len.is_some()
+            || !matches!(parsed.max_model_len, None | Some(2048 | 2112))
             || parsed.max_tokens_per_step.is_some()
             || parsed.prefill_cap_when_decoding.is_some())
     {
-        return Err(CliError("packed Qwen4 supports concurrency 1 or 2; omit context, step, prefill and FP8 overrides".into()));
+        return Err(CliError("packed Qwen4 supports concurrency 1 or 2 and context 2048 or 2112; omit step, prefill and FP8 overrides".into()));
     }
     let (host, port) = parsed
         .bind
@@ -727,6 +727,11 @@ fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError>
     } else {
         ServingLanes::One
     };
+    let lanes = if args.max_model_len == Some(2112) {
+        lanes.indexed()
+    } else {
+        lanes.dense()
+    };
     let (checkpoint, vocab) = Checkpoint::open(args.model.as_ref(), ple.as_ref())?;
     let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(vocab);
     let model_name = args
@@ -803,7 +808,7 @@ fn main() -> ExitCode {
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
 ribn serve PATH [options]  (or --model PATH)
-  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 2048 context, 32 step)
+  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 2048 default or 2112 indexed context, 32 step)
   --model-name NAME             API model ID (default: directory name)
   --bind HOST:PORT              Loopback only (127.0.0.1:8080)
   --max-connections N           HTTP connections (256)
@@ -853,6 +858,9 @@ mod tests {
             parse_serve(&flags[1..]).unwrap().ple_shard.as_deref(),
             Some("second")
         );
+        flags.extend(args(&["--max-model-len", "2113"]));
+        assert!(parse(&flags).is_err());
+        *flags.last_mut().unwrap() = "2112".into();
         flags.extend(args(&["--max-concurrency", "2"]));
         assert_eq!(parse_serve(&flags[1..]).unwrap().max_concurrency, Some(2));
         *flags.last_mut().unwrap() = "3".into();

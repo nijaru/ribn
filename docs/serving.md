@@ -47,11 +47,15 @@ between two requests. A prompt waits if its next 32-token chunk or shorter
 tail cannot fit beside active work. This preserves the isolated prompt's
 numerical schedule. Short prompts can still delay an ongoing stream:
 see the [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability).
-Both modes allow 32 tokens per step
-across requests and **2,048 tokens per request** including requested output.
-This [dense limit](../benchmarks/qwen4-qualification.md#dense-continuation)
-includes chat framing and reasoning. A 2,045-token prompt leaves three
-output tokens; asking for four fails before execution.
+Both lane counts share a 32-token step budget. The default
+[dense layout](../benchmarks/qwen4-qualification.md#dense-continuation)
+allows **2,048 tokens per request**, including chat framing, reasoning
+and requested output. A 2,045-token prompt leaves three output tokens.
+
+For [indexed execution](../benchmarks/qwen4-qualification.md#indexed-serving),
+pass `--max-model-len 2112`. This prepares every lane to retain the index
+from the first token, even for short requests. A 2,108-token prompt leaves
+four output tokens. The only accepted context sizes are 2,048 and 2,112.
 Omit other scheduler overrides and `--quantize-fp8`. Connection, request
 and output limits below still apply.
 
