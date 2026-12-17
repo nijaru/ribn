@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn decoder_budget() {
-    assert_eq!(DecoderState::DEVICE_BYTES, 68_780_032);
+    assert_eq!(DecoderState::DEVICE_BYTES, 76_644_352);
     assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
     assert!(Decoder::device_bytes(64).is_err());
@@ -93,6 +93,63 @@ fn prepare(weights: &PackedWeights, rows: usize) -> Decoder<'_> {
         Decoder::pinned_bytes(rows).unwrap(),
     )
     .unwrap()
+}
+
+// Compare independent prompt schedules and then pair different history lengths.
+// The final continuation reaches the last supported key.
+#[test]
+#[ignore = "requires pinned shards, dense head captures and idle CUDA device"]
+fn dense_continuation() {
+    use std::fmt::Write;
+    let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let mut engine = prepare(&weights, 32);
+    let token = |i: usize| (100 + (i * 197 + i / 19) % 30000) as u32;
+    let mut a = stream.alloc_zeros(VOCAB).unwrap();
+    let mut b = stream.alloc_zeros(VOCAB).unwrap();
+    let mut pair = stream.alloc_zeros(2 * 8192).unwrap();
+    for lengths in [[256, 512], [255, 1021]] {
+        let mut prefill = |len: usize, scores: &mut CudaSlice<f32>| {
+            let dir = root.join(len.to_string());
+            let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
+            let mut schedule = String::new();
+            for start in (0..len).step_by(32) {
+                let n = (len - start).min(32);
+                writeln!(schedule, "{start}\t{n}").unwrap();
+                let tokens = (start..start + n).map(token).collect::<Vec<_>>();
+                let mut rows = stream.alloc_zeros(n * 8192).unwrap();
+                state = engine.enqueue(state, &tokens, &mut rows, scores).unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("prefill.tsv")).unwrap(),
+                schedule
+            );
+            check(
+                &dir.join(format!("{}-prefill-logits", len - 1)),
+                scores,
+                VOCAB,
+                f32::to_le_bytes,
+            );
+            eprintln!("prefill {len} matched");
+            state
+        };
+        let mut states = [prefill(lengths[0], &mut a), prefill(lengths[1], &mut b)];
+        for i in 0..3 {
+            let positions = lengths.map(|len| len + i);
+            states = engine
+                .enqueue_pair(states, positions.map(token), &mut pair, [&mut a, &mut b])
+                .unwrap();
+            for (lane, scores) in [&a, &b].into_iter().enumerate() {
+                let path = root
+                    .join(lengths[lane].to_string())
+                    .join(format!("{}-logits", positions[lane]));
+                check(&path, scores, VOCAB, f32::to_le_bytes);
+                assert_eq!(states[lane].position(), positions[lane] + 1);
+                eprintln!("decode {} matched", positions[lane]);
+            }
+        }
+    }
 }
 
 // No capture paths, external arithmetic helpers or forced continuation.

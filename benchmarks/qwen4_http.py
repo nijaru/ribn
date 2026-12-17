@@ -38,10 +38,26 @@ def post(prompt, *, path="completions", status=200, **options):
     return response
 
 
+def dense_boundary():
+    """The 1,021-token reference ends in a 29-row prefill tail."""
+    prompt = [100 + (i * 197 + i // 19) % 30000 for i in range(1021)]
+    post(prompt, status=400, max_tokens=4).close()
+    with post(prompt, max_tokens=3) as response:
+        result = json.load(response)
+    assert result["usage"] == {
+        "prompt_tokens": 1021,
+        "completion_tokens": 3,
+        "total_tokens": 1024,
+    }
+    assert result["choices"][0]["text"] == "ur.0", result
+    assert result["choices"][0]["finish_reason"] == "length"
+    print("PASS: dense boundary", result["choices"][0])
+
+
 def main():
     for path in ("responses", "messages", "messages/count_tokens"):
         post(PROMPT, path=path, status=404).close()
-    for invalid in ([248320], [1] * 256, "1" * 256):
+    for invalid in ([248320], [1] * 1024, "1" * 1024):
         post(invalid, status=400, max_tokens=1).close()
     with post(PROMPT, stream=True, max_tokens=128) as stream:
         first = next(line for line in stream if line.startswith(b"data:"))

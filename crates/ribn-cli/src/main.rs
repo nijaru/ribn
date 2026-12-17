@@ -803,7 +803,7 @@ fn main() -> ExitCode {
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
 ribn serve PATH [options]  (or --model PATH)
-  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 256 context, 32 step)
+  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 1024 context, 32 step)
   --model-name NAME             API model ID (default: directory name)
   --bind HOST:PORT              Loopback only (127.0.0.1:8080)
   --max-connections N           HTTP connections (256)

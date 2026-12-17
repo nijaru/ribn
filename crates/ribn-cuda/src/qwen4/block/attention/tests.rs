@@ -6,11 +6,11 @@ use ribn_models::arch::qwen4::shard::Shard;
 use std::path::{Path, PathBuf};
 
 #[test]
-fn short_context_budget() {
-    assert_eq!(GroupState::DEVICE_BYTES, 7_143_424);
-    assert_eq!(end_position(223, 33).unwrap(), 256);
-    assert!(end_position(224, 33).is_err());
-    assert!(end_position(256, 1).is_err());
+fn dense_context_budget() {
+    assert_eq!(GroupState::DEVICE_BYTES, 7_929_856);
+    assert_eq!(end_position(991, 33).unwrap(), 1024);
+    assert!(end_position(992, 33).is_err());
+    assert!(end_position(1024, 1).is_err());
     assert!(end_position(1, usize::MAX).is_err());
 }
 
@@ -61,7 +61,7 @@ fn step(engine: &mut HybridGroup<'_>, prior: GroupState, dir: &Path, n: usize) -
 }
 
 // Exercise multiple prefill calls at nonzero offsets and the last legal
-// short decode. This is a capacity and isolation check, not a 256-row oracle.
+// dense decode. This checks capacity and isolation, not numerical parity.
 fn fill_context(engine: &mut HybridGroup<'_>, mut state: GroupState, root: &Path, rows: usize) {
     let stream = engine.0.blocks.stream.clone();
     let mut batch = stream.alloc_zeros(rows * 8192).unwrap();
@@ -97,7 +97,7 @@ fn fill_context(engine: &mut HybridGroup<'_>, mut state: GroupState, root: &Path
     let after = stream.clone_dtoh(&output).unwrap();
     stream.synchronize().unwrap();
     assert_eq!(before, after);
-    eprintln!("256 tokens filled, original KV intact, overflow rejected");
+    eprintln!("{LIMIT} tokens filled, original KV intact, overflow rejected");
 }
 
 #[test]

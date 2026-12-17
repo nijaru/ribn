@@ -1438,8 +1438,8 @@ without feeding any captured intermediates to the model:
 - The final branches after seven queued decode steps without per-step
   synchronization.
 
-Each sequence adds 262,144 bytes for KV to the GDN prefix, for 7,143,424
-device bytes in total. A separate capacity test filled both histories to
+At the original short limit each sequence added 262,144 bytes for KV to
+the GDN prefix, for 7,143,424 device bytes in total. A capacity test filled both histories to
 256 tokens using repeated prefill and decode. The first seven KV rows
 remained intact, the final branches were finite, and token 257 was rejected
 before lookup without changing the output. This checks the short decode
@@ -1485,7 +1485,7 @@ sampling. It is not a throughput measurement.
 
 The 19,561,755,136-byte packed weight allocation includes the head.
 The shared workspace and pinned payloads are unchanged from the
-[GDN prefix](#native-cuda-gdn-prefix). Each sequence needs 68,780,032
+[GDN prefix](#native-cuda-gdn-prefix). At the original 256-token limit each sequence needed 68,780,032
 device bytes for 30 GDN histories, ten KV pairs and PLE history. Callers
 supply another 16,384 bytes per branch row and 993,280 bytes for the
 last token's logits. These are requested payloads, not an admission
@@ -1506,9 +1506,63 @@ cargo test --release -p ribn-cuda --features cuda --lib --locked \
 
 The decoder prepares prefill sizes from two rows up to its capacity (at most 33).
 A single 64-token call
-is not interchangeable with 32+32. The 256-token capacity limit is not
-a parity claim at every length. Sparse selection, speculation, physical
-batching, server integration and competitive performance remain unqualified.
+is not interchangeable with 32+32. See [dense continuation](#dense-continuation)
+for the current limit. Sparse selection, speculation and competitive
+performance remain unqualified.
+
+### Dense continuation
+
+The packed CUDA engine now permits **1,024 combined prompt and output
+tokens** in either lane configuration. A history reserves 76,644,352
+device bytes (1,170 logical 64 KiB pages). Ten FP8 KV pairs account for
+10,485,760 bytes. The requested device payload is 19,785,482,560 bytes
+for one lane and 19,863,120,192 for two. Pinned scratch remains 270,336
+bytes. These are allocation budgets, not measured peak usage.
+
+Decode dispatch uses the visible key count **including the new token**.
+Through 256 keys, retain the four-warp reduction. Above that, the
+[CUDA kernel](../crates/ribn-cuda/kernels/qwen4_attention.cuh) and
+[Rust numerical control](../crates/ribn-models/src/arch/qwen4/decode.rs)
+use up to 32 splits. Each contains one 16-key tile through 512 keys
+and up to two thereafter. Accumulate the query dot in channel order,
+normalize each tile independently, round probabilities to FP16 only
+for the value product, then merge at split and global maxima in FP32.
+The sparse cooperative algorithm uses a different dot order and shared
+running peak. Substituting it passed the 257-key probe but changed
+scores at 513 keys.
+
+On the RTX 4090, 2026-12-16, the final gate matched **3,973,120 FP32
+scores byte for byte**: the last prompt head and three teacher-forced
+continuations for each of 255, 256, 512 and 1,021 prompt tokens.
+Pairing (255, 1,021) exercises both decode algorithms in one step and
+reaches 1,024 keys. Each lane compares against its own isolated Seppia
+run, including a check of the actual chunk offsets and lengths.
+
+For each length, use the [split capture recipe](#separate-prefill-calls)
+with `--prompt-tokens N`, `--prefill-chunk 32` and `--prefill-tail 4`.
+Put the four capture directories under `$RIBN_QWEN4_CAPTURE/{255,256,512,1021}`.
+Set both shard variables. Run serially on an idle device:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  dense_continuation -- --ignored --nocapture
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+The engine rejected 1,021+4, cancelled after the first token of 1,021+3,
+reused the slot for the same prompt and then ran all four chat modes.
+All 1,170 pages returned on drain. Two-lane cancellation and grant reuse
+also passed. Against the [HTTP server](#raw-http-completions) with two
+lanes, `PYTHONPATH=benchmarks python3 -c 'from qwen4_http import dense_boundary; dense_boundary()'`
+returned `ur.0` at 1,021+3 and rejected one more requested token.
+
+**Failed extension:** a larger experimental allocation matched the
+1,024-token prompt head but not the 1,536- or 2,045-token prompt heads
+on the same 32-row schedule. The first failure observed in each test
+was before continued decode. The 1,536 case has no short tail. Do not
+attribute the mismatch to sparse selection or the new decode reduction.
+Locate the first differing intermediate before expanding the limit.
 
 ### Literal text processor
 
@@ -1800,8 +1854,8 @@ file handles. Input is [literal text](#literal-text-processor) or raw IDs. Outpu
 uses the pinned GGUF byte alphabet and suppresses control and unused rows.
 Only 248046 ends generation. The 248044 PLE boundary is not an EOS.
 
-The default permits one active sequence and 256 total tokens including
-the requested output. A step consumes at most 32 tokens. Shorter chunks
+The original gate used one active sequence and 256 total tokens including
+the requested output. See [dense continuation](#dense-continuation) for current capacity. A step consumes at most 32 tokens. Shorter chunks
 use their own prepared GEMM layouts without padding; a one-row tail uses
 decode arithmetic. The decoder gate above also matched all 19 vocabulary
 rows with one 33-row workspace shared across its different prompt lengths.
@@ -1831,7 +1885,7 @@ cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
 ### Two-lane serving engine
 
 Add `--max-concurrency 2` to the [raw completions command](#raw-http-completions).
-This selects two independent 256-token histories, one weight allocation
+This selects two independent [1,024-token histories](#dense-continuation), one weight allocation
 and a shared 32-token step budget. One lane remains the default.
 
 | Operation | Two one-token rows | Any multi-token input |
@@ -1877,8 +1931,8 @@ gap is consistent with serial mixed steps; the client does not trace kernels.
 Three disconnects with two active requests each registered cancellation
 within 57 ms and the peer completed within 403 ms of disconnection. In
 one-lane mode the probe instead requires a queued peer. Both configurations
-returned all logical pages after each case. The two-lane payload budget
-is 19,847,391,552 device bytes and 270,336 pinned bytes. Whole-device
+returned all logical pages after each case. The original 256-token two-lane payload budget
+was 19,847,391,552 device bytes and 270,336 pinned bytes. Whole-device
 memory sampled every 100 ms peaked at 19,316 MiB for one lane and 19,380
 MiB for two. These short sequential runs do not establish sustained
 capacity, physical reclamation or a matched throughput ranking.

@@ -60,11 +60,13 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify longer Qwen4 histories (Sprint 4).**
-Use the [hybrid continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
-budget to select a dense extension. Compare continuation scores across
-chunk boundaries, reset and slot reuse before raising the served limit.
-Keep sparse selection a separate gate.
+**Next: isolate longer Qwen4 prefill divergence (Sprint 4).**
+[Dense continuation](../benchmarks/qwen4-qualification.md#dense-continuation)
+passed through 1,024 keys. The 1,536- and 2,045-token fixtures already
+disagree at the prompt head, before the new decode kernel runs. Find the
+first differing chunk and layer on the fixed 32-row schedule. Require
+full-score parity and a larger split workspace bound before exposing
+2,048 keys. Keep sparse selection a separate gate.
 
 The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
 found and fixed peer-dependent prompt splits. Keep one lane as the default.
@@ -85,7 +87,7 @@ checks literal text against token-ID submission, streaming, cancellation,
 reuse and drain. [Single-turn chat](../benchmarks/qwen4-qualification.md#single-turn-chat)
 uses structural IDs and separates reasoning from answers. History, tools
 and media remain outside that gate.
-Keep the 256-token combined prompt and output limit until longer histories pass;
+Keep the 1,024-token combined prompt and output limit until longer histories pass;
 dense parity does not qualify sparse selection. Measure memory peaks and
 matched endpoint performance before making capacity or competitive claims.
 

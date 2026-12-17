@@ -11,7 +11,7 @@ use ribn_models::arch::qwen4::shard::{Checkpoint, Shard};
 use std::sync::Arc;
 
 const CHUNK: usize = 32;
-const CONTEXT: u32 = 256;
+const CONTEXT: u32 = super::DENSE_CONTEXT as u32;
 const PAGES: usize = DecoderState::DEVICE_BYTES.div_ceil(PAGE_SIZE_64K);
 const BRANCHES: usize = 8192;
 
