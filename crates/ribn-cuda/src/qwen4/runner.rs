@@ -44,6 +44,7 @@ impl ServingLanes {
             max_concurrency: self.count(),
             max_model_len: CONTEXT,
             max_tokens_per_step: CHUNK,
+            preserve_prefill_chunks: true,
             ..Default::default()
         }
     }
@@ -205,7 +206,8 @@ impl ModelRunner for Runner<'_> {
         let lanes = self.logits.len();
         if config.max_concurrency != lanes
             || config.max_model_len > CONTEXT
-            || config.max_tokens_per_step > CHUNK
+            || config.max_tokens_per_step != CHUNK
+            || !config.preserve_prefill_chunks
             || arena.page_size_bytes != PAGE_SIZE_64K
             || arena.total_pages as usize != lanes * PAGES
             || arena.free_pages() != lanes * PAGES

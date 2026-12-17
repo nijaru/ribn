@@ -60,14 +60,17 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify Qwen4 serving under mixed load (Sprint 4).**
-The [two-lane gate](../benchmarks/qwen4-qualification.md#two-lane-serving-engine)
-passed paired decode, cancellation and grant reuse. Keep one lane as the
-default. Mixed prefill still runs serially: the short probe saw a peer gap
-up to 162 ms. Replay fixed arrivals with a long prompt joining an ongoing
-decode, then cancellation, replacement and drain. Compare one and two lanes
-on identical offered work, checking output, peer gaps, rejected work and
-physical memory recovery. Do not infer sustained goodput from pair timing.
+**Next: qualify Qwen4 processor semantics (Sprint 4).**
+Compare structural IDs, literal special-token text, reasoning modes and
+generation boundaries against the pinned processor before wiring chat.
+Require matching token sequences and output separation in direct and
+served requests. Unsupported combinations must fail explicitly.
+
+The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
+found and fixed peer-dependent prompt splits. Keep one lane as the default.
+Two lanes met more short-trace deadlines but still delayed some peers and
+changed the admitted mix. Longer pressure runs and physical reclamation
+remain open. Do not trade away chunk stability to improve queue time.
 Retain the [width-one control](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
 and Gemma as the independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)

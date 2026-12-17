@@ -276,6 +276,7 @@ fn synthetic_scheduler(pages: u32) -> Result<Scheduler> {
             max_model_len: 1024,
             max_wait_steps: 16,
             prefill_cap_when_decoding: 0,
+            preserve_prefill_chunks: false,
         },
         synthetic_layout(),
         synthetic_arena(pages),

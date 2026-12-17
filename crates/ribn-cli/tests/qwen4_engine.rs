@@ -137,10 +137,42 @@ fn single_lane() {
     });
 }
 
+fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
+    use ribn_core::{PrefixNamespace, RequestId, RequestSpec};
+    for (id, len) in [(1, 5), (2, 9), (3, 17), (4, 64)] {
+        scheduler
+            .enqueue(RequestSpec {
+                req_id: RequestId(id),
+                namespace: PrefixNamespace {
+                    model_id: 1,
+                    adapter_id: None,
+                    tenant_salt: 0,
+                },
+                prompt: (0..len)
+                    .map(|i| {
+                        if id == 4 {
+                            100 + i * 197 + i / 19
+                        } else {
+                            100 * id as u32 + i * 197
+                        }
+                    })
+                    .collect(),
+                sampling: SamplingParams {
+                    max_tokens: 8,
+                    top_logprobs: Some(2),
+                    ..Default::default()
+                },
+                eos_token_ids: vec![],
+                grammar_mask: None,
+            })
+            .unwrap();
+    }
+}
+
 #[test]
 #[ignore = "requires pinned Qwen4 shards and an idle CUDA device"]
 fn two_lanes() {
-    use ribn_core::{PrefixNamespace, RequestId, RequestSpec, Scheduler, StepPlan};
+    use ribn_core::{RequestId, Scheduler, StepPlan};
     let path = |name| PathBuf::from(std::env::var_os(name).unwrap());
     let (checkpoint, vocab) =
         Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
@@ -157,26 +189,7 @@ fn two_lanes() {
     let config = lanes.scheduler_config();
     runner.validate_binding(&config, &arena, &vocab).unwrap();
     let mut scheduler = Scheduler::new(config, runner.state_layout().clone(), arena).unwrap();
-    for (id, len) in [(1, 5), (2, 9), (3, 40)] {
-        scheduler
-            .enqueue(RequestSpec {
-                req_id: RequestId(id),
-                namespace: PrefixNamespace {
-                    model_id: 1,
-                    adapter_id: None,
-                    tenant_salt: 0,
-                },
-                prompt: (0..len).map(|i| 100 * id as u32 + i * 197).collect(),
-                sampling: SamplingParams {
-                    max_tokens: 8,
-                    top_logprobs: Some(2),
-                    ..Default::default()
-                },
-                eos_token_ids: vec![],
-                grammar_mask: None,
-            })
-            .unwrap();
-    }
+    enqueue_mixed_prompts(&mut scheduler);
     let mut steps = Vec::new();
     let mut paired = 0;
     while scheduler.running_len() + scheduler.waiting_len() > 0 {
@@ -198,7 +211,7 @@ fn two_lanes() {
                 (b.req_id, b.position_offset, c.req_id, c.position_offset),
                 (2, 10, 3, 0)
             );
-            assert!(b.emit_token && !c.emit_token);
+            assert!(b.emit_token && c.emit_token);
             assert!(b.recurrent_pages[0].0 > 0);
             assert_eq!(c.recurrent_pages[0].0, 0);
         }
@@ -206,6 +219,16 @@ fn two_lanes() {
             paired += 1;
         }
         let output = runner.execute_step(&plan).unwrap();
+        for seq in plan
+            .seqs
+            .iter()
+            .filter(|s| s.req_id == 4 && s.position_offset < 64)
+        {
+            assert_eq!(seq.token_ids.len(), 32);
+            if seq.emit_token {
+                assert_eq!(output.sampled_tokens, [(4, vec![6])]);
+            }
+        }
         scheduler.complete_step(output.clone()).unwrap();
         steps.push((plan, output));
         if steps.len() == 2 {

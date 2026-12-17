@@ -23,9 +23,11 @@ strings such as `<think>`. Token IDs bypass encoding. Chat, Responses, Messages
 and Messages token counting return 404. Discovery and health routes remain available.
 
 The default is one lane. Add `--max-concurrency 2` to share decode work
-between two requests. The [two-lane gate](../benchmarks/qwen4-qualification.md#two-lane-serving-engine)
-shows the trade-off: a new prompt can delay an ongoing stream because mixed
-prefill and decode still run serially. Both modes allow 32 tokens per step
+between two requests. A prompt waits if its next 32-token chunk or shorter
+tail cannot fit beside active work. This preserves the isolated prompt's
+numerical schedule. Short prompts can still delay an ongoing stream:
+see the [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability).
+Both modes allow 32 tokens per step
 across requests and **256 tokens per request** including requested output.
 Omit other scheduler overrides and `--quantize-fp8`. Connection, request
 and output limits below still apply.
