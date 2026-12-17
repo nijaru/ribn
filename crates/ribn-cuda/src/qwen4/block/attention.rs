@@ -1,12 +1,13 @@
 //! First hybrid group: the GDN prefix followed by dense attention.
-//! The short decode reduction changes above 256 keys. Do not cross that
-//! boundary or build an unused sparse index for this bounded execution.
+//! Dense only: sparse selection would first be needed at 2,049 keys.
 use super::{Blocks, GdnPrefix, PackedWeights, PrefixState, error, tensor};
 use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::projections::DenseBatch;
 
-const LIMIT: usize = 256;
+const LIMIT: usize = super::super::DENSE_CONTEXT;
+// q4_attention_split stores two 16-key tiles for each of 32 splits.
+const _: () = assert!(LIMIT <= 32 * 2 * 16);
 const KV: usize = LIMIT * 512;
 
 pub(super) struct Attention<'a> {
@@ -66,7 +67,7 @@ fn end_position(start: usize, rows: usize) -> Result<usize> {
         .checked_add(rows)
         .filter(|&end| end <= LIMIT)
         .ok_or_else(|| {
-            RibnError::CapacityExceeded("Qwen4 short attention exceeds 256 tokens".into())
+            RibnError::CapacityExceeded("Qwen4 dense attention capacity exceeded".into())
         })
 }
 
@@ -200,19 +201,25 @@ impl Blocks<'_> {
                 );
                 if n == 1 {
                     let count = start + 1;
-                    launch!(
-                        self,
-                        decode,
-                        16,
-                        1,
-                        128,
-                        &self.qk.slice(lane * 2048..),
-                        &raw,
-                        &history.keys,
-                        &history.values,
-                        &count,
-                        &mut self.heads.slice_mut(lane * 4096..)
-                    );
+                    let (kernel, threads) = if count <= 256 {
+                        (&self.k.decode, 128)
+                    } else {
+                        (&self.k.split_decode, 256)
+                    };
+                    self.stream
+                        .launch_builder(kernel)
+                        .arg(&self.qk.slice(lane * 2048..))
+                        .arg(&raw)
+                        .arg(&history.keys)
+                        .arg(&history.values)
+                        .arg(&count)
+                        .arg(&mut self.heads.slice_mut(lane * 4096..))
+                        .launch(LaunchConfig {
+                            grid_dim: (16, 1, 1),
+                            block_dim: (threads, 1, 1),
+                            shared_mem_bytes: 0,
+                        })
+                        .map_err(error)?;
                 } else {
                     launch!(
                         self,

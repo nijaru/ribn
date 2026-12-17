@@ -379,6 +379,8 @@ impl AttentionHistory {
                 self.attend_prefill(&q, group, math)
             } else if n <= 256 {
                 self.attend_short(&q, group, math)
+            } else if n <= 2048 {
+                self.attend_dense(&q, group, math)
             } else {
                 self.attend(&q, group, &positions, math)
             };
@@ -487,6 +489,89 @@ impl AttentionHistory {
             denom = weight.mul_add(mass, denom);
             for (dst, v) in total.iter_mut().zip(row) {
                 *dst = weight.mul_add(v, *dst);
+            }
+        }
+        (total, denom)
+    }
+
+    // Dense decode gives each tile its own maximum. Merge tiles within
+    // each split first, then merge splits. Sparse cooperative decode below
+    // uses a different dot order and carries its maximum across tiles.
+    fn attend_dense(
+        &self,
+        query: &[f32; 256],
+        group: usize,
+        math: &mut Math<'_>,
+    ) -> ([f32; 256], f32) {
+        let n = self.keys.len();
+        let width = n.div_ceil(512);
+        let mut rows = vec![[f32::NEG_INFINITY; 16]; n.div_ceil(16)];
+        let mut peaks = Vec::with_capacity(rows.len());
+        for (keys, row) in self.keys.chunks(16).zip(&mut rows) {
+            for (key, score) in keys.iter().zip(row.iter_mut()) {
+                let dot = (0..256).step_by(8).fold(0., |acc, j| {
+                    mma8(
+                        acc,
+                        std::array::from_fn(|k| query[j + k] * fp8_e4m3_to_f32(key[group][j + k])),
+                    )
+                });
+                *score = dot * (std::f32::consts::LOG2_E / 16.);
+            }
+            let peak = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            peaks.push(peak);
+            for score in row {
+                *score -= peak;
+            }
+        }
+        math(Pointwise::Exp2, rows.as_flattened_mut());
+        let mut splits = Vec::new();
+        for tile_peaks in peaks.chunks_mut(width) {
+            let peak = tile_peaks.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            splits.push(peak);
+            for x in tile_peaks {
+                *x -= peak;
+            }
+        }
+        let max = splits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        for x in &mut splits {
+            *x -= max;
+        }
+        math(Pointwise::Exp2, &mut peaks);
+        math(Pointwise::Exp2, &mut splits);
+        let mut total = [0.; 256];
+        let mut denom = 0.;
+        for (s, weight) in splits.into_iter().enumerate() {
+            let mut local = [0.; 256];
+            let mut mass = 0.;
+            for i in s * width..((s + 1) * width).min(rows.len()) {
+                let mut p = rows[i];
+                for stride in [8, 1, 2, 4] {
+                    for j in 0..8 {
+                        if j & stride == 0 {
+                            p[j] += p[j + stride];
+                        }
+                    }
+                }
+                mass = peaks[i].mul_add(p[0], mass);
+                let half = rows[i].map(|v| fp16_to_f32(f32_to_fp16(v)));
+                for (j, acc) in local.iter_mut().enumerate() {
+                    let mut tile = 0.;
+                    for base in [0, 8] {
+                        tile = mma8(
+                            tile,
+                            std::array::from_fn(|k| {
+                                self.values
+                                    .get(i * 16 + base + k)
+                                    .map_or(0., |v| half[base + k] * fp8_e4m3_to_f32(v[group][j]))
+                            }),
+                        );
+                    }
+                    *acc = peaks[i].mul_add(tile, *acc);
+                }
+            }
+            denom = weight.mul_add(mass, denom);
+            for (acc, v) in total.iter_mut().zip(local) {
+                *acc = weight.mul_add(v, *acc);
             }
         }
         (total, denom)
@@ -708,6 +793,27 @@ mod tests {
         assert!((sum[0] - p).abs() < 1e-7);
         assert_eq!(sum[1].to_bits(), 1f32.to_bits());
         assert!((mass - (32. * p + 1.)).abs() < 2e-6);
+    }
+
+    #[test]
+    fn dense_tile_weights_round_before_split_rescaling() {
+        let mut keys = vec![[[0; 256]; 2]; 513];
+        let mut values = keys.clone();
+        let mut query = [0.; 256];
+        query[0] = 16.;
+        keys[0][0][0] = pack(1.);
+        values[16][0][0] = pack(1.);
+        let history =
+            AttentionHistory::restore(keys, values, vec![[0; 128]; 128], &[[0.; 128]]).unwrap();
+        let (dense, _) = history.attend_dense(&query, 0, &mut Pointwise::host);
+        let (sparse, _) = history.attend(
+            &query,
+            0,
+            &(0..513).collect::<Vec<_>>(),
+            &mut Pointwise::host,
+        );
+        assert!((dense[0] - (-1f32).exp()).abs() < 1e-7);
+        assert!((sparse[0] - 0.367_919_92).abs() < 1e-7);
     }
 
     #[test]

@@ -70,6 +70,114 @@ __device__ BF attn_gate(float sum, float mass, BF gate) {
     return __float2bfloat16_rn(sum * inv * sigmoid);
 }
 
+// Dense decode above 256 visible keys. Multiply 16 rows by one vector:
+// replicate the vector across the eight MMA columns and keep column zero.
+// Each four-lane group owns two rows, eight apart. K and V are exact in
+// half; the probability rounds only on entry to the value product.
+__device__ unsigned attn_pair(float a, float b) {
+    return unsigned(__half_as_ushort(__float2half_rn(a))) |
+           (unsigned(__half_as_ushort(__float2half_rn(b))) << 16);
+}
+
+__device__ float2 attn_mv(float2 sum, unsigned a, unsigned b, unsigned c, unsigned d, unsigned x,
+                          unsigned y) {
+    float unused0 = 0, unused1 = 0;
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(sum.x), "+f"(unused0), "+f"(sum.y), "+f"(unused1)
+        : "r"(a), "r"(b), "r"(c), "r"(d), "r"(x), "r"(y));
+    return sum;
+}
+
+extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
+                                              const __nv_fp8_e4m3 *keys,
+                                              const __nv_fp8_e4m3 *values, int count, BF *out) {
+    __shared__ float partial[32][256], peaks[32], masses[32];
+    int h = blockIdx.x, tid = threadIdx.x, lane = tid % 32;
+    int row = lane / 4, k = (lane % 4) * 2;
+    int span = ((count + 511) / 512) * 16;
+    int splits = (count + span - 1) / span;
+    const BF *q = queries + h * 256;
+    for (int s = tid / 32; s < splits; s += 8) {
+        // Each 16-key tile normalizes independently, then merges at the
+        // split maximum. At 1024 keys there are at most two tiles per split.
+        float tile_peak[2], tile_mass[2], peak = -INFINITY;
+        unsigned px[2], py[2];
+        int tiles = (min(span, count - s * span) + 15) / 16;
+        for (int tile = 0; tile < tiles; ++tile) {
+            int t = s * span + 16 * tile;
+            auto key = [&](int r, int j) {
+                if (t + r >= count) return 0u;
+                int i = (t + r) * 512 + h / 8 * 256 + j;
+                return attn_pair(float(keys[i]), float(keys[i + 1]));
+            };
+            float2 dot = {};
+#pragma unroll 4
+            for (int j = k; j < 256; j += 16)
+                dot = attn_mv(dot, key(row, j), key(row + 8, j), key(row, j + 8),
+                              key(row + 8, j + 8), attn_pair(float(q[j]), float(q[j + 1])),
+                              attn_pair(float(q[j + 8]), float(q[j + 9])));
+            float u = t + row < count ? dot.x * (Log2E / 16) : -INFINITY;
+            float v = t + row + 8 < count ? dot.y * (Log2E / 16) : -INFINITY;
+            float next = fmaxf(u, v);
+            for (int mask = 4; mask <= 16; mask *= 2)
+                next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, mask));
+            tile_peak[tile] = next;
+            peak = fmaxf(peak, next);
+            u = attn_exp(u - next);
+            v = attn_exp(v - next);
+            float subtotal = u + v;
+            for (int mask = 4; mask <= 16; mask *= 2)
+                subtotal += __shfl_xor_sync(0xffffffff, subtotal, mask);
+            tile_mass[tile] = subtotal;
+            px[tile] =
+                attn_pair(__shfl_sync(0xffffffff, u, 4 * k), __shfl_sync(0xffffffff, u, 4 * k + 4));
+            py[tile] =
+                attn_pair(__shfl_sync(0xffffffff, v, 4 * k), __shfl_sync(0xffffffff, v, 4 * k + 4));
+        }
+        float2 acc[16] = {};
+        float mass = 0;
+        for (int tile = 0; tile < tiles; ++tile) {
+            int t = s * span + 16 * tile;
+            float scale = attn_exp(tile_peak[tile] - peak);
+            mass = fmaf(scale, tile_mass[tile], mass);
+            auto value = [&](int r, int j) {
+                int i = (t + r) * 512 + h / 8 * 256 + j;
+                return attn_pair(t + r < count ? float(values[i]) : 0.f,
+                                 t + r + 1 < count ? float(values[i + 512]) : 0.f);
+            };
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                int j = i * 16 + row;
+                float2 local = attn_mv({}, value(k, j), value(k, j + 8), value(k + 8, j),
+                                       value(k + 8, j + 8), px[tile], py[tile]);
+                acc[i].x = fmaf(scale, local.x, acc[i].x);
+                acc[i].y = fmaf(scale, local.y, acc[i].y);
+            }
+        }
+        if (!lane) {
+            peaks[s] = peak;
+            masses[s] = mass;
+        }
+        if (!k) {
+            for (int i = 0; i < 16; ++i) {
+                partial[s][16 * i + row] = acc[i].x;
+                partial[s][16 * i + row + 8] = acc[i].y;
+            }
+        }
+    }
+    __syncthreads();
+    float peak = peaks[0];
+    for (int s = 1; s < splits; ++s) peak = fmaxf(peak, peaks[s]);
+    float sum = 0, mass = 0;
+    for (int s = 0; s < splits; ++s) {
+        float weight = attn_exp(peaks[s] - peak);
+        sum = fmaf(weight, partial[s][tid], sum);
+        mass = fmaf(weight, masses[s], mass);
+    }
+    out[h * 256 + tid] = attn_gate(sum, mass, raw[h * 512 + 256 + tid]);
+}
+
 // Four independent online softmax accumulators, merged in warp order.
 extern "C" __global__ void q4_attention_decode(const BF *queries, const BF *raw,
                                                const __nv_fp8_e4m3 *keys,

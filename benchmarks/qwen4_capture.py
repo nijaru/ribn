@@ -347,7 +347,7 @@ def main():
     mode.add_argument(
         "--prompt-tokens",
         type=int,
-        help="capture only prefill and three decode heads (--prefill-tail 4)",
+        help="capture the final prefill and three decode heads (--prefill-tail 4)",
     )
     mode.add_argument(
         "--cold",
@@ -417,8 +417,10 @@ def main():
                   tokens * hidden * hc_count * 2);
 """
     if args.prompt_tokens is not None:
-        if not 2 <= args.prompt_tokens <= 512:
-            parser.error("expected a single prefill chunk of 2–512 tokens")
+        # The driver can split the prompt across calls. Leave three
+        # teacher-forced decode rows within the 2,048-key dense regime.
+        if not 2 <= args.prompt_tokens <= 2045:
+            parser.error("expected a dense prompt of 2–2045 tokens")
         count = args.prompt_tokens + 4
         hooks = {}
     if args.prompt_tokens is not None or args.prefill_moe:
