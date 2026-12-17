@@ -33,7 +33,7 @@ def main():
         {"stop": "yes"},
         {"logprobs": True},
         {"tools": []},
-        {"max_tokens": 1024},
+        {"max_tokens": 2048},
     ]:
         chat(400, **invalid).close()
     with chat(max_tokens=1) as response:

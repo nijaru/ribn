@@ -100,9 +100,9 @@ extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
     const BF *q = queries + h * 256;
     for (int s = tid / 32; s < splits; s += 8) {
         // Each 16-key tile normalizes independently, then merges at the
-        // split maximum. At 1024 keys there are at most two tiles per split.
-        float tile_peak[2], tile_mass[2], peak = -INFINITY;
-        unsigned px[2], py[2];
+        // split maximum. At 2048 keys there are at most four tiles per split.
+        float tile_peak[4], tile_mass[4], peak = -INFINITY;
+        unsigned px[4], py[4];
         int tiles = (min(span, count - s * span) + 15) / 16;
         for (int tile = 0; tile < tiles; ++tile) {
             int t = s * span + 16 * tile;

@@ -96,11 +96,11 @@ fn single_lane() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let prompt = vec![760, 6511, 314, 9338, 369];
         assert!(engine.submit(request(vec![248_320], 1)).await.is_err());
-        assert!(engine.submit(request(vec![1; 1024], 1)).await.is_err());
+        assert!(engine.submit(request(vec![1; 2048], 1)).await.is_err());
         let raw = "The capital of France is";
         assert!(
             engine
-                .submit(text_request(&"1".repeat(1024), 1))
+                .submit(text_request(&"1".repeat(2048), 1))
                 .await
                 .is_err()
         );
@@ -126,18 +126,19 @@ fn single_lane() {
             complete(&engine, request(prompt, 10), 5).await,
             (tokens, text)
         );
-        let dense: Vec<_> = (0..1021)
+        let dense: Vec<_> = (0..2045)
             .map(|i| 100 + (i * 197 + i / 19) % 30000)
             .collect();
         assert!(engine.submit(request(dense.clone(), 4)).await.is_err());
         let mut long = engine.submit(request(dense.clone(), 3)).await.unwrap();
         assert!(matches!(
             long.next().await,
-            Some(StreamEvent::Token { token_id: 322, .. })
+            Some(StreamEvent::Token { token_id: 6, .. })
         ));
         drop(long);
-        let (ids, _) = complete(&engine, request(dense, 3), 1021).await;
-        assert_eq!(ids[0], 322);
+        let (ids, text) = complete(&engine, request(dense, 3), 2045).await;
+        assert_eq!(ids, [6, 5, 13]);
+        assert_eq!(text, "'&.");
         check_chat(&engine).await;
         let report = engine.drain().await.unwrap();
         assert_eq!(

@@ -6,8 +6,8 @@ use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::projections::DenseBatch;
 
 const LIMIT: usize = super::super::DENSE_CONTEXT;
-// q4_attention_split stores two 16-key tiles for each of 32 splits.
-const _: () = assert!(LIMIT <= 32 * 2 * 16);
+// q4_attention_split stores four 16-key tiles for each of 32 splits.
+const _: () = assert!(LIMIT <= 32 * 4 * 16);
 const KV: usize = LIMIT * 512;
 
 pub(super) struct Attention<'a> {

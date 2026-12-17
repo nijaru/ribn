@@ -258,8 +258,7 @@ impl Router {
         math: &mut Math<'_>,
     ) -> Result<Routing> {
         with_shared_gate(
-            x,
-            self.shared.as_slice().try_into().unwrap(),
+            prefill_gate(x, self.shared.as_slice().try_into().unwrap()),
             select_prefill(scores, math)?,
         )
     }
@@ -288,11 +287,11 @@ pub fn route(
     math: &mut Math<'_>,
 ) -> Result<Routing> {
     let scores = router_scores(x, router);
-    with_shared_gate(x, shared, select_decode(scores, math)?)
+    with_shared_gate(router_dot(x, shared), select_decode(scores, math)?)
 }
 
-fn with_shared_gate(x: &Hidden, shared: &Hidden, experts: [(usize, f32); 8]) -> Result<Routing> {
-    let shared_logit = round(router_dot(x, shared));
+fn with_shared_gate(dot: f32, experts: [(usize, f32); 8]) -> Result<Routing> {
+    let shared_logit = round(dot);
     if !shared_logit.is_finite() {
         return Err(RibnError::Execution("non-finite Qwen4 shared gate".into()));
     }
@@ -302,18 +301,42 @@ fn with_shared_gate(x: &Hidden, shared: &Hidden, experts: [(usize, f32); 8]) -> 
     })
 }
 
+fn router_tiles(x: &Hidden, w: &Hidden, order: [usize; 8]) -> [f32; 8] {
+    std::array::from_fn(|tile| {
+        let lanes: [f32; 32] = std::array::from_fn(|lane| {
+            let base = tile * 256 + lane * 8;
+            order.into_iter().fold(0., |acc, offset| {
+                let j = base + offset;
+                bf(x[j]).mul_add(bf(w[j]), acc)
+            })
+        });
+        tree_sum(lanes)
+    })
+}
+
 fn router_dot(x: &Hidden, w: &Hidden) -> f32 {
-    x.as_chunks::<256>()
-        .0
-        .iter()
-        .zip(w.as_chunks::<256>().0)
-        .map(|(x, w)| {
-            let lanes: [f32; 32] = std::array::from_fn(|i| {
-                (i * 8..i * 8 + 8).fold(0., |acc, j| bf(x[j]).mul_add(bf(w[j]), acc))
-            });
-            tree_sum(lanes)
-        })
-        .sum::<f32>()
+    router_tiles(x, w, [0, 1, 2, 3, 4, 5, 6, 7])
+        .into_iter()
+        .sum()
+}
+
+// The standalone prefill gate reverses each pair and reduces tiles as a tree.
+fn prefill_gate(x: &Hidden, w: &Hidden) -> f32 {
+    tree_sum(router_tiles(x, w, [1, 0, 3, 2, 5, 4, 7, 6]))
+}
+
+#[test]
+fn shared_gate_distinguishes_pair_and_tile_order() {
+    let w = [bits(1.); 2048];
+    let large = 33_554_432.;
+    for (second, third) in [(2, 3), (256, 512)] {
+        let mut x = [0; 2048];
+        x[0] = bits(large);
+        x[second] = bits(-large);
+        x[third] = bits(1.);
+        assert_eq!(router_dot(&x, &w).to_bits(), 1f32.to_bits());
+        assert_eq!(prefill_gate(&x, &w).to_bits(), 0);
+    }
 }
 
 fn router_scores(x: &Hidden, router: &[Hidden; 256]) -> [f32; 256] {

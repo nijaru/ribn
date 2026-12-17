@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn decoder_budget() {
-    assert_eq!(DecoderState::DEVICE_BYTES, 76_644_352);
+    assert_eq!(DecoderState::DEVICE_BYTES, 87_130_112);
     assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
     assert!(Decoder::device_bytes(64).is_err());
@@ -109,7 +109,7 @@ fn dense_continuation() {
     let mut a = stream.alloc_zeros(VOCAB).unwrap();
     let mut b = stream.alloc_zeros(VOCAB).unwrap();
     let mut pair = stream.alloc_zeros(2 * 8192).unwrap();
-    for lengths in [[256, 512], [255, 1021]] {
+    for lengths in [[256, 512], [255, 1021], [1024, 2016], [1536, 2045]] {
         let mut prefill = |len: usize, scores: &mut CudaSlice<f32>| {
             let dir = root.join(len.to_string());
             let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
@@ -148,6 +148,19 @@ fn dense_continuation() {
                 assert_eq!(states[lane].position(), positions[lane] + 1);
                 eprintln!("decode {} matched", positions[lane]);
             }
+        }
+        if states[1].position() == 2048 {
+            // The full second lane must reject the entire batch before even
+            // looking up the first lane's invalid token or writing branches.
+            let before = stream.clone_dtoh(&pair).unwrap();
+            stream.synchronize().unwrap();
+            assert!(matches!(
+                engine.enqueue_pair(states, [u32::MAX, 1], &mut pair, [&mut a, &mut b]),
+                Err(RibnError::CapacityExceeded(_))
+            ));
+            let after = stream.clone_dtoh(&pair).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(before, after);
         }
     }
 }
