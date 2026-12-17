@@ -189,8 +189,12 @@ fn sparse_prefill() {
     )
     .unwrap();
     let mut scores = stream.alloc_zeros(VOCAB).unwrap();
-    for (width, prompt) in [(32usize, 2108usize), (31, 2077)] {
-        let dir = root.join(width.to_string());
+    for (width, prompt, name) in [
+        (32usize, 2108usize, "32"),
+        (31, 2077, "31"),
+        (32, 2053, "short"),
+    ] {
+        let dir = root.join(name);
         let schedule = std::fs::read_to_string(dir.join("prefill.tsv")).unwrap();
         let mut state = engine.reset(DecoderState::SPARSE_DEVICE_BYTES).unwrap();
         let mut lines = schedule.lines();

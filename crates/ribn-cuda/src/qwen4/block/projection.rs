@@ -67,7 +67,7 @@ impl Projection {
         })
     }
 
-    pub(super) fn project(
+    pub(super) fn project<const N: usize>(
         &mut self,
         input: &CudaView<'_, u16>,
         short: &CudaFunction,
@@ -90,7 +90,14 @@ impl Projection {
             return gemm.project(&matrix.slice(..), input, &mut self.output, workspace);
         }
         // SAFETY: private input contains rows of WIDTH elements, within the
-        // prepared capacity. Each half-warp writes exactly one BF16 result.
+        // prepared capacity. Decode uses one half-warp per output, even
+        // for a pair. A 2..=8 row prefill covers 16 columns per CTA.
+        let launch = if rows == N {
+            grid(self.scales.len(), rows, 16)
+        } else {
+            assert!(rows <= 8 && self.scales.len().is_multiple_of(16));
+            grid(self.scales.len() / 16, 1, 128)
+        };
         unsafe {
             self.codes
                 .stream()
@@ -99,7 +106,8 @@ impl Projection {
                 .arg(&self.scales)
                 .arg(input)
                 .arg(&mut self.output)
-                .launch(grid(self.scales.len(), rows, 16))
+                .arg(&i32::try_from(rows).unwrap())
+                .launch(launch)
                 .map_err(error)?;
         }
         Ok(())

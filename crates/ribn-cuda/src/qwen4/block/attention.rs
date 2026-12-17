@@ -262,7 +262,7 @@ impl Blocks<'_> {
         let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
         self.mix::<N>(layer, state, rows, split, false)?;
         if let Some(index) = &mut self.sparse {
-            index.project(
+            index.project::<N>(
                 group,
                 &self.mixed.slice(..rows * 2048),
                 &mut self.moe.workspace,

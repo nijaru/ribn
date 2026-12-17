@@ -50,6 +50,7 @@ pub struct DecoderState {
 impl DecoderState {
     pub const DEVICE_BYTES: usize =
         GroupState::DEVICE_BYTES + (GROUPS - 1) * (3 * GdnCarry::BYTES + Kv::BYTES);
+    pub const INDEXED_CONTEXT: usize = super::sparse::LIMIT;
     pub const SPARSE_DEVICE_BYTES: usize =
         Self::DEVICE_BYTES + GROUPS * (Kv::SPARSE_BYTES - Kv::BYTES);
     #[must_use]

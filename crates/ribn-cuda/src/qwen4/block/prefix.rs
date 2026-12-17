@@ -71,9 +71,9 @@ impl<'a> Ple<'a> {
         state: &mut CudaSlice<u16>,
     ) -> Result<()> {
         self.key
-            .project(input, &self.short, &mut blocks.moe.workspace)?;
+            .project::<N>(input, &self.short, &mut blocks.moe.workspace)?;
         self.value
-            .project(input, &self.short, &mut blocks.moe.workspace)?;
+            .project::<N>(input, &self.short, &mut blocks.moe.workspace)?;
         let rows = input.len() / WIDTH;
         let stream = &blocks.stream;
         let norm = |src: &CudaSlice<u16>,

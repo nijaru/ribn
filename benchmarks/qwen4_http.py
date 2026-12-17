@@ -54,6 +54,24 @@ def dense_boundary():
     print("PASS: dense boundary", result["choices"][0])
 
 
+def indexed_boundary():
+    """Check the indexed limit with the qualified 32+28 sparse suffix."""
+    prompt = [100 + (i * 197 + i // 19) % 30000 for i in range(2108)]
+    post(prompt, status=400, max_tokens=5).close()
+    with post(prompt, max_tokens=4) as response:
+        result = json.load(response)
+    assert result["usage"] == {
+        "prompt_tokens": 2108,
+        "completion_tokens": 4,
+        "total_tokens": 2112,
+    }
+    choice = result["choices"][0]
+    # The reference prompt head selects ID 220 (space).
+    assert choice["text"] == " 201", result
+    assert choice["finish_reason"] == "length"
+    print("PASS: indexed boundary", choice)
+
+
 def main():
     for path in ("responses", "messages", "messages/count_tokens"):
         post(PROMPT, path=path, status=404).close()

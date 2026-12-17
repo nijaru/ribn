@@ -79,7 +79,7 @@ impl<'a> Sparse<'a> {
         })
     }
 
-    pub(super) fn project(
+    pub(super) fn project<const N: usize>(
         &mut self,
         group: usize,
         input: &CudaView<'_, u16>,
@@ -87,9 +87,9 @@ impl<'a> Sparse<'a> {
         sparse: bool,
     ) -> Result<()> {
         let index = &mut self.indices[group];
-        index.key.project(input, &self.short, workspace)?;
+        index.key.project::<N>(input, &self.short, workspace)?;
         if sparse {
-            index.query.project(input, &self.short, workspace)?;
+            index.query.project::<N>(input, &self.short, workspace)?;
         }
         Ok(())
     }

@@ -11,14 +11,45 @@ use ribn_models::arch::qwen4::shard::{Checkpoint, Shard};
 use std::sync::Arc;
 
 const CHUNK: usize = 32;
-const CONTEXT: u32 = super::DENSE_CONTEXT as u32;
-const PAGES: usize = DecoderState::DEVICE_BYTES.div_ceil(PAGE_SIZE_64K);
 const BRANCHES: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum History {
+    Dense,
+    Indexed,
+}
+
+impl History {
+    fn context(self) -> u32 {
+        match self {
+            Self::Dense => super::DENSE_CONTEXT as u32,
+            Self::Indexed => DecoderState::INDEXED_CONTEXT as u32,
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::Dense => DecoderState::DEVICE_BYTES,
+            Self::Indexed => DecoderState::SPARSE_DEVICE_BYTES,
+        }
+    }
+
+    fn pages(self) -> usize {
+        self.bytes().div_ceil(PAGE_SIZE_64K)
+    }
+
+    fn workspace(self) -> Result<usize> {
+        match self {
+            Self::Dense => Decoder::device_bytes(CHUNK),
+            Self::Indexed => Decoder::sparse_device_bytes(CHUNK),
+        }
+    }
+}
 
 /// Transfer this owner to the execution thread, then bind the borrowed runner
 /// there. The weight allocation must outlive every CUDA view and Lt descriptor.
 pub struct ServingWeights {
-    lanes: ServingLanes,
+    plan: ServingPlan,
     weights: PackedWeights,
     lookup: Option<(Shard, HostTable)>,
 }
@@ -30,11 +61,35 @@ pub enum ServingLanes {
     Two,
 }
 
+/// The history layout is fixed before admission, never inferred from a live batch.
+#[derive(Clone, Copy, Debug)]
+pub struct ServingPlan {
+    lanes: ServingLanes,
+    history: History,
+}
+
 impl ServingLanes {
+    #[must_use]
+    pub fn dense(self) -> ServingPlan {
+        ServingPlan {
+            lanes: self,
+            history: History::Dense,
+        }
+    }
+    #[must_use]
+    pub fn indexed(self) -> ServingPlan {
+        ServingPlan {
+            lanes: self,
+            history: History::Indexed,
+        }
+    }
+}
+
+impl ServingPlan {
     fn count(self) -> usize {
-        match self {
-            Self::One => 1,
-            Self::Two => 2,
+        match self.lanes {
+            ServingLanes::One => 1,
+            ServingLanes::Two => 2,
         }
     }
 
@@ -42,7 +97,7 @@ impl ServingLanes {
     pub fn scheduler_config(self) -> SchedulerConfig {
         SchedulerConfig {
             max_concurrency: self.count(),
-            max_model_len: CONTEXT,
+            max_model_len: self.history.context(),
             max_tokens_per_step: CHUNK,
             preserve_prefill_chunks: true,
             ..Default::default()
@@ -53,15 +108,15 @@ impl ServingLanes {
         PageArena::new(
             MemoryRegionId(0),
             PAGE_SIZE_64K,
-            (self.count() * PAGES) as u32,
+            (self.count() * self.history.pages()) as u32,
         )
     }
 
     /// Requested device payload, excluding allocator, driver and library overhead.
     pub fn device_bytes(self) -> Result<usize> {
         Ok(19_561_755_136
-            + Decoder::device_bytes(CHUNK)?
-            + self.count() * (DecoderState::DEVICE_BYTES + Decoder::VOCAB_SIZE * 4)
+            + self.history.workspace()?
+            + self.count() * (self.history.bytes() + Decoder::VOCAB_SIZE * 4)
             + (CHUNK + 1) * BRANCHES * 2)
     }
     pub fn pinned_bytes(self) -> Result<usize> {
@@ -89,7 +144,7 @@ impl ServingLanes {
         let stream = context.new_stream().map_err(upload_error)?;
         let weights = PackedWeights::load(&stream, &mut shard, 19_561_755_136)?;
         Ok(ServingWeights {
-            lanes: self,
+            plan: self,
             weights,
             lookup: Some((shard, table)),
         })
@@ -103,28 +158,34 @@ impl ServingWeights {
             .take()
             .ok_or_else(|| RibnError::InvalidConfig("Qwen4 already bound".into()))?;
         let stream = self.weights.data.stream();
-        let decoder = Decoder::new(
+        let history = self.plan.history;
+        let prepare = match history {
+            History::Dense => Decoder::new,
+            History::Indexed => Decoder::new_sparse,
+        };
+        let decoder = prepare(
             &self.weights,
             shard,
             table,
             CHUNK,
-            Decoder::device_bytes(CHUNK)?,
-            self.lanes.pinned_bytes()?,
+            history.workspace()?,
+            self.plan.pinned_bytes()?,
         )?;
         let layout = StateLayout::new(
             vec![StateSlotSpec::Recurrent {
-                bytes_per_request: DecoderState::DEVICE_BYTES,
+                bytes_per_request: history.bytes(),
                 supports_rollback: false,
             }],
-            CONTEXT,
+            history.context(),
         )?;
         let runner = Runner {
+            history,
             layout,
             decoder,
             active: [None, None],
             masks: None,
             row: stream.alloc_zeros(BRANCHES).map_err(upload_error)?,
-            logits: (0..self.lanes.count())
+            logits: (0..self.plan.count())
                 .map(|_| {
                     stream
                         .alloc_zeros(Decoder::VOCAB_SIZE)
@@ -138,6 +199,7 @@ impl ServingWeights {
 }
 
 struct Runner<'a> {
+    history: History,
     layout: StateLayout,
     decoder: Decoder<'a>,
     active: [Option<(u64, DecoderState)>; 2],
@@ -146,54 +208,56 @@ struct Runner<'a> {
     masks: Option<Arc<GrammarMaskRegistry>>,
 }
 
-fn validate(seq: &SeqStep, live: &[Option<(u64, usize)>]) -> Result<usize> {
-    let slot = match seq.recurrent_pages.first() {
-        Some(PageId(0)) => 0,
-        Some(PageId(p)) if *p as usize == PAGES && live.len() == 2 => 1,
-        _ => return Err(RibnError::Execution("invalid Qwen4 history grant".into())),
-    };
-    let pos = seq.position_offset as usize;
-    if !(1..=CHUNK).contains(&seq.token_ids.len())
-        || pos + seq.token_ids.len() > CONTEXT as usize
-        || (pos != 0 && live[slot] != Some((seq.req_id, pos)))
-        || seq.adapter_id.is_some()
-        || !seq.kv_page_tables.is_empty()
-        || !seq.index_pages.is_empty()
-        || seq.recurrent_pages.len() != PAGES
-        || !seq
-            .recurrent_pages
-            .iter()
-            .copied()
-            .eq((slot * PAGES..(slot + 1) * PAGES).map(|p| PageId(p as u32)))
-        || seq
-            .token_ids
-            .iter()
-            .any(|&id| id as usize >= Decoder::VOCAB_SIZE)
-    {
-        return Err(RibnError::Execution(
-            "invalid Qwen4 lane, continuation or page grant".into(),
-        ));
-    }
-    Ok(slot)
-}
-
-fn validate_offer(seqs: &[SeqStep], live: &[Option<(u64, usize)>]) -> Result<[usize; 2]> {
-    if seqs.is_empty()
-        || seqs.len() > live.len()
-        || seqs.iter().map(|s| s.token_ids.len()).sum::<usize>() > CHUNK
-    {
-        return Err(RibnError::Execution("invalid Qwen4 step width".into()));
-    }
-    let mut slots = [0; 2];
-    for (i, seq) in seqs.iter().enumerate() {
-        slots[i] = validate(seq, live)?;
-        if i == 1 && (slots[0] == slots[1] || seqs[0].req_id == seq.req_id) {
+impl History {
+    fn validate(self, seq: &SeqStep, live: &[Option<(u64, usize)>]) -> Result<usize> {
+        let slot = match seq.recurrent_pages.first() {
+            Some(PageId(0)) => 0,
+            Some(PageId(p)) if *p as usize == self.pages() && live.len() == 2 => 1,
+            _ => return Err(RibnError::Execution("invalid Qwen4 history grant".into())),
+        };
+        let pos = seq.position_offset as usize;
+        if !(1..=CHUNK).contains(&seq.token_ids.len())
+            || pos + seq.token_ids.len() > self.context() as usize
+            || (pos != 0 && live[slot] != Some((seq.req_id, pos)))
+            || seq.adapter_id.is_some()
+            || !seq.kv_page_tables.is_empty()
+            || !seq.index_pages.is_empty()
+            || seq.recurrent_pages.len() != self.pages()
+            || !seq
+                .recurrent_pages
+                .iter()
+                .copied()
+                .eq((slot * self.pages()..(slot + 1) * self.pages()).map(|p| PageId(p as u32)))
+            || seq
+                .token_ids
+                .iter()
+                .any(|&id| id as usize >= Decoder::VOCAB_SIZE)
+        {
             return Err(RibnError::Execution(
-                "duplicate Qwen4 request or grant".into(),
+                "invalid Qwen4 lane, continuation or page grant".into(),
             ));
         }
+        Ok(slot)
     }
-    Ok(slots)
+
+    fn validate_offer(self, seqs: &[SeqStep], live: &[Option<(u64, usize)>]) -> Result<[usize; 2]> {
+        if seqs.is_empty()
+            || seqs.len() > live.len()
+            || seqs.iter().map(|s| s.token_ids.len()).sum::<usize>() > CHUNK
+        {
+            return Err(RibnError::Execution("invalid Qwen4 step width".into()));
+        }
+        let mut slots = [0; 2];
+        for (i, seq) in seqs.iter().enumerate() {
+            slots[i] = self.validate(seq, live)?;
+            if i == 1 && (slots[0] == slots[1] || seqs[0].req_id == seq.req_id) {
+                return Err(RibnError::Execution(
+                    "duplicate Qwen4 request or grant".into(),
+                ));
+            }
+        }
+        Ok(slots)
+    }
 }
 
 impl ModelRunner for Runner<'_> {
@@ -205,12 +269,12 @@ impl ModelRunner for Runner<'_> {
     ) -> Result<()> {
         let lanes = self.logits.len();
         if config.max_concurrency != lanes
-            || config.max_model_len > CONTEXT
+            || config.max_model_len > self.history.context()
             || config.max_tokens_per_step != CHUNK
             || !config.preserve_prefill_chunks
             || arena.page_size_bytes != PAGE_SIZE_64K
-            || arena.total_pages as usize != lanes * PAGES
-            || arena.free_pages() != lanes * PAGES
+            || arena.total_pages as usize != lanes * self.history.pages()
+            || arena.free_pages() != lanes * self.history.pages()
             || tokenizer.vocab_size() != Decoder::VOCAB_SIZE
             || tokenizer.eos_token_ids() != [248_046]
         {
@@ -232,14 +296,16 @@ impl ModelRunner for Runner<'_> {
             .active
             .each_ref()
             .map(|entry| entry.as_ref().map(|(id, s)| (*id, s.position())));
-        let slots = validate_offer(&plan.seqs, &live[..self.logits.len()])?;
+        let slots = self
+            .history
+            .validate_offer(&plan.seqs, &live[..self.logits.len()])?;
         let stream = self.row.stream().clone();
         let mut take = |i: usize| -> Result<DecoderState> {
             let slot = &mut self.active[slots[i]];
             if plan.seqs[i].position_offset == 0 {
                 // A retired grant can retain storage, but never its old suffix.
                 *slot = None;
-                self.decoder.reset(DecoderState::DEVICE_BYTES)
+                self.decoder.reset(self.history.bytes())
             } else {
                 Ok(slot.take().unwrap().1)
             }
@@ -317,45 +383,85 @@ impl ModelRunner for Runner<'_> {
 mod tests {
     use super::*;
     #[test]
+    fn indexed_plan_charges_workspace_once_and_history_per_lane() {
+        for lanes in [ServingLanes::One, ServingLanes::Two] {
+            let dense = lanes.dense();
+            let indexed = lanes.indexed();
+            assert_eq!(dense.scheduler_config().max_model_len, 2048);
+            assert_eq!(indexed.scheduler_config().max_model_len, 2112);
+            assert_eq!(
+                indexed.arena().unwrap().free_pages(),
+                1350 * indexed.count()
+            );
+            assert_eq!(dense.arena().unwrap().free_pages(), 1330 * dense.count());
+            assert_eq!(
+                indexed.device_bytes().unwrap() - dense.device_bytes().unwrap(),
+                40_412_160 + indexed.count() * 1_336_320
+            );
+            assert_eq!(
+                dense.pinned_bytes().unwrap(),
+                indexed.pinned_bytes().unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn lane_requires_exact_grant_and_history() {
-        let mut seq = SeqStep {
-            req_id: 7,
-            position_offset: 0,
-            token_ids: vec![1],
-            adapter_id: None,
-            grammar_mask: None,
-            emit_token: true,
-            sampling: ribn_core::SamplingParams::default(),
-            kv_page_tables: vec![],
-            index_pages: vec![],
-            recurrent_pages: (0..PAGES as u32).map(PageId).collect(),
-        };
-        let live = [Some((7, 3)), Some((8, 9))];
-        validate(&seq, &live).unwrap();
-        seq.position_offset = 3;
-        assert!(validate(&seq, &[None]).is_err());
-        assert!(validate(&seq, &[Some((8, 3))]).is_err());
-        assert!(validate(&seq, &[Some((7, 2))]).is_err());
-        let mut peer = seq.clone();
-        peer.req_id = 8;
-        peer.position_offset = 9;
-        peer.recurrent_pages = (PAGES..2 * PAGES).map(|p| PageId(p as u32)).collect();
-        assert_eq!(
-            validate_offer(&[peer.clone(), seq.clone()], &live).unwrap(),
-            [1, 0]
-        );
-        assert!(validate(&peer, &live[..1]).is_err());
-        peer.position_offset = 0;
-        peer.req_id = 7;
-        assert!(validate_offer(&[seq.clone(), peer.clone()], &live).is_err());
-        peer.req_id = 9;
-        peer.token_ids = vec![1; CHUNK];
-        assert!(validate_offer(&[seq.clone(), peer.clone()], &live).is_err());
-        peer.token_ids.pop();
-        assert!(validate_offer(&[seq.clone(), peer.clone()], &live).is_ok());
-        peer.recurrent_pages.clone_from(&seq.recurrent_pages);
-        assert!(validate_offer(&[seq.clone(), peer], &live).is_err());
-        seq.recurrent_pages.swap(0, 1);
-        assert!(validate(&seq, &live).is_err());
+        for history in [History::Dense, History::Indexed] {
+            let pages = history.pages();
+            let mut seq = SeqStep {
+                req_id: 7,
+                position_offset: 0,
+                token_ids: vec![1],
+                adapter_id: None,
+                grammar_mask: None,
+                emit_token: true,
+                sampling: ribn_core::SamplingParams::default(),
+                kv_page_tables: vec![],
+                index_pages: vec![],
+                recurrent_pages: (0..pages as u32).map(PageId).collect(),
+            };
+            let live = [Some((7, 3)), Some((8, 9))];
+            history.validate(&seq, &live).unwrap();
+            seq.position_offset = 3;
+            assert!(history.validate(&seq, &[None]).is_err());
+            assert!(history.validate(&seq, &[Some((8, 3))]).is_err());
+            assert!(history.validate(&seq, &[Some((7, 2))]).is_err());
+            let mut peer = seq.clone();
+            peer.req_id = 8;
+            peer.position_offset = 9;
+            peer.recurrent_pages = (pages..2 * pages).map(|p| PageId(p as u32)).collect();
+            assert_eq!(
+                history
+                    .validate_offer(&[peer.clone(), seq.clone()], &live)
+                    .unwrap(),
+                [1, 0]
+            );
+            assert!(history.validate(&peer, &live[..1]).is_err());
+            peer.position_offset = 0;
+            peer.req_id = 7;
+            assert!(
+                history
+                    .validate_offer(&[seq.clone(), peer.clone()], &live)
+                    .is_err()
+            );
+            peer.req_id = 9;
+            peer.token_ids = vec![1; CHUNK];
+            assert!(
+                history
+                    .validate_offer(&[seq.clone(), peer.clone()], &live)
+                    .is_err()
+            );
+            peer.token_ids.pop();
+            assert!(
+                history
+                    .validate_offer(&[seq.clone(), peer.clone()], &live)
+                    .is_ok()
+            );
+            peer.recurrent_pages.clone_from(&seq.recurrent_pages);
+            assert!(history.validate_offer(&[seq.clone(), peer], &live).is_err());
+            seq.recurrent_pages.swap(0, 1);
+            assert!(history.validate(&seq, &live).is_err());
+        }
     }
 }
