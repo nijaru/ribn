@@ -165,11 +165,12 @@ non-cacheable grant as GDN and PLE. The scheduler never grants separate
 index pages for this layout. Each slot starts at its slot number times
 its page count in a dedicated arena. These are exclusive grants, not CUDA
 addresses. Validate the whole step, including distinct requests and slots,
-before taking any history. A missing row does not release its slot. The
-32-token budget covers both rows. Preserve the isolated prefill schedule:
-take a full 32-token chunk or the entire shorter remainder. If the next
-chunk cannot fit, defer it without reserving a new slot or bypassing the
-waiter. A 31-token residual budget must not change 32+32 into 31+31+2.
+before taking any history. A missing row does not release its slot. Each
+request takes a fixed 32-token prefill chunk or the entire shorter
+remainder. The aggregate step budget is 32 for one lane, 33 for two.
+One decode therefore leaves room for a full chunk. Two prefills must
+still fit together or defer without splitting the next chunk, reserving
+a new slot or bypassing the waiter. A single 33-token row is invalid.
 Mixed steps run serially with separate logits. The worker waits for stream completion and returns one receipt
 keyed by request ID; a partial failure faults the worker. Position zero always
 starts empty, even after cancellation or request ID reuse. Other steps must

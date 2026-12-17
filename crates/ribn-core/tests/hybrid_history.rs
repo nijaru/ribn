@@ -276,6 +276,91 @@ fn fixed_history_grants_survive_reordering_and_recycle_after_retirement() {
 }
 
 #[test]
+fn full_chunks_and_live_decode_both_advance() {
+    let config = SchedulerConfig {
+        max_model_len: 2064,
+        max_concurrency: 2,
+        max_tokens_per_step: 33,
+        fixed_prefill_chunk: std::num::NonZeroUsize::new(32),
+        ..Default::default()
+    };
+    let build = |cfg| {
+        let layout = layout();
+        let pages = layout.pages_for_sequence(2064, PAGE_SIZE_64K) * 2;
+        Scheduler::new(
+            cfg,
+            layout,
+            PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, pages.try_into().unwrap()).unwrap(),
+        )
+    };
+    assert!(
+        build(SchedulerConfig {
+            max_tokens_per_step: 31,
+            ..config.clone()
+        })
+        .is_err()
+    );
+    assert!(
+        build(SchedulerConfig {
+            prefill_cap_when_decoding: 31,
+            ..config.clone()
+        })
+        .is_err()
+    );
+    let mut sched = build(config).unwrap();
+    let mut first = request(1, 5);
+    first.sampling.max_tokens = 8;
+    sched.enqueue(first).unwrap();
+    sched.enqueue(request(2, 99)).unwrap();
+    let mut grants = None;
+    for (i, n) in [0, 32, 32, 32, 3, 1, 0, 0].into_iter().enumerate() {
+        let step = sched.plan_step().unwrap().unwrap();
+        let a = &step.seqs[0];
+        assert_eq!(
+            (a.req_id, a.position_offset as usize, a.token_ids.len()),
+            if i == 0 { (1, 0, 5) } else { (1, i + 4, 1) }
+        );
+        assert_eq!(step.total_tokens(), a.token_ids.len() + n);
+        if n != 0 {
+            let b = &step.seqs[1];
+            assert_eq!(
+                (b.req_id, b.position_offset as usize),
+                (2, ((i - 1) * 32).min(99))
+            );
+            assert_eq!(b.emit_token, i >= 4);
+            assert_ne!(a.recurrent_pages, b.recurrent_pages);
+            let (first, second) = grants
+                .get_or_insert_with(|| (a.recurrent_pages.clone(), b.recurrent_pages.clone()));
+            assert_eq!(*first, a.recurrent_pages);
+            assert_eq!(*second, b.recurrent_pages);
+        }
+        sched
+            .complete_step(StepOutput {
+                step_id: step.step_id,
+                fence_id: FenceId(step.step_id),
+                sampled_tokens: step
+                    .seqs
+                    .iter()
+                    .filter(|s| s.emit_token)
+                    .map(|s| (s.req_id, vec![7]))
+                    .collect(),
+                top_logprobs: None,
+            })
+            .unwrap();
+    }
+    assert!(sched.plan_step().unwrap().is_none());
+    assert_eq!(
+        sched.arena().free_pages(),
+        sched.arena().total_pages as usize
+    );
+    // With no decode peer the extra token is still not a 33rd prefill row.
+    sched.enqueue(request(3, 33)).unwrap();
+    let isolated = sched.plan_step().unwrap().unwrap();
+    assert_eq!(isolated.total_tokens(), 32);
+    assert!(!isolated.seqs[0].emit_token);
+}
+
+#[test]
 fn preserve_chunks_defers_before_reserving_and_keeps_the_tail_shareable() {
     let layout = StateLayout::new(
         vec![StateSlotSpec::Recurrent {
@@ -290,7 +375,7 @@ fn preserve_chunks_defers_before_reserving_and_keeps_the_tail_shareable() {
             max_model_len: 256,
             max_concurrency: 2,
             max_tokens_per_step: 32,
-            preserve_prefill_chunks: true,
+            fixed_prefill_chunk: std::num::NonZeroUsize::new(32),
             ..Default::default()
         },
         layout,

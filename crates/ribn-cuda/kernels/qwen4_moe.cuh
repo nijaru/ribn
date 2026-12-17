@@ -124,7 +124,7 @@ __device__ float q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     return fmaf(fp16(b) * q.scale, float(dot), acc);
 }
 
-template<int groups, int splits>
+template<int groups, int splits, bool Ordered = false>
 __device__ float shared_dot(const Byte *row, const Q8 *q) {
     float partial[4] = {};
 #pragma unroll
@@ -136,8 +136,11 @@ __device__ float shared_dot(const Byte *row, const Q8 *q) {
             lanes[i % 4] = q8_accumulate(row + t * 34, q[t], lanes[i % 4]);
         }
         if (splits == 1) return rounded(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
-        partial[s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+        // Fused shared SwiGLU folds the split totals in order before
+        // BF16 rounding. Ordinary projections use four partial sums.
+        partial[Ordered ? 0 : s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
     }
+    if constexpr (Ordered) return rounded(partial[0]);
     return rounded((partial[0] + partial[1]) + (partial[2] + partial[3]));
 }
 
@@ -147,8 +150,8 @@ extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, cons
     gate += i * 64 * 34;
     up += i * 64 * 34;
     q += row * 64;
-    float g = split ? shared_dot<64, 8>(gate, q) : shared_dot<64, 1>(gate, q);
-    float u = split ? shared_dot<64, 8>(up, q) : shared_dot<64, 1>(up, q);
+    float g = split ? shared_dot<64, 8, true>(gate, q) : shared_dot<64, 1>(gate, q);
+    float u = split ? shared_dot<64, 8, true>(up, q) : shared_dot<64, 1>(up, q);
     act[row * Inner + i] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
 }
 

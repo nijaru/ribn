@@ -136,6 +136,7 @@ pub(super) fn quantize_with(x: &[u16], routed: bool) -> Result<Vec<Activation>> 
 pub(super) enum Format {
     Q8(usize),
     Q8GatedMix,
+    Q8SharedSwiGlu,
     Q5K,
     Q6K,
     Iq4Xs,
@@ -151,8 +152,8 @@ fn q8_accumulate(acc: f32, b: &[u8], a: &Activation) -> f32 {
 }
 
 // Four interleaved accumulators within each split, then a second
-// four-way reduction across splits. Counts are for single-row sm_89.
-fn q8_row(row: &[u8], x: &[Activation], splits: usize) -> f32 {
+// four-way reduction across splits, except the ordered shared SwiGLU fold.
+fn q8_row<const ORDERED: bool>(row: &[u8], x: &[Activation], splits: usize) -> f32 {
     fn reduce(v: [f32; 4]) -> f32 {
         (v[0] + v[1]) + (v[2] + v[3])
     }
@@ -168,9 +169,9 @@ fn q8_row(row: &[u8], x: &[Activation], splits: usize) -> f32 {
         if splits == 1 {
             return lanes.into_iter().sum();
         }
-        partial[s % 4] += reduce(lanes);
+        partial[if ORDERED { 0 } else { s % 4 }] += reduce(lanes);
     }
-    reduce(partial)
+    if ORDERED { partial[0] } else { reduce(partial) }
 }
 pub(super) fn tree_sum<const N: usize>(mut lanes: [f32; N]) -> f32 {
     const {
@@ -230,7 +231,7 @@ pub(super) fn prefill_iq4_xs(data: &[u8], x: &[Activation], rows: usize) -> Resu
 impl Format {
     fn bytes(self) -> usize {
         match self {
-            Self::Q8(_) | Self::Q8GatedMix => 34,
+            Self::Q8(_) | Self::Q8GatedMix | Self::Q8SharedSwiGlu => 34,
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Iq4Xs => 136,
@@ -238,7 +239,10 @@ impl Format {
     }
     fn dot(self, row: &[u8], x: &[Activation]) -> f32 {
         if let Self::Q8(splits) = self {
-            return q8_row(row, x, splits);
+            return q8_row::<false>(row, x, splits);
+        }
+        if let Self::Q8SharedSwiGlu = self {
+            return q8_row::<true>(row, x, 8);
         }
         if let Self::Q8GatedMix = self {
             // s8tc_gated_mix_kernel feeds all eight 32-column tiles into
@@ -259,7 +263,7 @@ impl Format {
         {
             for (g, x) in xs.iter().enumerate() {
                 match self {
-                    Self::Q8(_) | Self::Q8GatedMix => unreachable!(),
+                    Self::Q8(_) | Self::Q8GatedMix | Self::Q8SharedSwiGlu => unreachable!(),
                     Self::Q5K => {
                         let mut dot = 0;
                         let (scale, min) = scale_min(b, g);
@@ -315,7 +319,7 @@ impl Format {
         }
     }
     pub(super) fn project(self, data: &[u8], x: &[Activation], rows: usize) -> Result<Vec<f32>> {
-        let stride = if matches!(self, Self::Q8(_) | Self::Q8GatedMix) {
+        let stride = if matches!(self, Self::Q8(_) | Self::Q8GatedMix | Self::Q8SharedSwiGlu) {
             1
         } else {
             8
@@ -323,6 +327,7 @@ impl Format {
         let width = x.len() / stride * self.bytes();
         if (matches!(self, Self::Iq4Xs) && x.len() > 64)
             || matches!(self,Self::Q8(n) if !n.is_power_of_two() || !x.len().is_multiple_of(n))
+            || (matches!(self, Self::Q8SharedSwiGlu) && x.len() != 64)
             || (matches!(self, Self::Q8GatedMix) && x.len() != 8)
             || width == 0
             || !x.len().is_multiple_of(stride)
@@ -483,6 +488,27 @@ mod tests {
             3.003_906_3f32.to_bits()
         );
         assert_eq!(tree_sum([1e8, 1., -1e8, 2.]).to_bits(), 3f32.to_bits());
+    }
+
+    #[test]
+    fn shared_swiglu_folds_split_totals_in_order() {
+        let mut row = [0; 64 * 34];
+        let x = std::array::from_fn::<_, 64, _>(|_| Activation {
+            scale: 1.,
+            values: [1; 32],
+        });
+        // The second split rounds away at half an ULP before the fifth
+        // cancels the first. A four-way interleave instead preserves it.
+        for (split, scale) in [(0, 0x3c00u16), (1, 1), (4, 0xbc00)] {
+            let start = split * 8 * 34;
+            row[start..start + 2].copy_from_slice(&scale.to_le_bytes());
+            row[start + 2] = 1;
+        }
+        assert_eq!(Format::Q8SharedSwiGlu.dot(&row, &x).to_bits(), 0);
+        assert_eq!(
+            Format::Q8(8).dot(&row, &x).to_bits(),
+            2f32.powi(-24).to_bits()
+        );
     }
 
     #[test]

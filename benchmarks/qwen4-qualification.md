@@ -1749,11 +1749,22 @@ closing control position and answer IDs. All four returned `Yes.`
 | Effort | Prompt IDs | Reasoning tokens before close | Total generated including controls |
 | --- | ---: | ---: | ---: |
 | off | 26 | — | 3 |
-| low | 25 | 33 | 37 |
+| low | 25 | 13 | 17 |
 | high (default) | 25 | 35 | 39 |
-| xhigh | 26 | 71 | 75 |
+| xhigh | 26 | 128 | 132 |
 
-With 32 output tokens, all three adaptive runs ended during reasoning
+The low and xhigh controls changed after correcting shared-expert
+arithmetic. In xhigh, the first score mismatch was at position 84,
+layer 38. Input, expert IDs, weights, routed output and shared logit
+matched. Folding the eight shared gate/up split totals in order, rather
+than interleaving them like an ordinary projection, corrected the BF16
+activation that set the Q8 scale for channels 224–255. For each effort,
+teacher-force the generated IDs including EOS through the pinned reference
+using the structural prompt above, one prefill call and `--prefill-tail`
+equal to the generated count. All 191 vocabulary rows matched byte for
+byte, not just the final answer.
+
+With one output token at default effort, the stream ends during reasoning
 with empty answer content. This is a formatting and routing check, not
 a quality evaluation. It does not qualify multi-turn history, tools,
 media, extended context or other checkpoints.
@@ -2011,7 +2022,8 @@ cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
 
 Add `--max-concurrency 2` to the [raw completions command](#raw-http-completions).
 This selects two independent [2,048-token histories](#dense-continuation), one weight allocation
-and a shared 32-token step budget. One lane remains the default.
+and a shared 33-token step budget. Each prompt still advances by at most
+32 tokens. One lane remains the default.
 
 | Operation | Two one-token rows | Any multi-token input |
 | --- | --- | --- |
@@ -2080,11 +2092,27 @@ their existing default. The [host test](../crates/ribn-core/tests/hybrid_history
 checks deferral with 27 and 31 spare tokens, queue order and subsequent
 co-scheduling. The [CUDA test](../crates/ribn-cli/tests/qwen4_engine.rs)
 now reuses a cancelled lane for a 17-token request and then checks the
-64-token fixture in two chunks of 32. Both engine tests passed, including
-six shared decode steps against serial replay and the expected token 6.
+64-token fixture in two chunks of 32. The extended fixture matched ten
+shared decode steps against serial replay and the expected token 6.
+
+#### Mixed progress
+
+A fixed chunk and the aggregate step budget are independent. With the
+original 32-token budget, even one decoder left only 31 tokens. A waiting
+full chunk could not start until decode finished. The two-lane plan now
+allows 33 tokens **in total**, not a 33-row prefill. The scheduler keeps
+the 32-row per-request width even without a peer. The runner rejects
+both a 33-row request and a 32+2 offer before touching either grant.
+
+The host fixture advances a 99-token prompt as 32+32+32+3 alongside
+uninterrupted decode. The CUDA two-lane test requires both halves of the
+64-token fixture to run with a live decoder and retain the isolated
+apostrophe. These are progress and correctness checks. Serial mixed steps
+do not imply lower inter-token latency or greater capacity.
 
 #### Fixed arrivals
 
+The following measurements used the earlier 32-token aggregate budget.
 On the same RTX 4090, release CUDA, 2026-12-16, run the [short control's
 server](#raw-http-completions) with `--max-requests 3` and explicit
 `--max-concurrency 1`, then restart with `2`. Warm each with the short

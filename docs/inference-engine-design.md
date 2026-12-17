@@ -353,10 +353,12 @@ leaks attention and recurrent carry across requests.
    Retained idle storage stays in the prepared capacity budget.
 
 For the [current decoder](../crates/ribn-cuda/src/qwen4/block/decoder.rs),
-P is 1,330 logical 64 KiB pages. A second history adds 87,130,112 device
-bytes. A second simultaneous FP32 score row adds 993,280 bytes. These
-are payload deltas, not a peak estimate. Keep the 32-row aggregate
-workspace cap for the experiment. Two independent decode tokens cannot
+P is 1,330 logical 64 KiB pages for dense history or 1,350 for indexed
+history. A second history adds 87,130,112 or 88,466,432 device bytes,
+respectively. A second simultaneous FP32 score row adds 993,280 bytes.
+These are payload deltas, not a peak estimate. The physical workspace
+still holds at most 32 rows. A two-lane scheduler step can cover 33
+tokens because serial mixed execution reuses that workspace. Two independent decode tokens cannot
 use the current two-token prefill path: [PLE lookup](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
 would advance one suffix twice, and [attention](../crates/ribn-cuda/src/qwen4/block/attention.rs)
 would write consecutive positions in one KV history. Use per-lane suffixes,

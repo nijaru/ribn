@@ -276,7 +276,7 @@ fn synthetic_scheduler(pages: u32) -> Result<Scheduler> {
             max_model_len: 1024,
             max_wait_steps: 16,
             prefill_cap_when_decoding: 0,
-            preserve_prefill_chunks: false,
+            fixed_prefill_chunk: None,
         },
         synthetic_layout(),
         synthetic_arena(pages),
@@ -808,7 +808,7 @@ fn main() -> ExitCode {
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
 ribn serve PATH [options]  (or --model PATH)
-  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 2048 default or 2112 indexed context, 32 step)
+  --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 2048 default or 2112 indexed context, 32 per prompt)
   --model-name NAME             API model ID (default: directory name)
   --bind HOST:PORT              Loopback only (127.0.0.1:8080)
   --max-connections N           HTTP connections (256)
