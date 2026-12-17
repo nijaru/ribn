@@ -11,7 +11,7 @@ extern "C" __global__ void q4_embed(const BF *input, BF *state) {
 
 // Row-scaled signed codes for short projections. Long prefill multiplies
 // BF16-rounded expansions of the same codes, not the original GGUF rows.
-extern "C" __global__ void q4_ple_pack(const BF *source, int8_t *codes, float *scales, BF *expanded) {
+extern "C" __global__ void q4_int8_pack(const BF *source, int8_t *codes, float *scales, BF *expanded) {
     int row = blockIdx.x, lane = threadIdx.x, base = row * Hidden;
     float peak = 0;
     for (int i = lane; i < Hidden; i += 32)
@@ -28,7 +28,7 @@ extern "C" __global__ void q4_ple_pack(const BF *source, int8_t *codes, float *s
     }
 }
 
-extern "C" __global__ void q4_ple_project(const int8_t *codes, const float *scales,
+extern "C" __global__ void q4_int8_project(const int8_t *codes, const float *scales,
                                           const BF *input, BF *output) {
     int channel = blockIdx.x, row = blockIdx.y;
     float sum = 0;

@@ -46,6 +46,7 @@
 #include "qwen4_scan.cuh"
 #include "qwen4_ple.cuh"
 #include "qwen4_attention.cuh"
+#include "qwen4_sparse.cuh"
 
 namespace {
 

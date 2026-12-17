@@ -14,28 +14,22 @@ extern "C" __global__ void q4_attention_input(const Byte *q, const Byte *k, cons
         __float2bfloat16_rn(shared_dot<64, 1>(bank, input + blockIdx.y * 64));
 }
 
-// One CTA per Q or K head. RoPE rotates the first 64 normalized
-// channels in two halves, after the intermediate BF16 rounding.
-extern "C" __global__ void q4_attention_prepare(const BF *raw, const float *qw, const float *kw,
-                                                int start, BF *queries, __nv_fp8_e4m3 *keys,
-                                                __nv_fp8_e4m3 *values) {
-    __shared__ float sums[8], rotary[64];
-    int h = blockIdx.x, r = blockIdx.y, j = threadIdx.x, pos = start + r;
-    raw += r * 9216;
-    bool key = h >= 16;
-    int offset = key ? 8192 + (h - 16) * 256 : h * 512;
-    float x = __bfloat162float(raw[offset + j]);
+// One CTA per head. Round to BF16 between normalization and rotation.
+template <int Width>
+__device__ BF prepare_head(float x, const float *weight, int pos) {
+    __shared__ float sums[Width / 32], rotary[64];
+    int j = threadIdx.x;
     float sum = warp_sum(x * x);
     if (!(j % 32))
         sums[j / 32] = sum;
     __syncthreads();
     if (!j) {
-        for (int d = 4; d; d /= 2)
+        for (int d = Width / 64; d; d /= 2)
             for (int i = 0; i < d; ++i) sums[i] += sums[i + d];
-        sums[0] = rsqrtf(sums[0] / 256.f + 1e-6f);
+        sums[0] = rsqrtf(sums[0] / float(Width) + 1e-6f);
     }
     __syncthreads();
-    BF norm = __float2bfloat16_rn(x * sums[0] * (key ? kw : qw)[j]);
+    BF norm = __float2bfloat16_rn(x * sums[0] * weight[j]);
     if (j < 64)
         rotary[j] = __bfloat162float(norm);
     __syncthreads();
@@ -50,6 +44,18 @@ extern "C" __global__ void q4_attention_prepare(const BF *raw, const float *qw, 
         float a = rotary[i], b = rotary[i + 32];
         norm = __float2bfloat16_rn(j < 32 ? fmaf(a, c, -b * s) : fmaf(a, s, b * c));
     }
+    return norm;
+}
+
+extern "C" __global__ void q4_attention_prepare(const BF *raw, const float *qw, const float *kw,
+                                                int start, BF *queries, __nv_fp8_e4m3 *keys,
+                                                __nv_fp8_e4m3 *values) {
+    int h = blockIdx.x, r = blockIdx.y, j = threadIdx.x, pos = start + r;
+    raw += r * 9216;
+    bool key = h >= 16;
+    int offset = key ? 8192 + (h - 16) * 256 : h * 512;
+    float x = __bfloat162float(raw[offset + j]);
+    BF norm = prepare_head<256>(x, key ? kw : qw, pos);
     if (key) {
         int dest = pos * 512 + (h - 16) * 256 + j;
         keys[dest] = __nv_fp8_e4m3(__bfloat162float(norm));
@@ -89,9 +95,32 @@ __device__ float2 attn_mv(float2 sum, unsigned a, unsigned b, unsigned c, unsign
     return sum;
 }
 
-extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
-                                              const __nv_fp8_e4m3 *keys,
-                                              const __nv_fp8_e4m3 *values, int count, BF *out) {
+__device__ void merge_attention(const float partial[][256], const float *peaks, const float *masses,
+                                int splits, const BF *raw, BF *out) {
+    int h = blockIdx.x, tid = threadIdx.x;
+    __syncthreads();
+    float peak = peaks[0];
+    for (int s = 1; s < splits; ++s) peak = fmaxf(peak, peaks[s]);
+    float sum = 0, mass = 0;
+    for (int s = 0; s < splits; ++s) {
+        float weight = attn_exp(peaks[s] - peak);
+        sum = fmaf(weight, partial[s][tid], sum);
+        mass = fmaf(weight, masses[s], mass);
+    }
+    out[h * 256 + tid] = attn_gate(sum, mass, raw[h * 512 + 256 + tid]);
+}
+
+// Sparse reads the raw suffix after 512 ranked blocks, adding up to
+// three keys and requiring at most five tiles per split.
+template <bool Sparse>
+__device__ void split_attention(const BF *queries, const BF *raw, const __nv_fp8_e4m3 *keys,
+                                const __nv_fp8_e4m3 *values, int visible, const int *blocks,
+                                BF *out) {
+    int count = Sparse ? 2048 + visible % 4 : visible;
+    auto offset = [&](int t) {
+        if constexpr (Sparse) return t < 2048 ? 4 * blocks[t / 4] + t % 4 : visible - count + t;
+        return t;
+    };
     __shared__ float partial[32][256], peaks[32], masses[32];
     int h = blockIdx.x, tid = threadIdx.x, lane = tid % 32;
     int row = lane / 4, k = (lane % 4) * 2;
@@ -99,36 +128,43 @@ extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
     int splits = (count + span - 1) / span;
     const BF *q = queries + h * 256;
     for (int s = tid / 32; s < splits; s += 8) {
-        // Each 16-key tile normalizes independently, then merges at the
-        // split maximum. At 2048 keys there are at most four tiles per split.
-        float tile_peak[4], tile_mass[4], peak = -INFINITY;
-        unsigned px[4], py[4];
+        constexpr int capacity = Sparse ? 5 : 4;
+        float tile_peak[capacity], tile_mass[capacity], peak = -INFINITY;
+        unsigned px[capacity], py[capacity];
         int tiles = (min(span, count - s * span) + 15) / 16;
         for (int tile = 0; tile < tiles; ++tile) {
             int t = s * span + 16 * tile;
             auto key = [&](int r, int j) {
                 if (t + r >= count) return 0u;
-                int i = (t + r) * 512 + h / 8 * 256 + j;
+                int i = offset(t + r) * 512 + h / 8 * 256 + j;
                 return attn_pair(float(keys[i]), float(keys[i + 1]));
             };
-            float2 dot = {};
+            // Sparse dots merge four independent 64-channel accumulators.
+            float2 dot = {}, parts[4] = {};
 #pragma unroll 4
-            for (int j = k; j < 256; j += 16)
-                dot = attn_mv(dot, key(row, j), key(row + 8, j), key(row, j + 8),
+            for (int j = k; j < 256; j += 16) {
+                float2 &acc = Sparse ? parts[j / 64] : dot;
+                acc = attn_mv(acc, key(row, j), key(row + 8, j), key(row, j + 8),
                               key(row + 8, j + 8), attn_pair(float(q[j]), float(q[j + 1])),
                               attn_pair(float(q[j + 8]), float(q[j + 9])));
+            }
+            if constexpr (Sparse) {
+                dot.x = (parts[0].x + parts[1].x) + (parts[2].x + parts[3].x);
+                dot.y = (parts[0].y + parts[1].y) + (parts[2].y + parts[3].y);
+            }
             float u = t + row < count ? dot.x * (Log2E / 16) : -INFINITY;
             float v = t + row + 8 < count ? dot.y * (Log2E / 16) : -INFINITY;
             float next = fmaxf(u, v);
             for (int mask = 4; mask <= 16; mask *= 2)
                 next = fmaxf(next, __shfl_xor_sync(0xffffffff, next, mask));
-            tile_peak[tile] = next;
+            if constexpr (Sparse) next = fmaxf(peak, next);
+            tile_peak[tile] = Sparse ? peak - next : next;
             peak = fmaxf(peak, next);
             u = attn_exp(u - next);
             v = attn_exp(v - next);
             float subtotal = u + v;
-            for (int mask = 4; mask <= 16; mask *= 2)
-                subtotal += __shfl_xor_sync(0xffffffff, subtotal, mask);
+            for (int d = 0; d < 3; ++d)
+                subtotal += __shfl_xor_sync(0xffffffff, subtotal, Sparse ? (16 >> d) : (4 << d));
             tile_mass[tile] = subtotal;
             px[tile] =
                 attn_pair(__shfl_sync(0xffffffff, u, 4 * k), __shfl_sync(0xffffffff, u, 4 * k + 4));
@@ -139,20 +175,27 @@ extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
         float mass = 0;
         for (int tile = 0; tile < tiles; ++tile) {
             int t = s * span + 16 * tile;
-            float scale = attn_exp(tile_peak[tile] - peak);
-            mass = fmaf(scale, tile_mass[tile], mass);
+            float scale = attn_exp(Sparse ? tile_peak[tile] : tile_peak[tile] - peak);
+            mass = Sparse ? fmaf(scale, mass, tile_mass[tile]) : fmaf(scale, tile_mass[tile], mass);
             auto value = [&](int r, int j) {
-                int i = (t + r) * 512 + h / 8 * 256 + j;
-                return attn_pair(t + r < count ? float(values[i]) : 0.f,
+                if (t + r >= count) return 0u;
+                int i = offset(t + r) * 512 + h / 8 * 256 + j;
+                return attn_pair(float(values[i]),
                                  t + r + 1 < count ? float(values[i + 512]) : 0.f);
             };
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
                 int j = i * 16 + row;
-                float2 local = attn_mv({}, value(k, j), value(k, j + 8), value(k + 8, j),
+                // Sparse rescales before MMA, dense after each independent tile.
+                float2 initial =
+                    Sparse ? make_float2(scale * acc[i].x, scale * acc[i].y) : float2{};
+                float2 local = attn_mv(initial, value(k, j), value(k, j + 8), value(k + 8, j),
                                        value(k + 8, j + 8), px[tile], py[tile]);
-                acc[i].x = fmaf(scale, local.x, acc[i].x);
-                acc[i].y = fmaf(scale, local.y, acc[i].y);
+                if constexpr (Sparse) acc[i] = local;
+                else {
+                    acc[i].x = fmaf(scale, local.x, acc[i].x);
+                    acc[i].y = fmaf(scale, local.y, acc[i].y);
+                }
             }
         }
         if (!lane) {
@@ -166,16 +209,19 @@ extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
             }
         }
     }
-    __syncthreads();
-    float peak = peaks[0];
-    for (int s = 1; s < splits; ++s) peak = fmaxf(peak, peaks[s]);
-    float sum = 0, mass = 0;
-    for (int s = 0; s < splits; ++s) {
-        float weight = attn_exp(peaks[s] - peak);
-        sum = fmaf(weight, partial[s][tid], sum);
-        mass = fmaf(weight, masses[s], mass);
-    }
-    out[h * 256 + tid] = attn_gate(sum, mass, raw[h * 512 + 256 + tid]);
+    merge_attention(partial, peaks, masses, splits, raw, out);
+}
+
+extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
+                                              const __nv_fp8_e4m3 *keys,
+                                              const __nv_fp8_e4m3 *values, int count, BF *out) {
+    split_attention<false>(queries, raw, keys, values, count, nullptr, out);
+}
+
+extern "C" __global__ void q4_attention_sparse(const BF *queries, const BF *raw,
+                                              const __nv_fp8_e4m3 *keys,
+                                              const __nv_fp8_e4m3 *values, int count, const int *blocks, BF *out) {
+    split_attention<true>(queries, raw, keys, values, count, blocks, out);
 }
 
 // Four independent online softmax accumulators, merged in warp order.

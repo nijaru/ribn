@@ -360,7 +360,7 @@ pub(super) fn down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
                             sum[lane] = round(sum[lane] + round(a + c));
                             for (i, v) in [(j + lane, a), (j + lane + 2, c)] {
                                 let q = (b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15;
-                                dot[lane] = round(f32::from(q).mul_add(v, dot[lane]));
+                                dot[lane] = q4_fma(f32::from(q) * v, dot[lane]);
                             }
                         }
                     }
@@ -376,6 +376,41 @@ pub(super) fn down_q4(data: &[u8], x: &[u16]) -> Result<Vec<f32>> {
         }
         round(partial[0])
     })
+}
+
+// A four-bit integer times BF16 is exact in FP32. When the addition
+// lands on a BF16 midpoint, recover its discarded residual (FastTwoSum)
+// so we round only once, like the native BF16 fused multiply-add.
+fn q4_fma(product: f32, carry: f32) -> f32 {
+    let sum = product + carry;
+    if sum.to_bits() & 0xffff != 0x8000 {
+        return round(sum);
+    }
+    let (big, small) = if product.abs() >= carry.abs() {
+        (product, carry)
+    } else {
+        (carry, product)
+    };
+    let residual = small - (sum - big);
+    round(if residual > 0. {
+        sum.next_up()
+    } else if residual < 0. {
+        sum.next_down()
+    } else {
+        sum
+    })
+}
+
+#[test]
+fn direct_down_carry_breaks_bf16_midpoint_ties() {
+    // 3 * (1 + 1/128) is halfway between two BF16 values at this exponent.
+    let product = 3. * (1. + 1. / 128.);
+    for sign in [-1., 1.] {
+        let x = sign * product;
+        assert_eq!(q4_fma(x, 0.).to_bits(), round(x).to_bits());
+        assert_eq!(q4_fma(x, 1e-9).to_bits(), round(x.next_up()).to_bits());
+        assert_eq!(q4_fma(x, -1e-9).to_bits(), round(x.next_down()).to_bits());
+    }
 }
 
 // Prefill routes Q4_K down through quantize_q8_kernel + wgemm_q8_kernel

@@ -19,6 +19,7 @@ fn main() {
     println!("cargo::rerun-if-changed=kernels/qwen4_scan.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_ple.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_attention.cuh");
+    println!("cargo::rerun-if-changed=kernels/qwen4_sparse.cuh");
 
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
