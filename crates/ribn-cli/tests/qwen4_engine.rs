@@ -154,9 +154,9 @@ fn single_lane() {
 async fn check_chat(engine: &ServingEngine) {
     for (effort, prompt_len, count) in [
         ("off", 26, 3),
-        ("low", 25, 37),
+        ("low", 25, 17),
         ("high", 25, 39),
-        ("xhigh", 26, 75),
+        ("xhigh", 26, 132),
     ] {
         let (mut stream, end) = engine
             .submit_chat(
@@ -299,7 +299,7 @@ fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
                     })
                     .collect(),
                 sampling: SamplingParams {
-                    max_tokens: 8,
+                    max_tokens: if id == 3 { 12 } else { 8 },
                     top_logprobs: Some(2),
                     ..Default::default()
                 },
@@ -366,8 +366,10 @@ fn two_lanes() {
             .filter(|s| s.req_id == 4 && s.position_offset < 64)
         {
             assert_eq!(seq.token_ids.len(), 32);
+            assert_eq!(plan.total_tokens(), 33);
+            assert_eq!(plan.seqs[0].req_id, 3);
             if seq.emit_token {
-                assert_eq!(output.sampled_tokens, [(4, vec![6])]);
+                assert_eq!(output.sampled_tokens.last(), Some(&(4, vec![6])));
             }
         }
         scheduler.complete_step(output.clone()).unwrap();

@@ -60,13 +60,13 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: resolve mixed prefill and decode progress (Sprint 4).**
-[Indexed serving](../benchmarks/qwen4-qualification.md#indexed-serving)
-passed through 2,112 tokens with opt-in history storage. The 32-token
-step budget still cannot fit a full prompt chunk beside one decode row.
-Test a long waiting prompt against a continuing decoder. Require bounded
-progress for both without changing isolated chunk boundaries, confusing
-grants with rows or claiming physical batching for serial mixed steps.
+**Next: qualify pressure recovery under mixed load (Sprint 4).**
+[Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)
+now lets a full 32-token chunk and one live decode advance together.
+The runner still executes mixed work serially. Check that sustained
+admission, cancellation and a stalled consumer cannot strand a grant or
+grow device memory across repeated fill/drain cycles. Separate retained
+slot storage from leaks, and report the latency cost to the decoding peer.
 
 The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
 found and fixed peer-dependent prompt splits. Keep one lane as the default.

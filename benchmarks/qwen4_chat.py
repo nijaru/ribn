@@ -90,7 +90,7 @@ def main():
         assert bool(message.get("reasoning_content")) == (effort != "off")
         assert (
             full["usage"]["completion_tokens"]
-            == {"off": 3, "low": 37, "high": 39, "xhigh": 75}[effort]
+            == {"off": 3, "low": 17, "high": 39, "xhigh": 132}[effort]
         )
         assert full["usage"] == raw["usage"]
         assert full["usage"]["prompt_tokens"] == len(ids)

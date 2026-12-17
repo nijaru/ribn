@@ -13,6 +13,12 @@ use std::sync::Arc;
 const CHUNK: usize = 32;
 const BRANCHES: usize = 8192;
 
+// A mixed step runs serially on the same 32-row scratch. Reserve one
+// input per peer without enlarging any individual projection.
+fn step_budget(lanes: usize) -> usize {
+    CHUNK + lanes - 1
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum History {
     Dense,
@@ -98,8 +104,8 @@ impl ServingPlan {
         SchedulerConfig {
             max_concurrency: self.count(),
             max_model_len: self.history.context(),
-            max_tokens_per_step: CHUNK,
-            preserve_prefill_chunks: true,
+            max_tokens_per_step: step_budget(self.count()),
+            fixed_prefill_chunk: std::num::NonZeroUsize::new(CHUNK),
             ..Default::default()
         }
     }
@@ -243,7 +249,7 @@ impl History {
     fn validate_offer(self, seqs: &[SeqStep], live: &[Option<(u64, usize)>]) -> Result<[usize; 2]> {
         if seqs.is_empty()
             || seqs.len() > live.len()
-            || seqs.iter().map(|s| s.token_ids.len()).sum::<usize>() > CHUNK
+            || seqs.iter().map(|s| s.token_ids.len()).sum::<usize>() > step_budget(live.len())
         {
             return Err(RibnError::Execution("invalid Qwen4 step width".into()));
         }
@@ -270,8 +276,8 @@ impl ModelRunner for Runner<'_> {
         let lanes = self.logits.len();
         if config.max_concurrency != lanes
             || config.max_model_len > self.history.context()
-            || config.max_tokens_per_step != CHUNK
-            || !config.preserve_prefill_chunks
+            || config.max_tokens_per_step != step_budget(lanes)
+            || config.fixed_prefill_chunk != std::num::NonZeroUsize::new(CHUNK)
             || arena.page_size_bytes != PAGE_SIZE_64K
             || arena.total_pages as usize != lanes * self.history.pages()
             || arena.free_pages() != lanes * self.history.pages()
@@ -447,12 +453,13 @@ mod tests {
             );
             peer.req_id = 9;
             peer.token_ids = vec![1; CHUNK];
+            seq.token_ids.push(1);
             assert!(
                 history
                     .validate_offer(&[seq.clone(), peer.clone()], &live)
                     .is_err()
             );
-            peer.token_ids.pop();
+            seq.token_ids.pop();
             assert!(
                 history
                     .validate_offer(&[seq.clone(), peer.clone()], &live)

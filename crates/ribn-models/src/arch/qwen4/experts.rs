@@ -405,7 +405,11 @@ impl Expert {
         math: &mut Math<'_>,
     ) -> Result<Vec<f32>> {
         let shared = shared_batch.is_some();
-        let first = shared_batch.map_or(Format::Iq4Xs, |batch| batch.q8(8));
+        let first = match shared_batch {
+            None => Format::Iq4Xs,
+            Some(DenseBatch::Short) => Format::Q8SharedSwiGlu,
+            Some(DenseBatch::Unsplit) => Format::Q8(1),
+        };
         let mut gate = first.project(&self.gate, x, 512)?;
         let up = first.project(&self.up, x, 512)?;
         // Shared dense SiLU divides directly. Routed SwiGLU rounds the

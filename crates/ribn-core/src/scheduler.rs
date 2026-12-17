@@ -56,10 +56,11 @@ pub struct SchedulerConfig {
     /// 0 disables the cap.
     #[serde(default)]
     pub prefill_cap_when_decoding: usize,
-    /// Preserve isolated chunk sizes for numerically shape-sensitive prefill.
-    /// Defer instead of shrinking the next uncached chunk to fit a peer's step.
+    /// Fixed per-request prefill width, independent of the aggregate step
+    /// budget. Defer a chunk (including a shorter final tail) rather than
+    /// shrinking it to fit a peer. None allows elastic chunking.
     #[serde(default)]
-    pub preserve_prefill_chunks: bool,
+    pub fixed_prefill_chunk: Option<std::num::NonZeroUsize>,
 }
 
 impl Default for SchedulerConfig {
@@ -70,7 +71,7 @@ impl Default for SchedulerConfig {
             max_model_len: 8192,
             max_wait_steps: 16,
             prefill_cap_when_decoding: 0,
-            preserve_prefill_chunks: false,
+            fixed_prefill_chunk: None,
         }
     }
 }
@@ -174,6 +175,15 @@ impl Scheduler {
         if config.max_tokens_per_step == 0 {
             return Err(RibnError::InvalidConfig(
                 "max_tokens_per_step must be > 0".into(),
+            ));
+        }
+        if let Some(chunk) = config.fixed_prefill_chunk
+            && (chunk.get() > config.max_tokens_per_step
+                || (config.prefill_cap_when_decoding != 0
+                    && chunk.get() > config.prefill_cap_when_decoding))
+        {
+            return Err(RibnError::InvalidConfig(
+                "fixed prefill chunk exceeds the step or mixed prefill budget".into(),
             ));
         }
         if config.max_concurrency == 0 {
@@ -429,12 +439,11 @@ impl Scheduler {
     }
 
     fn prefill_chunk(&self, pending: usize, budget: usize) -> Option<usize> {
-        let isolated = pending.min(self.config.max_tokens_per_step);
-        if self.config.preserve_prefill_chunks && isolated > budget {
-            None
-        } else {
-            Some(isolated.min(budget))
-        }
+        let Some(width) = self.config.fixed_prefill_chunk else {
+            return Some(pending.min(budget));
+        };
+        let chunk = pending.min(width.get());
+        (chunk <= budget).then_some(chunk)
     }
 
     fn schedule_running_prefills(
