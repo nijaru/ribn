@@ -25,16 +25,8 @@ impl Projection {
     }
 
     pub(super) fn new(blocks: &Blocks<'_>, source: &CudaView<'_, u8>, cols: usize) -> Result<Self> {
-        Self::for_rows(blocks, source, cols, blocks.rows)
-    }
-
-    pub(super) fn for_rows(
-        blocks: &Blocks<'_>,
-        source: &CudaView<'_, u8>,
-        cols: usize,
-        rows: usize,
-    ) -> Result<Self> {
-        if rows == 0 || rows > blocks.rows || source.len() != cols * WIDTH * 2 {
+        let rows = blocks.rows;
+        if rows == 0 || source.len() != cols * WIDTH * 2 {
             return Err(RibnError::TensorFormat(
                 "wrong Qwen4 INT8 projection shape".into(),
             ));

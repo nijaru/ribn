@@ -76,11 +76,7 @@ impl GroupState {
 }
 
 fn end_position(start: usize, rows: usize, indexed: bool) -> Result<usize> {
-    let limit = if indexed && rows == 1 {
-        sparse::LIMIT
-    } else {
-        LIMIT
-    };
+    let limit = if indexed { sparse::LIMIT } else { LIMIT };
     start
         .checked_add(rows)
         .filter(|&end| end <= limit)
@@ -208,6 +204,53 @@ impl Blocks<'_> {
         Ok(())
     }
 
+    fn prefill_attention(
+        &mut self,
+        group: usize,
+        history: &Kv,
+        start: i32,
+        rows: i32,
+    ) -> Result<()> {
+        let dense = (i32::try_from(LIMIT).unwrap() - start).clamp(0, rows);
+        // SAFETY: both kernels use the same checked QKV and output rows,
+        // partitioned at the first sparse query. Only ranks for the suffix
+        // were materialized, starting at selection row zero.
+        unsafe {
+            if dense > 0 {
+                launch!(
+                    self,
+                    prefill,
+                    16,
+                    (dense + 15) / 16,
+                    256,
+                    &self.qk,
+                    &self.qkv,
+                    &history.keys,
+                    &history.values,
+                    &start,
+                    &dense,
+                    &mut self.heads
+                );
+            }
+            if dense < rows {
+                let sparse = self.sparse.as_ref().unwrap();
+                self.stream
+                    .launch_builder(&sparse.prefill)
+                    .arg(&self.qk)
+                    .arg(&self.qkv)
+                    .arg(&history.keys)
+                    .arg(&history.values)
+                    .arg(&start)
+                    .arg(&dense)
+                    .arg(&sparse.indices[group].selected)
+                    .arg(&mut self.heads)
+                    .launch(super::grid(16, (rows - dense) as usize, 128))
+                    .map_err(error)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn attend<const N: usize>(
         &mut self,
         group: usize,
@@ -223,7 +266,7 @@ impl Blocks<'_> {
                 group,
                 &self.mixed.slice(..rows * 2048),
                 &mut self.moe.workspace,
-                histories.iter().any(|(_, pos)| *pos >= LIMIT),
+                histories.iter().any(|(_, pos)| *pos + rows / N > LIMIT),
             )?;
         }
         let w = &self.banks[group].dense;
@@ -280,20 +323,7 @@ impl Blocks<'_> {
                 if n == 1 {
                     self.decode_attention(group, history, start, lane)?;
                 } else {
-                    launch!(
-                        self,
-                        prefill,
-                        16,
-                        rows.div_ceil(16),
-                        256,
-                        &self.qk,
-                        &self.qkv,
-                        &history.keys,
-                        &history.values,
-                        &start,
-                        &n,
-                        &mut self.heads
-                    );
+                    self.prefill_attention(group, history, start, n)?;
                 }
             }
         }

@@ -146,15 +146,17 @@ not a two-token suffix. Each stateful operation uses its own history and
 position; the two heads read distinct branch rows in invocation order. Neither the logits nor the in-place continuation are committed by
 enqueue. The caller must observe successful completion before publication.
 
-The [direct sparse decoder](../benchmarks/qwen4-qualification.md#sparse-transition)
-must opt in **before** prefill. Each attention layer retains 2,052 KV rows,
-513 four-token E4M3 index entries and a 128-element FP32 partial sum.
+The [direct sparse decoder](../benchmarks/qwen4-qualification.md#sparse-prefill)
+must opt in **before** prefill. Each attention layer retains 2,112 KV rows,
+528 four-token E4M3 index entries and a 128-element FP32 partial sum.
 Only complete entries participate in ranking. Read the top 512 in score
 order, breaking ties by lower block ID, then the zero to three unpooled
-KV rows in position order. Selection scratch is reused after each lane's
-attention on the same stream. Reject a history from the other layout,
-any multi-row suffix ending past 2,048 or any call ending past 2,052
-before lookup. The larger state has no serving grant or prefix identity.
+KV rows in position order. A chunk may append all its KV and index keys
+first, but query position `p` ranks only the first `floor((p+1)/4)` entries.
+Rows through key 2,048 use dense attention. Each later row owns 512
+scratch IDs until its attention finishes. Decode lanes reuse the same
+scratch in stream order. Reject a history from the other layout or any
+call ending past 2,112 before lookup. The larger state has no serving grant or prefix identity.
 
 The Qwen4 runner reserves one or two whole non-cacheable slots, including
 dense KV. Each slot has an exact contiguous grant of 1,330 pages starting

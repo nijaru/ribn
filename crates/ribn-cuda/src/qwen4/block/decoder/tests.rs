@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 #[test]
 fn decoder_budget() {
     assert_eq!(DecoderState::DEVICE_BYTES, 87_130_112);
-    assert_eq!(DecoderState::SPARSE_DEVICE_BYTES, 87_832_832);
+    assert_eq!(DecoderState::SPARSE_DEVICE_BYTES, 88_466_432);
     assert_eq!(
         Decoder::sparse_device_bytes(32).unwrap() - Decoder::device_bytes(32).unwrap(),
-        18_498_560
+        40_412_160
     );
     assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
@@ -173,6 +173,88 @@ fn dense_continuation() {
     }
 }
 
+#[test]
+#[ignore = "requires pinned shards, sparse prefill captures and idle CUDA device"]
+fn sparse_prefill() {
+    let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let mut engine = Decoder::new_sparse(
+        &weights,
+        shard(),
+        table(),
+        32,
+        Decoder::sparse_device_bytes(32).unwrap(),
+        Decoder::pinned_bytes(32).unwrap(),
+    )
+    .unwrap();
+    let mut scores = stream.alloc_zeros(VOCAB).unwrap();
+    for (width, prompt) in [(32usize, 2108usize), (31, 2077)] {
+        let dir = root.join(width.to_string());
+        let schedule = std::fs::read_to_string(dir.join("prefill.tsv")).unwrap();
+        let mut state = engine.reset(DecoderState::SPARSE_DEVICE_BYTES).unwrap();
+        let mut lines = schedule.lines();
+        while state.position() < prompt + 4 {
+            let start = state.position();
+            let n = if start < prompt {
+                let n = (prompt - start).min(width);
+                assert_eq!(lines.next().unwrap(), format!("{start}\t{n}"));
+                n
+            } else {
+                1
+            };
+            let ids = (start..start + n)
+                .map(|i| (100 + (i * 197 + i / 19) % 30000) as u32)
+                .collect::<Vec<_>>();
+            let mut rows = stream.alloc_zeros(n * 8192).unwrap();
+            state = engine.enqueue(state, &ids, &mut rows, &mut scores).unwrap();
+            let end = start + n;
+            assert_eq!(state.position(), end);
+            if end > 2048 {
+                let indexed = engine.first.blocks().sparse.as_ref().unwrap();
+                let histories =
+                    std::iter::once(&state.first.kv).chain(state.rest.iter().map(|h| &h.kv));
+                let tag = if n == 1 { "" } else { "prefill-" };
+                for (g, kv) in histories.enumerate() {
+                    let file = |name: &str| dir.join(format!("{start}-{}-{tag}{name}", g * 4 + 3));
+                    check(
+                        &file("pool"),
+                        &kv.index.as_ref().unwrap().pool,
+                        end / 4 * 128,
+                        u8::to_le_bytes,
+                    );
+                    check(
+                        &file("blocks"),
+                        &indexed.indices[g].selected,
+                        (end - start.max(2048)) * 512,
+                        i32::to_le_bytes,
+                    );
+                }
+                eprintln!("{width}: {start}+{n} index matched");
+            }
+            if end >= prompt {
+                let tag = if end == prompt { "prefill-" } else { "" };
+                check(
+                    &dir.join(format!("{}-{tag}logits", end - 1)),
+                    &scores,
+                    VOCAB,
+                    f32::to_le_bytes,
+                );
+                eprintln!("{width}: {end} scores matched");
+            }
+        }
+        assert!(lines.next().is_none());
+        if state.position() == 2112 {
+            let mut row = stream.alloc_zeros(8192).unwrap();
+            assert!(matches!(
+                engine.enqueue(state, &[u32::MAX], &mut row, &mut scores),
+                Err(RibnError::CapacityExceeded(_))
+            ));
+            check(&dir.join("2111-logits"), &scores, VOCAB, f32::to_le_bytes);
+        }
+    }
+}
+
 fn check_index(
     root: &Path,
     engine: &Decoder<'_>,
@@ -298,10 +380,7 @@ fn sparse_transition() {
         );
         eprintln!("{} visible keys matched", pos + 1);
     }
-    assert!(matches!(
-        engine.enqueue(state, &[u32::MAX], &mut row, &mut scores),
-        Err(RibnError::CapacityExceeded(_))
-    ));
+    assert_eq!(state.position(), 2052);
     let last = engine
         .enqueue(peer, &[token(2051)], &mut row, &mut other)
         .unwrap();

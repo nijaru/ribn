@@ -1,9 +1,9 @@
-//! Opt-in continuation after dense prefill. No multi-row sparse prefill.
+//! Per-history index maintenance and per-query causal selection.
 use super::{Blocks, GROUPS, PackedWeights, error, projection::Projection, tensor};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use ribn_core::Result;
 
-pub(super) const LIMIT: usize = 2052;
+pub(super) const LIMIT: usize = 2112;
 const DIM: usize = 128;
 const TOP: usize = 512;
 const _: () = assert!(LIMIT / 4 <= 1024 && TOP * 4 == super::super::DENSE_CONTEXT);
@@ -39,13 +39,13 @@ pub(super) struct Sparse<'a> {
     prepare: CudaFunction,
     select: CudaFunction,
     pub(super) attend: CudaFunction,
+    pub(super) prefill: CudaFunction,
 }
 
 impl<'a> Sparse<'a> {
-    // The key projects every row. Queries are decode-only, at most two
-    // independent rows. Selection scratch is reused in stream order.
+    // A prefill needs all rankings at once. Decode lanes reuse row zero.
     pub(super) fn bytes(rows: usize) -> usize {
-        GROUPS * (Projection::bytes(DIM, rows) + Projection::bytes(4 * DIM, rows.min(2)) + TOP * 4)
+        GROUPS * (Projection::bytes(DIM, rows) + Projection::bytes(4 * DIM, rows) + rows * TOP * 4)
     }
 
     pub(super) fn new(weights: &'a PackedWeights, blocks: &Blocks<'_>) -> Result<Self> {
@@ -54,15 +54,17 @@ impl<'a> Sparse<'a> {
             let get = |name, bytes| tensor(weights, 4 * group + 3, name, bytes);
             indices.push(Index {
                 key: Projection::new(blocks, &get("indexer.k_proj.weight", DIM * 2048 * 2)?, DIM)?,
-                query: Projection::for_rows(
+                query: Projection::new(
                     blocks,
                     &get("indexer.q_proj.weight", 4 * DIM * 2048 * 2)?,
                     4 * DIM,
-                    blocks.rows.min(2),
                 )?,
                 k_norm: get("indexer.k_norm.weight", DIM * 4)?,
                 q_norm: get("indexer.q_norm.weight", DIM * 4)?,
-                selected: blocks.stream.alloc_zeros(TOP).map_err(error)?,
+                selected: blocks
+                    .stream
+                    .alloc_zeros(blocks.rows * TOP)
+                    .map_err(error)?,
             });
         }
         let get = |name| blocks.moe.module().load_function(name).map_err(error);
@@ -72,6 +74,7 @@ impl<'a> Sparse<'a> {
             append: get("q4_index_append")?,
             prepare: get("q4_index_query")?,
             select: get("q4_index_select")?,
+            prefill: get("q4_sparse_prefill")?,
             attend: get("q4_attention_sparse")?,
         })
     }
@@ -109,8 +112,8 @@ impl<'a> Sparse<'a> {
         let count = start + rows;
         // SAFETY: the group validated the entire suffix before lookup. One
         // warp owns the private tail and writes only newly completed blocks.
-        // Above 2048 the suffix is one row, with four projected query heads
-        // and 512..=513 complete blocks. The raw tail is not a candidate.
+        // Each sparse query ranks only its own complete blocks, even
+        // though the append already materialized the entire suffix.
         unsafe {
             stream
                 .launch_builder(&self.append)
@@ -123,24 +126,27 @@ impl<'a> Sparse<'a> {
                 .launch(grid(1, 32))
                 .map_err(error)?;
             if count as usize > super::super::DENSE_CONTEXT {
+                let skip = (i32::try_from(super::super::DENSE_CONTEXT).unwrap() - start).max(0);
+                let active = u32::try_from(rows - skip).unwrap();
                 let mut q = index
                     .query
                     .output
-                    .slice_mut(lane * 4 * DIM..(lane + 1) * 4 * DIM);
+                    .slice_mut((lane + skip as usize) * 4 * DIM..);
                 stream
                     .launch_builder(&self.prepare)
                     .arg(&mut q)
                     .arg(&index.q_norm)
-                    .arg(&start)
-                    .launch(grid(4, 128))
+                    .arg(&(start + skip))
+                    .launch(grid(4 * active, 128))
                     .map_err(error)?;
                 stream
                     .launch_builder(&self.select)
                     .arg(&mut q)
                     .arg(&state.pool)
-                    .arg(&(count / 4))
+                    .arg(&(start + skip))
+                    .arg(&rows)
                     .arg(&mut index.selected)
-                    .launch(grid(1, 512))
+                    .launch(grid(active, 512))
                     .map_err(error)?;
             }
         }

@@ -13,8 +13,10 @@ fn dense_context_budget() {
     assert!(end_position(2048, 1, false).is_err());
     assert!(end_position(1, usize::MAX, false).is_err());
     assert_eq!(end_position(2051, 1, true).unwrap(), 2052);
-    assert!(end_position(2052, 1, true).is_err());
-    assert!(end_position(2047, 2, true).is_err());
+    assert_eq!(end_position(2047, 2, true).unwrap(), 2049);
+    assert_eq!(end_position(2080, 32, true).unwrap(), 2112);
+    assert!(end_position(2081, 32, true).is_err());
+    assert!(end_position(2112, 1, true).is_err());
 }
 
 fn finite(x: u16) -> [u8; 2] {

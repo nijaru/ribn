@@ -1576,13 +1576,15 @@ This gate stops before sparse selection.
 On the RTX 4090, 2026-12-16, the packed CUDA decoder matched the pinned
 reference from a 2,048-token prompt through four teacher-forced sparse
 decode steps. This is **direct execution only**. CLI and HTTP serving
-remain at 2,048 combined tokens. No sparse prefill, throughput, BF16
-checkpoint or FP8 checkpoint qualification follows from this result.
+remain at 2,048 combined tokens. See [sparse prefill](#sparse-prefill)
+for the extended direct path. Neither gate qualifies throughput or the
+BF16 or FP8 checkpoints.
 
 `Decoder::new_sparse` prepares the index projections and selection scratch
-before the first token. At 32 rows it adds 18,498,560 device bytes to
+before the first token. The original decode-only build at 32 rows added
+18,498,560 device bytes to
 the default workspace. Each `DecoderState::SPARSE_DEVICE_BYTES` history
-costs 87,832,832 bytes, up 702,720: ten layers each add four 1,024-byte
+cost 87,832,832 bytes, up 702,720: ten layers each add four 1,024-byte
 KV rows, 513 × 128 pooled bytes and 128 FP32 partial sums. Dense histories
 cannot be upgraded after the fact.
 
@@ -1593,7 +1595,7 @@ cannot be upgraded after the fact.
   ten layers. Index keys came from native projections, not capture replay.
 - Two reset histories followed the same 64 × 32 prefill schedule. One
   advanced first, then both decoded together one position apart for three
-  calls. The leader rejected key 2,053 and the peer completed alone.
+  calls. The peer completed alone. The overflow check now runs at 2,113.
   Each matched all 248,320 FP32 scores at the prompt head and four
   continuations (1,241,600 unique reference scores, checked twice).
 - The first attempt disagreed on ranks in layer 27. Tracing backwards
@@ -1612,6 +1614,43 @@ Set the same two shard variables and run on an idle device:
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib \
   sparse_transition -- --ignored --nocapture
+```
+
+### Sparse prefill
+
+The direct packed CUDA decoder on the RTX 4090 now accepts indexed
+histories through 2,112 keys. The 32-row workspace adds 40,412,160
+device bytes over dense execution, including the expanded index query
+weights and 512 selected IDs per row per attention layer. Each history
+uses 88,466,432 bytes. The runner still prepares dense slots only.
+
+| Prompt | Chunk width | Last prefill calls (offset + rows) | Last continued key |
+| ---: | ---: | --- | ---: |
+| 2,108 | 32 | 2,048 + 32, 2,080 + 28 | 2,112 |
+| 2,077 | 31 | 2,046 + 31 | 2,081 |
+
+The production width lands exactly on the boundary. The second schedule
+is diagnostic: two queries stay dense and the next 29 gather their own
+ranked blocks. Neither schedule is a substitute for the other. Across
+both, the test compares populated pools and all 496,640 ordered IDs for
+89 sparse prompt rows and eight decode rows across ten layers. The two
+prompt heads and eight continuations matched all 2,483,200 FP32 scores
+byte-for-byte. An invalid token at key 2,113 must fail for capacity
+before lookup and leave the last score row unchanged.
+
+Sparse prefill stripes 16-key tiles across four warps. Round the rescaled
+FP32 softmax mass before adding the new probability pair. Fusing that
+multiply changed a BF16 output at layer 23, before the first pool mismatch
+at layer 31. Decode uses a different reduction.
+
+Repeat the [transition recipe](#sparse-transition) from clean sources for
+each row of the table. Pass the prompt length after `--sparse-transition`
+and use the corresponding `--prefill-chunk` width. Put the two capture
+directories under `$RIBN_QWEN4_CAPTURE/{32,31}`, named by width, and run:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  sparse_prefill -- --ignored --nocapture
 ```
 
 ### Literal text processor
