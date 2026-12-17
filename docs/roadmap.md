@@ -60,11 +60,11 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify Qwen4 processor semantics (Sprint 4).**
-Compare structural IDs, literal special-token text, reasoning modes and
-generation boundaries against the pinned processor before wiring chat.
-Require matching token sequences and output separation in direct and
-served requests. Unsupported combinations must fail explicitly.
+**Next: qualify longer Qwen4 histories (Sprint 4).**
+Use the [hybrid continuation state](../benchmarks/qwen4-qualification.md#hybrid-continuation-state)
+budget to select a dense extension. Compare continuation scores across
+chunk boundaries, reset and slot reuse before raising the served limit.
+Keep sparse selection a separate gate.
 
 The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
 found and fixed peer-dependent prompt splits. Keep one lane as the default.
@@ -82,8 +82,9 @@ runs all 40 blocks on the packed GGUF on the RTX 4090. It matches full
 vocabulary scores for reset decode and 4-, 33- and 32+32-token prefill
 followed by continued decode. The [single-lane engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
 checks literal text against token-ID submission, streaming, cancellation,
-reuse and drain. Reject chat until the processor's structural IDs and reasoning modes are qualified;
-rendering a string and passing it to the literal encoder is insufficient.
+reuse and drain. [Single-turn chat](../benchmarks/qwen4-qualification.md#single-turn-chat)
+uses structural IDs and separates reasoning from answers. History, tools
+and media remain outside that gate.
 Keep the 256-token combined prompt and output limit until longer histories pass;
 dense parity does not qualify sparse selection. Measure memory peaks and
 matched endpoint performance before making capacity or competitive claims.

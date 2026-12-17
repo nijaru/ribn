@@ -18,7 +18,8 @@ use ribn_core::{FinishReason, RibnError, SamplingParams, TokenLogprobs, Tokenize
 
 /// Shared HTTP state: the serving engine, tokenizer, and model identity.
 pub struct AppState {
-    /// Expose message-based APIs only with a qualified message processor.
+    /// Enable template-based chat, Responses and Messages. A structural
+    /// token processor independently enables Chat Completions only.
     pub message_routes: bool,
     pub engine: ServingEngine,
     pub tokenizer: Arc<dyn TokenizerBridge>,
@@ -312,6 +313,7 @@ fn resolve_legacy_logprobs(logprobs: Option<u32>) -> Result<Option<u8>, Response
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub stream: bool,
     pub stream_options: Option<StreamOptions>,
@@ -373,15 +375,39 @@ pub async fn chat_completions(
         request.max_tokens.unwrap_or(state.default_max_tokens),
         top_logprobs,
     );
-    let engine_request = EngineRequest {
-        prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
-        prompt_tokens: None,
-        sampling,
-        stop: request.stop.map_or_default(StopField::into_vec),
-        response_schema,
+    let result = if state.tokenizer.token_chat().is_some() {
+        if request.stop.is_some() || request.response_format.is_some() || want_logprobs {
+            return bad_request(
+                "structural chat does not support stop, response_format or logprobs",
+            );
+        }
+        let messages = request
+            .messages
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect();
+        state
+            .engine
+            .submit_chat(messages, request.reasoning_effort, sampling)
+            .await
+    } else {
+        if request.reasoning_effort.is_some() {
+            return bad_request("reasoning_effort is unsupported");
+        }
+        state
+            .engine
+            .submit(EngineRequest {
+                prompt: render_chat_prompt(state.tokenizer.as_ref(), &request.messages),
+                prompt_tokens: None,
+                sampling,
+                stop: request.stop.map_or_default(StopField::into_vec),
+                response_schema,
+            })
+            .await
+            .map(|stream| (stream, None))
     };
-    let stream = match state.engine.submit(engine_request).await {
-        Ok(stream) => stream,
+    let (stream, reasoning_end) = match result {
+        Ok(result) => result,
         Err(err) => return submit_error(err),
     };
     let id = format!("chatcmpl-{}", stream.req_id().0);
@@ -390,6 +416,7 @@ pub async fn chat_completions(
     if request.stream {
         axum::response::Sse::new(chat_sse_stream(
             stream,
+            reasoning_end,
             id,
             model,
             Arc::clone(&state.tokenizer),
@@ -401,6 +428,7 @@ pub async fn chat_completions(
     } else {
         collect_chat(
             stream,
+            reasoning_end,
             id,
             model,
             Arc::clone(&state.tokenizer),
@@ -410,9 +438,27 @@ pub async fn chat_completions(
     }
 }
 
+/// Only a structural token can switch channels. Literal marker text is data.
+enum ChatField {
+    Reasoning,
+    Answer,
+}
+
+fn chat_field(end: &mut Option<u32>, token_id: u32) -> Option<ChatField> {
+    match *end {
+        Some(id) if id == token_id => {
+            *end = None;
+            None
+        }
+        Some(_) => Some(ChatField::Reasoning),
+        None => Some(ChatField::Answer),
+    }
+}
+
 /// Streaming chat-completions SSE chunks (delta content + optional logprobs).
 fn chat_sse_stream(
     stream: crate::engine::RequestStream,
+    mut reasoning_end: Option<u32>,
     id: String,
     model: String,
     tokenizer: Arc<dyn TokenizerBridge>,
@@ -432,7 +478,11 @@ fn chat_sse_stream(
         let mut events = Vec::new();
         match event {
             StreamEvent::Token { token_id, text, logprobs } => {
-                let mut choice = json!({"index":0,"delta":{"content":text},"finish_reason":null});
+                let Some(field) = chat_field(&mut reasoning_end, token_id) else {
+                    return futures_util::stream::iter(events);
+                };
+                let key = match field { ChatField::Reasoning => "reasoning_content", ChatField::Answer => "content" };
+                let mut choice = json!({"index":0,"delta":{(key):text},"finish_reason":null});
                 if let Some(lps) = logprobs {
                     choice["logprobs"] = json!({"content":[chat_logprob_entry(tokenizer.as_ref(),token_id,&text,&lps)]});
                 }
@@ -460,12 +510,27 @@ fn chat_sse_stream(
 
 async fn collect_chat(
     stream: crate::engine::RequestStream,
+    mut reasoning_end: Option<u32>,
     id: String,
     model: String,
     tokenizer: Arc<dyn TokenizerBridge>,
     want_logprobs: bool,
 ) -> Response {
     let mut lp_entries = Vec::new();
+    let mut reasoning = reasoning_end.map(|_| String::new());
+    let stream = stream.map(|mut event| {
+        if let StreamEvent::Token { token_id, text, .. } = &mut event {
+            match chat_field(&mut reasoning_end, *token_id) {
+                Some(ChatField::Reasoning) => {
+                    reasoning.as_mut().unwrap().push_str(text);
+                    text.clear();
+                }
+                None => text.clear(),
+                Some(ChatField::Answer) => {}
+            }
+        }
+        event
+    });
     let Generation {
         text,
         reason,
@@ -490,6 +555,9 @@ async fn collect_chat(
         }],
         "usage": usage_json(prompt_tokens,completion_tokens),
     });
+    if let Some(reasoning) = reasoning {
+        value["choices"][0]["message"]["reasoning_content"] = json!(reasoning);
+    }
     if want_logprobs {
         value["choices"][0]["logprobs"] = json!({ "content": lp_entries });
     }

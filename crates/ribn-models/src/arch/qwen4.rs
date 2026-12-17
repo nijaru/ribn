@@ -1,5 +1,6 @@
 //! Text-only reference operations for the pinned Qwen4-35B-A3B UD-IQ4_XS
 //! artifact. Not a registered architecture. See benchmarks/qwen4-qualification.md.
+mod chat;
 pub mod decode;
 pub mod experts;
 mod packed;

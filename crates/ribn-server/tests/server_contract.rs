@@ -260,6 +260,16 @@ fn setup_with(
     max_requests: usize,
     fail: bool,
 ) -> (Arc<AppState>, Arc<AtomicBool>, Arc<GrammarMaskRegistry>) {
+    setup_tokenizer(output, grammar, max_requests, fail, Arc::new(ByteTokenizer))
+}
+
+fn setup_tokenizer(
+    output: Vec<u32>,
+    grammar: bool,
+    max_requests: usize,
+    fail: bool,
+    tokenizer: Arc<dyn TokenizerBridge>,
+) -> (Arc<AppState>, Arc<AtomicBool>, Arc<GrammarMaskRegistry>) {
     let mask_seen = Arc::new(AtomicBool::new(false));
     let grammar_masks = Arc::new(GrammarMaskRegistry::default());
     let engine = ServingEngine::new(
@@ -268,7 +278,7 @@ fn setup_with(
             max_output_tokens: None,
             scheduler_config: scheduler_config(),
             arena: test_arena(),
-            tokenizer: Arc::new(ByteTokenizer),
+            tokenizer: tokenizer.clone(),
             grammar_factory: grammar.then(byte_grammar_factory),
             grammar_masks: Some(Arc::clone(&grammar_masks)),
             model_name: MODEL.to_owned(),
@@ -284,7 +294,7 @@ fn setup_with(
         Arc::new(AppState {
             message_routes: true,
             engine,
-            tokenizer: Arc::new(ByteTokenizer),
+            tokenizer,
             model_name: MODEL.to_owned(),
             default_max_tokens: 64,
         }),
@@ -639,6 +649,76 @@ async fn chat_completions_stochastic_sampling_admitted_and_validated() {
             "expected 400 for {extra}"
         );
     }
+}
+
+#[tokio::test]
+async fn structural_chat_routes_by_id_and_reserves_before_encoding() {
+    use ribn_core::text::{ChatPrompt, TokenChat};
+    struct Structural;
+    impl TokenizerBridge for Structural {
+        fn token_chat(&self) -> Option<&dyn TokenChat> {
+            Some(self)
+        }
+        fn encode(&self, _: &str, _: bool) -> Result<Vec<u32>> {
+            panic!("no text roundtrip")
+        }
+        fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+            if id == 1 {
+                Ok(vec![])
+            } else {
+                ByteTokenizer.token_bytes(id)
+            }
+        }
+        fn vocab_size(&self) -> usize {
+            257
+        }
+        fn eos_token_ids(&self) -> &[u32] {
+            ByteTokenizer.eos_token_ids()
+        }
+    }
+    impl TokenChat for Structural {
+        fn prepare(&self, messages: &[(&str, &str)], effort: Option<&str>) -> Result<ChatPrompt> {
+            assert_eq!(messages, [("user", "hi")]);
+            assert_eq!(effort, None);
+            Ok(ChatPrompt {
+                ids: vec![8, 9, 10],
+                reasoning_end: Some(1),
+            })
+        }
+    }
+    let output = b"</think>\x01OK".iter().copied().map(u32::from).collect();
+    let (mut state, _, _) = setup_tokenizer(output, false, 1, false, Arc::new(Structural));
+    Arc::get_mut(&mut state).unwrap().message_routes = false;
+    let app = build_router(state.clone());
+    let path = "/v1/chat/completions";
+    let (mut held, _) = state
+        .engine
+        .submit_chat(
+            vec![("user".into(), "hi".into())],
+            None,
+            ribn_core::SamplingParams {
+                max_tokens: 16,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let blocked = post(
+        &app,
+        path,
+        chat_body(false, json!({"reasoning_effort":"must-not-encode"})),
+    )
+    .await;
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    while held.next().await.is_some() {}
+    drop(held);
+    let response = post(&app, path, chat_body(false, json!({"max_tokens":16}))).await;
+    let value: Value = serde_json::from_slice(&body_bytes(response).await).unwrap();
+    assert_eq!(value["usage"]["prompt_tokens"], 3);
+    assert_eq!(
+        value["choices"][0]["message"],
+        json!({"role":"assistant","reasoning_content":"</think>","content":"OK"})
+    );
 }
 
 #[tokio::test]

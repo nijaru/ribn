@@ -2,7 +2,7 @@
 
 Ribn is a Rust inference engine for serving text on a single GPU. The current
 server loads the Gemma 4 text tower from local SafeTensors or, on Linux CUDA,
-[packed Qwen4](docs/serving.md#packed-qwen4) for raw completions. Linux CUDA is the
+[packed Qwen4](docs/serving.md#packed-qwen4) for raw completions and single-turn text chat. Linux CUDA is the
 primary performance target; macOS Metal is the local and regression backend.
 The CPU runner is a numerical reference, not a serving option.
 

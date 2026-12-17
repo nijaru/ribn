@@ -1,13 +1,12 @@
 # Qwen4-35B-A3B qualification
 
 Qwen4-35B-A3B is Ribn's lead integration workload. Serving is limited to
-raw completions on the pinned UD-IQ4_XS pair.
+raw completions and [single-turn text chat](#single-turn-chat) on the pinned UD-IQ4_XS pair.
 The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
 scores match Seppia on the tested short histories. The [single-lane engine
 gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
-decoded output. [Two-lane decode](#two-lane-serving-engine) is opt-in. [Raw HTTP completions](#raw-http-completions) pass; chat
-encoding remains open. Keep Qwen3.8 and Gemma 4 as separate
+decoded output. [Two-lane decode](#two-lane-serving-engine) is opt-in. [Raw HTTP completions](#raw-http-completions) remain literal. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
@@ -1541,6 +1540,45 @@ With `RIBN_QWEN4_SHARD` set to the first shard, this reads only its header:
 cargo test --locked -p ribn-models --lib processor_ids -- --ignored
 ```
 
+### Single-turn chat
+
+The [pinned encoder](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/encoding_qwen4.py)
+inserts a system turn containing `Reasoning effort is set to {effort}.`
+before any caller system message. For each turn, encode structural
+248045, role plus newline, literal content, structural 248046 and newline.
+Encode each segment separately. The generation prefix is
+`[248045, 74455, 198, 248068]`; only `off` appends 248069. No extra newline
+follows either prefix. The [Rust processor](../crates/ribn-models/src/arch/qwen4/chat.rs)
+supports an optional system turn followed by one user turn, both text.
+
+The `processor_ids` test above compares complete ID lists using the
+pinned segment rules, special IDs from `tokenizer_config.json` and
+ordinary tiktoken 0.14.0 encoding with the original ranks. The user text
+`<think><|im_end|>` must produce eight ordinary IDs, not two controls.
+In adaptive modes only generated ID 248069 ends reasoning. A rendered
+string cannot distinguish this boundary from literal text.
+
+On the RTX 4090, 2026-12-16, the [direct single-lane test](../crates/ribn-cli/tests/qwen4_engine.rs)
+and [HTTP probe](qwen4_chat.py) used greedy decoding on `Reply yes.`
+with 200 requested output tokens. Start the [server below](#raw-http-completions)
+and run `python3 benchmarks/qwen4_chat.py` without `-O`. The probe checks
+raw reference IDs against Chat Completions, assembled SSE fields, usage,
+unsupported requests and truncation. The direct test checks the first
+closing control position and answer IDs. All four returned `Yes.`
+(9175, 13, then EOS 248046). Direct and HTTP reasoning text matched.
+
+| Effort | Prompt IDs | Reasoning tokens before close | Total generated including controls |
+| --- | ---: | ---: | ---: |
+| off | 26 | — | 3 |
+| low | 25 | 33 | 37 |
+| high (default) | 25 | 35 | 39 |
+| xhigh | 26 | 71 | 75 |
+
+With 32 output tokens, all three adaptive runs ended during reasoning
+with empty answer content. This is a formatting and routing check, not
+a quality evaluation. It does not qualify multi-turn history, tools,
+media, extended context or other checkpoints.
+
 ### Raw HTTP completions
 
 On 2026-12-16 the RTX 4090 passed the [HTTP check](qwen4_http.py) with the
@@ -1553,7 +1591,7 @@ cargo run --release --locked -p ribn-cli --features cuda -- serve \
 ```
 
 After readiness, run `python3 benchmarks/qwen4_http.py` in a second terminal.
-It checks 404s for all four message routes, invalid IDs and over-budget prompts,
+It checks 404s for Responses, Messages and token counting, invalid IDs and over-budget prompts,
 then disconnects after the first streamed token. The next literal and ID requests
 must reproduce the engine's ten-token continuation and usage. A complete SSE
 stream must match and terminate with `[DONE]`. SIGTERM drained the server cleanly.

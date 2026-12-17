@@ -126,15 +126,59 @@ fn single_lane() {
             complete(&engine, request(prompt, 10), 5).await,
             (tokens, text)
         );
+        check_chat(&engine).await;
         let report = engine.drain().await.unwrap();
         assert_eq!(
             (report.completed_requests, report.cancelled_requests),
-            (3, 1)
+            (7, 1)
         );
         assert_eq!(report.arena.free_pages, report.arena.total_pages);
         assert_eq!(report.arena.pending_free_pages, 0);
         eprintln!("{report:?}");
     });
+}
+
+async fn check_chat(engine: &ServingEngine) {
+    for (effort, prompt_len, count) in [
+        ("off", 26, 3),
+        ("low", 25, 37),
+        ("high", 25, 39),
+        ("xhigh", 26, 75),
+    ] {
+        let (mut stream, end) = engine
+            .submit_chat(
+                vec![("user".into(), "Reply yes.".into())],
+                Some(effort.into()),
+                SamplingParams {
+                    max_tokens: 200,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(end, (effort != "off").then_some(248_069));
+        let mut ids = Vec::new();
+        loop {
+            match stream.next().await.unwrap() {
+                StreamEvent::Token { token_id, .. } => ids.push(token_id),
+                StreamEvent::Finished {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    assert_eq!((prompt_tokens, completion_tokens), (prompt_len, count));
+                    break;
+                }
+                StreamEvent::Failed { message } => panic!("{message}"),
+            }
+        }
+        assert_eq!(ids.len(), count);
+        assert_eq!(
+            ids.iter().position(|&id| Some(id) == end),
+            end.map(|_| count - 4)
+        );
+        assert_eq!(&ids[count - 3..], [9175, 13, 248_046]);
+    }
 }
 
 fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {

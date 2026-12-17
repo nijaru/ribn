@@ -142,6 +142,10 @@ impl Vocabulary {
 }
 
 impl TokenizerBridge for Vocabulary {
+    fn token_chat(&self) -> Option<&dyn ribn_core::text::TokenChat> {
+        Some(self)
+    }
+
     fn encode(&self, text: &str, _add_special_tokens: bool) -> Result<Vec<u32>> {
         // No automatic BOS/EOS. Like tokenize_segment(allow_special=False),
         // tokenize across marker spellings without isolating them first.
@@ -182,6 +186,7 @@ mod tests {
             .unwrap();
         directory(&header).unwrap();
         let vocab = Vocabulary::from_header(&header).unwrap();
+        super::super::super::chat::check_prompts(&vocab);
 
         // Independent digest over tiktoken.model, ordered by rank, with
         // little-endian u64 byte lengths to preserve token boundaries.
