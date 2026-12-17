@@ -2110,6 +2110,37 @@ uninterrupted decode. The CUDA two-lane test requires both halves of the
 apostrophe. These are progress and correctness checks. Serial mixed steps
 do not imply lower inter-token latency or greater capacity.
 
+#### Pressure recovery
+
+On an idle RTX 4090 with the pinned shard variables set and `nvidia-smi`
+available, build the release test first, then bound the live run:
+
+```sh
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine --no-run
+timeout 240 cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine -- pressure_recovery --exact --ignored --nocapture
+```
+
+The direct engine uses two indexed lanes and three admission permits.
+Each of five cycles keeps a 110-token decoder running, drops a second
+stream after one token and leaves a third unread. A fourth offer must
+fail at capacity. Eight successive 64-token prompts reuse capacity while
+the unread stream still holds its permit. Each must return token 6.
+The stalled stream delivers 64 buffered tokens then cancellation. The
+live peer must reproduce all 110 isolated IDs.
+
+On 2026-12-16, all five cycles returned 2,700 logical pages before reading
+the stalled mailbox. The process held 19,402 MiB at every quiescent sample
+(allow 1 MiB above cycle zero). Draining the engine after 46 completions
+and 10 cancellations left 394 MiB in the same process. The check requires
+a drop over 18,000 MiB at teardown, **not** after each request. These
+snapshots do not bound transient peaks or exclude sub-MiB growth.
+
+Consumer-observed inter-token gaps (109 per peer) had median/p95
+45.7/46.9 ms alone versus 58.0/440.8 ms under pressure, rounded across
+cycles. Mixed steps still run serially. Progress and reuse passed, but
+the decoder paid a substantial tail cost. This closed-loop test does
+not measure offered-load HTTP capacity or socket backpressure.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

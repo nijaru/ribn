@@ -60,19 +60,18 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify pressure recovery under mixed load (Sprint 4).**
-[Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)
-now lets a full 32-token chunk and one live decode advance together.
-The runner still executes mixed work serially. Check that sustained
-admission, cancellation and a stalled consumer cannot strand a grant or
-grow device memory across repeated fill/drain cycles. Separate retained
-slot storage from leaks, and report the latency cost to the decoding peer.
+**Next: compare direct and HTTP mixed-load tails (Sprint 4).**
+Replay the same supported prompts and arrival schedule through both
+paths with one and two lanes. Report rejected offers, peer inter-token
+gaps, deadline goodput and recovery separately. Distinguish time spent
+in serial mixed steps from queueing and transport before changing policy.
 
-The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
-found and fixed peer-dependent prompt splits. Keep one lane as the default.
-Two lanes met more short-trace deadlines but still delayed some peers and
-changed the admitted mix. Longer pressure runs and physical reclamation
-remain open. Do not trade away chunk stability to improve queue time.
+[Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)
+preserves full chunks alongside decode. [Direct pressure recovery](../benchmarks/qwen4-qualification.md#pressure-recovery)
+passed five cycles with stable sampled device memory and full grant
+return, but decoder p95 gaps rose from 47 to 441 ms. Keep one lane as
+the default. The [earlier fixed arrivals](../benchmarks/qwen4-qualification.md#fixed-arrivals)
+used a different step budget and cannot settle the current trade-off.
 Retain the [width-one control](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
 and Gemma as the independent physical-batching control.
 Use the [qualification slice](../benchmarks/qwen4-qualification.md#first-qualification-slice)

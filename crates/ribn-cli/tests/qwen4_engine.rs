@@ -63,6 +63,167 @@ async fn complete(engine: &ServingEngine, req: EngineRequest, len: usize) -> (Ve
     panic!("missing terminal event");
 }
 
+fn pressure_request(n: u32) -> EngineRequest {
+    // The pinned xhigh control produces 132 tokens before stopping.
+    request(
+        vec![
+            248_045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 830, 11553, 13, 248_046, 198,
+            248_045, 846, 198, 20206, 9542, 13, 248_046, 198, 248_045, 74455, 198, 248_068,
+        ],
+        n,
+    )
+}
+
+fn process_mib() -> u64 {
+    let output = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_gpu_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.split_once(','))
+        .find(|(pid, _)| pid.trim().parse::<u32>() == Ok(std::process::id()))
+        .map_or(0, |(_, mib)| mib.trim().parse().unwrap())
+}
+
+async fn peer(mut stream: ribn_server::RequestStream) -> Vec<u32> {
+    let mut tokens = Vec::new();
+    let mut gaps = Vec::new();
+    let mut last = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            StreamEvent::Token { token_id, .. } => {
+                let now = std::time::Instant::now();
+                if let Some(prev) = last.replace(now) {
+                    gaps.push(now.duration_since(prev).as_micros());
+                }
+                tokens.push(token_id);
+            }
+            StreamEvent::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 110,
+                ..
+            } => {
+                assert_eq!(tokens.len(), 110);
+                gaps.sort_unstable();
+                eprintln!(
+                    "peer ITL us median={} p95={} max={}",
+                    gaps[54], gaps[103], gaps[108]
+                );
+                return tokens;
+            }
+            _ => panic!("peer interrupted"),
+        }
+    }
+    panic!("missing peer terminal")
+}
+
+async fn pressure_cycle(engine: &ServingEngine, expected: &[u32]) {
+    let live = tokio::spawn(peer(engine.submit(pressure_request(110)).await.unwrap()));
+    let mut dropped = engine.submit(pressure_request(100)).await.unwrap();
+    assert!(matches!(
+        dropped.next().await,
+        Some(StreamEvent::Token { .. })
+    ));
+    let mut stalled = engine.submit(pressure_request(100)).await.unwrap();
+    assert!(matches!(
+        engine.submit(pressure_request(1)).await,
+        Err(ribn_core::RibnError::CapacityExceeded(_))
+    ));
+    let cancelled = engine.metrics().snapshot().cancelled_total;
+    drop(dropped);
+    // A stats command alone can precede the worker's closed-mailbox scan.
+    while engine.metrics().snapshot().cancelled_total == cancelled {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    for _ in 0..8 {
+        let ids = (0..64).map(|i| 100 + (i * 197 + i / 19) % 30000).collect();
+        let (tokens, _) = complete(engine, request(ids, 1), 64).await;
+        assert_eq!(tokens, [6]);
+    }
+    assert_eq!(live.await.unwrap(), expected);
+    let stats = engine.flush_and_arena_stats().await.unwrap();
+    assert_eq!(stats.total_pages, 2700);
+    assert_eq!(
+        (
+            stats.free_pages,
+            stats.pending_free_pages,
+            stats.in_use_pages
+        ),
+        (2700, 0, 0)
+    );
+    // The cancelled mailbox still owns an admission permit, not a history.
+    for &id in &expected[..64] {
+        assert!(
+            matches!(stalled.next().await,Some(StreamEvent::Token{token_id,..}) if token_id==id)
+        );
+    }
+    assert!(matches!(
+        stalled.next().await,
+        Some(StreamEvent::Finished {
+            reason: FinishReason::Cancelled,
+            completion_tokens: 64,
+            ..
+        })
+    ));
+    assert!(stalled.next().await.is_none());
+}
+
+#[test]
+#[ignore = "requires pinned Qwen4 shards, nvidia-smi and an idle CUDA device"]
+fn pressure_recovery() {
+    let path = |key| PathBuf::from(std::env::var_os(key).unwrap());
+    let (checkpoint, vocab) =
+        Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
+    let lanes = ServingLanes::Two.indexed();
+    let weights = lanes
+        .load(
+            checkpoint,
+            lanes.device_bytes().unwrap(),
+            lanes.pinned_bytes().unwrap(),
+        )
+        .unwrap();
+    let options = EngineOptions {
+        max_requests: 3,
+        max_output_tokens: None,
+        scheduler_config: lanes.scheduler_config(),
+        arena: lanes.arena().unwrap(),
+        tokenizer: Arc::new(vocab),
+        grammar_factory: None,
+        grammar_masks: None,
+        model_name: "qwen4-35b-a3b".into(),
+        model_fingerprint: 0x9ac1_d6d2_0765_6af4,
+    };
+    let engine =
+        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)
+            .unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let expected = peer(engine.submit(pressure_request(110)).await.unwrap()).await;
+        let mut warm = None;
+        for cycle in 0..5 {
+            pressure_cycle(&engine, &expected).await;
+            let mib = process_mib();
+            eprintln!("cycle {cycle}: {mib} MiB");
+            assert!(mib > 0);
+            assert!(mib <= *warm.get_or_insert(mib) + 1);
+        }
+        let report = engine.drain().await.unwrap();
+        eprintln!("{report:?}");
+        assert_eq!(
+            (report.completed_requests, report.cancelled_requests),
+            (46, 10)
+        );
+        let retired = process_mib();
+        eprintln!("after drain: {retired} MiB");
+        assert!(retired + 18000 < warm.unwrap());
+    });
+}
+
 #[test]
 #[ignore = "requires pinned Qwen4 shards and an idle CUDA device"]
 fn single_lane() {
