@@ -347,6 +347,7 @@ fn scheduler_fail_fast_capacity_validation() {
         max_model_len: 64, // needs 4 pages * 2 concurrency = 8 pages > 4!
         max_wait_steps: 4,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let Err(err) = Scheduler::new(cfg, layout, arena) else {
         panic!("expected CapacityExceeded");
@@ -372,6 +373,7 @@ fn scheduler_chunked_prefill_lpm_aging_and_grammar() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
 
@@ -477,6 +479,7 @@ fn scheduler_stress_1000_requests_with_prefix_eviction_and_cancellations_leaks_z
         max_model_len: 16,
         max_wait_steps: 4,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
 
@@ -961,6 +964,7 @@ fn scheduler_preserves_stochastic_sampling() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
@@ -1398,6 +1402,7 @@ fn complete_step_rejects_malformed_receipts_without_mutating() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
@@ -1487,6 +1492,7 @@ fn abandon_in_flight_step_settles_all_cancelled_plan() {
         max_model_len: 32,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
@@ -1571,6 +1577,7 @@ fn admission_alloc_failure_rolls_back_without_losing_request() {
         max_model_len: 16,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
     sched
@@ -1623,6 +1630,7 @@ fn sliding_window_capacity_counts_full_history_allocation() {
         max_model_len: 64,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 0,
+        preserve_prefill_chunks: false,
     };
     let capped_arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 4).unwrap();
     assert!(Scheduler::new(cfg.clone(), layout.clone(), capped_arena).is_err());
@@ -1764,6 +1772,7 @@ fn recurrent_layout_disables_prefix_reuse_but_plain_layout_reuses() {
             max_model_len: 64,
             max_wait_steps: 3,
             prefill_cap_when_decoding: 0,
+            preserve_prefill_chunks: false,
         };
         let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
         let prompt: Vec<u32> = (1..=20).collect();
@@ -1873,6 +1882,7 @@ fn prefill_cap_when_decoding_limits_prefill_but_not_decode_free_steps() {
         max_model_len: 64,
         max_wait_steps: 3,
         prefill_cap_when_decoding: 8,
+        preserve_prefill_chunks: false,
     };
     let mut sched = Scheduler::new(cfg, layout, arena).unwrap();
 

@@ -149,8 +149,11 @@ dense KV. Each slot has an exact contiguous grant of 1,050 pages starting
 at 0 or 1,050 in a dedicated arena. These are exclusive grants, not CUDA
 addresses. Validate the whole step, including distinct requests and slots,
 before taking any history. A missing row does not release its slot. The
-32-token budget covers both rows. Mixed steps run serially with separate
-logits. The worker waits for stream completion and returns one receipt
+32-token budget covers both rows. Preserve the isolated prefill schedule:
+take a full 32-token chunk or the entire shorter remainder. If the next
+chunk cannot fit, defer it without reserving a new slot or bypassing the
+waiter. A 31-token residual budget must not change 32+32 into 31+31+2.
+Mixed steps run serially with separate logits. The worker waits for stream completion and returns one receipt
 keyed by request ID; a partial failure faults the worker. Position zero always
 starts empty, even after cancellation or request ID reuse. Other steps must
 match the live request and exact position. A completed or cancelled lane

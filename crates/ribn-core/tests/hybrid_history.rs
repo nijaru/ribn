@@ -276,6 +276,73 @@ fn fixed_history_grants_survive_reordering_and_recycle_after_retirement() {
 }
 
 #[test]
+fn preserve_chunks_defers_before_reserving_and_keeps_the_tail_shareable() {
+    let layout = StateLayout::new(
+        vec![StateSlotSpec::Recurrent {
+            bytes_per_request: PAGE_SIZE_64K,
+            supports_rollback: false,
+        }],
+        256,
+    )
+    .unwrap();
+    let mut sched = Scheduler::new(
+        SchedulerConfig {
+            max_model_len: 256,
+            max_concurrency: 2,
+            max_tokens_per_step: 32,
+            preserve_prefill_chunks: true,
+            ..Default::default()
+        },
+        layout,
+        PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 2).unwrap(),
+    )
+    .unwrap();
+    for (id, len) in [(1, 5), (2, 64), (3, 7)] {
+        sched.enqueue(request(id, len)).unwrap();
+    }
+    // Neither the first prompt's 27 spare tokens nor the next decode's
+    // 31 can split request 2. Request 3 must not bypass it.
+    for (step, expected) in [
+        vec![(1, 5, true)],
+        vec![(1, 1, true)],
+        vec![(2, 32, false)],
+        vec![(2, 32, true)],
+        vec![(2, 1, true), (3, 7, true)],
+        vec![(3, 1, true)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plan = sched.plan_step().unwrap().unwrap();
+        assert_eq!(
+            plan.seqs
+                .iter()
+                .map(|s| (s.req_id, s.token_ids.len(), s.emit_token))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if step < 2 {
+            assert_eq!(sched.waiting_len(), 2);
+            assert_eq!(sched.arena().free_pages(), 1);
+        }
+        sched
+            .complete_step(StepOutput {
+                step_id: plan.step_id,
+                fence_id: FenceId(plan.step_id),
+                sampled_tokens: plan
+                    .seqs
+                    .iter()
+                    .filter(|s| s.emit_token)
+                    .map(|s| (s.req_id, vec![7]))
+                    .collect(),
+                top_logprobs: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(sched.arena().free_pages(), 2);
+}
+
+#[test]
 fn cancelling_a_lane_resets_only_its_carry() {
     let mut sched = scheduler(32);
     let mut cpu = CpuRefBackend::new(layout(), 1024).unwrap();

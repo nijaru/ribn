@@ -33,7 +33,8 @@ def post(prompt, *, path="completions", status=200, **options):
         "POST", f"/v1/{path}", json.dumps(body), {"Content-Type": "application/json"}
     )
     response = conn.getresponse()
-    assert response.status == status, (path, response.status, response.read())
+    allowed = (status,) if isinstance(status, int) else status
+    assert response.status in allowed, (path, response.status, response.read())
     return response
 
 

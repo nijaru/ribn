@@ -56,6 +56,10 @@ pub struct SchedulerConfig {
     /// 0 disables the cap.
     #[serde(default)]
     pub prefill_cap_when_decoding: usize,
+    /// Preserve isolated chunk sizes for numerically shape-sensitive prefill.
+    /// Defer instead of shrinking the next uncached chunk to fit a peer's step.
+    #[serde(default)]
+    pub preserve_prefill_chunks: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -66,6 +70,7 @@ impl Default for SchedulerConfig {
             max_model_len: 8192,
             max_wait_steps: 16,
             prefill_cap_when_decoding: 0,
+            preserve_prefill_chunks: false,
         }
     }
 }
@@ -423,6 +428,15 @@ impl Scheduler {
         Ok(())
     }
 
+    fn prefill_chunk(&self, pending: usize, budget: usize) -> Option<usize> {
+        let isolated = pending.min(self.config.max_tokens_per_step);
+        if self.config.preserve_prefill_chunks && isolated > budget {
+            None
+        } else {
+            Some(isolated.min(budget))
+        }
+    }
+
     fn schedule_running_prefills(
         &mut self,
         remaining_budget: &mut usize,
@@ -444,7 +458,11 @@ impl Scheduler {
             if uncomputed == 0 {
                 continue;
             }
-            let chunk = uncomputed.min(*remaining_budget);
+            let Some(chunk) = self.prefill_chunk(uncomputed, *remaining_budget) else {
+                // Do not let a new admission repeatedly displace this chunk.
+                *remaining_budget = 0;
+                break;
+            };
             self.grow_request(r_idx, chunk)?;
             let req = &self.running[r_idx];
             let start = req.computed_tokens;
@@ -491,7 +509,9 @@ impl Scheduler {
                 }
             };
             let uncached_tokens = candidate.spec.prompt.len() - prefix.matched_tokens;
-            let chunk = uncached_tokens.min(*remaining_budget);
+            let Some(chunk) = self.prefill_chunk(uncached_tokens, *remaining_budget) else {
+                break;
+            };
             let total_after_chunk = prefix.matched_tokens + chunk;
             let lane_start = self.index.map(|_| {
                 self.recycled_lanes

@@ -1810,10 +1810,11 @@ positions were (4, 0), (1, 5), (6, 2), reversing order between calls. All
 248,320 FP32 scores per row matched byte for byte. Queued reset, greedy
 generation and the default engine gate also passed.
 
-The [scheduler test](../crates/ribn-cli/tests/qwen4_engine.rs) starts A and B
-with five and nine tokens. After their first paired decode it cancels A.
-B moves to row zero, keeping grant one. C takes grant zero for a 40-token
-prompt, initially without emitting. Five paired decode steps ran in total.
+At `d5f6d78` the [scheduler test](../crates/ribn-cli/tests/qwen4_engine.rs) started A and B
+with five and nine tokens. After their first paired decode it cancelled A.
+B moved to row zero, keeping grant one. C took grant zero for a 40-token
+prompt, initially without emitting. The [mixed-load regression](#mixed-load-and-chunk-stability)
+below supersedes this prompt schedule. Five paired decode steps ran in total.
 Every emitted token and top-two logprob report matched single-row replay
 at the same chunk boundaries. All 2,100 logical pages returned, none pending.
 
@@ -1843,6 +1844,75 @@ is 19,847,391,552 device bytes and 270,336 pinned bytes. Whole-device
 memory sampled every 100 ms peaked at 19,316 MiB for one lane and 19,380
 MiB for two. These short sequential runs do not establish sustained
 capacity, physical reclamation or a matched throughput ranking.
+
+### Mixed load and chunk stability
+
+**A peer must not change the prompt split.** At `d5f6d78`, an isolated
+64-token fixture produced token 6 (apostrophe). In the two-lane run all
+18 admitted copies of that fixture returned a space. A decode consumed
+one of 32 step tokens and the scheduler shortened prefill chunks to fit.
+The [split control](#separate-prefill-calls) already shows why different
+chunk boundaries are not interchangeable. Serial replay of the *same*
+mixed chunks could not detect divergence from isolated serving.
+
+The [scheduler](../crates/ribn-core/src/scheduler.rs) now preserves the
+isolated chunk size when requested by the runner. Packed Qwen4 requires
+this setting. If a full chunk or its shorter tail will not fit, defer it
+before reservation rather than changing its length. Other models retain
+their existing default. The [host test](../crates/ribn-core/tests/hybrid_history.rs)
+checks deferral with 27 and 31 spare tokens, queue order and subsequent
+co-scheduling. The [CUDA test](../crates/ribn-cli/tests/qwen4_engine.rs)
+now reuses a cancelled lane for a 17-token request and then checks the
+64-token fixture in two chunks of 32. Both engine tests passed, including
+six shared decode steps against serial replay and the expected token 6.
+
+#### Fixed arrivals
+
+On the same RTX 4090, release CUDA, 2026-12-16, run the [short control's
+server](#raw-http-completions) with `--max-requests 3` and explicit
+`--max-concurrency 1`, then restart with `2`. Warm each with the short
+trial and one isolated 64-token fixture (one output). Run
+`python3 benchmarks/qwen4_mixed.py` three times per process, allowing one
+second idle after each wave. Keep both JSON records per wave. The client
+requires the isolated outputs, usage and stream termination, except for
+the deliberate disconnect. Only admission-slot HTTP 503s count as rejections.
+
+- At 0 and 200 ms send the five-token control and the 64-token prompt.
+  At 1,600 ms send a 128-output request, closing after five pieces. Send
+  a survivor at 1,790 ms and a replacement at 2,100 ms. Verify arrival
+  order, cancellation count and logical drain.
+- At 3,200 ms start 24 offers 300 ms apart. Every fifth starting with the
+  third is the 64-token prompt; the others request ten output tokens on
+  the short control. Dispatch lag stayed below 0.4 ms. Count a completion
+  as useful only within 1,000 ms **from planned arrival**, with no piece
+  gap over 250 ms. These are diagnostic thresholds, not a service guarantee.
+  Rates include drain through the last response, excluding the five
+  transition requests. Counts are totals across three trains; rates and
+  elapsed times are medians, gaps are maxima.
+
+| After fix | One lane | Two lanes |
+| --- | ---: | ---: |
+| Completed / rejected out of 72 | 45 / 27 | 48 / 24 |
+| Useful completions / useful requests per second | 6 / 0.244 | 15 / 0.629 |
+| Completed long prompts in trains | 6 | 12 |
+| Output tokens/s | 16.09 | 15.60 |
+| Worst train gap | 43.7 ms | 161.6 ms |
+| Ongoing stream gap when long prompt joins | 43.6 ms | 43.7 ms |
+| Joining prompt elapsed | 1,102 ms | 1,103 ms |
+| Survivor / replacement elapsed | 658 / 857 ms | 772 / 637 ms |
+
+The two-lane join gap fell from 433.3 ms before the fix, but the joining
+prompt waited about 89 ms longer. All admitted results matched after the
+fix. The arms admitted different work: two lanes completed more one-token
+outputs. Do not infer a general throughput win. Keep one lane by default.
+
+Per-process GPU memory sampled with `nvidia-smi` every 100 ms was 19,274
+MiB after warmup in both arms. One second after each drain it was 19,274
+MiB for one lane and 19,338 MiB for two, unchanged across all three drains
+and a final short request. All logical pages returned with none pending.
+The second history stays resident by design. This is bounded reuse under
+admission pressure, not proof of physical release, long-run stability or
+recovery from device OOM.
 
 ### Hybrid continuation state
 
