@@ -90,7 +90,7 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
         int g = pair * 2 + k;
         int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
         int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
-        float dot[2] = {}, sum[2] = {};
+        BF dot[2] = {BF(0.f), BF(0.f)}, sum[2] = {BF(0.f), BF(0.f)};
         const BF *x = act + block * 256 + g * 32 + start;
         const Byte *codes = b + 16 + pair * 32 + start;
 #pragma unroll
@@ -98,14 +98,16 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
 #pragma unroll
             for (int l = 0; l < 2; ++l) {
                 int i = j + l;
-                float a = __bfloat162float(x[i]), c = __bfloat162float(x[i + 2]);
-                sum[l] = rounded(sum[l] + rounded(a + c));
-                dot[l] = rounded(fmaf(float((codes[i] >> (4 * k)) & 15), a, dot[l]));
-                dot[l] = rounded(fmaf(float((codes[i + 2] >> (4 * k)) & 15), c, dot[l]));
+                // A tiny carry can break a BF16 midpoint tie. Accumulating
+                // in float first can erase it before the final rounding.
+                sum[l] = __hadd(sum[l], __hadd(x[i], x[i + 2]));
+                dot[l] = __hfma(BF(float((codes[i] >> (4 * k)) & 15)), x[i], dot[l]);
+                dot[l] = __hfma(BF(float((codes[i + 2] >> (4 * k)) & 15)), x[i + 2], dot[l]);
             }
         }
         float offset = fp16(b + 2) * mn;
-        acc += fmaf(fp16(b) * sc, dot[0] + dot[1], -offset * (sum[0] + sum[1]));
+        acc += fmaf(fp16(b) * sc, float(dot[0]) + float(dot[1]),
+                    -offset * (float(sum[0]) + float(sum[1])));
     }
     for (int d = 8; d; d >>= 1)
         acc += __shfl_down_sync(0xffff, acc, d, 16);

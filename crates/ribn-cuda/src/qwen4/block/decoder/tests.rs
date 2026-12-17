@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 #[test]
 fn decoder_budget() {
     assert_eq!(DecoderState::DEVICE_BYTES, 87_130_112);
+    assert_eq!(DecoderState::SPARSE_DEVICE_BYTES, 87_832_832);
+    assert_eq!(
+        Decoder::sparse_device_bytes(32).unwrap() - Decoder::device_bytes(32).unwrap(),
+        18_498_560
+    );
     assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
     assert!(Decoder::device_bytes(64).is_err());
@@ -76,18 +81,21 @@ fn shard() -> Shard {
     Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap()
 }
 
-fn prepare(weights: &PackedWeights, rows: usize) -> Decoder<'_> {
-    let table = HostTable::open_iq4_nl_shard(
+fn table() -> HostTable {
+    HostTable::open_iq4_nl_shard(
         std::env::var_os("RIBN_PLE_SHARD").unwrap().as_ref(),
         "per_layer_token_embd.weight",
         [160_003_584, 128],
         912,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn prepare(weights: &PackedWeights, rows: usize) -> Decoder<'_> {
     Decoder::new(
         weights,
         shard(),
-        table,
+        table(),
         rows,
         Decoder::device_bytes(rows).unwrap(),
         Decoder::pinned_bytes(rows).unwrap(),
@@ -163,6 +171,142 @@ fn dense_continuation() {
             assert_eq!(before, after);
         }
     }
+}
+
+fn check_index(
+    root: &Path,
+    engine: &Decoder<'_>,
+    state: &DecoderState,
+    pos: usize,
+    tails: &mut [[f32; 128]; GROUPS],
+) {
+    let stream = &engine.first.blocks().stream;
+    let indexed = engine.first.blocks().sparse.as_ref().unwrap();
+    let histories = std::iter::once(&state.first.kv).chain(state.rest.iter().map(|h| &h.kv));
+    for (group, kv) in histories.enumerate() {
+        let path = |name: &str| root.join(format!("{pos}-{}-{name}", group * 4 + 3));
+        let index = kv.index.as_ref().unwrap();
+        let keys = std::fs::read(path("index-keys")).unwrap();
+        assert_eq!(keys.len(), 256);
+        for (sum, key) in tails[group].iter_mut().zip(keys.as_chunks::<2>().0) {
+            *sum += ribn_core::dtype::bf16_to_f32(u16::from_le_bytes(*key));
+        }
+        if (pos + 1).is_multiple_of(4) {
+            tails[group].fill(0.);
+        }
+        let tail = stream.clone_dtoh(&index.tail).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(tail, tails[group]);
+        let q = stream
+            .clone_dtoh(&indexed.indices[group].query.output)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let start = usize::from(pos != 2048) * 512;
+        assert_eq!(
+            q[start..start + 512]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+            std::fs::read(path("index-query")).unwrap()
+        );
+        check(
+            &path("pool"),
+            &index.pool,
+            (pos + 1) / 4 * 128,
+            u8::to_le_bytes,
+        );
+        check(
+            &path("blocks"),
+            &indexed.indices[group].selected,
+            512,
+            i32::to_le_bytes,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires pinned shards, sparse transition captures and idle CUDA device"]
+fn sparse_transition() {
+    let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let mut engine = Decoder::new_sparse(
+        &weights,
+        shard(),
+        table(),
+        32,
+        Decoder::sparse_device_bytes(32).unwrap(),
+        Decoder::pinned_bytes(32).unwrap(),
+    )
+    .unwrap();
+    assert!(engine.reset(DecoderState::SPARSE_DEVICE_BYTES - 1).is_err());
+    let mut scores = stream.alloc_zeros(VOCAB).unwrap();
+    let mut other = stream.alloc_zeros(VOCAB).unwrap();
+    let token = |i: usize| (100 + (i * 197 + i / 19) % 30000) as u32;
+    let mut rows = stream.alloc_zeros(32 * 8192).unwrap();
+    let schedule = std::fs::read_to_string(root.join("prefill.tsv")).unwrap();
+    assert_eq!(schedule.lines().count(), 64);
+    let mut prefill = |scores: &mut CudaSlice<f32>| {
+        let mut state = engine.reset(DecoderState::SPARSE_DEVICE_BYTES).unwrap();
+        for (start, line) in (0..2048).step_by(32).zip(schedule.lines()) {
+            assert_eq!(line, format!("{start}\t32"));
+            let tokens = (start..start + 32).map(token).collect::<Vec<_>>();
+            state = engine.enqueue(state, &tokens, &mut rows, scores).unwrap();
+        }
+        check(
+            &root.join("2047-prefill-logits"),
+            scores,
+            VOCAB,
+            f32::to_le_bytes,
+        );
+        state
+    };
+    let mut state = prefill(&mut scores);
+    let mut peer = prefill(&mut other);
+    let mut row = stream.alloc_zeros(8192).unwrap();
+    let mut pair = stream.alloc_zeros(2 * 8192).unwrap();
+    let mut tails = [[0f32; 128]; GROUPS];
+    for pos in 2048usize..2052 {
+        // Lead by one token. The last lane owns the current selection scratch,
+        // but both lanes must match their respective isolated score rows.
+        if pos == 2048 {
+            state = engine
+                .enqueue(state, &[token(pos)], &mut row, &mut scores)
+                .unwrap();
+        } else {
+            [peer, state] = engine
+                .enqueue_pair(
+                    [peer, state],
+                    [token(pos - 1), token(pos)],
+                    &mut pair,
+                    [&mut other, &mut scores],
+                )
+                .unwrap();
+            check(
+                &root.join(format!("{}-logits", pos - 1)),
+                &other,
+                VOCAB,
+                f32::to_le_bytes,
+            );
+        }
+        check_index(&root, &engine, &state, pos, &mut tails);
+        check(
+            &root.join(format!("{pos}-logits")),
+            &scores,
+            VOCAB,
+            f32::to_le_bytes,
+        );
+        eprintln!("{} visible keys matched", pos + 1);
+    }
+    assert!(matches!(
+        engine.enqueue(state, &[u32::MAX], &mut row, &mut scores),
+        Err(RibnError::CapacityExceeded(_))
+    ));
+    let last = engine
+        .enqueue(peer, &[token(2051)], &mut row, &mut other)
+        .unwrap();
+    check(&root.join("2051-logits"), &other, VOCAB, f32::to_le_bytes);
+    assert_eq!(last.position(), 2052);
 }
 
 // No capture paths, external arithmetic helpers or forced continuation.

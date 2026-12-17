@@ -126,7 +126,7 @@ cannot publish it. On failure retire the branches and histories after
 outstanding uses finish; there is no rollback copy. Interleaved histories
 do not imply physical batching or serving admission.
 
-The first hybrid group adds block 3 to that same workspace. Its sequence
+The default dense path adds block 3 to that same workspace. Its sequence
 owns the prefix state, a position and two fixed E4M3 arrays of 2,048 × 512
 bytes each. Reject a call crossing 2,048 tokens before lookup or device work.
 Decode selects the short reduction through 256 visible keys and the dense
@@ -145,6 +145,16 @@ pair packs one token from each of two independently validated histories,
 not a two-token suffix. Each stateful operation uses its own history and
 position; the two heads read distinct branch rows in invocation order. Neither the logits nor the in-place continuation are committed by
 enqueue. The caller must observe successful completion before publication.
+
+The [direct sparse decoder](../benchmarks/qwen4-qualification.md#sparse-transition)
+must opt in **before** prefill. Each attention layer retains 2,052 KV rows,
+513 four-token E4M3 index entries and a 128-element FP32 partial sum.
+Only complete entries participate in ranking. Read the top 512 in score
+order, breaking ties by lower block ID, then the zero to three unpooled
+KV rows in position order. Selection scratch is reused after each lane's
+attention on the same stream. Reject a history from the other layout,
+any multi-row suffix ending past 2,048 or any call ending past 2,052
+before lookup. The larger state has no serving grant or prefix identity.
 
 The Qwen4 runner reserves one or two whole non-cacheable slots, including
 dense KV. Each slot has an exact contiguous grant of 1,330 pages starting

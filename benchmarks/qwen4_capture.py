@@ -350,6 +350,11 @@ def main():
         help="capture the final prefill and three decode heads (--prefill-tail 4)",
     )
     mode.add_argument(
+        "--sparse-transition",
+        action="store_true",
+        help="capture 2048 dense rows and four sparse decode steps (--prefill-tail 5)",
+    )
+    mode.add_argument(
         "--cold",
         action="store_true",
         help="decode positions 0–4 from reset instead of prefilling",
@@ -423,8 +428,26 @@ def main():
             parser.error("expected a dense prompt of 2–2045 tokens")
         count = args.prompt_tokens + 4
         hooks = {}
-    if args.prompt_tokens is not None or args.prefill_moe:
-        # Keep the normal ppl driver and avoid dumping layer weights or KV.
+    if args.sparse_transition:
+        count = 2048 + 5
+        hooks = {
+            1315: r"""
+            const int pos = ribn_position(state_->dev_pos);
+            if (pos < 2048 || pos > 2051 || tokens != 1 || !use_sparse ||
+                state_->kv_fmt != kv::Format::fp8 || deferred)
+                throw std::runtime_error("expected sparse continuation");
+            const auto prefix = std::to_string(lw.idx) + "-";
+            auto save = [&](const char* name, const void* data, size_t bytes) {
+                ribn_save(pos, prefix+name, data, bytes);
+            };
+            save("index-keys",k_idx.data,128*2);
+            save("index-query",q_idx.data,512*2);
+            save("pool",state_->qsa_k_pool[full_idx],((pos+1)/4)*128);
+            save("blocks",sel_blocks.data,512*4);
+""",
+        }
+    if args.prompt_tokens is not None or args.prefill_moe or args.sparse_transition:
+        # Keep the normal ppl driver and record actual chunk offsets.
         hooks = hooks | {
             1: HELPER.replace("pos >= 2050 && pos <= 2053", "pos >= 0 && pos < 4096"),
             1739: HOOKS[1739].replace(" && ribn_full()", ""),

@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 #[test]
 fn dense_context_budget() {
     assert_eq!(GroupState::DEVICE_BYTES, 8_978_432);
-    assert_eq!(end_position(2015, 33).unwrap(), 2048);
-    assert!(end_position(2016, 33).is_err());
-    assert!(end_position(2048, 1).is_err());
-    assert!(end_position(1, usize::MAX).is_err());
+    assert_eq!(end_position(2015, 33, false).unwrap(), 2048);
+    assert!(end_position(2016, 33, false).is_err());
+    assert!(end_position(2048, 1, false).is_err());
+    assert!(end_position(1, usize::MAX, false).is_err());
+    assert_eq!(end_position(2051, 1, true).unwrap(), 2052);
+    assert!(end_position(2052, 1, true).is_err());
+    assert!(end_position(2047, 2, true).is_err());
 }
 
 fn finite(x: u16) -> [u8; 2] {

@@ -60,13 +60,13 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: qualify the Qwen4 sparse transition (Sprint 4).**
-[Dense continuation](../benchmarks/qwen4-qualification.md#dense-continuation)
-passed through 2,048 keys. Start with the first sparse read at 2,049
-and the first choice among 513 complete blocks at 2,052. Compare the
-index history, selected blocks and full scores with isolated references
-before extending serving. Budget the retained index and partial block per
-lane; test reset, cancellation and grant reuse across the transition.
+**Next: qualify sparse Qwen4 prefill (Sprint 4).**
+The [native sparse transition](../benchmarks/qwen4-qualification.md#sparse-transition)
+passed from dense prefill through 2,052 keys in the direct decoder.
+Now compare a 32-row chunk crossing the boundary and one entirely beyond
+it against isolated captures. Each query must see only its own complete
+blocks and raw tail. Require full-score parity, explicit storage bounds,
+reset, cancellation and grant reuse before expanding serving.
 
 The [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability)
 found and fixed peer-dependent prompt splits. Keep one lane as the default.
@@ -88,7 +88,7 @@ reuse and drain. [Single-turn chat](../benchmarks/qwen4-qualification.md#single-
 uses structural IDs and separates reasoning from answers. History, tools
 and media remain outside that gate.
 Keep the 2,048-token combined prompt and output limit until longer histories pass;
-dense parity does not qualify sparse selection. Measure memory peaks and
+single-token sparse continuation does not qualify sparse prefill. Measure memory peaks and
 matched endpoint performance before making capacity or competitive claims.
 
 Compare the same prompt splits: [32+32 and one-shot 64](../benchmarks/qwen4-qualification.md#separate-prefill-calls)

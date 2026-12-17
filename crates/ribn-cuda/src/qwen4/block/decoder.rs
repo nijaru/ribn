@@ -2,7 +2,7 @@
 //! the remaining nine need only their private GDN and KV histories.
 use super::{
     Blocks, GROUPS, GdnCarry, GdnPrefix, GroupState, HybridGroup, PackedWeights, attention::Kv,
-    error,
+    error, sparse::Sparse,
 };
 use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use ribn_core::{HostTable, Result, RibnError};
@@ -50,6 +50,8 @@ pub struct DecoderState {
 impl DecoderState {
     pub const DEVICE_BYTES: usize =
         GroupState::DEVICE_BYTES + (GROUPS - 1) * (3 * GdnCarry::BYTES + Kv::BYTES);
+    pub const SPARSE_DEVICE_BYTES: usize =
+        Self::DEVICE_BYTES + GROUPS * (Kv::SPARSE_BYTES - Kv::BYTES);
     #[must_use]
     pub fn position(&self) -> usize {
         self.first.position()
@@ -88,13 +90,49 @@ impl<'a> Decoder<'a> {
         })
     }
 
+    /// Additional index projections are prepared once, not per sequence.
+    pub fn sparse_device_bytes(rows: usize) -> Result<usize> {
+        Ok(Self::device_bytes(rows)? + Sparse::bytes(rows))
+    }
+
+    /// Experimental direct continuation only. Prefill at most 2,048 keys,
+    /// then advance one row per lane through key 2,052. Not used by serving.
+    pub fn new_sparse(
+        weights: &'a PackedWeights,
+        shard: Shard,
+        table: HostTable,
+        rows: usize,
+        device: usize,
+        pinned: usize,
+    ) -> Result<Self> {
+        if device < Self::sparse_device_bytes(rows)? {
+            return Err(RibnError::OutOfMemory(
+                "insufficient Qwen4 sparse workspace".into(),
+            ));
+        }
+        let mut decoder = Self::new(weights, shard, table, rows, device, pinned)?;
+        let blocks = decoder.first.blocks_mut();
+        blocks.sparse = Some(Sparse::new(weights, blocks)?);
+        Ok(decoder)
+    }
+
     pub fn reset(&self, allowance: usize) -> Result<DecoderState> {
-        if allowance < DecoderState::DEVICE_BYTES {
+        let indexed = self.first.blocks().sparse.is_some();
+        let required = if indexed {
+            DecoderState::SPARSE_DEVICE_BYTES
+        } else {
+            DecoderState::DEVICE_BYTES
+        };
+        if allowance < required {
             return Err(RibnError::OutOfMemory(
                 "insufficient Qwen4 decoder history allowance".into(),
             ));
         }
-        let first = self.first.reset(GroupState::DEVICE_BYTES)?;
+        let first = self.first.reset(if indexed {
+            GroupState::SPARSE_BYTES
+        } else {
+            GroupState::DEVICE_BYTES
+        })?;
         let blocks = self.first.blocks();
         let carry = || blocks.reset(GdnCarry::BYTES);
         let mut rest = Vec::with_capacity(GROUPS - 1);

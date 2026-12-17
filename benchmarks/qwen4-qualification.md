@@ -1507,8 +1507,8 @@ cargo test --release -p ribn-cuda --features cuda --lib --locked \
 The decoder prepares prefill sizes from two rows up to its capacity (at most 33).
 A single 64-token call
 is not interchangeable with 32+32. See [dense continuation](#dense-continuation)
-for the current limit. Sparse selection, speculation and competitive
-performance remain unqualified.
+for the serving limit and [sparse transition](#sparse-transition) for
+direct decode. Speculation and competitive performance remain unqualified.
 
 ### Dense continuation
 
@@ -1570,6 +1570,49 @@ prefill gate reverses each pair and combines the eight tiles as a tree.
 After separating those orders, all 48 chunks matched at every layer
 and both failed prompt heads matched without changing the chunk schedule.
 This gate stops before sparse selection.
+
+### Sparse transition
+
+On the RTX 4090, 2026-12-16, the packed CUDA decoder matched the pinned
+reference from a 2,048-token prompt through four teacher-forced sparse
+decode steps. This is **direct execution only**. CLI and HTTP serving
+remain at 2,048 combined tokens. No sparse prefill, throughput, BF16
+checkpoint or FP8 checkpoint qualification follows from this result.
+
+`Decoder::new_sparse` prepares the index projections and selection scratch
+before the first token. At 32 rows it adds 18,498,560 device bytes to
+the default workspace. Each `DecoderState::SPARSE_DEVICE_BYTES` history
+costs 87,832,832 bytes, up 702,720: ten layers each add four 1,024-byte
+KV rows, 513 × 128 pooled bytes and 128 FP32 partial sums. Dense histories
+cannot be upgraded after the fact.
+
+- The first three sparse reads rank 512 complete blocks and append one,
+  two or three unpooled rows. At 2,052 the tail clears and the selector
+  must exclude one of 513 candidates. All 20,480 ordered IDs, populated
+  pool bytes, partial sums and prepared index queries matched across the
+  ten layers. Index keys came from native projections, not capture replay.
+- Two reset histories followed the same 64 × 32 prefill schedule. One
+  advanced first, then both decoded together one position apart for three
+  calls. The leader rejected key 2,053 and the peer completed alone.
+  Each matched all 248,320 FP32 scores at the prompt head and four
+  continuations (1,241,600 unique reference scores, checked twice).
+- The first attempt disagreed on ranks in layer 27. Tracing backwards
+  showed a prior mismatch in layer 24's routed expert output despite
+  matching activations, IDs and weights. Decode Q4_K down needs a single
+  BF16 fused rounding. FP32 followed by BF16 can erase a midpoint-breaking
+  carry. Native BF16 operations and a residual-aware Rust control correct
+  that case. The [dense gate](#dense-continuation) passed again.
+
+Use the [split capture recipe](#separate-prefill-calls) on pristine pinned
+sources with `--sparse-transition` instead of `--prompt-tokens`, then run
+the reference with `--ctx 4096 --window 4096 --prefill-chunk 32 --prefill-tail 5`.
+Point `RIBN_QWEN4_CAPTURE` directly at the resulting capture directory.
+Set the same two shard variables and run on an idle device:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  sparse_transition -- --ignored --nocapture
+```
 
 ### Literal text processor
 

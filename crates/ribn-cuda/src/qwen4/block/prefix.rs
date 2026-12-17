@@ -1,8 +1,7 @@
 //! Packed decoder prefix through the last GDN layer before attention.
-use super::{Blocks, DenseBatch, GdnCarry, PackedWeights, error, tensor};
-use crate::qwen4::gemm::Gemm;
+use super::{Blocks, GdnCarry, PackedWeights, error, grid, projection::Projection, tensor};
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaStream, CudaView, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaFunction, CudaSlice, CudaStream, CudaView, PinnedHostSlice, PushKernelArg,
 };
 use ribn_core::{HostTable, Result, RibnError, dtype::f32_to_bf16};
 use ribn_models::arch::qwen4::{PleHistory, shard::Shard};
@@ -22,91 +21,6 @@ pub struct PrefixState {
 
 impl PrefixState {
     pub const DEVICE_BYTES: usize = GdnCarry::BYTES * 3 + HISTORY * 4;
-}
-
-struct Projection {
-    codes: CudaSlice<i8>,
-    scales: CudaSlice<f32>,
-    dense: Option<(CudaSlice<u16>, Gemm<u16>)>,
-    output: CudaSlice<u16>,
-}
-
-fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: (x as u32, y as u32, 1),
-        block_dim: (threads, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
-impl Projection {
-    fn new(blocks: &Blocks<'_>, source: &CudaView<'_, u8>, cols: usize) -> Result<Self> {
-        let stream = &blocks.stream;
-        let rows = blocks.rows;
-        let mut codes = stream.alloc_zeros(cols * WIDTH).map_err(error)?;
-        let mut scales = stream.alloc_zeros(cols).map_err(error)?;
-        let mut dense = if DenseBatch::for_rows(rows) == DenseBatch::Unsplit {
-            Some((
-                stream.alloc_zeros(cols * WIDTH).map_err(error)?,
-                Gemm::new(stream, rows, cols)?,
-            ))
-        } else {
-            None
-        };
-        let pack = blocks
-            .moe
-            .module()
-            .load_function("q4_ple_pack")
-            .map_err(error)?;
-        let mut args = stream.launch_builder(&pack);
-        args.arg(source).arg(&mut codes).arg(&mut scales);
-        if let Some((expanded, _)) = &mut dense {
-            args.arg(expanded);
-        } else {
-            args.arg(&0u64);
-        }
-        // SAFETY: exact BF16 source and destination sizes checked at binding;
-        // the last argument is an optional device pointer (null on short batches).
-        unsafe {
-            args.launch(grid(cols, 1, 32)).map_err(error)?;
-        }
-        Ok(Self {
-            codes,
-            scales,
-            dense,
-            output: stream.alloc_zeros(rows * cols).map_err(error)?,
-        })
-    }
-
-    fn project(
-        &mut self,
-        input: &CudaView<'_, u16>,
-        short: &CudaFunction,
-        workspace: &mut CudaSlice<u8>,
-    ) -> Result<()> {
-        let rows = input.len() / WIDTH;
-        if DenseBatch::for_rows(rows) == DenseBatch::Unsplit {
-            let (matrix, gemm) = self
-                .dense
-                .as_mut()
-                .ok_or_else(|| RibnError::InvalidArgument("unprepared PLE projection".into()))?;
-            return gemm.project(&matrix.slice(..), input, &mut self.output, workspace);
-        }
-        // SAFETY: private input contains rows of WIDTH elements, within the
-        // prepared capacity. Each half-warp writes exactly one BF16 result.
-        unsafe {
-            self.codes
-                .stream()
-                .launch_builder(short)
-                .arg(&self.codes)
-                .arg(&self.scales)
-                .arg(input)
-                .arg(&mut self.output)
-                .launch(grid(self.scales.len(), rows, 16))
-                .map_err(error)?;
-        }
-        Ok(())
-    }
 }
 
 struct Ple<'a> {
@@ -137,7 +51,7 @@ impl<'a> Ple<'a> {
             norm_query: get("ple_norm_query.weight", BRANCHES * 4)?,
             norm_conv: get("ple_norm_conv.weight", BRANCHES * 4)?,
             filter: get("ple_conv1d.weight", BRANCHES * 4 * 2)?,
-            short: kernel("q4_ple_project")?,
+            short: kernel("q4_int8_project")?,
             gate: kernel("q4_ple_gate")?,
             update: kernel("q4_ple_update")?,
             normalized_key: blocks
@@ -251,12 +165,7 @@ impl<'a> GdnPrefix<'a> {
     pub fn device_bytes(rows: usize) -> Result<usize> {
         let blocks = Blocks::device_bytes(rows)?;
         let cols = WIDTH + BRANCHES;
-        let copies = if DenseBatch::for_rows(rows) == DenseBatch::Unsplit {
-            3
-        } else {
-            1
-        };
-        Ok(blocks + cols * (WIDTH * copies + 4) + rows * (2 * WIDTH + cols + BRANCHES) * 2)
+        Ok(blocks + Projection::bytes(cols, rows) + rows * (2 * WIDTH + BRANCHES) * 2)
     }
 
     pub fn pinned_bytes(rows: usize) -> Result<usize> {

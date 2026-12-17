@@ -1,5 +1,5 @@
-//! First hybrid group: the GDN prefix followed by dense attention.
-//! Dense only: sparse selection would first be needed at 2,049 keys.
+//! First hybrid group: the GDN prefix followed by attention.
+use super::sparse::{self, IndexState};
 use super::{Blocks, GdnPrefix, PackedWeights, PrefixState, error, tensor};
 use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use ribn_core::{Result, RibnError};
@@ -36,13 +36,25 @@ impl<'a> Attention<'a> {
 pub(super) struct Kv {
     keys: CudaSlice<u8>,
     values: CudaSlice<u8>,
+    pub(super) index: Option<IndexState>,
 }
 impl Kv {
     pub(super) const BYTES: usize = 2 * KV;
+    pub(super) const SPARSE_BYTES: usize = sparse::LIMIT * 1024 + IndexState::BYTES;
     pub(super) fn new(blocks: &Blocks<'_>) -> Result<Self> {
+        let size = if blocks.sparse.is_some() {
+            sparse::LIMIT * 512
+        } else {
+            KV
+        };
         Ok(Self {
-            keys: blocks.stream.alloc_zeros(KV).map_err(error)?,
-            values: blocks.stream.alloc_zeros(KV).map_err(error)?,
+            index: blocks
+                .sparse
+                .as_ref()
+                .map(|_| IndexState::new(blocks))
+                .transpose()?,
+            keys: blocks.stream.alloc_zeros(size).map_err(error)?,
+            values: blocks.stream.alloc_zeros(size).map_err(error)?,
         })
     }
 }
@@ -50,24 +62,30 @@ impl Kv {
 /// One private candidate history. Position counts complete rows, not bytes.
 pub struct GroupState {
     prefix: PrefixState,
-    kv: Kv,
+    pub(super) kv: Kv,
     position: usize,
 }
 
 impl GroupState {
     pub const DEVICE_BYTES: usize = PrefixState::DEVICE_BYTES + Kv::BYTES;
+    pub(super) const SPARSE_BYTES: usize = PrefixState::DEVICE_BYTES + Kv::SPARSE_BYTES;
     #[must_use]
     pub fn position(&self) -> usize {
         self.position
     }
 }
 
-fn end_position(start: usize, rows: usize) -> Result<usize> {
+fn end_position(start: usize, rows: usize, indexed: bool) -> Result<usize> {
+    let limit = if indexed && rows == 1 {
+        sparse::LIMIT
+    } else {
+        LIMIT
+    };
     start
         .checked_add(rows)
-        .filter(|&end| end <= LIMIT)
+        .filter(|&end| end <= limit)
         .ok_or_else(|| {
-            RibnError::CapacityExceeded("Qwen4 dense attention capacity exceeded".into())
+            RibnError::CapacityExceeded("Qwen4 attention suffix exceeds prepared capacity".into())
         })
 }
 
@@ -89,7 +107,12 @@ impl<'a> HybridGroup<'a> {
     }
 
     pub fn reset(&self, allowance: usize) -> Result<GroupState> {
-        if allowance < GroupState::DEVICE_BYTES {
+        let required = if self.blocks().sparse.is_some() {
+            GroupState::SPARSE_BYTES
+        } else {
+            GroupState::DEVICE_BYTES
+        };
+        if allowance < required {
             return Err(RibnError::OutOfMemory(
                 "insufficient Qwen4 group history allowance".into(),
             ));
@@ -121,7 +144,13 @@ impl<'a> HybridGroup<'a> {
     ) -> Result<()> {
         let n = tokens.len() / N;
         for h in &histories {
-            end_position(h.position, n)?;
+            let indexed = self.blocks().sparse.is_some();
+            if h.kv.index.is_some() != indexed {
+                return Err(RibnError::InvalidArgument(
+                    "wrong Qwen4 history layout".into(),
+                ));
+            }
+            end_position(h.position, n, indexed)?;
         }
         self.0.enqueue_rows(
             histories.each_mut().map(|h| &mut h.prefix),
@@ -141,6 +170,44 @@ impl<'a> HybridGroup<'a> {
 }
 
 impl Blocks<'_> {
+    fn decode_attention(
+        &mut self,
+        group: usize,
+        history: &Kv,
+        start: i32,
+        lane: usize,
+    ) -> Result<()> {
+        let count = start + 1;
+        let (kernel, threads, selected) = if start as usize >= LIMIT {
+            let index = self.sparse.as_ref().unwrap();
+            (&index.attend, 256, Some(&index.indices[group].selected))
+        } else if count <= 256 {
+            (&self.k.decode, 128, None)
+        } else {
+            (&self.k.split_decode, 256, None)
+        };
+        let q = self.qk.slice(lane * 2048..);
+        let raw = self.qkv.slice(lane * 9216..);
+        let mut args = self.stream.launch_builder(kernel);
+        args.arg(&q)
+            .arg(&raw)
+            .arg(&history.keys)
+            .arg(&history.values)
+            .arg(&count);
+        if let Some(ids) = selected {
+            args.arg(ids);
+        }
+        // SAFETY: one CTA per head. The checked suffix includes this row.
+        // Only sparse decode consumes IDs, ranked from complete blocks of
+        // this history on the same stream immediately before this call.
+        unsafe {
+            args.arg(&mut self.heads.slice_mut(lane * 4096..))
+                .launch(super::grid(16, 1, threads))
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn attend<const N: usize>(
         &mut self,
         group: usize,
@@ -151,6 +218,14 @@ impl Blocks<'_> {
         let layer = group * 4 + 3;
         let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
         self.mix::<N>(layer, state, rows, split, false)?;
+        if let Some(index) = &mut self.sparse {
+            index.project(
+                group,
+                &self.mixed.slice(..rows * 2048),
+                &mut self.moe.workspace,
+                histories.iter().any(|(_, pos)| *pos >= LIMIT),
+            )?;
+        }
         let w = &self.banks[group].dense;
         let n = i32::try_from(rows / N).unwrap();
         // SAFETY: prefix validated the row count and stream of the inseparable
@@ -192,34 +267,18 @@ impl Blocks<'_> {
                     n,
                     256,
                     &raw,
-                    &w.q_norm,
-                    &w.k_norm,
+                    &self.banks[group].dense.q_norm,
+                    &self.banks[group].dense.k_norm,
                     &start,
                     &mut self.qk.slice_mut(lane * 2048..),
                     &mut history.keys,
                     &mut history.values
                 );
+                if let Some(index) = &mut self.sparse {
+                    index.append(group, history.index.as_mut().unwrap(), start, n, lane)?;
+                }
                 if n == 1 {
-                    let count = start + 1;
-                    let (kernel, threads) = if count <= 256 {
-                        (&self.k.decode, 128)
-                    } else {
-                        (&self.k.split_decode, 256)
-                    };
-                    self.stream
-                        .launch_builder(kernel)
-                        .arg(&self.qk.slice(lane * 2048..))
-                        .arg(&raw)
-                        .arg(&history.keys)
-                        .arg(&history.values)
-                        .arg(&count)
-                        .arg(&mut self.heads.slice_mut(lane * 4096..))
-                        .launch(LaunchConfig {
-                            grid_dim: (16, 1, 1),
-                            block_dim: (threads, 1, 1),
-                            shared_mem_bytes: 0,
-                        })
-                        .map_err(error)?;
+                    self.decode_attention(group, history, start, lane)?;
                 } else {
                     launch!(
                         self,

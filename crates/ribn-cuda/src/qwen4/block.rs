@@ -181,6 +181,7 @@ struct Blocks<'a> {
     rows: usize,
     layers: Vec<Layer<'a>>,
     banks: Vec<Banks<'a>>,
+    sparse: Option<sparse::Sparse<'a>>,
     moe: Moe<'a>,
     k: Kernels,
     q: CudaSlice<u8>,
@@ -218,7 +219,17 @@ pub use decoder::{Decoder, DecoderState};
 mod attention;
 use attention::Attention;
 pub use attention::{GroupState, HybridGroup};
+fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (x as u32, y as u32, 1),
+        block_dim: (threads, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 mod prefix;
+mod projection;
+mod sparse;
 pub use prefix::{GdnPrefix, PrefixState};
 
 impl<'a> Blocks<'a> {
@@ -243,6 +254,7 @@ impl<'a> Blocks<'a> {
             layers: (0..4 * GROUPS)
                 .map(|i| Layer::load(weights, i))
                 .collect::<Result<_>>()?,
+            sparse: None,
             banks: (0..GROUPS)
                 .map(|i| Banks::load(weights, i))
                 .collect::<Result<_>>()?,
