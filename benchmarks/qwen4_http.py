@@ -39,7 +39,7 @@ def post(prompt, *, path="completions", status=200, **options):
 
 
 def main():
-    for path in ("chat/completions", "responses", "messages", "messages/count_tokens"):
+    for path in ("responses", "messages", "messages/count_tokens"):
         post(PROMPT, path=path, status=404).close()
     for invalid in ([248320], [1] * 256, "1" * 256):
         post(invalid, status=400, max_tokens=1).close()

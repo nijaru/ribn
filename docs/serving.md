@@ -19,8 +19,28 @@ ribn serve "$RIBN_QWEN4_SHARD" --ple-shard "$RIBN_PLE_SHARD"
 ```
 
 Use the completions example below with that model ID. Text is literal, including
-strings such as `<think>`. Token IDs bypass encoding. Chat, Responses, Messages
-and Messages token counting return 404. Discovery and health routes remain available.
+strings such as `<think>`. Token IDs bypass encoding. For single-turn chat:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Reply yes."}],
+       "reasoning_effort":"off","temperature":0,"max_tokens":32}'
+```
+
+Send one user message, optionally preceded by a system message. Content
+must be a string. Set top-level `reasoning_effort` to `off` for a direct
+answer or `low`, `high` (default) or `xhigh` for adaptive reasoning.
+The latter modes return `reasoning_content` separately from `content`
+(in SSE, the corresponding delta fields). Reasoning and control tokens
+consume the output budget. If generation reaches the limit before reasoning
+ends, the answer is empty and `finish_reason` is `length`. Allow enough
+room for both the framed prompt and output; try 200 output tokens for
+the short example in thinking modes.
+
+History, tools, media, stop strings, response formats, chat logprobs and
+`chat_template_kwargs` are unsupported. Responses, Messages and Messages
+token counting return 404. Discovery and health routes remain available.
 
 The default is one lane. Add `--max-concurrency 2` to share decode work
 between two requests. A prompt waits if its next 32-token chunk or shorter

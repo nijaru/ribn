@@ -54,7 +54,11 @@ submits literal text or token IDs through the ordinary scheduler and stream,
 not a separate generation loop. With [two lanes](../benchmarks/qwen4-qualification.md#two-lane-serving-engine),
 grants identify independent histories while row order determines scratch
 and score placement. The CLI selects this runner with `--ple-shard` and
-registers only raw completions alongside discovery and operational routes.
+registers raw completions and single-turn Chat Completions. The model's
+`TokenChat` processor creates structural IDs. `ServingEngine::submit_chat`
+holds the request permit through encoding and returns the stream plus
+the token ID that ends reasoning, if generation starts in that channel.
+Both chat response formats switch channels by ID, never by matching text.
 
 There is no distributed rank plan, speculative acceptance or asynchronous
 submission API. The [resource protocol](resource-protocol.md) describes the

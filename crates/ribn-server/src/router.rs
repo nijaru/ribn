@@ -21,9 +21,13 @@ use tokio::time::Instant;
 /// Build the full router (APIs + `/metrics`, `/healthz`, `/readyz`).
 pub fn build_router(state: Arc<AppState>) -> Router {
     let router = Router::new();
+    let router = if state.message_routes || state.tokenizer.token_chat().is_some() {
+        router.route("/v1/chat/completions", post(api::chat_completions))
+    } else {
+        router
+    };
     let router = if state.message_routes {
         router
-            .route("/v1/chat/completions", post(api::chat_completions))
             .route("/v1/responses", post(api::responses))
             .route("/v1/messages", post(api::messages))
             .route("/v1/messages/count_tokens", post(api::count_tokens))

@@ -11,6 +11,11 @@ pub const MAX_STOP_BYTES: usize = 256;
 
 /// Minimal model-agnostic tokenizer bridge implemented by model/CLI crates.
 pub trait TokenizerBridge: Send + Sync {
+    /// Structural chat encoding cannot round-trip through a rendered string.
+    fn token_chat(&self) -> Option<&dyn TokenChat> {
+        None
+    }
+
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>>;
     fn token_bytes(&self, token_id: u32) -> Result<Vec<u8>>;
     fn eos_token_ids(&self) -> &[u32];
@@ -27,6 +32,17 @@ pub trait TokenizerBridge: Send + Sync {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+/// Model-owned framing for chat protocols with structural token IDs.
+pub trait TokenChat {
+    fn prepare(&self, messages: &[(&str, &str)], effort: Option<&str>) -> Result<ChatPrompt>;
+}
+
+pub struct ChatPrompt {
+    pub ids: Vec<u32>,
+    /// When present, generation starts in reasoning until this token.
+    pub reasoning_end: Option<u32>,
 }
 
 /// Incremental UTF-8 byte-stream decoder that withholds incomplete trailing multi-byte UTF-8

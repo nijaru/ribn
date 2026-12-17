@@ -541,8 +541,67 @@ impl ServingEngine {
 
     /// Nonblocking admission. Reject excess work before tokenization or grammar compilation.
     pub async fn submit(&self, request: EngineRequest) -> Result<RequestStream> {
+        self.submit_reserved(request, self.reserve_request()?, Instant::now())
+            .await
+    }
+
+    /// Prepare structural IDs under the same admission permit as generation.
+    /// The caller routes generated tokens using the returned reasoning delimiter.
+    pub async fn submit_chat(
+        &self,
+        messages: Vec<(String, String)>,
+        effort: Option<String>,
+        sampling: SamplingParams,
+    ) -> Result<(RequestStream, Option<u32>)> {
         let enqueued = Instant::now();
         let lease = self.reserve_request()?;
+        if messages.len() > 2
+            || messages
+                .iter()
+                .any(|(role, content)| role.len() > 16 || content.len() > 32 * 1024)
+            || effort.as_ref().is_some_and(|s| s.len() > 16)
+        {
+            return Err(RibnError::InvalidArgument(
+                "single-turn chat input exceeds limits".into(),
+            ));
+        }
+        let messages = messages
+            .into_iter()
+            .map(|(role, content)| (role.into_boxed_str(), content.into_boxed_str()))
+            .collect::<Vec<_>>();
+        let effort = effort.map(String::into_boxed_str);
+        let tokenizer = self.tokenizer.clone();
+        let (lease, prompt) = tokio::task::spawn_blocking(move || {
+            let processor = tokenizer
+                .token_chat()
+                .ok_or_else(|| RibnError::InvalidArgument("structural chat unsupported".into()))?;
+            let pairs = messages
+                .iter()
+                .map(|(role, content)| (role.as_ref(), content.as_ref()))
+                .collect::<Vec<_>>();
+            processor
+                .prepare(&pairs, effort.as_deref())
+                .map(|p| (lease, p))
+        })
+        .await
+        .map_err(|err| RibnError::Execution(format!("chat preparation failed: {err}")))??;
+        let request = EngineRequest {
+            prompt: String::new(),
+            prompt_tokens: Some(prompt.ids),
+            sampling,
+            stop: Vec::new(),
+            response_schema: None,
+        };
+        let stream = self.submit_reserved(request, lease, enqueued).await?;
+        Ok((stream, prompt.reasoning_end))
+    }
+
+    async fn submit_reserved(
+        &self,
+        request: EngineRequest,
+        lease: Arc<OwnedSemaphorePermit>,
+        enqueued: Instant,
+    ) -> Result<RequestStream> {
         let req_id = RequestId(self.next_req_id.fetch_add(1, Ordering::Relaxed));
         let EngineRequest {
             prompt,
