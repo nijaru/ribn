@@ -353,7 +353,7 @@ leaks attention and recurrent carry across requests.
    Retained idle storage stays in the prepared capacity budget.
 
 For the [current decoder](../crates/ribn-cuda/src/qwen4/block/decoder.rs),
-P is 1,170 logical 64 KiB pages. A second history adds 76,644,352 device
+P is 1,330 logical 64 KiB pages. A second history adds 87,130,112 device
 bytes. A second simultaneous FP32 score row adds 993,280 bytes. These
 are payload deltas, not a peak estimate. Keep the 32-row aggregate
 workspace cap for the experiment. Two independent decode tokens cannot

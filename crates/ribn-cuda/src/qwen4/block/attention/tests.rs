@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 #[test]
 fn dense_context_budget() {
-    assert_eq!(GroupState::DEVICE_BYTES, 7_929_856);
-    assert_eq!(end_position(991, 33).unwrap(), 1024);
-    assert!(end_position(992, 33).is_err());
-    assert!(end_position(1024, 1).is_err());
+    assert_eq!(GroupState::DEVICE_BYTES, 8_978_432);
+    assert_eq!(end_position(2015, 33).unwrap(), 2048);
+    assert!(end_position(2016, 33).is_err());
+    assert!(end_position(2048, 1).is_err());
     assert!(end_position(1, usize::MAX).is_err());
 }
 

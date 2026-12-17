@@ -127,11 +127,11 @@ outstanding uses finish; there is no rollback copy. Interleaved histories
 do not imply physical batching or serving admission.
 
 The first hybrid group adds block 3 to that same workspace. Its sequence
-owns the prefix state, a position and two fixed E4M3 arrays of 1,024 × 512
-bytes each. Reject a call crossing 1,024 tokens before lookup or device work.
+owns the prefix state, a position and two fixed E4M3 arrays of 2,048 × 512
+bytes each. Reject a call crossing 2,048 tokens before lookup or device work.
 Decode selects the short reduction through 256 visible keys and the dense
 split reduction above that, independently per lane. The upper bound covers
-two 16-key tiles per split, not the full sparse read budget.
+four 16-key tiles per split. All visible keys participate.
 Only the new suffix is written. The position advances with the candidate
 state, never independently of the GDN and PLE histories. No sparse index
 is retained, so the state cannot continue into sparse execution.
@@ -147,8 +147,8 @@ position; the two heads read distinct branch rows in invocation order. Neither t
 enqueue. The caller must observe successful completion before publication.
 
 The Qwen4 runner reserves one or two whole non-cacheable slots, including
-dense KV. Each slot has an exact contiguous grant of 1,170 pages starting
-at 0 or 1,170 in a dedicated arena. These are exclusive grants, not CUDA
+dense KV. Each slot has an exact contiguous grant of 1,330 pages starting
+at 0 or 1,330 in a dedicated arena. These are exclusive grants, not CUDA
 addresses. Validate the whole step, including distinct requests and slots,
 before taking any history. A missing row does not release its slot. The
 32-token budget covers both rows. Preserve the isolated prefill schedule:

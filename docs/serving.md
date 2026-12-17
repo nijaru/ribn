@@ -48,9 +48,9 @@ tail cannot fit beside active work. This preserves the isolated prompt's
 numerical schedule. Short prompts can still delay an ongoing stream:
 see the [mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability).
 Both modes allow 32 tokens per step
-across requests and **1,024 tokens per request** including requested output.
+across requests and **2,048 tokens per request** including requested output.
 This [dense limit](../benchmarks/qwen4-qualification.md#dense-continuation)
-includes chat framing and reasoning. A 1,021-token prompt leaves three
+includes chat framing and reasoning. A 2,045-token prompt leaves three
 output tokens; asking for four fails before execution.
 Omit other scheduler overrides and `--quantize-fp8`. Connection, request
 and output limits below still apply.

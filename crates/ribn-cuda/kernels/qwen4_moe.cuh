@@ -14,23 +14,33 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
-// Decode scores and the independent shared gate in both phases. The last
-// matrix row is the shared gate; only its result is rounded to BF16.
+// A single grid column means prefill: only the shared gate remains after GEMM.
+// Decode appends the gate to the 256 router scores.
 extern "C" __global__ void q4_router_dot(const BF *matrix, const BF *input, float *scores,
                                          BF *logits) {
-    int row = blockIdx.y, expert = gridDim.x == 1 ? 256 : blockIdx.x;
+    bool prefill = gridDim.x == 1;
+    int row = blockIdx.y, expert = prefill ? 256 : blockIdx.x;
     int lane = threadIdx.x;
     float total = 0;
     for (int tile = 0; tile < Hidden; tile += 256) {
         float sum = 0;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            int i = tile + lane * 8 + j;
+            // The standalone gate folds the high half of each BF16 pair first.
+            int i = tile + lane * 8 + (j ^ int(prefill));
             sum = fmaf(__bfloat162float(input[row * Hidden + i]),
                        __bfloat162float(matrix[expert * Hidden + i]), sum);
         }
-        total += warp_sum(sum);
+        float partial = warp_sum(sum);
+        if (prefill) {
+            // Keep one tile per lane for the final eight-way tree.
+            float value = __shfl_sync(0xffffffff, partial, 0);
+            if (lane == tile / 256) total = value;
+        } else {
+            total += partial;
+        }
     }
+    if (prefill) total = warp_sum(total);
     if (!lane) {
         if (expert == 256) logits[row] = __float2bfloat16_rn(total);
         else scores[row * 256 + expert] = total;

@@ -1512,35 +1512,37 @@ performance remain unqualified.
 
 ### Dense continuation
 
-The packed CUDA engine now permits **1,024 combined prompt and output
-tokens** in either lane configuration. A history reserves 76,644,352
-device bytes (1,170 logical 64 KiB pages). Ten FP8 KV pairs account for
-10,485,760 bytes. The requested device payload is 19,785,482,560 bytes
-for one lane and 19,863,120,192 for two. Pinned scratch remains 270,336
+The packed CUDA engine now permits **2,048 combined prompt and output
+tokens** in either lane configuration. A history reserves 87,130,112
+device bytes (1,330 logical 64 KiB pages). Ten FP8 KV pairs account for
+20,971,520 bytes. The requested device payload is 19,795,968,320 bytes
+for one lane and 19,884,091,712 for two. Pinned scratch remains 270,336
 bytes. These are allocation budgets, not measured peak usage.
 
 Decode dispatch uses the visible key count **including the new token**.
 Through 256 keys, retain the four-warp reduction. Above that, the
 [CUDA kernel](../crates/ribn-cuda/kernels/qwen4_attention.cuh) and
 [Rust numerical control](../crates/ribn-models/src/arch/qwen4/decode.rs)
-use up to 32 splits. Each contains one 16-key tile through 512 keys
-and up to two thereafter. Accumulate the query dot in channel order,
+use up to 32 splits, each with up to `ceil(visible_keys / 512)` tiles
+of 16 keys. Accumulate the query dot in channel order,
 normalize each tile independently, round probabilities to FP16 only
 for the value product, then merge at split and global maxima in FP32.
 The sparse cooperative algorithm uses a different dot order and shared
 running peak. Substituting it passed the 257-key probe but changed
 scores at 513 keys.
 
-On the RTX 4090, 2026-12-16, the final gate matched **3,973,120 FP32
+On the RTX 4090, 2026-12-16, the final gate matched **7,946,240 FP32
 scores byte for byte**: the last prompt head and three teacher-forced
-continuations for each of 255, 256, 512 and 1,021 prompt tokens.
-Pairing (255, 1,021) exercises both decode algorithms in one step and
-reaches 1,024 keys. Each lane compares against its own isolated Seppia
-run, including a check of the actual chunk offsets and lengths.
+continuations per prompt. The paired prompt lengths were (256, 512),
+(255, 1,021), (1,024, 2,016) and (1,536, 2,045). These cover both
+decode algorithms in one step and all four split widths. Each lane
+compares against its own isolated Seppia run, including actual chunk
+offsets and lengths. After key 2,048, the full lane rejected the next
+pair before token lookup and the branch buffer stayed unchanged.
 
 For each length, use the [split capture recipe](#separate-prefill-calls)
 with `--prompt-tokens N`, `--prefill-chunk 32` and `--prefill-tail 4`.
-Put the four capture directories under `$RIBN_QWEN4_CAPTURE/{255,256,512,1021}`.
+Put each capture in `$RIBN_QWEN4_CAPTURE/N`, using the decimal prompt length.
 Set both shard variables. Run serially on an idle device:
 
 ```sh
@@ -1550,19 +1552,24 @@ cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-The engine rejected 1,021+4, cancelled after the first token of 1,021+3,
+The engine rejected 2,045+4, cancelled after the first token of 2,045+3,
 reused the slot for the same prompt and then ran all four chat modes.
-All 1,170 pages returned on drain. Two-lane cancellation and grant reuse
+All 1,330 pages returned on drain. Two-lane cancellation and grant reuse
 also passed. Against the [HTTP server](#raw-http-completions) with two
 lanes, `PYTHONPATH=benchmarks python3 -c 'from qwen4_http import dense_boundary; dense_boundary()'`
-returned `ur.0` at 1,021+3 and rejected one more requested token.
+returned `'&.` at 2,045+3 (direct engine IDs 6, 5, 13) and rejected
+one more requested token.
 
-**Failed extension:** a larger experimental allocation matched the
-1,024-token prompt head but not the 1,536- or 2,045-token prompt heads
-on the same 32-row schedule. The first failure observed in each test
-was before continued decode. The 1,536 case has no short tail. Do not
-attribute the mismatch to sparse selection or the new decode reduction.
-Locate the first differing intermediate before expanding the limit.
+**Why the longer prompts initially failed.** On the 1,536-token run,
+the first differing branch output was at offset 1,088, layer 31
+(zero-based). Attention, FFN input, injection weights, expert IDs and
+weights, and both expert outputs matched. The first row's shared gate
+logit was BF16 `0xc01b` instead of `0xc01a`. Decode accumulates adjacent
+channels in order and adds tile totals sequentially. The standalone
+prefill gate reverses each pair and combines the eight tiles as a tree.
+After separating those orders, all 48 chunks matched at every layer
+and both failed prompt heads matched without changing the chunk schedule.
+This gate stops before sparse selection.
 
 ### Literal text processor
 
@@ -1885,7 +1892,7 @@ cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine \
 ### Two-lane serving engine
 
 Add `--max-concurrency 2` to the [raw completions command](#raw-http-completions).
-This selects two independent [1,024-token histories](#dense-continuation), one weight allocation
+This selects two independent [2,048-token histories](#dense-continuation), one weight allocation
 and a shared 32-token step budget. One lane remains the default.
 
 | Operation | Two one-token rows | Any multi-token input |

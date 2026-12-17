@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 mod block;
 mod gemm;
 pub use block::{Decoder, DecoderState, GdnPrefix, GroupState, HybridGroup, PrefixState};
-const DENSE_CONTEXT: usize = 1024;
+const DENSE_CONTEXT: usize = 2048;
 mod runner;
 pub use runner::{ServingLanes, ServingWeights};
 mod routed;
