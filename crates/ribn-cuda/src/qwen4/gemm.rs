@@ -1,4 +1,4 @@
-//! Prepared column-major `WᵀX` for router scores and PLE projections.
+//! Prepared column-major `WᵀX` for BF16 and row-scaled FP8 projections.
 use super::{Arc, CudaSlice, CudaStream, CudaView, Result, RibnError};
 use cudarc::{
     cublas::sys::cublasOperation_t,
@@ -12,9 +12,22 @@ const HIDDEN: usize = 2048;
 // Only these two storage types can back a GEMM result. Their element
 // sizes must agree with the C layout used by the unsafe matmul call.
 mod sealed {
+    pub trait Input {}
+    impl Input for u8 {}
+    impl Input for u16 {}
     pub trait Output {}
     impl Output for f32 {}
     impl Output for u16 {}
+}
+
+pub(super) trait Input: DeviceRepr + sealed::Input {
+    const TYPE: sys::cudaDataType;
+}
+impl Input for u8 {
+    const TYPE: sys::cudaDataType = sys::cudaDataType::CUDA_R_8F_E4M3;
+}
+impl Input for u16 {
+    const TYPE: sys::cudaDataType = sys::cudaDataType::CUDA_R_16BF;
 }
 
 pub(super) trait Output: DeviceRepr + sealed::Output {
@@ -59,12 +72,14 @@ owner!(
     destroy_matmul_pref
 );
 
-pub(super) struct Gemm<T> {
+pub(super) struct Gemm<T, I = u16> {
+    inner: usize,
+    first: usize,
     handle: Handle,
     op: Op,
     w: Layout,
     shapes: Vec<Shape>,
-    output: std::marker::PhantomData<T>,
+    output: std::marker::PhantomData<(T, I)>,
     cols: usize,
     stream: Arc<CudaStream>,
 }
@@ -77,10 +92,24 @@ struct Shape {
 
 impl<T: Output> Gemm<T> {
     pub(super) fn new(stream: &Arc<CudaStream>, rows: usize, cols: usize) -> Result<Self> {
-        use sys::{
-            cublasLtMatmulPreferenceAttributes_t as Pref,
-            cudaDataType::{CUDA_R_16BF, CUDA_R_32F},
-        };
+        Self::prepare(stream, 2..=rows, cols, HIDDEN)
+    }
+}
+
+impl Gemm<u16, u8> {
+    pub(super) fn fp8(stream: &Arc<CudaStream>, cols: usize, inner: usize) -> Result<Self> {
+        Self::prepare(stream, 64..=64, cols, inner)
+    }
+}
+
+impl<T: Output, I: Input> Gemm<T, I> {
+    fn prepare(
+        stream: &Arc<CudaStream>,
+        rows: std::ops::RangeInclusive<usize>,
+        cols: usize,
+        inner: usize,
+    ) -> Result<Self> {
+        use sys::{cublasLtMatmulPreferenceAttributes_t as Pref, cudaDataType::CUDA_R_32F};
         stream.context().bind_to_thread().map_err(error)?;
         let handle = Handle(lt::create_handle().map_err(blas)?);
         let op = Op(lt::create_matmul_desc(
@@ -93,7 +122,8 @@ impl<T: Output> Gemm<T> {
                 .map(Layout)
                 .map_err(blas)
         };
-        let w = layout(CUDA_R_16BF, 2048, cols as u64)?;
+        let input = I::TYPE;
+        let w = layout(input, inner as u64, cols as u64)?;
         let pref = Preference(lt::create_matmul_pref().map_err(blas)?);
         let transpose = cublasOperation_t::CUBLAS_OP_T;
         let reduction =
@@ -107,6 +137,16 @@ impl<T: Output> Gemm<T> {
                 size_of_val(&transpose),
             )
             .map_err(blas)?;
+            if input == sys::cudaDataType::CUDA_R_8F_E4M3 {
+                let fast = 0i8;
+                lt::set_matmul_desc_attribute(
+                    op.0,
+                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+                    ptr::from_ref(&fast).cast(),
+                    size_of_val(&fast),
+                )
+                .map_err(blas)?;
+            }
             lt::set_matmul_pref_attribute(
                 pref.0,
                 Pref::CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK,
@@ -124,9 +164,10 @@ impl<T: Output> Gemm<T> {
         }
         // The scheduler may end a prefill with any shorter chunk. Bind
         // exact layouts in advance; padding would change the reduction path.
-        let mut shapes = Vec::with_capacity(rows - 1);
-        for n in 2..=rows {
-            let x = layout(CUDA_R_16BF, 2048, n as u64)?;
+        let first = *rows.start();
+        let mut shapes = Vec::new();
+        for n in rows {
+            let x = layout(input, inner as u64, n as u64)?;
             let y = layout(T::TYPE, cols as u64, n as u64)?;
             // SAFETY: all descriptors are live and use the checked dimensions.
             let choice = unsafe {
@@ -140,6 +181,8 @@ impl<T: Output> Gemm<T> {
             });
         }
         Ok(Self {
+            inner,
+            first,
             handle,
             op,
             w,
@@ -152,8 +195,8 @@ impl<T: Output> Gemm<T> {
 
     pub(super) fn project(
         &mut self,
-        matrix: &CudaView<'_, u16>,
-        input: &CudaView<'_, u16>,
+        matrix: &CudaView<'_, I>,
+        input: &CudaView<'_, I>,
         output: &mut CudaSlice<T>,
         workspace: &mut CudaSlice<u8>,
     ) -> Result<()> {
@@ -178,13 +221,13 @@ impl<T: Output> Gemm<T> {
         let (x, _x) = input.device_ptr(&stream);
         let (y, _y) = output.device_ptr_mut(&stream);
         let (scratch, _scratch) = workspace.device_ptr_mut(&stream);
-        let rows = input.len() / HIDDEN;
+        let rows = input.len() / self.inner;
         let shape = self
             .shapes
-            .get(rows.wrapping_sub(2))
+            .get(rows.wrapping_sub(self.first))
             .ok_or_else(|| RibnError::InvalidArgument("unprepared Qwen4 GEMM rows".into()))?;
-        if matrix.len() < HIDDEN * self.cols
-            || input.len() != rows * HIDDEN
+        if matrix.len() < self.inner * self.cols
+            || input.len() != rows * self.inner
             || output_len < rows * self.cols
             || (w | x | y) % 256 != 0
         {

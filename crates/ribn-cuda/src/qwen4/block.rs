@@ -340,44 +340,62 @@ impl<'a> Blocks<'a> {
         // SAFETY: both mixers produce 4096 head channels per row and
         // bind a 4096 x 2048 Q8 output bank. Four branches per token.
         unsafe {
-            launch!(
-                self,
-                quantize,
-                rows * 128,
-                1,
-                32,
-                &self.heads,
-                &mut self.q,
-                &0i32
-            );
-            if split == 0 {
-                // One warp per 16 channels × 8 tokens; tail stores are masked.
-                launch!(
-                    self,
-                    output_prefill,
-                    128,
-                    rows.div_ceil(8),
-                    32,
-                    bank,
-                    &self.q,
-                    &i32::try_from(rows).unwrap(),
-                    &self.inject,
+            if rows == 64 {
+                let wide = self.moe.wide.as_mut().expect("64-row binding");
+                wide.project(
+                    crate::qwen4::wide::Projection::Output,
+                    &[bank],
+                    &self.heads.slice(..64 * 4096),
                     &mut self.projection,
-                    &mut *state
-                );
+                    &mut self.moe.workspace,
+                )?;
+                self.stream
+                    .launch_builder(&wide.inject)
+                    .arg(&self.projection)
+                    .arg(&self.inject)
+                    .arg(&mut *state)
+                    .launch(grid(8, 64, 256))
+                    .map_err(error)?;
             } else {
                 launch!(
                     self,
-                    output,
-                    64, // 2,048 outputs × four accumulation lanes / 128 threads
-                    rows,
-                    128,
-                    bank,
-                    &self.q,
-                    &self.inject,
-                    &mut self.projection,
-                    &mut *state
+                    quantize,
+                    rows * 128,
+                    1,
+                    32,
+                    &self.heads,
+                    &mut self.q,
+                    &0i32
                 );
+                if split == 0 {
+                    // One warp per 16 channels × 8 tokens; tail stores are masked.
+                    launch!(
+                        self,
+                        output_prefill,
+                        128,
+                        rows.div_ceil(8),
+                        32,
+                        bank,
+                        &self.q,
+                        &i32::try_from(rows).unwrap(),
+                        &self.inject,
+                        &mut self.projection,
+                        &mut *state
+                    );
+                } else {
+                    launch!(
+                        self,
+                        output,
+                        64, // 2,048 outputs × four accumulation lanes / 128 threads
+                        rows,
+                        128,
+                        bank,
+                        &self.q,
+                        &self.inject,
+                        &mut self.projection,
+                        &mut *state
+                    );
+                }
             }
         }
         self.mix(layer, state, rows, split, true)?;
@@ -543,6 +561,94 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
+    fn gdn_inputs(&mut self, layer: usize, rows: usize, split: i32) -> Result<()> {
+        let w = &self.banks[layer / 4].gdn[layer % 4];
+        // SAFETY: the binding validates all input banks and reserves one
+        // 12,288-channel output and 32 rate pairs per token.
+        unsafe {
+            if rows == 64 {
+                let wide = self.moe.wide.as_mut().expect("64-row binding");
+                let x = self.mixed.slice(..64 * 2048);
+                wide.project(
+                    crate::qwen4::wide::Projection::Gdn,
+                    &[&w.qkv],
+                    &x,
+                    &mut self.qkv,
+                    &mut self.moe.workspace,
+                )?;
+                // Reuse the idle output projection for beta/alpha.
+                wide.project(
+                    crate::qwen4::wide::Projection::Rates,
+                    &[&w.ba],
+                    &x,
+                    &mut self.projection,
+                    &mut self.moe.workspace,
+                )?;
+                self.stream
+                    .launch_builder(&wide.rates)
+                    .arg(&self.projection)
+                    .arg(&w.bias)
+                    .arg(&w.rate)
+                    .arg(&mut self.g)
+                    .arg(&mut self.beta)
+                    .launch(grid(64, 1, 32))
+                    .map_err(error)?;
+            } else {
+                launch!(
+                    self,
+                    quantize,
+                    rows * 64,
+                    1,
+                    32,
+                    &self.mixed,
+                    &mut self.q,
+                    &0i32
+                );
+                if rows == 1 {
+                    // Four lanes per channel, one row.
+                    launch!(
+                        self,
+                        input_single,
+                        384,
+                        1,
+                        128,
+                        &w.qkv,
+                        &self.q,
+                        &mut self.qkv
+                    );
+                } else {
+                    // Two warps cover 16 of 12,288 channels. Tail stores are masked.
+                    launch!(
+                        self,
+                        input,
+                        768,
+                        rows.div_ceil(16),
+                        64,
+                        &w.qkv,
+                        &self.q,
+                        &mut self.qkv,
+                        &i32::try_from(rows).unwrap()
+                    );
+                }
+                launch!(
+                    self,
+                    rates,
+                    if split != 0 { 32 } else { 8 }, // 64 outputs × 16 or 4 lanes
+                    rows,
+                    32,
+                    &w.ba,
+                    &self.q,
+                    &w.bias,
+                    &w.rate,
+                    &split,
+                    &mut self.g,
+                    &mut self.beta
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn recurrent<const N: usize>(
         &mut self,
         layer: usize,
@@ -550,61 +656,12 @@ impl<'a> Blocks<'a> {
         rows: usize,
         split: i32,
     ) -> Result<()> {
+        self.gdn_inputs(layer, rows, split)?;
         let w = &self.banks[layer / 4].gdn[layer % 4];
         // SAFETY: validated bank sizes and rows, all operands on one stream.
         // Each channel owns three history entries. Carry rows are partitioned
         // by value channel; each 32-token tile completes before the next one.
         unsafe {
-            launch!(
-                self,
-                quantize,
-                rows * 64,
-                1,
-                32,
-                &self.mixed,
-                &mut self.q,
-                &0i32
-            );
-            if rows == 1 {
-                // Four lanes per channel, one row.
-                launch!(
-                    self,
-                    input_single,
-                    384,
-                    1,
-                    128,
-                    &w.qkv,
-                    &self.q,
-                    &mut self.qkv
-                );
-            } else {
-                // Two warps cover 16 of 12,288 channels. Tail stores are masked.
-                launch!(
-                    self,
-                    input,
-                    768,
-                    rows.div_ceil(16),
-                    64,
-                    &w.qkv,
-                    &self.q,
-                    &mut self.qkv,
-                    &i32::try_from(rows).unwrap()
-                );
-            }
-            launch!(
-                self,
-                rates,
-                if split != 0 { 32 } else { 8 }, // 64 outputs × 16 or 4 lanes
-                rows,
-                32,
-                &w.ba,
-                &self.q,
-                &w.bias,
-                &w.rate,
-                &split,
-                &mut self.g,
-                &mut self.beta
-            );
             let per_sequence = rows / N;
             for (i, carry) in carries.iter_mut().enumerate() {
                 let offset = i * per_sequence;

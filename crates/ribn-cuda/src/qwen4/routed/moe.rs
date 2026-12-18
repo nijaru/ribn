@@ -1,6 +1,6 @@
 //! Mixture of experts from mixed rows through injection into four residual branches.
 use super::{HIDDEN, INNER, PackedWeights, RoutedExperts, RoutedPhase, TOP, config, error};
-use crate::qwen4::gemm;
+use crate::qwen4::{gemm, wide::Wide};
 use cudarc::driver::CudaViewMut;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceSlice, PushKernelArg};
 use ribn_core::{Result, RibnError};
@@ -18,9 +18,10 @@ struct Layer<'a> {
     down: CudaView<'a, u8>,
 }
 
-/// Packed prefill chunks up to capacity (2–33), or independent decode rows.
+/// Packed prefill chunks up to capacity (2–64), or independent decode rows.
 /// All operations use the packed model's stream and reuse the routed scratch.
 pub struct Moe<'a> {
+    pub(in crate::qwen4) wide: Option<Wide>,
     routed: RoutedExperts<'a>,
     layers: Vec<Layer<'a>>,
     matrices: CudaSlice<u16>,
@@ -42,16 +43,16 @@ impl<'a> Moe<'a> {
     /// Additional device payload beyond packed weights. Includes BF16 router
     /// copies, Lt workspace and routed storage; excludes caller inputs/state.
     pub fn device_bytes(rows: usize) -> Result<usize> {
-        // The 64-row reference uses FP8, not the packed shared expert.
-        if !(2..=33).contains(&rows) {
+        if !(2..=64).contains(&rows) {
             return Err(RibnError::InvalidArgument(
-                "expected 2..=33 packed MoE rows".into(),
+                "expected 2..=64 packed MoE rows".into(),
             ));
         }
         Ok(RoutedExperts::workspace_bytes(rows)?
             + rows * EXTRA_ROW
             + 40 * MATRIX * 2
-            + gemm::WORKSPACE)
+            + gemm::WORKSPACE
+            + if rows == 64 { Wide::BYTES } else { 0 })
     }
 
     pub fn new(weights: &'a PackedWeights, rows: usize, allowance: usize) -> Result<Self> {
@@ -104,6 +105,9 @@ impl<'a> Moe<'a> {
         }
         stream.synchronize().map_err(error)?;
         Ok(Self {
+            wide: (rows == 64)
+                .then(|| Wide::new(stream, &routed.module))
+                .transpose()?,
             layers,
             matrices,
             prefill: gemm::Gemm::new(stream, rows, 256)?,
@@ -205,40 +209,77 @@ impl<'a> Moe<'a> {
         let gate_lanes = if split != 0 { 32 } else { 4 };
         let bank = &self.layers[layer];
         let r = &mut self.routed;
-        // SAFETY: enqueue checked all row spans. The routed reduction has
-        // consumed q and act on this stream. Shared Q8 uses direct division
-        // even on decode, so requantize instead of reusing the routed input.
+        if rows == 64 && phase == RoutedPhase::Prefill {
+            let wide = self.wide.as_mut().expect("64-row binding");
+            wide.project(
+                crate::qwen4::wide::Projection::GateUp,
+                &[&bank.gate],
+                input,
+                &mut r.act,
+                &mut self.workspace,
+            )?;
+            wide.project(
+                crate::qwen4::wide::Projection::GateUp,
+                &[&bank.up],
+                input,
+                &mut self.shared,
+                &mut self.workspace,
+            )?;
+            // SAFETY: both projections contain 64 rows of 512 BF16 values.
+            unsafe {
+                stream
+                    .launch_builder(&wide.gate)
+                    .arg(&mut r.act)
+                    .arg(&self.shared)
+                    .launch(config(128, 1, 256))
+                    .map_err(error)?;
+            }
+            wide.project(
+                crate::qwen4::wide::Projection::Down,
+                &[&bank.down],
+                &r.act.slice(..64 * INNER),
+                &mut self.shared,
+                &mut self.workspace,
+            )?;
+        } else {
+            // SAFETY: enqueue checked all row spans. The routed reduction has
+            // consumed q and act on this stream. Shared Q8 uses direct division
+            // even on decode, so requantize instead of reusing the routed input.
+            unsafe {
+                stream
+                    .launch_builder(&r.quantize)
+                    .arg(input)
+                    .arg(&mut r.q)
+                    .arg(&0i32)
+                    .launch(config(rows * 64, 1, 32))
+                    .map_err(error)?;
+                stream
+                    .launch_builder(&self.gate)
+                    .arg(&bank.gate)
+                    .arg(&bank.up)
+                    .arg(&r.q)
+                    .arg(&split)
+                    .arg(&mut r.act)
+                    .launch(config(INNER * gate_lanes / 128, rows, 128))
+                    .map_err(error)?;
+                stream
+                    .launch_builder(&r.quantize)
+                    .arg(&r.act)
+                    .arg(&mut r.q)
+                    .arg(&0i32)
+                    .launch(config(rows * 16, 1, 32))
+                    .map_err(error)?;
+                stream
+                    .launch_builder(&self.down)
+                    .arg(&bank.down)
+                    .arg(&r.q)
+                    .arg(&mut self.shared)
+                    .launch(config(HIDDEN * 4 / 128, rows, 128))
+                    .map_err(error)?;
+            }
+        }
+        // SAFETY: both shared paths produced rows × HIDDEN elements.
         unsafe {
-            stream
-                .launch_builder(&r.quantize)
-                .arg(input)
-                .arg(&mut r.q)
-                .arg(&0i32)
-                .launch(config(rows * 64, 1, 32))
-                .map_err(error)?;
-            stream
-                .launch_builder(&self.gate)
-                .arg(&bank.gate)
-                .arg(&bank.up)
-                .arg(&r.q)
-                .arg(&split)
-                .arg(&mut r.act)
-                .launch(config(INNER * gate_lanes / 128, rows, 128))
-                .map_err(error)?;
-            stream
-                .launch_builder(&r.quantize)
-                .arg(&r.act)
-                .arg(&mut r.q)
-                .arg(&0i32)
-                .launch(config(rows * 16, 1, 32))
-                .map_err(error)?;
-            stream
-                .launch_builder(&self.down)
-                .arg(&bank.down)
-                .arg(&r.q)
-                .arg(&mut self.shared)
-                .launch(config(HIDDEN * 4 / 128, rows, 128))
-                .map_err(error)?;
             stream
                 .launch_builder(&self.inject)
                 .arg(&r.output)

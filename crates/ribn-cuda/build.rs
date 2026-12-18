@@ -16,6 +16,7 @@ fn main() {
     println!("cargo::rerun-if-changed=kernels/qwen4_moe.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_block.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_scan.cuh");
+    println!("cargo::rerun-if-changed=kernels/qwen4_fp8.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_ple.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_attention.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_sparse.cuh");

@@ -147,11 +147,9 @@ still excludes width one. These are source observations, not v0.8.0 timings.
 
 ## Experiments in order
 
-1. **Test layout at fixed arithmetic.** Start with one Q5_K GDN projection
-   at widths 1 and 32. Compare original blocks and a load-time layout
-   designed around Ribn's lane accesses. Require identical output bits,
-   include preparation time and peak bytes, then measure both endpoints.
-   Do not duplicate the whole bank or assume a decode win helps prefill.
+1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
+   improved both endpoints without duplicating the original bank.
+   Require identical output bits and include preparation time and peak bytes.
 2. **Keep selection and replay separable.** Compare device top-1 against full logits with
    lowest-ID ties, a nonfinite flag and host fallback for masks, reports
    and sampling. Keep the step completion boundary. For replay, follow
@@ -159,10 +157,7 @@ still excludes width one. These are source observations, not v0.8.0 timings.
    stable lane buffers, updated device positions, separate history and
    output modes. Replay across cancellation and slot reuse must not read
    the prior occupant's history. Proceed only if submission is exposed.
-3. **Test wide execution separately.** Use the existing [64-row cuBLASLt
-   probe](qwen4_fp8.cu) and independent captures before changing chunk
-   policy. Compare packed and FP8 at equal width including conversion and
-   scratch, then the complete 225-token request. This changes numerics:
-   require independent continuation and quality evidence, not just a
-   matching first token. Keep default width, peer-independent boundaries
-   and the pressure and recovery gates until qualified.
+3. **Test wide execution separately.** The [64-row experiment](qwen4-qualification.md#native-64-row-dense-fp8)
+   includes conversion and scratch, independent continuation checks and
+   the complete 225-token request. It changes numerics. Keep default width,
+   peer-independent boundaries and the quality and recovery gates.

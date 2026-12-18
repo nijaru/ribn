@@ -15,7 +15,7 @@ fn prefix_budget() {
         GdnPrefix::device_bytes(33).unwrap() - Blocks::device_bytes(33).unwrap(),
         10_240 * (6144 + 4) + 33 * 45056
     );
-    assert!(GdnPrefix::device_bytes(64).is_err());
+    assert!(GdnPrefix::device_bytes(65).is_err());
 }
 
 fn step(
