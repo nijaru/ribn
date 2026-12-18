@@ -10,7 +10,14 @@ from time import monotonic
 
 from qwen4_endpoint import wait_for
 from qwen4_http import PIECES
-from qwen4_mixed import TRAIN, TRANSITIONS, idle, offer, request_spec, summarize
+from qwen4_mixed import (
+    TRANSITIONS,
+    idle,
+    offer,
+    replay_schedule,
+    request_spec,
+    summarize,
+)
 
 
 def http(schedule):
@@ -97,13 +104,14 @@ def step_breakdown(trace, peer, long):
     }
 
 
-def report(result):
+def report(result, interval_ms=300):
     # The pinned dense plan exposes its lane count through the arena capacity.
     assert result["pages"] == 1330 * result["lanes"], (
         "wrong lane count or history layout"
     )
-    assert result["offers"] == [request_spec(*item) for item in TRANSITIONS + TRAIN]
-    audit(result, TRANSITIONS + TRAIN)
+    schedule = replay_schedule(interval_ms)
+    assert result["offers"] == [request_spec(*item) for item in schedule]
+    audit(result, schedule)
     rows = result["rows"]
     peer = rows[0].get("arrivals_ms", [])
     train = rows[len(TRANSITIONS) :]
@@ -112,6 +120,7 @@ def report(result):
         timing = step_breakdown(result["trace"], rows[0], rows[1])
     return {
         **timing,
+        "interval_ms": interval_ms,
         "train": summarize(train),
         "completed_long": sum(
             r["kind"] == "long" and r["outcome"] == "completed" for r in train
@@ -134,8 +143,15 @@ def main():
         "--direct", help="path to the Rust replay executable, otherwise use HTTP"
     )
     parser.add_argument("--lanes", type=int, choices=(1, 2), required=True)
+    parser.add_argument(
+        "--interval-ms",
+        type=int,
+        choices=(200, 250, 275, 300),
+        default=300,
+        help="spacing of the 24 train offers; transitions stay fixed",
+    )
     args = parser.parse_args()
-    schedule = TRANSITIONS + TRAIN
+    schedule = replay_schedule(args.interval_ms)
     specs = [request_spec(*item) for item in schedule]
     if args.direct:
         result = json.loads(
@@ -152,7 +168,7 @@ def main():
         path="direct" if args.direct else "http", lanes=args.lanes, offers=specs
     )
     print(json.dumps(result), flush=True)
-    print(json.dumps(report(result)), flush=True)
+    print(json.dumps(report(result, args.interval_ms)), flush=True)
 
 
 if __name__ == "__main__":

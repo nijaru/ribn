@@ -5,10 +5,23 @@ import json
 import unittest
 
 from matched_replay import audit, step_breakdown
-from qwen4_mixed import consume, summarize
+from qwen4_mixed import TRANSITIONS, consume, replay_schedule, summarize
 
 
 class MixedControl(unittest.TestCase):
+    def test_pressure_only_changes_train_spacing(self):
+        self.assertEqual(replay_schedule(), replay_schedule(300))
+        for spacing in (200, 250, 275, 300):
+            schedule = replay_schedule(spacing)
+            self.assertEqual(schedule[:5], TRANSITIONS)
+            times, kinds = zip(*schedule[5:], strict=True)
+            self.assertEqual(times, tuple(range(3200, 3200 + 24 * spacing, spacing)))
+            self.assertEqual(
+                kinds,
+                ("short", "short", "long", "short", "short") * 4
+                + ("short", "short", "long", "short"),
+            )
+
     def test_matching_requires_complete_ordered_offers_not_completion_order(self):
         schedule = [(0, "long"), (100, "short")]
         first = {

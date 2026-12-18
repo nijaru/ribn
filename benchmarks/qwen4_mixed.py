@@ -18,7 +18,13 @@ TRANSITIONS = [
     (1790, "survivor"),
     (2100, "replacement"),
 ]
-TRAIN = [(3200 + 300 * i, "long" if i % 5 == 2 else "short") for i in range(24)]
+
+
+def replay_schedule(interval_ms=300):
+    """Change only the train spacing, never the transition probes or mix."""
+    return TRANSITIONS + [
+        (3200 + interval_ms * i, "long" if i % 5 == 2 else "short") for i in range(24)
+    ]
 
 
 def request_spec(at, kind):
@@ -134,7 +140,7 @@ def idle(m):
 
 def wave():
     before = wait_for(idle)
-    schedule = TRANSITIONS + TRAIN
+    schedule = replay_schedule()
     with ThreadPoolExecutor(max_workers=len(schedule)) as pool:
         origin = monotonic() + 0.1
         tasks = [pool.submit(offer, origin, at, kind) for at, kind in schedule]
