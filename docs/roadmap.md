@@ -77,13 +77,23 @@ implementation alongside the scalar reference. Both pass the retained
 output and shape checks. Neither is selected as the device runtime.
 
 **Next: NVIDIA tensor execution (Sprint 3).** Take the same FP32 scoring
-function through a standalone CUDA execution. Start with library matrix
-products and a row normalization that preserves the denominator floor
-without squaring unscaled values. Keep candidates resident, reuse the
-nonzero-offset transpose across two batch sizes and validate both results
-after the second submission against the scalar oracle. Record shape
-rejections, precision mode, transfers, temporary storage and completion.
-Do not assume a host loop over row views is a viable GPU implementation.
+function through standalone CUDA execution. Three questions have different
+exit criteria:
+
+1. **Device correctness.** Start with library matrix products. Test row
+   normalization independently before composing it. Follow the [numerical
+   checks](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness):
+   separate cancellation from overflow, and keep the CPU fixture threshold
+   scoped to those inputs.
+2. **Resource ownership.** Keep candidates resident, reuse the offset
+   transpose across two batch sizes and validate both results after the
+   second submission. Also request the raw projection in a diagnostic
+   variant. Check that normalization does not overwrite it. Record shape
+   rejections, precision mode, transfers, temporary storage and completion.
+3. **Authoring.** Show [the same composition](tensor-design.md#what-should-be-portable)
+   above the device code. If CUDA needs a separate program, label it a
+   native control, identify the smallest missing interface and do not
+   claim framework portability. No graph compiler or public trait required.
 
 Distinguish standalone execution from
 in-process engine compatibility. Before a combined build, check the

@@ -92,6 +92,45 @@ whose owner proves disjointness. A packed weight needs its own binding,
 not a fictional scalar stride. Report any required packing separately
 from the cost of creating a view.
 
+## When does the scalar oracle stop deciding correctness?
+
+Take a single input row `[2²⁴, 1, −2²⁴]`, one column of unit weights
+and one candidate `[1]`. The exact dot product is one. With round-to-nearest,
+ties-to-even FP32 additions, both of these are possible:
+
+```text
+round(round(2²⁴ + 1) − 2²⁴) = 0
+round(round(2²⁴ − 2²⁴) + 1) = 1
+```
+
+The final normalized score is respectively zero or one. There is no
+overflow, reduced precision input or layout error. Fixing normalization
+alone cannot restore the lost term. This is a scalar counterexample, not
+a claim about which reduction a particular GPU implements. Even
+[batched versus sliced products](https://docs.pytorch.org/docs/2.16/notes/numerical_accuracy.html)
+can differ. A blanket `1e-6` threshold would confuse a change in reduction
+order with a broken kernel. Raising it to one would miss a zeroed result.
+
+Keep three distinct checks:
+
+1. **Projection.** Use small exact integer products with bounded partial
+   sums for layout and indexing tests. For cancellation probes, record
+   the projected row, FP64 reference, input and accumulator precision,
+   and whether the implementation promises a reduction order. If it
+   promises one, check that order independently. A different result is
+   not automatically acceptable just because the input is ill-conditioned.
+2. **Normalization.** Inject known rows directly. Include zero, a single
+   `ε/4` component, two `0.8ε` components and two FP32 maxima. For the
+   last pair expect two components near `1/√2`, not zeros. Check the
+   denominator floor rather than requiring unit norm for every nonzero
+   row. A naive square-and-reduce is not an equivalent fallback.
+3. **End to end.** Retain the original full-matrix fixtures and their
+   threshold. Publish the cancellation case separately. To localize an
+   unexpected mismatch, apply the independent normalization to the actual
+   projected row, then compare the final product. Keep diagnostic copies
+   out of timed execution. If the application requires stable ranking,
+   also check near ties; matrix error alone does not establish rank order.
+
 ## Does direct execution preclude fusion?
 
 For `P = XW`, `d = max(sqrt(sum(P², axis=1)), ε)`, `S = (P/d) Cᵀ`,
@@ -114,6 +153,32 @@ row reduction supplied by an existing backend before building a tracer.
 If whole-region reuse matters, compare a prepared region with a compiler.
 Do not expose three execution modes up front. A lazy API is not required
 for asynchronous submission, and a graph does not make all rewrites legal.
+
+## What should a native operation replace?
+
+A fused implementation should replace **a meaning**, not just a familiar
+sequence of kernel names. [StableHLO composite](https://openxla.org/stablehlo/spec#composite)
+permits decomposition when it preserves semantics. An opaque call is
+different: [JAX FFI](https://docs.jax.dev/en/latest/ffi.html) cannot infer
+arbitrary transformations, and [PyTorch custom operators](https://docs.pytorch.org/tutorials/advanced/python_custom_ops.html)
+need accurate mutation, aliasing and output metadata. Neither implies
+Ribn should build a compiler.
+
+For the first device implementation, resolve these questions in ordinary
+Rust, before considering a registry or IR:
+
+| Decision | Scoring example | Counterexample to a shortcut |
+| --- | --- | --- |
+| What is observable? | Scores only, or scores plus the raw projection in a diagnostic run | An in-place normalization destroys a requested projection. |
+| Which implementation is legal? | Check arithmetic, axis, dtype, layout and placement before choosing a row kernel or decomposition. | Contiguous inputs and a transposed submatrix can have identical extents. |
+| Who pays for a copy? | Standalone code may allocate a fresh result. A prepared invocation must have reserved it. | [XLA copy protection](https://openxla.org/xla/aliasing) can allocate when a planned alias is not donated. A plan that fits only if a caller gives up a live value is not a feasible bounded plan. |
+| What if no implementation fits? | Reject before enqueue or select a validated same-device alternative before starting. | A failed launch after a previous write is not permission to replay the region or transfer it to CPU. |
+
+The strongest alternative is a compiler-first backend that can see both
+uses of a projection and choose storage automatically. Prefer it if it
+can express both result sets, bound the cost when inputs are retained,
+and preserve numerical semantics with less backend-specific code. The
+direct design wins neither fusion nor portability by construction.
 
 ## Who owns the last device read?
 
@@ -214,6 +279,13 @@ choose destinations. Compare both with a scalar function using unequal
 few checks, keep the two functions and share tests. If another block
 repeats the same binding and scheduling logic, evaluate a common operation
 description then. A trait mirroring every backend call is not the goal.
+
+[DLPack](https://dmlc.github.io/dlpack/latest/python_spec.html) is a
+candidate for exchanging dense strided arrays. Its stream handshake can
+order an import; it does not promise an immutable snapshot or convey the
+meaning of packed weights. [IREE timelines](https://iree.dev/developers/design-docs/invocation-execution-model/)
+illustrate why dependencies matter more than assuming a fixed queue.
+Do not expose either interface until a concrete external caller needs it.
 
 A backend extension therefore needs a way to validate a binding, declare
 reads and writes, and keep resources through completion. Start with a
