@@ -234,17 +234,7 @@ extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int spli
 #pragma unroll 4
         for (int t = start + lane; t < start + span; t += 4) {
             const Byte *b = bank + t * 34;
-            int dot = 0;
-#pragma unroll
-            for (int j = 0; j < 32; j += 4) {
-                // Q8_0 blocks have a two-byte scale and a 34-byte stride.
-                // Do not assume four-byte alignment for the packed weights.
-                int weights, values;
-                memcpy(&weights, b + 2 + j, 4);
-                memcpy(&values, q[t].values + j, 4);
-                dot = __dp4a(weights, values, dot);
-            }
-            acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+            acc = packed_q8_accumulate(b, q[t], acc);
         }
         float b = __shfl_sync(0xffffffff, acc, 1, 4);
         float c = __shfl_sync(0xffffffff, acc, 2, 4);

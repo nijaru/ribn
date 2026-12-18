@@ -1946,6 +1946,44 @@ Both passed disconnect and reuse. The two-lane run met the diagnostic
 limits, but with less than 5 ms gap margin on a single schedule.
 Repeat under varied arrival timing before considering a default change.
 
+#### Packed Q8 shared expert
+
+The [event probes](#packed-gdn-input-projection) at `5df8d0c` distinguished
+two gate/up launches. The [shared expert](../crates/ribn-cuda/src/qwen4/routed/moe.rs)
+took 9.39 ms per decode step versus 1.83 ms for the eight routed experts
+combined across layers. At 32 rows the order reversed: 9.29 versus
+51.76 ms. These are historical medians, not post-change attribution.
+
+Compare with `ea2d250` using the same [numerical, isolated and HTTP
+controls](#packed-q8-attention-output). Only the shared gate/up schedule
+changes. Decode and short prefill use a warp per output: eight quartets
+compute eight independent split totals, then add them in order before
+BF16 rounding. Longer prefill uses one quartet per output with the
+original left-to-right sum. Both reuse the packed attention Q8 dot.
+The routed IQ4_XS expert kernel is unchanged.
+
+For each schedule, 16,384 BF16 SwiGLU outputs on 32 synthetic rows
+matched the previous kernel bit for bit. The 18-prompt logit SHA-256
+matched again. The CUDA contract and all seven Gemma parity tests passed.
+
+| Runner median | Previous | Packed shared gate/up |
+| --- | ---: | ---: |
+| 32 rows | 217.38 ms | 211.30 ms |
+| 5 rows | 91.77 ms | 83.22 ms |
+| Decode | 29.39 ms | 20.29 ms |
+
+First TTFT was 97.78 and 95.75 ms. Warm process medians were 82.63
+and 82.33 ms TTFT, 49.38 and 49.41 tokens/s decode, 264.93 and 264.58 ms
+elapsed. Both passed all six isolated long checks. The earlier pinned
+llama.cpp short control remains about 3.1× faster at decode; this run
+did not retest llama.cpp or resolve the long output difference.
+
+Both HTTP replays completed all 24 offers, including five long prompts,
+within the diagnostic limits. Both passed cancellation and recovered
+all 1,330 or 2,660 pages. The transition peer gap was 21.48 ms with one
+lane versus 230.03 ms with two. This fixed train no longer distinguishes
+useful completion counts. It does not measure saturation.
+
 ### Width-one decode attribution
 
 On 2026-12-16, a temporary change to just the branch down projection
