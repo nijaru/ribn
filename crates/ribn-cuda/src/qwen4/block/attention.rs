@@ -289,7 +289,7 @@ impl Blocks<'_> {
             launch!(
                 self,
                 qkv_dense,
-                72,
+                288, // 9,216 outputs × four lanes
                 rows,
                 128,
                 &w.query,

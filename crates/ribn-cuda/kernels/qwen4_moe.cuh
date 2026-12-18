@@ -114,16 +114,6 @@ extern "C" __global__ void q4_select(const float *scores, int prefill, Byte *ids
     if (lane < 8) weights[row * 8 + lane] = chosen * inv;
 }
 
-// Q8_0 rows: four interleaved accumulators within each split. Short
-// gate/up uses eight splits, while down and longer prefill use one.
-__device__ float q8_accumulate(const Byte *b, const Q8 &q, float acc) {
-    int dot = 0;
-#pragma unroll
-    for (int j = 0; j < 32; ++j)
-        dot += int8_t(b[2 + j]) * q.values[j];
-    return fmaf(fp16(b) * q.scale, float(dot), acc);
-}
-
 __device__ float packed_q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     int dot = 0;
 #pragma unroll
@@ -138,39 +128,23 @@ __device__ float packed_q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     return fmaf(fp16(b) * q.scale, float(dot), acc);
 }
 
-template<int groups, int splits>
-__device__ float shared_dot(const Byte *row, const Q8 *q) {
-    float partial[4] = {};
-#pragma unroll
-    for (int s = 0; s < splits; ++s) {
-        float lanes[4] = {};
-#pragma unroll 4
-        for (int i = 0; i < groups / splits; ++i) {
-            int t = s * (groups / splits) + i;
-            lanes[i % 4] = q8_accumulate(row + t * 34, q[t], lanes[i % 4]);
-        }
-        if (splits == 1) return rounded(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
-        partial[s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
-    }
-    return rounded((partial[0] + partial[1]) + (partial[2] + partial[3]));
-}
-
-// Each quartet owns the four original FMA chains. Short batches give
-// one warp to an output and fold eight quartet totals in split order.
-template<bool Split>
-__device__ float gate_dot(const Byte *bank, const Q8 *q) {
-    constexpr int width = Split ? 32 : 4;
+// Each quartet owns the four interleaved FMA chains of one output.
+// Only the shared gate uses eight ordered, pairwise-folded splits.
+template<int Groups, bool SplitGate = false>
+__device__ float quartet_dot(const Byte *bank, const Q8 *q) {
+    static_assert(!SplitGate || Groups == 64);
+    constexpr int width = SplitGate ? 32 : 4;
     int start = (threadIdx.x % width / 4) * 8;
     float acc = 0;
 #pragma unroll 2
-    for (int j = threadIdx.x % 4; j < (Split ? 8 : 64); j += 4) {
+    for (int j = threadIdx.x % 4; j < (SplitGate ? 8 : Groups); j += 4) {
         int t = start + j;
         acc = packed_q8_accumulate(bank + t * 34, q[t], acc);
     }
     float b = __shfl_sync(0xffffffff, acc, 1, 4);
     float c = __shfl_sync(0xffffffff, acc, 2, 4);
     float d = __shfl_sync(0xffffffff, acc, 3, 4);
-    if constexpr (!Split) return rounded(acc + b + c + d);
+    if constexpr (!SplitGate) return rounded(acc + b + c + d);
     float part = (acc + b) + (c + d);
     float total = 0;
 #pragma unroll
@@ -186,15 +160,16 @@ extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, cons
     gate += i * 64 * 34;
     up += i * 64 * 34;
     q += row * 64;
-    float g = split ? gate_dot<true>(gate, q) : gate_dot<false>(gate, q);
-    float u = split ? gate_dot<true>(up, q) : gate_dot<false>(up, q);
+    float g = split ? quartet_dot<64, true>(gate, q) : quartet_dot<64>(gate, q);
+    float u = split ? quartet_dot<64, true>(up, q) : quartet_dot<64>(up, q);
     if (threadIdx.x % width != 0) return;
     act[row * Inner + i] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
 }
 
 extern "C" __global__ void q4_shared_down(const Byte *down, const Q8 *q, BF *shared) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-    shared[row * Hidden + i] = __float2bfloat16_rn(shared_dot<16, 1>(down + i * 16 * 34, q + row * 16));
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4, row = blockIdx.y;
+    float dot = quartet_dot<16>(down + i * 16 * 34, q + row * 16);
+    if (threadIdx.x % 4 == 0) shared[row * Hidden + i] = __float2bfloat16_rn(dot);
 }
 
 extern "C" __global__ void q4_moe_inject(const BF *routed, const BF *shared, const BF *logits,
