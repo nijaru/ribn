@@ -2,7 +2,9 @@
 
 Compare two independent uses: an application embedding or serving inference,
 and a Rust developer writing numerical programs. The [tensor review](tensor-design.md#build-versus-adopt)
-covers the author's API. This document compares execution mechanisms.
+covers the author's API. The [source comparison](tensor-tradeoffs.md)
+traces storage aliases, runtime checks and device handoffs. This document
+compares execution mechanisms.
 
 These are implementation comparisons at the linked revisions, not speed
 rankings or claims about every path in a project. Refresh the relevant source
