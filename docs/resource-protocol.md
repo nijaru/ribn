@@ -114,7 +114,16 @@ includes that workspace, not a second copy. Its additional payload is
 5,162 bytes per row for scores, IDs, coefficients, shared gate and output.
 The shared expert reuses the routed activation and Q8 buffers after rank
 reduction. Preparation binds exact GEMM shapes from two rows through the
-configured maximum (at most 33) and accepts decode batches up to capacity.
+configured maximum (at most 64) and accepts decode batches up to capacity.
+Only a 64-row binding reserves the [wide projection buffers](../crates/ribn-cuda/src/qwen4/wide.rs):
+25,165,824 weight bytes, 262,144 activation bytes and 49,408 scale bytes.
+A full 64-row prefill reuses them for GDN, attention and shared experts,
+one projection at a time on the same stream. QKV banks share one output
+layout. FP8 descriptors share the existing Lt workspace. The GDN rate
+projection borrows the idle output buffer; shared gate/up borrow routed
+activations and shared output before down. Shorter calls use packed
+arithmetic even on that binding. Serving still prepares 32 rows.
+
 The caller supplies mixed rows,
 injection coefficients and four unpublished residual branches per row on
 the same stream. Injection mutates those branches in place. A failed

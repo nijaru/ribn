@@ -44,6 +44,7 @@
 #include <math.h>
 #include <mma.h>
 #include "qwen4_scan.cuh"
+#include "qwen4_fp8.cuh"
 #include "qwen4_ple.cuh"
 #include "qwen4_attention.cuh"
 #include "qwen4_sparse.cuh"

@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 mod block;
 mod gemm;
+mod wide;
 pub use block::{Decoder, DecoderState, GdnPrefix, GroupState, HybridGroup, PrefixState};
 const DENSE_CONTEXT: usize = 2048;
 mod runner;

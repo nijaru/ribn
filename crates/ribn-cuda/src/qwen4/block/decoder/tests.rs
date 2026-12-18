@@ -13,7 +13,9 @@ fn decoder_budget() {
     );
     assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
-    assert!(Decoder::device_bytes(64).is_err());
+    assert_eq!(Decoder::device_bytes(64).unwrap(), 177_688_448);
+    assert_eq!(Decoder::pinned_bytes(64).unwrap(), 532_480);
+    assert!(Decoder::device_bytes(65).is_err());
 }
 
 fn finite(x: u16) -> [u8; 2] {
@@ -436,6 +438,20 @@ fn greedy() {
     eprintln!("greedy: {ids:?}");
     assert_eq!(ids, [11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561]);
     assert_eq!(state.position(), prompt.len() + ids.len() - 1);
+}
+
+#[test]
+#[ignore = "requires verified GGUF pair, 64-row captures and idle CUDA device"]
+fn wide_decoder() {
+    let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
+    let mut logits = stream.alloc_zeros(VOCAB).unwrap();
+    let mut engine = prepare(&weights, 64);
+    let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
+    for n in [64, 1, 1, 1] {
+        state = step(&mut engine, state, &root, n, &mut logits);
+    }
 }
 
 #[test]

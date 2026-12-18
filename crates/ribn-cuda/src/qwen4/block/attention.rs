@@ -284,44 +284,55 @@ impl Blocks<'_> {
         // of 12288 elements per row. Eighteen CTAs write 16 queries and 2 KV heads; the
         // checked suffix ends within both fixed 512-byte-per-token arrays.
         unsafe {
-            launch!(
-                self,
-                quantize,
-                rows * 64,
-                1,
-                32,
-                &self.mixed,
-                &mut self.q,
-                &0i32
-            );
-            if split == 0 {
-                // Each warp owns 16 channels in one bank and up to eight rows.
-                launch!(
-                    self,
-                    qkv_prefill,
-                    576,
-                    rows.div_ceil(8),
-                    32,
-                    &w.query,
-                    &w.key,
-                    &w.value,
-                    &self.q,
-                    &i32::try_from(rows).unwrap(),
-                    &mut self.qkv
-                );
+            if rows == 64 {
+                let wide = self.moe.wide.as_mut().expect("64-row binding");
+                wide.project(
+                    crate::qwen4::wide::Projection::Attention,
+                    &[&w.query, &w.key, &w.value],
+                    &self.mixed.slice(..64 * 2048),
+                    &mut self.qkv,
+                    &mut self.moe.workspace,
+                )?;
             } else {
                 launch!(
                     self,
-                    qkv_dense,
-                    288, // 9,216 outputs × four lanes
-                    rows,
-                    128,
-                    &w.query,
-                    &w.key,
-                    &w.value,
-                    &self.q,
-                    &mut self.qkv
+                    quantize,
+                    rows * 64,
+                    1,
+                    32,
+                    &self.mixed,
+                    &mut self.q,
+                    &0i32
                 );
+                if split == 0 {
+                    // Each warp owns 16 channels in one bank and up to eight rows.
+                    launch!(
+                        self,
+                        qkv_prefill,
+                        576,
+                        rows.div_ceil(8),
+                        32,
+                        &w.query,
+                        &w.key,
+                        &w.value,
+                        &self.q,
+                        &i32::try_from(rows).unwrap(),
+                        &mut self.qkv
+                    );
+                } else {
+                    launch!(
+                        self,
+                        qkv_dense,
+                        288, // 9,216 outputs × four lanes
+                        rows,
+                        128,
+                        &w.query,
+                        &w.key,
+                        &w.value,
+                        &self.q,
+                        &mut self.qkv
+                    );
+                }
             }
             for (lane, (history, position)) in histories.into_iter().enumerate() {
                 let start = i32::try_from(position).unwrap();

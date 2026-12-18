@@ -129,9 +129,13 @@ prefill gap at equal chunk width and about 5.8 ms/token against eager
 decode. [Stream timing](../benchmarks/qwen4-execution.md#decode-attribution)
 puts about 9 ms before the head and only 0.10 ms in the drained download.
 [Preparing Q5_K at load](../benchmarks/qwen4-qualification.md#prepared-gdn-inputs)
-reached 105 chat tokens/s and 240 ms at 225 tokens. Next test wide dense
-FP8 with conversion included against the packed path at equal width.
-Keep the 50 ms peer overlap control: 100 ms now lands near completion.
+reached 105 chat tokens/s and 240 ms at 225 tokens. [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
+matched the one-shot oracle and reached 196 ms in an experimental server,
+but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
+changes the synthetic winner. Keep serving at 32. Next measure route
+reuse at 64 and test grouping without changing the verified arithmetic.
+Require longer natural continuations and pressure recovery before a
+serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

@@ -1306,9 +1306,9 @@ The rows come from fixed histories; this does not run the recurrent path.
 
 The first 64-row attempt matched block zero routing and the routed sum
 but failed at shared output element zero (BF16 bits 15326 vs 15339).
-At 64 rows the reference uses FP8 for eligible dense projections. This
-packed component rejects prefill shapes outside 2–33 before allocation;
-it does not substitute the Q8 shared path for FP8.
+At 64 rows the reference uses FP8 for eligible dense projections. That
+revision therefore capped prefill at 33. The [wide path](#native-64-row-dense-fp8)
+now includes the shared expert rather than substituting Q8 at 64.
 
 Use the reset decode capture above and generate `--prefill-moe 4` and
 `--prefill-moe 33` captures including router scores. Put them in
@@ -1504,9 +1504,8 @@ cargo test --release -p ribn-cuda --features cuda --lib --locked \
   qwen4::block::decoder::tests::greedy -- --ignored --exact --nocapture
 ```
 
-The decoder prepares prefill sizes from two rows up to its capacity (at most 33).
-A single 64-token call
-is not interchangeable with 32+32. See [dense continuation](#dense-continuation)
+The decoder prepares prefill sizes from two rows up to its capacity (at most 64).
+A [single 64-token call](#native-64-row-dense-fp8) is not interchangeable with 32+32. See [dense continuation](#dense-continuation)
 for the serving limit and [sparse transition](#sparse-transition) for
 direct decode. Speculation and competitive performance remain unqualified.
 
@@ -3242,6 +3241,80 @@ fresh server with one peer request, then run three peer/long pairs at
 the peer's first and last tokens. Maximum peer gaps per pair were
 9.29–9.36 ms with one lane and 41.80–42.62 ms with two. Mixed work
 still pauses decode. External engines were not rerun.
+
+#### Native 64-row dense FP8
+
+**Decoder control, not a serving default.** [Seppia v0.8.0](https://github.com/sfumato-ai/seppia/blob/348968139be8211ce9c1a151b4c6069526f70e2e/src/models/qwen4/forward.cpp#L53-L78)
+uses a 64-row eligibility threshold for packed dense FP8. Ribn qualifies
+exactly 64 prefill rows against the earlier [numerical fixture](#two-full-gdn-chunks),
+not every shape above the threshold. This is still the UD-IQ4_XS checkpoint.
+
+[Convert](../crates/ribn-cuda/kernels/qwen4_fp8.cuh) the resident GDN tiles
+or Q8 blocks and BF16 inputs to row-scaled E4M3. Keep QKV merged at 9,216
+outputs. [cuBLASLt](../crates/ribn-cuda/src/qwen4/gemm.rs) uses FP32 compute,
+fast accumulation off and BF16 output before and after rescaling. The six
+[prepared shapes](../crates/ribn-cuda/src/qwen4/wide.rs) cover GDN input,
+rates, attention input, both output projections and shared gate/up and down.
+Routed experts stay packed. A 64-row dense decoder needs 177,688,448 device
+and 532,480 pinned workspace bytes, including 25,477,376 device bytes for
+transient FP8 data. No second weight bank survives a projection.
+
+Set both shard variables and point `RIBN_QWEN4_CAPTURE` directly at the
+`--prompt-tokens 64` capture containing `63-prefill-logits`, final branch
+rows and the three continuation steps. On the RTX 4090:
+
+```sh
+cargo test --locked --release -p ribn-cuda --features cuda --lib \
+  qwen4::block::decoder::tests::wide_decoder -- --ignored --exact --nocapture
+```
+
+The final branches, mixed head and all 248,320 FP32 logits matched at
+positions 63–66. The unchanged 32-row runner passed the 18-prompt hash,
+dense continuation and sparse prefill controls. The packed 32+32 fixture
+selects ID 6 (apostrophe); the one-shot 64-row oracle selects ID 220
+(space), score 9.8125 ahead of ID 62 at 9.6875. The original mixed client
+correctly rejected the space. Neither winner resolves the llama.cpp gap.
+
+**Isolated projections.** Use the 30 captured GDN `attn-input` and `heads`
+arrays and corresponding resident weights. Compare the Q5_K input and
+Q8 output separately, including activation quantization and output scaling,
+excluding beta/alpha and branch injection. Check FP8 input projections
+against `GdnProjections::fp8_inputs` with the [Lt probe](qwen4_fp8.cu),
+outputs against `attn-out`. Both FP8 modes matched. Rotate packed, transient
+and preconverted order over ten rounds. Discard the first; time five sweeps
+per event pair. Median ms per 30 layers at equal width 64:
+
+| Projection | Packed | Transient FP8 | Preconverted FP8 |
+| --- | ---: | ---: | ---: |
+| GDN input | 6.087 | 1.827 | 1.088 |
+| GDN output | 3.000 | 0.794 | 0.541 |
+
+Preconverting both banks would retain 960 MiB of codes plus scales for
+these layers alone. The decoder converts on demand instead.
+
+**Integrated experiment.** In a disposable build change only `CHUNK` in
+[runner.rs](../crates/ribn-cuda/src/qwen4/runner.rs) from 32 to 64. Use the
+[four-process comparison](#prepared-gdn-inputs) with identical weights and
+clients. Both builds passed all chat and natural raw text and usage checks.
+Warm TTFT medians in ms except rates:
+
+| Case | 32 | 64 |
+| --- | ---: | ---: |
+| Raw 192 | 195.08 / 195.17 | 155.01 / 154.69 |
+| Chat 42 | 53.74 / 53.99 | 50.61 / 50.62 |
+| Chat 92 | 102.36 / 102.29 | 86.66 / 86.73 |
+| Chat 141 | 154.31 / 154.59 | 124.73 / 124.65 |
+| Chat 225 | 239.46 / 239.92 | 195.84 / 195.88 |
+| Chat decode, tokens/s | 105.27 / 104.82 | 105.05 / 105.06 |
+
+Width changes the number of traversals and routed dispatch too. The 42-row
+case never enters FP8. A single 64-row replay step took 57.56 ms versus
+33.41 ms per 32-row step. For the separate 0/50 ms peer diagnostic, check
+space only in the disposable wide client's long case. One-lane gaps were
+9.27–9.67 ms; two-lane gaps were 61.60–66.08 ms versus 41.80–42.62 ms in
+the earlier 32-row run. This is not an equivalent-output throughput ranking.
+Wider pressure recovery, longer natural answers and external engines were
+not tested in this comparison.
 
 #### Fixed arrivals
 
