@@ -1907,6 +1907,57 @@ uses packed reads; its [dispatcher](https://github.com/ggml-org/llama.cpp/blob/3
 also distinguishes vector and matrix paths. This is source evidence,
 not a trace of the competing server.
 
+#### Natural prompt comparison
+
+On 2026-12-18 UTC, compare Ribn `21a54bf` with the [pinned llama.cpp
+server](#llamacpp-reference-with-different-kv-precision) in the same
+[four-process order](#fresh-short-http-comparison) on the RTX 4090.
+Run `python3 -B benchmarks/qwen4_endpoint.py --natural` against each
+fresh server. Keep the different context limits (2,048 versus 256)
+and KV formats (FP8 versus FP16) explicit. Both use the same packed
+weights, one slot, 32-token prompt chunks or microbatches and no
+prompt reuse. This measures client latency, not GPU-only kernel time.
+
+The [fixtures](qwen4_natural.json) contain literal reading-comprehension
+prompts, their token IDs and the required next piece, including its
+leading space. Generate IDs with the pinned checkpoint vocabulary's
+`encode(text, false)`. Independently POST the text as `content` to
+llama.cpp `/tokenize` with `add_special` and `parse_special` both false.
+Both servers' tokenizer conventions agreed on every prompt ID. Send
+the stored IDs, not chat templates. Each answer is one token, so
+there is no decode rate for these requests.
+
+Run the original eleven short trials first, then six rounds of
+equipment, workshop and delivery in that order. Exclude trial zero
+of each case per process. All 44 short completions matched all ten
+pieces. All 72 longer requests returned the expected piece, usage,
+length finish and stream terminator. The llama.cpp logs showed the
+full prompt length evaluated on every timed request.
+
+| Warm median per process | llama.cpp 1 | Ribn 1 | Ribn 2 | llama.cpp 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Short, 5 tokens, TTFT (ms) | 31.21 | 37.52 | 37.65 | 30.74 |
+| Short decode (tokens/s) | 150.06 | 63.12 | 63.00 | 150.30 |
+| Equipment, 59 tokens, TTFT (ms) | 68.22 | 341.05 | 340.89 | 68.12 |
+| Workshop, 108 tokens, TTFT (ms) | 96.43 | 636.68 | 636.38 | 95.95 |
+| Delivery, 192 tokens, TTFT (ms) | 130.12 | 1,074.48 | 1,074.00 | 129.55 |
+
+The 192-token case takes six full Ribn chunks. Its roughly 8.3×
+latency gap is larger than the 2.4× short decode gap. These are three
+different prompts, not a controlled length scaling law or a quality
+benchmark. The timings do not identify a particular competing kernel.
+
+**Synthetic disagreement.** After timing, request one greedy token on
+the [64-ID fixture](qwen4_mixed.py) with Ribn `/v1/completions`
+`logprobs: 20` and llama.cpp `/completion` with `n_probs: 20`,
+`post_sampling_probs: false` and `cache_prompt: false`. Both processes
+of each engine repeated the same ranking. Ribn's apostrophe beat
+its runner-up by 0.0625 natural-log units. The llama.cpp underscore
+beat its runner-up by 0.0557. Each engine included the other's choice
+in its top 20. This shows a small winning margin, not the cause of the
+different scores. Keep the apostrophe regression check for Ribn and
+exclude this fixture from cross-engine timing comparisons.
+
 #### Packed Q8 attention output
 
 Change only the attention output projection shared by recurrent and

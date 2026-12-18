@@ -112,9 +112,12 @@ reached 63 tokens/s on short decode, about 2.4× behind the earlier
 llama.cpp control. At 200 ms spacing one lane met 23–24 of 24 deadlines
 and two met all 24. Keep one lane by default: the 100 ms overlap probe
 still shows a 194 ms two-lane pause versus 16 ms with one.
-Next refresh the external control with longer natural prompts and
-check output agreement before ranking prefill. Keep the divergent
-synthetic prompt as a diagnostic.
+The [fresh natural prompt comparison](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
+matched all expected answers but exposed a larger prefill gap: 1,074 ms
+versus 130 ms to first text at 192 tokens. Next target full 32-row
+chunks. Test reuse of packed projection weights across rows against
+the current schedule, preserving per-row arithmetic and checking all
+three prompts. Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
