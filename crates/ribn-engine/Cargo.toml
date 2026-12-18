@@ -21,5 +21,8 @@ futures-core = "0.3"
 ribn-cuda = { path = "../ribn-cuda", optional = true }
 ribn-models = { path = "../ribn-models", optional = true }
 
+[dev-dependencies]
+tokio = { version = "1", features = ["time"] }
+
 [lints]
 workspace = true
