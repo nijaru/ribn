@@ -218,7 +218,7 @@ impl Blocks<'_> {
         logits: &mut CudaSlice<f32>,
     ) -> Result<()> {
         // SAFETY: exactly one validated four-branch row on the weight stream.
-        // Launch only 256 down threads, so no injection entries are accessed.
+        // Launch exactly 256 half-warps, so no injection entries are accessed.
         // The vocabulary uses four lanes per score with no partial CTA.
         unsafe {
             launch!(
@@ -244,13 +244,12 @@ impl Blocks<'_> {
             );
             launch!(
                 self,
-                down,
-                2,
-                1,
+                down_split,
                 128,
+                1,
+                32,
                 &w.down,
                 &self.q,
-                &1i32,
                 &mut self.lo,
                 &mut self.inject
             );

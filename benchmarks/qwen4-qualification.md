@@ -2120,8 +2120,9 @@ specific stall mechanism.
 
 The original [half-warp kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 was qualified first on one-row split projections. The [block mixer](../crates/ribn-cuda/src/qwen4/block.rs)
-now uses it for [all short batches](#short-batch-branch-projection). The vocabulary head still
-launches 256 output threads on the original path, not 260 outputs. No
+now uses it for [all short batches](#short-batch-branch-projection).
+The [vocabulary head](#parallel-q8-branch-reduction) launches 256
+half-warps rather than the 260 needed by the block mixer. No
 additional tensor storage, repacking, state or pinned memory is required.
 
 On 2026-12-16 the RTX 4090 passed the [decoder gates](#native-cuda-base-decoder)
@@ -2494,7 +2495,7 @@ The branch down projection already uses 16 splits for one through eight
 rows. Dispatch the half-warp implementation by that arithmetic contract
 rather than by whether each sequence has one row. Each grid row reads
 its own quantized inputs and writes its own 256 channels and four logits.
-Do not change the 256-output vocabulary head or unsplit path.
+That experiment left the 256-output vocabulary head and unsplit path unchanged.
 
 In an uninstrumented-kernel A/B replay the five-row runner median fell
 from 82.96 to 47.38 ms. Decode was 20.31 versus 20.25 ms and 32 rows
@@ -2673,6 +2674,48 @@ run the [natural control](#natural-prompt-comparison). All pieces matched.
 These are warm per-process medians, not paired cold starts. Decode
 was 62.99 and 63.01 tokens/s. The previous llama.cpp 192-token result
 remains about 6.7× faster to first text; it was not rerun here.
+
+#### Parallel Q8 branch reduction
+
+At `bc5a2bb` the [unsplit branch projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+had only 260 outputs per row. Compare two approaches on the same
+RTX 4090: share packed weights across rows, or parallelize each
+32-element signed integer dot. Both keep four FP32 chains per output
+and add the chains left to right before BF16 rounding.
+
+For each variant use the same bank, Q8 inputs and 128-thread blocks.
+Check all 256 BF16 channels and four FP32 injection values per row
+against the original. Warm each variant once, time 16 launches with
+CUDA events, reverse variant order each round and discard the first
+of seven rounds. Median ms per launch at 32 rows:
+
+| Schedule | ms |
+| --- | ---: |
+| Original, one thread per output | 0.4538 |
+| Four chains in parallel, 1 / 2 / 4 / 8 rows sharing weights | 0.1034 / 0.0820 / 0.0717 / 0.1008 |
+| One row, 2 / 4 / 8 lanes per integer dot | 0.0569 / 0.0411 / 0.0492 |
+
+Four lanes per dot also won at 16 and 24 rows. The production kernel
+uses 16 lanes per output and skips two whole warps in the last block.
+The [head](../crates/ribn-cuda/src/qwen4/block/decoder.rs) instead uses
+the existing split kernel with exactly 256 half-warps, so it cannot
+read nonexistent injection weights. The head and unsplit widths 2–33
+matched the original outputs and left guard regions unchanged. The
+[18-prompt logit hash](#packed-gdn-input-projection), CUDA contract and
+seven Gemma parity tests passed.
+
+Isolated runner medians fell from 146.25 to 112.61 ms at 32 rows,
+38.17 to 37.65 ms at five rows and 15.88 to 15.37 ms at decode.
+All 16 [pressure waves](#short-batch-branch-projection) passed disconnect
+and recovery and met both limits for every train offer. In the separate
+[100 ms overlap pairs](#packed-q6-branch-mixing), peer gaps were
+15.46–15.54 ms with one lane and 126.57–126.97 ms with two.
+
+Repeat the [natural control](#natural-prompt-comparison) after each
+one-lane sweep. All pieces matched. Warm TTFT medians were 37.20 / 37.29,
+214.10 / 214.35, 391.23 / 391.19 and 671.09 / 670.96 ms at 5, 59,
+108 and 192 tokens respectively. Both short decode medians were
+64.92 tokens/s. The earlier llama.cpp control was not rerun.
 
 #### Fixed arrivals
 

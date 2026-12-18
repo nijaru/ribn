@@ -68,13 +68,35 @@ extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *l
         hc_store(i, rounded((p[0] + p[1]) + (p[2] + p[3])), lo, inject);
 }
 
-extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, int split, BF *lo, float *inject) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-    if (i >= 260) return;
+// Unsplit rows use four ordered FP32 chains per output. Each quartet
+// reduces only the integer dot, so the original FMA order is unchanged.
+extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 16, row = blockIdx.y;
+    if (i >= 260) return; // Two outputs per warp: only whole warps exit.
+    int lane = threadIdx.x % 16;
     bank += i * 256 * 34;
     q += row * 256;
-    float dot = split ? shared_dot<256,16>(bank,q) : shared_dot<256,1>(bank,q);
-    hc_store(i, dot, lo + row * 256, inject + row * 4);
+    float acc = 0;
+#pragma unroll 4
+    for (int t = lane / 4; t < 256; t += 4) {
+        const Byte *b = bank + t * 34;
+        int dot = 0;
+#pragma unroll
+        for (int j = 4 * (lane % 4); j < 32; j += 16) {
+            int w, x;
+            memcpy(&w, b + 2 + j, 4);
+            memcpy(&x, q[t].values + j, 4);
+            dot = __dp4a(w, x, dot);
+        }
+        dot += __shfl_xor_sync(0xffffffff, dot, 2, 4);
+        dot += __shfl_xor_sync(0xffffffff, dot, 1, 4);
+        acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+    }
+    float sum = acc;
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        sum += __shfl_sync(0xffffffff, acc, j * 4, 16);
+    if (lane == 0) hc_store(i, rounded(sum), lo + row * 256, inject + row * 4);
 }
 
 __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }

@@ -414,7 +414,7 @@ impl<'a> Blocks<'a> {
             );
             if split != 0 {
                 // Two half-warps per block cover exactly 260 branch outputs.
-                // The vocabulary head has only 256 and uses its own launch.
+                // The vocabulary head launches only 128 blocks.
                 launch!(
                     self,
                     down_split,
@@ -430,12 +430,11 @@ impl<'a> Blocks<'a> {
                 launch!(
                     self,
                     down,
-                    3,
+                    33, // Eight outputs per block; the last two warps exit.
                     rows,
                     128,
                     &w.down,
                     &self.q,
-                    &split,
                     &mut self.lo,
                     &mut self.inject
                 );
