@@ -145,28 +145,33 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
         result[row] = __float2bfloat16_rn(acc);
 }
 
-// Prefill consumes all 32-column groups in order, not a warp tree.
+// Eight lanes unpack one IQ4_XS block together. Broadcast the integer
+// dots and scales, not partial sums: prefill requires 64 ordered FMAs.
 __device__ float prefill_project(const Byte *row, const Q8 *q) {
+    int g = threadIdx.x % 8;
     float acc = 0;
-    for (int t = 0; t < 64; ++t) {
+    for (int t = g; t < 64; t += 8) {
         const Byte *b = row + (t / 8) * 136;
-        int g = t % 8;
         int lo = (b[4 + g / 2] >> (4 * (g % 2))) & 15;
         int hi = (b[2 + g / 4] >> (2 * (g % 4))) & 3;
-        float scale = fp16(b) * ((lo | (hi << 4)) - 32);
+        float scale = fp16(b) * ((lo | (hi << 4)) - 32) * q[t].scale;
         int dot = iq4_dot<16>(b + 8 + g * 16, q[t].values);
-        acc = fmaf(scale * q[t].scale, float(dot), acc);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            acc = fmaf(__shfl_sync(0xffffffff, scale, i, 8),
+                       float(__shfl_sync(0xffffffff, dot, i, 8)), acc);
     }
     return rounded(acc);
 }
 
 extern "C" __global__ void q4_prefill_gate(const Byte *gate_bank, const Byte *up_bank,
                                            const Byte *ids, const Q8 *q, BF *act) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, slot = blockIdx.y;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 8, slot = blockIdx.y;
     int offset = ids[slot] * Matrix + i * 1088;
     q += (slot / 8) * 64;
     float gate = prefill_project(gate_bank + offset, q);
     float up = prefill_project(up_bank + offset, q);
+    if (threadIdx.x % 8 != 0) return;
     float sig = 1.f / (1.f + expf(-gate));
     act[slot * Inner + i] = __float2bfloat16_rn((gate * sig) * up);
 }
