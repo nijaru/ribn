@@ -121,18 +121,6 @@ impl WeightBindings {
     }
 }
 
-/// Reserve `elems` elements of `dtype` inside the step scratch arena.
-pub(super) fn scratch_slice(
-    ops: &mut dyn GpuOps,
-    elems: usize,
-    dtype: DType,
-) -> Result<ScratchSlice> {
-    let bytes = elems
-        .checked_mul(dtype.byte_size())
-        .ok_or_else(|| RibnError::OutOfMemory("scratch element count overflow".into()))?;
-    ops.scratch().alloc_range(bytes)
-}
-
 /// Immutable scratch view of `shape`.
 #[must_use]
 pub fn view(slice: ScratchSlice, dtype: DType, shape: Vec<usize>) -> TensorView {

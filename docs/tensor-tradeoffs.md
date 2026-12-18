@@ -340,6 +340,17 @@ or reject that variant before submission. Likewise, two references to the
 same scratch range satisfy individual size checks but cannot hold both
 projections. Check range relationships where scratch is bound.
 
+The [dense CPU check](../crates/ribn-models/src/layers/ffn/tests.rs)
+expands both activations by hand in FP64 for two rows, H=2 and I=3.
+Fresh and preallocated execution share the same operation sequence, so
+their agreement alone is not the oracle. Each leaves the input available
+for the residual. The private diagnostic uses a third 24-byte destination
+to keep the raw gate. Reusing up instead would save that space, but the
+split activation contract only guarantees in-place writes to gate.
+The normal Gemma schedule still uses two ranges. Validation checks the
+active spans against the arena cursor, not allocation identity or stale
+handles after reset. External storage remains the backend's responsibility.
+
 **First shared implementation candidate:** validate dimensions and
 activation once when binding a layer. Keep names and checkpoint lookup in
 the model. Let ordinary operations produce values and the prepared path
