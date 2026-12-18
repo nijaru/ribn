@@ -1,8 +1,9 @@
 # Ribn agent guidance
 
-Ribn develops a Rust tensor framework and inference engine in one workspace.
-The CLI and HTTP adapter share the engine. Framework work starts with the
-[standalone numerical caller](docs/tensor-design.md), not a model port.
+Ribn develops two portable Rust products in one workspace. Start framework
+work with a [standalone numerical program](docs/tensor-design.md). Keep
+model math independent of device code where possible; qualify specialized
+paths against the same semantics. The CLI and HTTP adapter share the engine.
 
 For the engine, [server-first](docs/inference-engine-design.md#scope-and-success-criterion)
 does not mean server-only. Target single-node Linux CUDA

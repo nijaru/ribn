@@ -179,8 +179,8 @@ These are host preparation/runtime results, not new CUDA numerical, long-context
 physical-memory or failed-drain qualification. Unchanged kernels' existing tiny fixture
 cases were [rerun on device](runtime-contract.md#device-re-execution-2026-10-16-dc4aed0);
 that does not device-qualify the host-tested 4096/4097 boundary. See the
-[roadmap](../docs/roadmap.md#immediate-bounds-and-lifecycle-repairs) for the current
-encoder application gates.
+[qualification history](../docs/qualification-history.md#immediate-bounds-and-lifecycle-repairs)
+for the encoder application gates at that revision.
 
 ## Limits
 

@@ -1,10 +1,14 @@
-# Tensor framework: first architecture review
+# Tensor framework design
 
-**Decision:** design around ordinary functions that borrow inputs and
-return results the caller can keep. Check dynamic extents at the boundary
-and make placement explicit. The [CPU trial](../examples/tensor-cpu/README.md)
-used typed matrix views without a Ribn wrapper. It did not establish a
-general tensor type, a GPU backend or a reason to own an allocator.
+The framework should save Rust projects from rewriting numerical functions
+for each device. A caller chooses where data lives, borrows inputs and gets
+results it can keep. Changing backend should not mean rewriting the math
+or importing an inference runtime.
+
+**Current evidence:** the [scoring example](../examples/tensor-cpu/README.md)
+shares one function across ndarray and a CUDA test on fixed fixtures.
+It still requires explicit destination bindings. The goal is a reusable
+library, not exposing those bindings or renaming another library's methods.
 
 Ribn has two independent callers. A numerical programmer wants to transform
 arrays and keep intermediate results. A model author wants to reuse those
@@ -232,6 +236,11 @@ covers fusion, replay and external execution.
 | [ndarray](https://docs.rs/ndarray/0.17.2/ndarray/struct.ArrayBase.html) and [faer](https://docs.rs/faer/0.24.4/faer/) | Owned arrays, borrowed views and established CPU linear algebra. | Prefer existing CPU math if it handles the required strides. A borrowed matrix view alone cannot carry asynchronous device ownership. |
 | [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
 | Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
+
+The product decision is to build the framework. The implementation decision
+is per capability: reuse existing math, storage or execution where it fits.
+A [pointwise fusion comparison](tensor-tradeoffs.md#does-pointwise-composition-need-a-graph-compiler)
+does not establish a need for a compiler.
 
 Choosing an authoring library does not select the engine runtime.
 [Candle's CUDA integration constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
