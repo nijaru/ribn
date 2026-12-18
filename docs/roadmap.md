@@ -88,8 +88,10 @@ exit criteria:
 2. **Resource ownership.** Keep candidates resident, reuse the offset
    transpose across two batch sizes and validate both results after the
    second submission. Also request the raw projection in a diagnostic
-   variant. Check that normalization does not overwrite it. Record shape
-   rejections, precision mode, transfers, temporary storage and completion.
+   variant. [Final scores alone miss a lost output](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan).
+   Verify the raw values independently, not just the presence of a handle.
+   For a bounded plan, check the maximum batch and reject the next size
+   before writes. Record precision, transfers, temporary storage and completion.
 3. **Authoring.** Show [the same composition](tensor-design.md#what-should-be-portable)
    above the device code. If CUDA needs a separate program, label it a
    native control, identify the smallest missing interface and do not
