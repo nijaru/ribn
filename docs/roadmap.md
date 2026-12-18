@@ -14,18 +14,18 @@ is not a backlog.
 
 ### Focused sprints
 
-The first engine sprints established a width-one baseline, improved the
-packed projection and demonstrated paired decode. The remaining work
-tests the [three user paths](inference-engine-design.md#three-ways-to-use-ribn).
-These are ordered decisions, not three parallel projects.
+Keep the current engine usable while developing the [three user paths](inference-engine-design.md#three-ways-to-use-ribn).
+Each sprint ends in a working example or a decision that changes the next
+one. The order below supersedes the engine-only sprint sequence.
 
-| Order | Deliverable | Exit or change of direction |
+| Sprint | Deliverable | Exit or change of direction |
 | --- | --- | --- |
-| 1. Correct the portable gated block | Independent expert arithmetic oracle, then the smallest necessary repair. | Preserve expert identity through activation and down projection. Record unsupported device paths. Do not generalize faulty behavior. |
-| 2. Test framework authoring | Write the [two contrasting programs](inference-engine-design.md#computational-foundation) as Rust examples or disposable prototypes. Compare the numerical caller with Candle or Burn and the block with the native path. | Show what the author writes, which errors surface and what changes for another backend. Choose an existing library, a narrow internal API or neither. Reject a wrapper that just renames device calls. |
-| 3. Make the engine embeddable | Load one supported model from a small Rust application without HTTP or CLI dependencies. Move common setup out of the CLI. | Generate, cancel, reuse and drain through the same owner as serving. Inspect the caller's dependency tree. Keep device-specific setup internal. |
-| 4. Make local use simple | Add local generation through the library handle, without opening a socket. | Document one working invocation. Compare token IDs and stop reasons with Rust and HTTP for matched inputs; test interruption and unsupported options. |
-| 5. Recheck serving under load | Replay matched mixed arrivals through Rust and HTTP. | Attribute peer stalls and compare deadline goodput before changing scheduling. Apply the [competitive matrix](#first-competitive-acceptance-matrix) before ranking. |
+| 1. Framework design (reviewed) | [Authoring and ownership decisions](tensor-design.md), alternatives and failure cases. | Test value semantics and direct evaluation first. No backend or dependency selected yet. |
+| 2. CPU tensor program | A Rust numerical example independent of model loading and serving. | Compare against an existing library and a scalar oracle. Adopt, adapt or implement only the missing behavior. |
+| 3. GPU integration | Run the same expression on Linux CUDA without changing the algorithm. | Verify placement, strided input, retained output and completion. Account for transfers and layout copies. Check Metal feasibility separately; do not claim parity without device results. |
+| 4. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
+| 5. Engine and CLI | Load one supported model from a Rust application without HTTP, then use the same handle for local CLI generation. | Generate, interrupt, reuse and drain. Inspect dependencies. Compare IDs and stop reasons with HTTP, including unsupported options. |
+| 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP. | Attribute stalls before changing policy. Compare native, vendor or compiled execution only for a demonstrated bottleneck. Use the [competitive matrix](#first-competitive-acceptance-matrix). |
 
 Keep the Rust caller, CLI and HTTP adapter on the same engine throughout.
 For each changed capability, include the shortest supported invocation,
@@ -45,32 +45,36 @@ and link the evidence. Parallel work must serve that same outcome.
 
 ### When to extract a library
 
-Explore the tensor API before deciding whether to extract code. A design
-can serve a prospective model author; a shared implementation needs actual
-callers. A public framework is a separate product decision.
+The framework has its own user and examples now. Keep it in this workspace.
+Choose its implementation separately from its packaging.
 
-1. **Local implementation:** solve a concrete engine need. Use an existing
-   implementation if it satisfies the [compute boundary](inference-engine-design.md#computational-foundation)
-   more economically. No requirement to wrap vendor operations or replace
-   native programs with a tensor graph.
-2. **Shared internal component:** extract when a second model or backend
-   repeats a real decision. Name both callers and the duplicated code the
-   extraction removes. Keep the dependency one-way: computation must not
-   import the scheduler, model registry or serving layer. If only the math
+1. **Use an existing library first** for the [numerical caller](tensor-design.md#start-with-a-program-not-an-operator-inventory).
+   Do not add a wrapper just to change method names.
+2. **Own a component** when an adapter cannot meet a concrete requirement.
+   Share it when a second caller removes duplicated work. Computation must
+   not import the scheduler, model registry or HTTP layer. If only the math
    agrees, share the specification and keep separate kernels.
-3. **Independent product decision:** require a useful non-Ribn program,
-   a supportable public API and a concrete advantage over adapting an
-   existing library. For example, can a standalone application bind packed
-   weights and run a bounded projection without Ribn or a runtime compiler?
-   Compare the integration and maintenance burden before splitting packages
-   or repositories. If the case is weak, keep the internal component.
-
-No separate framework release, general autograd system, portable kernel
-language or new hardware port is implied by extracting a component.
+3. **Publish independently** only with a useful standalone program,
+   supportable API and a demonstrated advantage over integration. Neither
+   a new repository nor a stable public API is needed to test this.
 
 ### Decision milestones
 
-**Next: preserve expert identity across a gated block.** Before adding
+**Next: CPU tensor authoring (Sprint 2).** Write the [score function](tensor-design.md#start-with-a-program-not-an-operator-inventory)
+in plain Rust as an independent loop oracle and in Candle without a Ribn
+wrapper. Record the resolved versions and run instructions. Try Burn's
+ranked alternative if rank checks drive the decision. Compare the smallest
+Ribn implementation only where the existing option leaves a concrete gap.
+
+Use rectangular matrices with distinct extents, a zero row and a second
+batch size. Drop the original candidate handle after transposing, keep the
+first result through the second call, and check both full matrices against
+the oracle. Include incompatible inner dimensions and an invalid axis.
+Inspect the standalone dependency tree for serving dependencies. Finish
+with a runnable example and a build/adopt decision naming any unresolved
+GPU assumptions. No checkpoint, device session or kernel tuning required.
+
+**Model integration guard (Sprint 4).** Before adding
 a [prepared projection](inference-engine-design.md#authoring-a-routed-projection)
 API, check the portable [MoeBlock](../crates/ribn-models/src/layers/moe.rs)
 against an independent two-expert oracle. Its gate/up and down calls both
@@ -91,7 +95,7 @@ interface only if it removes work from both callers, with explicit
 ownership when a result survives the next invocation. Otherwise retain
 separate implementations.
 
-**Serving comparison after the shared entry point.**
+**Serving comparison (Sprint 6).**
 Replay the same supported prompts and arrival schedule through both
 paths with one and two lanes. Report rejected offers, peer inter-token
 gaps, deadline goodput and recovery separately. Distinguish time spent

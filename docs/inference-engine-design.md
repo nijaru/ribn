@@ -413,31 +413,13 @@ this experiment.
 
 ### Computational foundation
 
-Judge the framework by the work it saves a Rust author. Can they express
-a useful computation, compose it with another, diagnose a shape error and
-move it to another supported device without rewriting the algorithm?
-Can a backend author add an implementation without changing model code?
-A common API hiding two complete ports fails the second test.
+The [tensor design](tensor-design.md) owns the framework's authoring
+model and build-versus-adopt decisions. Its first test is an ordinary
+numerical application. The engine adds constraints when it binds tensor
+operations or a native block to an admitted execution.
 
-Use two contrasting programs to guide the API:
-
-- **Numerical caller:** project a batch of feature vectors, normalize
-  each row and rank against a second matrix. Reuse a transposed view and
-  keep the first result across a second call. No tokenizer or model
-  registry is involved. Check values, zero-norm policy and shape errors
-  against a small independent implementation.
-- **Model caller:** compose a gated block with a residual. A backend may
-  fuse it or use a prepared native region. The author should not have to
-  schedule scratch reuse, but must be able to specify when routes combine
-  and which precision changes are legal.
-
-Compare the same code in [existing Rust libraries](competitive-design.md#build-adopt-or-integrate).
-Prefer an adapter when it preserves these properties with less code to
-maintain. Eager evaluation, graph capture, compilation, a public memory
-planner and automatic differentiation are independent choices. None is
-a prerequisite for the first programs.
-
-Keep reusable computation independent of request identity, token scheduling, HTTP and checkpoint naming. Start at the smallest
+Keep reusable computation independent of request identity, token scheduling,
+HTTP and checkpoint naming. Start at the smallest
 useful boundary: a region of computation with known inputs, outputs and
 resource needs. Keep it local until another real caller needs it. Neither a
 public tensor API nor a graph compiler is required to run a native model.
@@ -480,8 +462,8 @@ and [extraction criteria](roadmap.md#when-to-extract-a-library).
 
 #### Authoring a routed projection
 
-**Decision:** keep the native implementation. For the first portable
-interface, try a prepared operation over borrowed tensor views. The model
+**Decision:** keep the native implementation. For a model-specific
+integration trial, try a prepared operation over borrowed tensor views. The model
 author selects the arithmetic and supplies ranked routes. The backend owns
 the physical schedule. Do not require a tensor graph or expose a device
 buffer for every intermediate. This is a design to test, not a shipped API.

@@ -6,6 +6,7 @@ Read the owner for the change at hand:
 | --- | --- |
 | Where is the implementation? | [Source owners](architecture.md#source-owners) and [current paths](architecture.md) |
 | What architecture and product trade-offs are intentional? | [Target design](inference-engine-design.md) |
+| How should standalone tensor code work? | [Tensor architecture review](tensor-design.md) |
 | Which upstream implementations should we adopt or adapt? | [Competitive design review](competitive-design.md) |
 | Who owns admission, preparation, completion, memory and shutdown? | [Resource protocol](resource-protocol.md) |
 | What should ship next, and what evidence would change course? | [Roadmap](roadmap.md#current-execution-order) |
