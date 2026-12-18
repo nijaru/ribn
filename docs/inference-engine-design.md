@@ -1,6 +1,6 @@
 # Inference engine design
 
-Status: accepted target, revised 2026-11-05; selected model-wide GPU execution redesign, not implemented support or a SOTA claim.
+Status: target design. The model-wide GPU execution decision dates to 2026-11-05.
 [Resource protocol](resource-protocol.md) owns execution/resource transitions;
 [roadmap](roadmap.md) owns delivery order, open implementation choices and gates;
 [architecture](architecture.md) maps current source. Public v0 interfaces are unstable.
@@ -417,12 +417,9 @@ never silently expand packed weights or grow an admitted workspace.
   the requested rows. Neither plan implies that the head explains decode
   latency. In-place state updates require permission to consume the old
   state; an input/output pair alone does not promise rollback.
-- [Routed projection](../crates/ribn-cuda/src/qwen4/routed.rs) reuses Q8
-  scratch after gate/up consumes it; prefill requantizes the activation,
-  while decode feeds the activation directly to the down projection.
-  Keep the whole sequence selectable as one region. An overlapping plan
-  must order the last read before overwrite or budget separate scratch.
-  A retained result must not silently change on the next invocation.
+- [Routed projection](#authoring-a-routed-projection) needs different
+  arithmetic for the same shape. A backend can specialize the entire
+  operation without exposing its scratch buffers to the model author.
 
 For new NVIDIA kernels consider CUDA Rust first, under the existing
 [migration gates](cuda-rust-migration.md). Keep qualified vendor and native
@@ -431,6 +428,93 @@ instruction set: Metal and CPU can choose different encodings and schedules.
 A prepared external executor may replace a whole region or program without
 wrapping each operation in a Ribn tensor. See the [source comparison](competitive-design.md)
 and [extraction criteria](roadmap.md#when-to-extract-a-library).
+
+#### Authoring a routed projection
+
+**Decision:** keep the native implementation. For the first portable
+interface, try a prepared operation over borrowed tensor views. The model
+author selects the arithmetic and supplies ranked routes. The backend owns
+the physical schedule. Do not require a tensor graph or expose a device
+buffer for every intermediate. This is a design to test, not a shipped API.
+
+Consider just the routed branch, after routing and before shared-expert
+injection. Its inputs are BF16 hidden rows of width 2,048 and eight
+(expert ID, FP32 weight) pairs per row. It returns one BF16 row of the
+same width per input. The [reference](../crates/ribn-models/src/arch/qwen4/experts.rs)
+defines two operations even when the input shapes coincide:
+
+| Operation | After Q8 input and packed gate/up projection | Weighted reduction |
+| --- | --- | --- |
+| Decode | Feed the 512 BF16 SwiGLU channels directly to Q4_K down | Accumulate even and odd ranks separately, then combine |
+| Prefill | Requantize those channels to Q8 before Q4_K down | Accumulate in router rank order |
+
+A one-row prefill invocation and one decode row have identical dimensions.
+A cache keyed by shapes and dtypes alone would reuse the wrong program.
+Bind the numerical operation before specializing for row count. This is
+a property of the projection interface, not a change to how the serving
+runner classifies a one-token request.
+
+Here is the same block at three possible authoring boundaries (pseudocode):
+
+```text
+eager:    a = swiglu(gate_up(bank, ids, q8(x, mode), mode))
+          y = rank_sum(down(bank, ids, down_input(a, mode)), weights, mode)
+
+graph:    a = g.gated_projection(bank, ids, g.quantize(x, mode), mode)
+          g.emit(g.ranked_down(bank, routes, a, mode), destination)
+
+prepared: op = prepare(routed_swiglu(mode, bank_spec), resident_bank, max_rows)
+          op.project(input_rows, ranked_routes, destination)
+```
+
+- **Eager:** useful for inspecting the reference. The author or tensor
+  allocator must keep activation and projection results alive through
+  their last device reads. Materializing each result in fresh storage
+  loses the native memory bound unless the allocator can prove reuse.
+- **Graph:** the strongest alternative if several blocks share lowerings.
+  Nodes must preserve the rounding points and rank order. The planner
+  must see the last read of each view, including reads outside the graph.
+  An opaque native node preserves correctness but leaves the backend port
+  intact. A graph earns its cost if it removes that work across blocks.
+- **Prepared:** resolve packed formats, supported arithmetic, capacity and
+  scratch before submission. Bind one validated route view pairing IDs
+  and weights with the input row count. Reject incompatible spans, aliases
+  or devices before enqueue. Keep completion with the execution owner.
+  Separate prepared operations can use one workspace when ordered; they
+  need not duplicate weights or reserve simultaneous scratch.
+
+**Lifetime counterexample.** The [native CUDA path](../crates/ribn-cuda/src/qwen4/routed.rs)
+reserves 49,664 bytes per row: 4,608 Q8 scratch, 8,192 activation,
+32,768 expert slots and 4,096 output. Gate/up finishes reading the input
+codes before prefill overwrites them with activation codes on the same
+stream. The [shared expert](../crates/ribn-cuda/src/qwen4/routed/moe.rs)
+later reuses scratch but must quantize again. Reusing a value merely because
+its storage and shape match would change the arithmetic.
+
+Today the output view borrows the mutable executor. That works for an
+immediate consumer. If a caller needs A while submitting B, returning a
+second handle to the same internal output does not preserve A. Require
+distinct, budgeted destinations or keep the borrow and reject reuse.
+A graph that marks A dead at its last internal read is wrong even when
+the host has finished enqueueing. A destination remains live through
+the last device consumer. Moving output outside scratch changes who pays
+the 4,096 bytes, not the total storage required for one live result.
+
+**Build or adopt.** [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner)
+can bind external CUDA storage and a stream. Try it as a region executor
+if it can replace the schedule, accounting for the arena and any repack.
+Wrapping the existing kernel sequence alone adds a second lifetime
+contract without eliminating a port. Keep the native path in that case.
+
+**Second backend check.** [Gemma's gated FFN](../crates/ribn-models/src/layers/ffn.rs)
+already describes projections and activation once, including an explicit
+scratch option. [CUDA](../crates/ribn-cuda/src/ops.rs) and
+[Metal](../crates/ribn-metal/src/runner.rs) supply device operations;
+Metal records dispatches for later submission. Reuse logical view checks,
+activation choice and output ownership. Leave packing, shader bindings
+and synchronization to each backend. Dense GeGLU does not need route
+metadata or Qwen's reduction modes. This comparison establishes no Metal
+support for packed Qwen4.
 
 ### Backend-native optimized execution
 
@@ -636,7 +720,7 @@ Training is a later execution system. Share artifact/device/storage/completion/c
 mechanisms where real implementations align. Gradients, autograd, activations, optimizer
 scheduling and recovery remain outside inference policy. Trainer-to-rollout publication
 and Python tensor/result interchange precede a real forward/backward/update experiment;
-that experiment decides useful shared mathematics rather than prebuilding a tensor framework.
+that experiment decides which inference primitives also serve training.
 
 ## Qualification and current evidence
 
