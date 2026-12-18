@@ -3120,6 +3120,77 @@ the same embedded CUDA module. Warm TTFT medians in ms:
 Chat decode was 96.43 / 96.68 versus 96.30 / 96.73 tokens/s.
 External engines were not rerun.
 
+#### Grouped expert prefill
+
+At `bd7448e`, capture the 256 byte IDs immediately after router selection
+on each full 32-row chunk. Exclude instrumented runs from latency results.
+Check eight distinct IDs per token and layer order: 39 routing layers on
+intermediate chunks, 40 on emitting chunks. For each layer count routes
+per expert, then average across layers. The 225-token [chat](#seppia-chat-comparison)
+case touched 70.5 distinct experts on average, 27 of them only once.
+The 192-token [raw prompt](#natural-prompt-comparison) touched 63.6.
+Neither resembles repeating token 760 for 256 positions (25.1).
+
+Replay those IDs with synthetic packed banks and Q8 activations
+(MT19937 seed 314159). Time the plan and both projections with CUDA
+events, not routing, activation quantization or final reduction.
+Alternate variant order across five rounds, discard the first and
+take the median mean time per layer. The synthetic control uses
+1,024 IDs `100 + (i * 197 + i // 19) % 30000`. RTX 4090 microseconds:
+
+| Route trace | Direct | Sort only | Tile every gate/up | Direct rerun | Hybrid both projections |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chat 225 | 360 | 359 | 458 | 358 | 263 |
+| Raw 192 | 358 | 359 | 423 | 357 | 246 |
+| Synthetic | 365 | 361 | 366 | 359 | 218 |
+| Repeated | 346 | 350 | 260 | 345 | 164 |
+
+The first tiled variant used two warps per block and reordered direct
+down work. It won on repetition but lost on natural text. Sweep the
+minimum tile size from two to eight. Three won on both natural traces
+with both projections grouped. Grouping gate/up alone only reduced
+225-token chat TTFT from 273 to 270 ms in a separate HTTP comparison.
+
+The [production plan](../crates/ribn-cuda/kernels/qwen4.cuh) partitions
+each expert into groups of eight, keeping tails of three or more on
+integer tensor cores. One or two remaining routes use the direct
+kernel. At most 85 tiles fit. Gate/up reads the token row; down reads
+the rank-specific activation. Both scatter to the original slot before
+ordered reduction. The [runner](../crates/ribn-cuda/src/qwen4/routed.rs)
+reuses the output allocation for the plan without a host round trip.
+Other widths and decode retain direct execution.
+
+Gate/up and down matched the direct kernels bit for bit on 2,499
+captured layer/chunk pairs and 249 synthetic patterns (`slot % k` for
+k = 8–256). Run the checkpoint regression with the first shard set:
+
+```sh
+cargo test --locked --release -p ribn-cuda --features cuda --lib \
+  qwen4::routed::tests::grouped_routes -- --ignored --exact
+```
+
+It compares every activation, down slot and reduced output against
+the first 32 rows of a direct 33-row call. Independent dense and sparse
+continuations, the 18-prompt logit hash, CUDA module contract and seven
+Gemma parity tests passed. The 32-row runner median fell from 41.74 to
+35.06 ms. All 16 pressure waves recovered all pages and met both limits
+on every train offer. Peer gaps at 100 ms were 10.18–10.32 ms with one
+lane and 43.01–43.33 ms with two.
+
+[Four-process HTTP comparison](#q6-tensor-core-mixing), warm TTFT medians
+in ms except the last row:
+
+| Case | Direct | Grouped |
+| --- | ---: | ---: |
+| Raw 192 | 226.02 / 226.82 | 203.93 / 203.74 |
+| Chat 42 | 59.15 / 59.25 | 56.20 / 56.17 |
+| Chat 92 | 111.85 / 111.90 | 106.74 / 106.65 |
+| Chat 141 | 173.01 / 173.17 | 161.13 / 161.14 |
+| Chat 225 | 273.17 / 273.55 | 250.87 / 250.81 |
+| Chat decode, tokens/s | 96.54 / 96.74 | 96.84 / 97.01 |
+
+External engines were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

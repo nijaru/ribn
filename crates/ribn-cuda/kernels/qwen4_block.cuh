@@ -235,13 +235,6 @@ extern "C" __global__ void q4_gdn_input_single(const Byte *weights, const Q8 *q,
     if (lane == 0) out[i] = __float2bfloat16_rn(total);
 }
 
-__device__ void mma_s8_16x8x32(int (&dot)[4], const int (&a)[4], const int (&b)[2]) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
-        : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-
 // One warp computes 16 tokens × 8 channels. A second MMA against ones
 // supplies the activation sum for the Q5_K minimum correction.
 extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out, int rows) {

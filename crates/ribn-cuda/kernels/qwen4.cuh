@@ -164,9 +164,45 @@ __device__ float prefill_project(const Byte *row, const Q8 *q) {
     return rounded(acc);
 }
 
-extern "C" __global__ void q4_prefill_gate(const Byte *gate_bank, const Byte *up_bank,
-                                           const Byte *ids, const Q8 *q, BF *act) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 8, slot = blockIdx.y;
+// Only full 32-token chunks use this plan. A slot is token * 8 + rank.
+// Sorting changes work assignment, never the destination or the reduction.
+struct RoutePlan {
+    int slots[256], singles[256];
+    int single_count, tile_count;
+    struct Tile { int start, count; } tiles[256 / 3];
+};
+static_assert(sizeof(RoutePlan) <= 32 * Hidden * sizeof(BF));
+
+extern "C" __global__ void q4_route_plan(const Byte *ids, RoutePlan *plan) {
+    int slot = threadIdx.x;
+    __shared__ int keys[256], tiles, singles;
+    keys[slot] = ids[slot];
+    if (!slot) tiles = singles = 0;
+    __syncthreads();
+    int first = 0, rank = 0, size = 0;
+    for (int i = 0; i < 256; ++i) {
+        first += keys[i] < keys[slot];
+        bool same = keys[i] == keys[slot];
+        rank += same && i < slot;
+        size += same;
+    }
+    plan->slots[first + rank] = slot;
+    // A final group of one or two routes is cheaper on the direct path.
+    int start = rank / 8 * 8;
+    if (size - start < 3)
+        plan->singles[atomicAdd(&singles, 1)] = slot;
+    else if (rank == start)
+        plan->tiles[atomicAdd(&tiles, 1)] = {first + start, min(8, size - start)};
+    __syncthreads();
+    if (!slot) {
+        plan->single_count = singles;
+        plan->tile_count = tiles;
+    }
+}
+
+__device__ void direct_gate(const Byte *gate_bank, const Byte *up_bank,
+                            const Byte *ids, const Q8 *q, BF *act, int slot) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
     int offset = ids[slot] * Matrix + i * 1088;
     q += (slot / 8) * 64;
     float gate = prefill_project(gate_bank + offset, q);
@@ -176,12 +212,85 @@ extern "C" __global__ void q4_prefill_gate(const Byte *gate_bank, const Byte *up
     act[slot * Inner + i] = __float2bfloat16_rn((gate * sig) * up);
 }
 
+extern "C" __global__ void q4_prefill_gate(const Byte *gate, const Byte *up, const Byte *ids,
+                                           const Q8 *q, BF *act) {
+    direct_gate(gate, up, ids, q, act, blockIdx.y);
+}
+
+extern "C" __global__ void q4_gate_singles(const Byte *gate, const Byte *up, const Byte *ids,
+                                           const Q8 *q, BF *act, const RoutePlan *plan) {
+    if (blockIdx.y < plan->single_count)
+        direct_gate(gate, up, ids, q, act, plan->singles[blockIdx.y]);
+}
+
+__device__ void mma_s8_16x8x32(int (&dot)[4], const int (&a)[4], const int (&b)[2]) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
+        : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+// One warp covers 16 channels of one expert and eight routed tokens.
+// MMA replaces only the integer dot, retaining all 64 ordered scale FMAs.
+__device__ void grouped_project(const Byte *bank, const Q8 *q, float (&out)[4]) {
+    int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
+    float acc[4] = {};
+#pragma unroll 2
+    for (int t = 0; t < 64; ++t) {
+        int g = t % 8, a[4], b[2], dot[4];
+        float scales[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Byte *w = bank + (group + i * 8) * 1088 + t / 8 * 136;
+            int lo = (w[4 + g / 2] >> (4 * (g % 2))) & 15;
+            int hi = (w[2 + g / 4] >> (2 * (g % 4))) & 3;
+            scales[i] = fp16(w) * ((lo | (hi << 4)) - 32);
+            unsigned bytes;
+            memcpy(&bytes, w + 8 + g * 16 + p * 4, 4);
+            a[i] = iq4_values(bytes);
+            a[i + 2] = iq4_values(bytes >> 4);
+            memcpy(&b[i], q[t].values + 16 * i + p * 4, 4);
+        }
+        mma_s8_16x8x32(dot, a, b);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = __shfl_sync(0xffffffff, q[t].scale, (2 * p + j % 2) * 4);
+            acc[j] = fmaf(scales[j / 2] * x, float(dot[j]), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) out[j] = rounded(acc[j]);
+}
+
+extern "C" __global__ void q4_gate_tiles(const Byte *gate, const Byte *up, const Byte *ids,
+                                         const Q8 *q, BF *act, const RoutePlan *plan) {
+    if (blockIdx.y >= plan->tile_count) return;
+    auto tile = plan->tiles[blockIdx.y];
+    const int *slots = plan->slots + tile.start;
+    int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
+    int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 16;
+    int offset = ids[slots[0]] * Matrix + first * 1088;
+    q += slots[min(group, tile.count - 1)] / 8 * 64;
+    float g[4], u[4];
+    grouped_project(gate + offset, q, g);
+    grouped_project(up + offset, q, u);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int row = 2 * p + j % 2;
+        if (row < tile.count) {
+            float sig = 1.f / (1.f + expf(-g[j]));
+            int channel = first + group + (j / 2) * 8;
+            act[slots[row] * Inner + channel] = __float2bfloat16_rn((g[j] * sig) * u[j]);
+        }
+    }
+}
+
 // Adjacent Q4_K groups share the low and high nibbles of 32 bytes.
 // A quartet reduces their integer dots and sums, then lane zero stores
 // the result of the original ordered scale/minimum FMAs.
-extern "C" __global__ void q4_prefill_down(const Byte *bank, const Byte *ids,
-                                           const Q8 *q, BF *result) {
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 4, slot = blockIdx.y;
+__device__ void direct_down(const Byte *bank, const Byte *ids,
+                            const Q8 *q, BF *result, int slot) {
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     bank += (ids[slot] * Hidden + row) * 288;
     q += slot * 16;
     float acc = 0;
@@ -217,6 +326,65 @@ extern "C" __global__ void q4_prefill_down(const Byte *bank, const Byte *ids,
         }
     }
     if (threadIdx.x % 4 == 0) result[slot * Hidden + row] = __float2bfloat16_rn(acc);
+}
+
+extern "C" __global__ void q4_prefill_down(const Byte *bank, const Byte *ids,
+                                           const Q8 *q, BF *result) {
+    direct_down(bank, ids, q, result, blockIdx.y);
+}
+
+extern "C" __global__ void q4_down_singles(const Byte *bank, const Byte *ids, const Q8 *q,
+                                          BF *out, const RoutePlan *plan) {
+    if (blockIdx.y < plan->single_count)
+        direct_down(bank, ids, q, out, plan->singles[blockIdx.y]);
+}
+
+extern "C" __global__ void q4_down_tiles(const Byte *bank, const Byte *ids, const Q8 *q,
+                                        BF *out, const RoutePlan *plan) {
+    if (blockIdx.y >= plan->tile_count) return;
+    auto tile = plan->tiles[blockIdx.y];
+    const int *slots = plan->slots + tile.start;
+    int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
+    int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 16;
+    bank += (ids[slots[0]] * Hidden + first) * 288;
+    // Unlike gate/up, each rank has its own quantized activation row.
+    q += slots[min(group, tile.count - 1)] * 16;
+    float acc[4] = {};
+#pragma unroll 2
+    for (int t = 0; t < 16; ++t) {
+        int g = t % 8, a[4], b[2], dot[4], sum[4];
+        float scale[2], offset[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Byte *w = bank + (group + i * 8) * 288 + t / 8 * 144;
+            int sc = g < 4 ? w[4 + g] & 63 : (w[8 + g] & 15) | ((w[g] >> 6) << 4);
+            int mn = g < 4 ? w[8 + g] & 63 : (w[8 + g] >> 4) | ((w[4 + g] >> 6) << 4);
+            scale[i] = fp16(w) * sc;
+            offset[i] = fp16(w + 2) * mn;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                unsigned packed;
+                memcpy(&packed, w + 16 + 32 * (g / 2) + 16 * h + p * 4, 4);
+                a[i + 2 * h] = (packed >> (4 * (g % 2))) & 0x0f0f0f0f;
+            }
+            memcpy(&b[i], q[t].values + 16 * i + p * 4, 4);
+        }
+        constexpr int ones[4] = {0x01010101, 0x01010101, 0x01010101, 0x01010101};
+        mma_s8_16x8x32(dot, a, b);
+        mma_s8_16x8x32(sum, ones, b);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = __shfl_sync(0xffffffff, q[t].scale, (2 * p + j % 2) * 4);
+            acc[j] = fmaf(-x * sum[j], offset[j / 2], acc[j]);
+            acc[j] = fmaf(float(dot[j]), scale[j / 2] * x, acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int row = 2 * p + j % 2;
+        int channel = first + group + (j / 2) * 8;
+        if (row < tile.count) out[slots[row] * Hidden + channel] = __float2bfloat16_rn(acc[j]);
+    }
 }
 
 extern "C" __global__ void q4_reduce(const BF *slots, const float *weights, int decode, BF *out) {
