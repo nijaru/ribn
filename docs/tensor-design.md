@@ -1,0 +1,120 @@
+# Tensor framework: first architecture review
+
+**Decision for the prototype:** start with ordinary Rust functions over
+immutable tensor values. Use checked dynamic shapes, cheap read-only views
+and explicit device placement. Execute directly on CPU first. Compare an
+existing implementation with the smallest Ribn alternative before owning
+storage or a new backend interface. These are reversible design choices,
+not a released API or a claim of competitive performance.
+
+Ribn has two independent callers. A numerical programmer wants to transform
+arrays and keep intermediate results. A model author wants to reuse those
+operations inside a model, sometimes replacing a whole block with a native
+implementation. Neither should have to know about requests, token positions,
+HTTP or a particular GPU. The [engine](inference-engine-design.md#three-ways-to-use-ribn)
+remains usable without either authoring experience.
+
+## Start with a program, not an operator inventory
+
+A retrieval application projects feature rows `X[B,D]` with `W[D,H]`,
+normalizes each projected row and scores it against unit vectors `C[N,H]`.
+It reuses the transposed candidates and keeps results from different batches.
+This is a numerical program, not a special retrieval operator. Illustrative Rust:
+
+```rust
+fn scores(x: &Tensor, w: &Tensor, candidates_t: &Tensor) -> Result<Tensor> {
+    let projected = x.matmul(w)?;
+    let norm = projected.square()?.sum_keepdim(1)?.sqrt()?;
+    let rows = projected.div(&norm.maximum_scalar(1e-12)?)?;
+    rows.matmul(candidates_t)
+}
+
+let candidates_t = candidates.transpose(0, 1)?;
+let a = scores(&first, &weights, &candidates_t)?;
+let b = scores(&second, &weights, &candidates_t)?;
+```
+
+The caller chooses the denominator floor, so a zero row stays zero. The
+framework supplies reduction and broadcasting, not a hidden normalization
+policy. Compare the full score matrices; ranking can stay with the caller.
+Changing `B` must not invalidate `a`. The candidate view survives dropping
+the original handle. The public program contains no scratch allocation,
+stream selection, model metadata or explicit graph construction.
+
+The next caller computes `x + down(silu(gate(x)) * up(x))`. This tests
+repeated inputs, residuals and composition. An ordinary dense layer must
+not require an expert axis. For a routed layer, apply each expert's
+nonlinearity and down projection before weighting its contribution. With
+identity down, equal weights and `(gate, up)` pairs `(1, 0)` and `(0, 1)`,
+the correct sum is zero. Mixing the pairs first gives `silu(0.5) * 0.5`.
+A graph optimizer, a hand-written kernel and a reference can all make the
+same mistake. Keep the scalar oracle independent of the implementation.
+
+## What the author can rely on
+
+| Question | First choice | Why and when to revisit |
+| --- | --- | --- |
+| Shape and type | Runtime extents and rank, checked at the operation. Start with FP32 matrices. Reject implicit dtype changes. | A loaded artifact and a changing batch need runtime checks anyway. Try typed rank if it removes real caller mistakes without spreading generics through model code. |
+| Layout | Read-only view with storage identity, offset, shape and element strides. A transpose swaps axes without copying. | Check rank, byte extent and overflow before access. Support only layouts with defined behavior. A packed block format is not a strided array of scalar low-bit elements. |
+| Ownership | An ordinary value keeps its storage alive. Cloning a handle or making a view does not authorize writes. Results have value semantics. | A surviving transpose defeats reuse based on the lifetime of the original variable. Defer public mutation; internal reuse needs proof there are no conflicting readers. |
+| Errors | Fallible operations identify the operation, operand and incompatible shapes or devices. Reject unsupported combinations before dispatch. | A missing implementation must not trigger a surprise transfer or a silent precision change. |
+| Placement | Pick the device at construction or explicit transfer. Use the same expression on supported devices. | Require a second implementation before fixing a general backend trait. A CPU reference is not a GPU fallback policy. |
+| Execution | Start with direct evaluation. Readback observes completed work. Do not promise one allocation, launch or synchronization per operation. | If composition forces materializations, compare a fused native region with deferred evaluation. Add graph machinery only for work it actually removes. |
+
+Keep numerical behavior separate from physical scheduling. A reduction
+can have a tolerance or an ordered accumulation requirement. Do not infer
+permission to reassociate from shape or dtype. The [packed projection](inference-engine-design.md#authoring-a-routed-projection)
+is a stress test for that distinction, not the framework's base vocabulary.
+
+## What stays below the API
+
+```text
+numerical function ──┐
+model layer ─────────┴─→ checked tensor operations ──→ device implementation
+model-specific block ──→ optional native region ────→ same device resources
+```
+
+The [existing descriptors](../crates/ribn-core/src/ops.rs) name buffers
+and shapes. They do not retain an allocation or encode arbitrary strides.
+A cloned `TensorViewMut` is not proof of exclusive access. Keep these as
+execution details. Never return an arena offset as an owning tensor after
+the arena can reset. An adapter must preserve the layout, explicitly
+materialize a supported layout within budget, or reject the binding.
+
+For an asynchronous backend, distinguish the last Rust handle from the
+last device read. If a submission reads a transpose and the user drops
+both handles, the backend must still retain the storage through that read.
+If a second invocation needs the same output slot while the first result
+is live, use separate budgeted storage or reject the binding before writes.
+A borrowed native result can stay scoped to the executor; exporting it as
+an ordinary value requires a real lifetime guarantee. After partial enqueue,
+follow the [execution owner's settlement rules](resource-protocol.md#current-boundary).
+The tensor layer does not acquire request permits or schedule sequences.
+
+Do not start by porting the engine to a tensor API. Reuse an existing
+operation when its shape, layout and ownership contract fits. Leave an
+optimized region intact when decomposing it would expand packed weights,
+lose arithmetic guarantees or duplicate device storage. The first GPU
+trial must account for conversions, allocations and host waits at the join.
+
+## Build versus adopt
+
+These are API and source comparisons, not measured rankings. Run the same
+numerical example before selecting a dependency. Keep exact versions with
+the trial. The [backend comparison](competitive-design.md#build-adopt-or-integrate)
+covers fusion, replay and external execution.
+
+| Alternative | What it gives the caller | Deciding test |
+| --- | --- | --- |
+| [Candle Tensor](https://docs.rs/candle-core/latest/candle_core/struct.Tensor.html) | Fallible tensor operations with runtime shapes and device support. Closest starting point. | Try the example unwrapped. If its views, errors and device interop suffice, use it directly rather than re-exporting the same methods. |
+| [Burn Tensor](https://docs.rs/burn/latest/burn/tensor/struct.Tensor.html) | Rank in the Rust type. A useful alternative to dynamic rank. | Compare a rank-two function, a reduction retaining rank and dimensions read at runtime. Count checks actually removed, not just type annotations. |
+| [ndarray](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) and [faer](https://docs.rs/faer/latest/faer/) | Owned arrays, borrowed views and established CPU linear algebra. | Prefer existing CPU math if it handles the required strides. A borrowed matrix view alone cannot carry asynchronous device ownership. |
+| [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
+| Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
+
+The strongest objection is that Candle plus a small native adapter may
+already solve the problem. If the remaining difference is spelling, adopt
+it. If the gap is one operation, implement that operation. Own a broader
+interface only when the same missing guarantee affects multiple callers.
+A standalone Rust framework is a product objective; a custom allocator,
+compiler, autograd system and independent release are not prerequisites.

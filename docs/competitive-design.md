@@ -1,9 +1,8 @@
 # Which designs should Ribn adopt?
 
-Ribn's first customer is an application that needs inference, whether it calls
-a Rust library directly or talks to a server. The same prepared implementation
-should serve both. A tensor library earns its own product roadmap only if it
-also helps a developer who does not need Ribn.
+Compare two independent uses: an application embedding or serving inference,
+and a Rust developer writing numerical programs. The [tensor review](tensor-design.md#build-versus-adopt)
+covers the author's API. This document compares execution mechanisms.
 
 These are implementation comparisons at the linked revisions, not speed
 rankings or claims about every path in a project. Refresh the relevant source
