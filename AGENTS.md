@@ -13,9 +13,8 @@ lead integration workload. Its BF16 and FP8 checkpoints do not fit the RTX 4090;
 packed GGUF results qualify neither. Gemma 4 E4B is the qualified bring-up vehicle,
 Qwen3.8 a control. Use qualified vendor kernels where they win.
 
-- Work on `main` (the six-crate v2 workspace replaced the v0 tree there in
-  Dec 2026; `v2-clean-slate` is retired). v0 APIs are unstable; replace flawed
-  contracts rather than adding compatibility shims for obsolete paths.
+- Work on `main`. v0 APIs are unstable; replace flawed contracts rather
+  than adding compatibility shims for obsolete paths.
 - Use [decision milestones](docs/roadmap.md#decision-milestones) to select open-ended
   work. Follow the active sprint, not the order of past model qualifications.
   Framework work needs no checkpoint unless the gate says so. For device

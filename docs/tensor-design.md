@@ -233,12 +233,12 @@ covers fusion, replay and external execution.
 | [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
 | Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
 
-**Decide separately for authoring and execution.** Keep Candle as the
-unwrapped CPU comparison. Do not select it as the shared CUDA runtime:
-[linking, stream ownership and output allocation](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
-all need independent solutions. Keep the prepared engine intact. Test
-[one dense layer](tensor-tradeoffs.md#what-should-the-two-callers-share)
-before designing a common backend trait. Share validated math and test
-cases first; share execution code only where it removes duplicated work.
-A standalone Rust framework is a product objective; a custom allocator,
-compiler, autograd system and independent release are not prerequisites.
+Choosing an authoring library does not select the engine runtime.
+[Candle's CUDA integration constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
+do not apply to its CPU use. Conversely, the [standalone CUDA control](../examples/tensor-cpu/README.md#native-cuda-control)
+uses Rust device code and cuBLAS without a tensor framework. That proves
+the kernel path, not the usability of an authoring API. The [dense layer
+comparison](tensor-tradeoffs.md#what-should-the-two-callers-share) shows
+where the callers can share math without sharing storage.
+Use the [extraction criteria](roadmap.md#when-to-extract-a-library) before
+adding a Ribn abstraction.
