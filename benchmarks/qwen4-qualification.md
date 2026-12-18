@@ -1861,6 +1861,55 @@ uncontrolled page cache. The two warm medians imply about 80.2 ms versus
 separate runs make this a diagnostic lead, not matched performance or
 evidence about the cause. No reference pressure or cancellation run yet.
 
+#### Fresh short HTTP comparison
+
+On 2026-12-18 UTC, run the [short control](#short-endpoint-control)
+without recovery in four fresh processes, serially in table order on
+the same RTX 4090 (620.85.02). Use the pinned llama.cpp command above
+and Ribn `6080880` release CUDA with `--max-requests 3 --max-concurrency 1`.
+Both load the same UD-IQ4_XS shards. Context and KV differ: 256 and
+FP16 for llama.cpp, 2,048 and FP8 for Ribn. First TTFT starts after
+readiness; the last three columns are medians of trials 1–10 per process.
+
+| Process | First TTFT | Warm TTFT | Decode tokens/s | Elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| llama.cpp 1 | 81.83 ms | 30.98 ms | 151.47 | 90.52 ms |
+| Ribn 1 | 107.51 ms | 98.02 ms | 26.66 | 435.64 ms |
+| Ribn 2 | 104.73 ms | 98.27 ms | 26.65 | 436.01 ms |
+| llama.cpp 2 | 64.84 ms | 30.64 ms | 150.65 | 90.45 ms |
+
+All 44 requests passed the ten-piece, usage and finish checks. Both
+llama.cpp logs show five evaluated prompt tokens on every short request.
+On this prompt Ribn takes about 3.2× as long to first text and 5.7× as
+long per subsequent piece. This does not rank general model quality.
+
+**Long control failed across engines.** After each short series run
+`offer(monotonic(), 0, "long")` from [qwen4_mixed](qwen4_mixed.py) up to
+six times, stopping on a mismatch. Both llama.cpp processes evaluated
+64 tokens and returned `_` on the first attempt. Both Ribn processes
+returned the required apostrophe all six times. Exclude this control
+from speed comparisons. The synthetic prompt has no semantic answer
+key; the differing greedy choice alone does not identify a faulty engine.
+
+In two additional fresh Ribn processes run the [matched HTTP replay](#matched-rust-and-http-arrivals)
+once per lane count without warmup. Both passed disconnect and recovery
+(1,330 and 2,660 free pages). One lane completed 18/24 offers, three
+long, four useful, with a 37.54 ms peer gap. Two lanes completed 21/24,
+four long, 17 useful, with a 278.83 ms gap. Different admitted mixes
+and a missed 250 ms gap limit preclude changing the default.
+
+**Next decode experiment.** At `5df8d0c` the same [event probes](#packed-gdn-input-projection)
+measured a median 9.55 ms per decode step across the 40 attention output
+projections. The [output kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+assigns one thread per output, with four FP32 chains over 128 Q8 groups.
+The pinned [llama.cpp Q8 vector dot](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/vecdotq.cuh#L876-L893)
+uses packed reads; its [dispatcher](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mm.cu#L466-L512)
+also distinguishes vector and matrix paths. This is source evidence,
+not a trace of the competing server. Test packed integer dots and
+parallel chains on the output projection alone, preserving the split
+reduction order. Check full logits and repeat this HTTP control before
+generalizing to other Q8 callers.
+
 ### Width-one decode attribution
 
 On 2026-12-16, a temporary change to just the branch down projection
