@@ -123,9 +123,11 @@ cut 225-token TTFT to 314 ms and raised chat decode to 97 tokens/s.
 [Q5_K tensor-core input](../benchmarks/qwen4-qualification.md#q5_k-tensor-core-input)
 and [history-only prompt chunks](../benchmarks/qwen4-qualification.md#history-only-prompt-chunks)
 reduced that latency to 273 ms. [Grouped experts](../benchmarks/qwen4-qualification.md#grouped-expert-prefill)
-brought it to 251 ms with chat decode near 97 tokens/s. Next isolate
-host submission and synchronization costs on single-row decode before
-deciding whether graph replay justifies its memory and lifecycle costs.
+brought it to 251 ms with chat decode near 97 tokens/s. The
+[execution audit](../benchmarks/qwen4-execution.md) still finds a 114 ms
+prefill gap at equal chunk width and about 5.8 ms/token against eager
+decode. Separate submission, head and transfer costs before graph capture;
+test load-time layout independently of wider FP8 arithmetic.
 Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
