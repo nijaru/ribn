@@ -461,8 +461,15 @@ fn bf16_short_prefill_cuda_matches_cpu_greedy() {
 /// The same gate over the 3-layer KV-shared routed-`MoE` configuration.
 #[test]
 fn moe_kv_shared_cuda_matches_cpu_greedy() {
-    let value = moe_kv_shared_json();
-    let mut pair = pair(&value);
+    for activation in ["silu", "gelu_pytorch_tanh"] {
+        let mut value = moe_kv_shared_json();
+        value["text_config"]["hidden_activation"] = json!(activation);
+        check_routed_turn(&value);
+    }
+}
+
+fn check_routed_turn(value: &Value) {
+    let mut pair = pair(value);
     let mut scheduler = scheduler_for(pair.cpu.state_layout());
     let mut logits = None;
     let turn = run_turn(

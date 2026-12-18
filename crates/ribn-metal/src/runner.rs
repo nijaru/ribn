@@ -22,9 +22,9 @@ use metal::{
 use ribn_core::dtype::{bf16_to_f32, fp8_e4m3_to_f32, fp8_e5m2_to_f32, fp16_to_f32};
 use ribn_core::{
     AttnMeta, BufferRef, DType, DeviceSlice, DeviceTensor, FenceId, GpuOps, GrammarMaskRegistry,
-    ModelRunner, MoeRoutingBuf, PAGE_SIZE_64K, PageId, RecurrentMeta, Result, RibnError, RopeSpec,
-    ScratchArena, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec, StepOutput, StepPlan,
-    TensorView, TensorViewMut, WeightFormat, WeightStore, WeightView,
+    ModelRunner, MoeProjection, MoeRoutingBuf, PAGE_SIZE_64K, PageId, RecurrentMeta, Result,
+    RibnError, RopeSpec, ScratchArena, ScratchSlice, StateLayout, StateSlotId, StateSlotSpec,
+    StepOutput, StepPlan, TensorView, TensorViewMut, WeightFormat, WeightStore, WeightView,
 };
 use ribn_models::{ModelArchitecture, ModelInstance, ModelPlan};
 
@@ -175,6 +175,7 @@ struct ClearMeta {
 
 #[repr(C)]
 struct MoeGemmMeta {
+    expand: u32,
     num_tokens: u32,
     out_features: u32,
     in_features: u32,
@@ -1215,6 +1216,12 @@ impl GpuOps for MetalGpuOps {
     ) -> Result<()> {
         let num_tokens = routing_out.num_tokens;
         let num_experts = routing_out.num_experts;
+        // The device router keeps one probability per expert in a fixed array.
+        if num_experts > 256 || k == 0 || k > num_experts || k != routing_out.top_k {
+            return Err(RibnError::InvalidArgument(
+                "device routing requires matching top-k in 1..=experts <= 256".into(),
+            ));
+        }
         // Zero the counts before the atomic accumulation pre-pass the shader expects.
         let (counts_buf, counts_off) = self.resolve(&routing_out.token_counts)?;
         let clear_off = self.stage_struct(&ClearMeta { n: num_experts })?;
@@ -1254,13 +1261,10 @@ impl GpuOps for MetalGpuOps {
         x: &TensorView,
         experts: &WeightView,
         routing: &MoeRoutingBuf,
+        projection: MoeProjection,
         out: &TensorViewMut,
     ) -> Result<()> {
-        if experts.shape.len() != 3 {
-            return Err(RibnError::InvalidArgument(
-                "packed expert weights must be 3D [num_experts, out, in]".into(),
-            ));
-        }
+        projection.validate(routing, x, experts, out)?;
         let out_features = experts.shape[1];
         let in_features = experts.shape[2];
         let (experts_buf, experts_off, w_dtype) = self.weight_parts(experts)?;
@@ -1269,6 +1273,7 @@ impl GpuOps for MetalGpuOps {
         let (weights_buf, weights_off) = self.resolve(&routing.expert_weights)?;
         let (out_buf, out_off) = self.resolve(&out.buffer)?;
         let base = self.stage_struct(&MoeGemmMeta {
+            expand: u32::from(projection == MoeProjection::Expand),
             num_tokens: routing.num_tokens as u32,
             out_features: out_features as u32,
             in_features: in_features as u32,
