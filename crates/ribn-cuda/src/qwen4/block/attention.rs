@@ -260,7 +260,7 @@ impl Blocks<'_> {
         let rows = state.len() / 8192;
         let layer = group * 4 + 3;
         let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
-        self.mix::<N>(layer, state, rows, split, false)?;
+        self.mix(layer, state, rows, split, false)?;
         if let Some(index) = &mut self.sparse {
             index.project::<N>(
                 group,
