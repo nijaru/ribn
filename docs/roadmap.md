@@ -76,28 +76,23 @@ uses ndarray for CPU computation. Candle remains an independent test
 implementation alongside the scalar reference. Both pass the retained
 output and shape checks. Neither is selected as the device runtime.
 
-**Next: NVIDIA tensor execution (Sprint 3).** Take the same FP32 scoring
-function through standalone CUDA execution. Three questions have different
-exit criteria:
+**NVIDIA control (Sprint 3).** The [native Rust PTX and cuBLAS test](../examples/tensor-cpu/README.md#native-cuda-control)
+passed the fixed FP32 fixtures on RTX 4090, including retained raw
+projections, repeated batch sizes and rejection above capacity. This is
+separate device code. It does not establish shared authoring or speed.
 
-1. **Device correctness.** Start with library matrix products. Test row
-   normalization independently before composing it. Follow the [numerical
-   checks](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness):
-   separate cancellation from overflow, and keep the CPU fixture threshold
-   scoped to those inputs.
-2. **Resource ownership.** Keep candidates resident, reuse the offset
-   transpose across two batch sizes and validate both results after the
-   second submission and a third call repeating the first shape with new
-   data, as in the [PyTorch control](../benchmarks/tensor_scores.py).
-   Also request the raw projection in a diagnostic
-   variant. [Final scores alone miss a lost output](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan).
-   Verify the raw values independently, not just the presence of a handle.
-   For a bounded plan, check the maximum batch and reject the next size
-   before writes. Record precision, transfers, temporary storage and completion.
-3. **Authoring.** Show [the same composition](tensor-design.md#what-should-be-portable)
-   above the device code. If CUDA needs a separate program, label it a
-   native control, identify the smallest missing interface and do not
-   claim framework portability. No graph compiler or public trait required.
+**Next: shared authoring (Sprint 3).** Express the [same composition](tensor-design.md#what-should-be-portable)
+once for ndarray and CUDA. The missing piece is how to bind an owned
+CPU result or preallocated device destination without copying the
+inputs. Keep the choice of scratch versus retained projection visible
+to the execution owner and out of the mathematical function. Compare
+the generic call site with both existing implementations. Reject a
+wrapper that only dispatches to two complete scoring programs. Preserve
+the offset transpose, changing batches, independent normalization and
+[diagnostic output checks](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan).
+Keep [cancellation probes](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness)
+separate from the well-conditioned fixtures. No public trait or compiler
+is required.
 
 Distinguish standalone execution from
 in-process engine compatibility. Before a combined build, check the

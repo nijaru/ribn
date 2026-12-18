@@ -45,6 +45,46 @@ not the BLAS implementation. It cannot repair an overflowing projection.
   extreme rows, and recoverable input errors. This is not a general error
   bound, performance comparison or GPU qualification.
 
+## Native CUDA control
+
+This optional test uses a [Rust PTX kernel](normalize.rs) and two
+cuBLAS SGEMMs through [cudarc](src/tests/cuda.rs). From this directory
+on a Linux CUDA host with an Ada GPU and `ptxas` on PATH:
+
+```sh
+rustup toolchain install nightly-2026-12-18 --profile minimal --target nvptx64-nvidia-cuda
+mkdir -p target
+rustc +nightly-2026-12-18 --edition 2024 --target nvptx64-nvidia-cuda \
+  --crate-type lib -O --emit=asm -o target/normalize.ptx normalize.rs &&
+ptxas -arch=sm_89 -o target/normalize.cubin target/normalize.ptx &&
+cargo test --locked --features cuda tests::cuda::resident_scores -- --ignored --exact
+```
+
+Rebuild the cubin whenever the kernel changes. The stable host test
+loads that file directly; Cargo does not build it. This uses rustc's
+NVPTX target, not cuda-oxide, cuTile or a change to the engine toolchain.
+The kernel assigns one thread per row to isolate correctness, not to
+demonstrate throughput.
+
+**Passed on RTX 4090**, driver 620.85.02, CUDA assembler 13.4.92,
+host Rust 1.100.1, device rustc 1.102.0-nightly (781473635), cudarc
+0.19.10. The test checks normalization separately, then runs FP32
+batches 2, 4 and 2 with different data. The second product uses a
+transpose flag and a four-element offset into padded candidate storage.
+Both scores-only and diagnostic submissions check all 40 scores against
+the FP64 oracle per mode. The diagnostic also checks 32 raw projection
+elements exactly. A fifth row exceeds capacity and is rejected before
+dispatch; the test checks the output remains zero.
+
+The scoring fixture uploads inputs, weights and candidates before the
+loop. One stream orders both products and normalization. Two reusable
+`[4,4]` FP32 buffers cost 128 bytes total. The three score destinations
+hold 160 bytes and the three diagnostic destinations hold 128 bytes,
+reserved up front even in scores-only mode. Synchronization and readback
+follow each group of three submissions. These are explicit buffer sizes,
+not allocator peaks or a bound on library workspace. The test covers one
+fixed layout and one queue, not general shape support or engine integration.
+
 ## PyTorch control
 
 From the repository root, in an environment with PyTorch and a working

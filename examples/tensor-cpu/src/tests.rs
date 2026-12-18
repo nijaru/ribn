@@ -1,4 +1,28 @@
 mod candle;
+#[cfg(feature = "cuda")]
+mod cuda;
+
+const WEIGHTS: [[f32; 4]; 3] = [[1f32, 2., -1., 0.], [0., 1., 2., 1.], [-2., 0., 0., 3.]];
+const PADDED: [[f32; 4]; 7] = [
+    [99f32; 4],
+    [1., 0., 0., 0.],
+    [0., 1., 0., 0.],
+    [0., 0., -1., 0.],
+    [0., 0., 0., 1.],
+    [0.5, -0.5, 0.5, -0.5],
+    [-77.; 4],
+];
+
+const FIRST: [[f32; 3]; 2] = [[1f32, -2., 3.], [0.; 3]];
+const SECOND: [[f32; 3]; 4] = [[2f32, 0., 0.], [1., 1., 0.], [0., 1., 3.], [-4., 2., 1.]];
+
+const EXTREMES: [[f32; 2]; 5] = [
+    [f32::MAX, f32::MAX],
+    [1e20, 1e20],
+    [EPS / 4., 0.],
+    [0.8 * EPS, -0.8 * EPS],
+    [0., 0.],
+];
 
 use super::{EPS, scores};
 use candle::scores as candle_scores;
@@ -62,22 +86,12 @@ fn check(actual: &ndarray::Array2<f32>, candle: &Tensor, expected: Vec<Vec<f64>>
 #[test]
 fn offset_transpose_and_retained_scores() -> Result<()> {
     let cpu = &Device::Cpu;
-    let w = [[1f32, 2., -1., 0.], [0., 1., 2., 1.], [-2., 0., 0., 3.]];
-    let padded = [
-        [99f32; 4],
-        [1., 0., 0., 0.],
-        [0., 1., 0., 0.],
-        [0., 0., -1., 0.],
-        [0., 0., 0., 1.],
-        [0.5, -0.5, 0.5, -0.5],
-        [-77.; 4],
-    ];
+    let (w, padded) = (WEIGHTS, PADDED);
     let candidates_t = Tensor::new(&padded, cpu)?.narrow(0, 1, 5)?.t()?;
     assert_eq!(candidates_t.layout().start_offset(), 4);
     assert_eq!(candidates_t.stride(), &[1, 4]);
     let weights = Tensor::new(&w, cpu)?;
-    let first = [[1f32, -2., 3.], [0.; 3]];
-    let second = [[2f32, 0., 0.], [1., 1., 0.], [0., 1., 3.], [-4., 2., 1.]];
+    let (first, second) = (FIRST, SECOND);
     let a = candle_scores(&Tensor::new(&first, cpu)?, &weights, &candidates_t)?;
     let b = candle_scores(&Tensor::new(&second, cpu)?, &weights, &candidates_t)?;
     let transposed = arr2(&padded).slice_move(s![1..6, ..]).reversed_axes();
@@ -92,12 +106,7 @@ fn offset_transpose_and_retained_scores() -> Result<()> {
 
 #[test]
 fn normalization_preserves_tiny_rows_and_avoids_square_overflow() -> Result<()> {
-    let x = [
-        [f32::MAX, f32::MAX],
-        [EPS / 4., 0.],
-        [0.8 * EPS, -0.8 * EPS],
-        [0., 0.],
-    ];
+    let x = EXTREMES;
     let identity = [[1f32, 0.], [0., 1.]];
     let w = Tensor::new(&identity, &Device::Cpu)?;
     let result = candle_scores(&Tensor::new(&x, &Device::Cpu)?, &w, &w.t()?)?;

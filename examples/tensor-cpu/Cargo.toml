@@ -9,7 +9,11 @@ publish = false
 [workspace]
 
 [dependencies]
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "cublas", "cuda-13020", "dynamic-loading", "nvrtc"], optional = true }
 ndarray = { version = "=0.17.2", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 candle-core = { version = "=0.11.1", default-features = false }
+
+[features]
+cuda = ["dep:cudarc"]
