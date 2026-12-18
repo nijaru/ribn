@@ -14,12 +14,18 @@ is not a backlog.
 
 ### Focused sprints
 
+The first engine sprints established a width-one baseline, improved the
+packed projection and demonstrated paired decode. The remaining work
+tests the [three user paths](inference-engine-design.md#three-ways-to-use-ribn).
+These are ordered decisions, not three parallel projects.
+
 | Order | Deliverable | Exit or change of direction |
 | --- | --- | --- |
-| 1. Attribute width-one decode | A non-overlapping cost breakdown and one bounded intervention for the pinned packed Qwen4 path. | Identify a material recoverable cost or state exactly what remains indistinguishable. If unresolved, narrow the diagnostic; do not retune scheduling. |
-| 2. Improve that path | Change the implicated region or adopt a compatible external implementation. Compare at the endpoint, retaining the same numerical and history controls. | Keep a demonstrated improvement within the resource and quality gates. Otherwise record the rejection and revisit attribution. No language-wide migration. |
-| 3. Establish physical batching | Exercise the [two-lane case](inference-engine-design.md#two-lane-qwen4-design-test) including cancellation and slot reuse. | Demonstrate shared device work and independent histories, or fix the physical layout before policy tuning. Host row remapping is insufficient. |
-| 4. Establish usable serving scope | Qualify longer histories, processor semantics and pressure recovery separately; expose only supported combinations through the application paths. | Compare the same supported workload through direct and served access. Keep unsupported routes closed. Apply the [competitive matrix](#first-competitive-acceptance-matrix) before ranking. |
+| 1. Correct the portable gated block | Independent expert arithmetic oracle, then the smallest necessary repair. | Preserve expert identity through activation and down projection. Record unsupported device paths. Do not generalize faulty behavior. |
+| 2. Test framework authoring | Write the [two contrasting programs](inference-engine-design.md#computational-foundation) as Rust examples or disposable prototypes. Compare the numerical caller with Candle or Burn and the block with the native path. | Show what the author writes, which errors surface and what changes for another backend. Choose an existing library, a narrow internal API or neither. Reject a wrapper that just renames device calls. |
+| 3. Make the engine embeddable | Load one supported model from a small Rust application without HTTP or CLI dependencies. Move common setup out of the CLI. | Generate, cancel, reuse and drain through the same owner as serving. Inspect the caller's dependency tree. Keep device-specific setup internal. |
+| 4. Make local use simple | Add local generation through the library handle, without opening a socket. | Document one working invocation. Compare token IDs and stop reasons with Rust and HTTP for matched inputs; test interruption and unsupported options. |
+| 5. Recheck serving under load | Replay matched mixed arrivals through Rust and HTTP. | Attribute peer stalls and compare deadline goodput before changing scheduling. Apply the [competitive matrix](#first-competitive-acceptance-matrix) before ranking. |
 
 Keep the Rust caller, CLI and HTTP adapter on the same engine throughout.
 For each changed capability, include the shortest supported invocation,
@@ -79,13 +85,13 @@ rows, nonuniform routes and both activations. Preserve the expert axis
 through down and apply each route weight once. Account for scratch on
 each backend or reject unsupported shapes before submission.
 
-Then compare the corrected portable block with packed Qwen4. Keep
+For the framework trial, compare the corrected block with packed Qwen4. Keep
 phase-specific rounding and rank order model-local. Accept a shared
 interface only if it removes work from both callers, with explicit
 ownership when a result survives the next invocation. Otherwise retain
 separate implementations.
 
-**Queued: compare direct and HTTP mixed-load tails (Sprint 4).**
+**Serving comparison after the shared entry point.**
 Replay the same supported prompts and arrival schedule through both
 paths with one and two lanes. Report rejected offers, peer inter-token
 gaps, deadline goodput and recovery separately. Distinguish time spent
