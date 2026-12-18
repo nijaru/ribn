@@ -84,10 +84,18 @@ __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); 
 __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
     int dots[2] = {};
 #pragma unroll
-    for (int j = 0; j < 32; ++j) {
-        int lo = (b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4)) & 15;
-        int hi = (b[128 + g / 4 * 32 + j] >> (g % 4 * 2)) & 3;
-        dots[j / 16] += q[g].values[j] * ((lo | (hi << 4)) - 32);
+    for (int j = 0; j < 32; j += 4) {
+        // Q6_K blocks are 210 bytes apart: packed reads may be unaligned.
+        unsigned low, high;
+        int values;
+        memcpy(&low, b + g / 4 * 64 + g % 2 * 32 + j, 4);
+        memcpy(&high, b + 128 + g / 4 * 32 + j, 4);
+        memcpy(&values, q[g].values + j, 4);
+        unsigned lo = (low >> (g / 2 % 2 * 4)) & 0x0f0f0f0fu;
+        unsigned hi = (high >> (g % 4 * 2)) & 0x03030303u;
+        // Subtract the bias per byte, without borrowing across codes.
+        int codes = __vsub4(lo | (hi << 4), 0x20202020u);
+        dots[j / 16] = __dp4a(codes, values, dots[j / 16]);
     }
     float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
     float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
@@ -102,14 +110,14 @@ __device__ float hc_gate(const Byte *b, const Q8 *q) {
 }
 
 extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm, BF *out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
-    float v[4];
-#pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        int j = b * Hidden + i;
-        v[b] = __fmul_rn(__bfloat162float(norm[row * 8192 + j]), hc_gate(up + j * 210, q + row * 8));
-    }
-    out[row * Hidden + i] = __float2bfloat16_rn(((v[0] + v[1]) + (v[2] + v[3])) * 0.25f);
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4, row = blockIdx.y;
+    int lane = threadIdx.x % 4, j = lane * Hidden + i;
+    float gate = hc_gate(up + j * 210, q + row * 8);
+    float v = __fmul_rn(__bfloat162float(norm[row * 8192 + j]), gate);
+    // Keep the original pairwise FP32 fold before rounding to BF16.
+    float pair = v + __shfl_xor_sync(0xffffffff, v, 1, 4);
+    float sum = pair + __shfl_xor_sync(0xffffffff, pair, 2, 4);
+    if (lane == 0) out[row * Hidden + i] = __float2bfloat16_rn(sum * 0.25f);
 }
 
 // Four lanes own the four independent FMA chains for one Q5_K output.

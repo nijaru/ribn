@@ -453,7 +453,7 @@ impl<'a> Blocks<'a> {
             launch!(
                 self,
                 mix,
-                16,
+                64, // One lane per branch for each of 2,048 channels.
                 rows,
                 128,
                 &w.up,

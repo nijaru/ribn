@@ -107,17 +107,13 @@ the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
-placed the pause inside the synchronous runner. The [packed input projection](../benchmarks/qwen4-qualification.md#packed-gdn-input-projection)
-cut the two-lane gap to about 279 ms. [Packed Q8 output](../benchmarks/qwen4-qualification.md#packed-q8-attention-output)
-brought it to 245.63 ms with 24/24 useful HTTP completions on one replay.
-The [shared Q8 expert](../benchmarks/qwen4-qualification.md#packed-q8-shared-expert)
-raised short decode to 49.4 tokens/s, still about 3.1× behind the pinned
-llama.cpp control. [Short-batch branch projection](../benchmarks/qwen4-qualification.md#short-batch-branch-projection)
-cut five-token TTFT to 47 ms. Both lane counts met all 24 deadlines
-at 250 ms spacing but rejected offers at 200 ms. Keep one lane by
-default: the two-lane transition still pauses decode for 230 ms.
-Next test branch mix for decode and routed gate/up for 32-row prefill
-separately. Resolve the long output difference before ranking long prompts.
+placed the pause inside the synchronous runner. [Packed Q6 mixing](../benchmarks/qwen4-qualification.md#packed-q6-branch-mixing)
+reached 58.5–58.9 tokens/s on short decode, still about 2.6× behind
+the earlier llama.cpp control. Both lane counts met all 24 deadlines at
+250 ms spacing but rejected offers at 200 ms. Keep one lane by default:
+the earlier 100 ms overlap probe still shows a 223 ms two-lane pause.
+Next test routed gate/up for 32-row prefill. Resolve the long output
+difference before ranking long prompts.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
