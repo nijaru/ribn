@@ -118,9 +118,12 @@ covers fusion, replay and external execution.
 | [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
 | Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
 
-The strongest objection is that Candle plus a small native adapter may
-already solve the problem. If the remaining difference is spelling, adopt
-it. If the gap is one operation, implement that operation. Own a broader
-interface only when the same missing guarantee affects multiple callers.
+**Decide separately for authoring and execution.** Use Candle as the
+unwrapped CPU comparison. Do not select it as the shared CUDA runtime:
+[linking, stream ownership and output allocation](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
+all need independent solutions. Keep the prepared engine intact. Test
+[one dense layer](tensor-tradeoffs.md#what-should-the-two-callers-share)
+before designing a common backend trait. Share validated math and test
+cases first; share execution code only where it removes duplicated work.
 A standalone Rust framework is a product objective; a custom allocator,
 compiler, autograd system and independent release are not prerequisites.
