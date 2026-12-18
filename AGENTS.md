@@ -6,7 +6,9 @@ The CLI and HTTP adapter share the engine. Framework work starts with the
 
 For the engine, [server-first](docs/inference-engine-design.md#scope-and-success-criterion)
 does not mean server-only. Target single-node Linux CUDA
-(`sm_89`+), with Metal as a secondary regression backend. Qwen4-35B-A3B is the
+(`sm_89`+), with Apple Metal next for development and local use.
+Maintain existing Metal regressions. Prefer CUDA Rust for new custom NVIDIA
+kernels subject to [qualification](docs/cuda-rust-migration.md). Qwen4-35B-A3B is the
 lead integration workload. Its BF16 and FP8 checkpoints do not fit the RTX 4090;
 packed GGUF results qualify neither. Gemma 4 E4B is the qualified bring-up vehicle,
 Qwen3.8 a control. Use qualified vendor kernels where they win.

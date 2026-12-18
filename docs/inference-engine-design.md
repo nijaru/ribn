@@ -695,13 +695,36 @@ numerical comparison, but Python is not a mandatory production runtime.
 graph. Concrete pipelines must prove device dependencies and shared-pool downstream
 workspace progress before claiming composition support.
 
-Hardware targets include NVIDIA, AMD, Apple, TPUs, CPUs and other accelerators;
-current qualification workloads do not define the product boundary. Physical layouts,
-kernels and execution strategies remain backend-specific rather than requiring every
-backend to fit a CUDA execution model. These are support goals, not claims of implemented
-or qualified support. A second real backend must prove any portability claim; the design
-selects no new hardware priority. External systems allocate fleet resources; Ribn executes
-within its grant. Collectives, sharding, expert/pipeline/context parallelism and disaggregated transfer
+**Hardware order.** Build for NVIDIA first, including Rust authoring,
+profiling and native integration. Prefer [CUDA Rust](cuda-rust-migration.md)
+for new custom kernels when viable. Keep qualified libraries and native
+kernels where they win. Apple is the second product target for development
+and local use. CPU supports independent references and standalone numerical
+programs. A second real backend must demonstrate any portability claim.
+
+**Portability test.** A backend may accept a compiled region and opaque
+buffers rather than individual launches. Can it bind inputs, declare state
+placement and workspace, order dependent work and signal completion without
+exposing a pointer, stream or host-visible intermediate to model code?
+For example, decoding must keep history available for the next step, but
+the caller need not know whether it occupies a contiguous device buffer.
+Reject a plan that cannot honor the required arithmetic or storage bounds.
+
+- For a future TPU investigation, distinguish [StableHLO](https://openxla.org/stablehlo)
+  (operations a compiler can consume) from [PJRT](https://openxla.org/xla/pjrt/cpp_api_overview)
+  (devices, memory spaces, buffers and executable runtime). Test a complete
+  region with persistent state before proposing per-operation dispatch.
+  Neither interface alone guarantees model coverage or bounded execution.
+- OpenAI's [Jalapeño description](https://openai.com/index/jalapeno-first-results/)
+  emphasizes local tensors, explicit communication, predictable synchronization
+  and placement of KV state. Use that as a counterexample to assuming all
+  state is equally accessible. It does not establish an external programming
+  interface, PJRT compatibility or hardware access for Ribn.
+
+These are design checks, not backend commitments. New targets such as AMD
+need an accessible toolchain, a workload and device qualification before
+they drive implementation. External systems allocate fleet resources;
+Ribn executes within its grant. Collectives, sharding, expert/pipeline/context parallelism and disaggregated transfer
 require implementations and qualification, not topology metadata. Local use needs no
 synthetic distributed layers. Host cache tiers and remote transfer follow measured demand,
 not the assumption that every cache should be hierarchical.

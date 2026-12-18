@@ -22,17 +22,28 @@ one. The order below supersedes the engine-only sprint sequence.
 | --- | --- | --- |
 | 1. Framework design (reviewed) | [Authoring and ownership decisions](tensor-design.md), alternatives and failure cases. | Test value semantics and direct evaluation first. No backend or dependency selected yet. |
 | 2. CPU tensor program | A Rust numerical example independent of model loading and serving. | Compare against an existing library and a scalar oracle. Adopt, adapt or implement only the missing behavior. |
-| 3. GPU integration | Run the same expression on Linux CUDA without changing the algorithm. | Verify placement, strided input, retained output and completion. Account for transfers and layout copies. Check Metal feasibility separately; do not claim parity without device results. |
-| 4. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
-| 5. Engine and CLI | Load one supported model from a Rust application without HTTP, then use the same handle for local CLI generation. | Generate, interrupt, reuse and drain. Inspect dependencies. Compare IDs and stop reasons with HTTP, including unsupported options. |
-| 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP. | Attribute stalls before changing policy. Compare native, vendor or compiled execution only for a demonstrated bottleneck. Use the [competitive matrix](#first-competitive-acceptance-matrix). |
+| 3. NVIDIA tensor execution | Run the same expression on Linux CUDA without changing the algorithm. | Verify strided input, retained output and completion. Account for transfers, layout copies and temporary memory. Explain which operations use a library or a custom kernel and why. |
+| 4. Embedding and local CLI | Load an already supported model from Rust without HTTP, then generate locally from the CLI. | Use the existing engine, not a new model port. Check interruption, reuse, unsupported options, dependency tree and matched Rust/CLI/HTTP token IDs and stop reasons. |
+| 5. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
+| 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP on NVIDIA. | Attribute stalls before changing policy. Take one identified bottleneck through an end-to-end comparison against the [competitive matrix](#first-competitive-acceptance-matrix). Report regressions and rejected changes. |
+| 7. Apple development and local inference | Run the numerical example on Metal, then one supported local generation path. | Check the same application code, numerical policy, cancellation, memory use and installation on an actual Mac. State precisely which models and operations work. |
 
-Keep the Rust caller, CLI and HTTP adapter on the same engine throughout.
-For each changed capability, include the shortest supported invocation,
-unsupported-input behavior and a useful diagnostic. Preserve Gemma as the
-independent batching control and Metal as a regression target. Broader device
-support and distributed execution are separate decisions after the existing
-single-node gates, not prerequisites for these sprints.
+The CPU example isolates authoring decisions cheaply. NVIDIA then tests
+whether those decisions survive real device execution. Give users access
+to the working engine before requiring a new model implementation. Keep
+Gemma as an independent control. Maintain existing Metal coverage throughout;
+expand Apple support after the NVIDIA path, not after every CUDA optimization.
+Other hardware and distributed execution remain conditional on the existing
+single-node gates and a concrete user, toolchain and qualification host.
+
+**What ships with each result.** For a new capability, give someone outside
+the project a short path from a clean checkout to a useful output, including
+prerequisites, expected behavior and one actionable failure. For a performance
+claim, publish the workload, baseline, command, correctness check, result and
+limits alongside the [benchmark evidence](../benchmarks/README.md). Explain
+what changed for the caller, not just the kernel. Prefer a reproducible
+negative result to an unqualified speedup. Use installation failures, real
+integrations and recurring user requests to revise priorities.
 
 **Working rule:** one active outcome. Before starting, name the affected
 caller, the relevant [upstream mechanism](competitive-design.md), what is
@@ -83,12 +94,21 @@ in-process engine compatibility. Before a combined build, check the
 [linking, queue and destination constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine).
 A separate CUDA example answers only the first question. Preserve the
 engine's loading policy and reject unsupported bindings before submission.
+Use a qualified library for matrix products where it fits. If a custom
+operation is warranted, consider the [CUDA Rust path](cuda-rust-migration.md)
+first. Compare the full expression, not just an isolated launch.
 
-**Dense layer (Sprint 4).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
+**Embedding and local use (Sprint 4).** Move model construction out of the
+CLI behind the library entry point. Test a small downstream Rust caller
+and local generation without a listening socket. Reuse the same admission,
+generation and teardown owner as HTTP. Do not depend on the tensor trial
+for a model the engine already runs.
+
+**Dense layer (Sprint 5).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
 including a retained raw gate and conflicting scratch bindings. Decide
 what to share before extending the design to routed execution.
 
-**Model integration guard (Sprint 4).** Before adding
+**Model integration guard (Sprint 5).** Before adding
 a [prepared projection](inference-engine-design.md#authoring-a-routed-projection)
 API, check the portable [MoeBlock](../crates/ribn-models/src/layers/moe.rs)
 against an independent two-expert oracle. Its gate/up and down calls both
