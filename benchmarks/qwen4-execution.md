@@ -1,0 +1,129 @@
+# Packed Qwen4: where the reference engines differ
+
+This audit compares Ribn `74ebdd8` with the paths available to the
+[plain chat comparison](qwen4-qualification.md#seppia-chat-comparison)
+on the RTX 4090. The [latest Ribn runs](qwen4-qualification.md#grouped-expert-prefill)
+used the same client, not a simultaneous rerun of the other engines.
+Use the 225-token prompt for prefill and the 42-token counting prompt
+for decode. The short matching answers are latency controls, not proof
+of identical prompt IDs or equivalent model quality.
+
+| Warm process medians | First text, 225 tokens | Time per subsequent token |
+| --- | ---: | ---: |
+| Ribn, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
+| Seppia, 32-row chunks, graphs off | 137.00–137.23 ms | 4.48–4.52 ms |
+| Seppia, default chunks, graphs off | 31.58–31.77 ms | 4.51–4.54 ms |
+| Seppia, default chunks, graphs on | 31.59–31.74 ms | 3.88 ms |
+
+Time per token is 1,000 divided by the reported tokens/s, not the mean
+spacing of SSE events. Two gaps remain even at fixed width with graphs
+off: about **114 ms before first text** and **5.8 ms per decode token**.
+Separately, changing Seppia's chunk cap saved about 105 ms; enabling
+graphs saved about 0.64 ms/token. Neither saving transfers directly to
+Ribn. In particular, graphs alone do not explain the decode difference.
+
+## Trace the actual workload
+
+Seppia's `v0.7.0` tag resolves to `ea2a4aa69062453cefc7d5fa1efde0d4d4524f96`.
+The measured executable reported that version. This is not a reproducible
+build attestation or the older numerical oracle. Its [BUSL source](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/LICENSE)
+is a behavioral reference, not code to translate. The process reported
+63 graph replays on the counting request and a pinned 10.73 GiB host PLE
+table. By contrast, [`moe_mma` and `prefill_gemm_pin`](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/qwen4.cpp#L264-L276)
+can be set from layout and policy at initialization. They are not traces
+of the kernels used for a particular layer or width.
+
+### Before the first layer
+
+- **Prepare weights once.** The loader can [retile dense weights](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/load.cpp#L1202-L1253)
+  and [repack expert banks](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/load.cpp#L2569-L2604).
+  These have different storage costs. [Dense tiles](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/kernels/dense/dense.h#L213-L236)
+  hold 16 × 32 weights. For aligned Q5_K that costs 192 rather than 176
+  bytes per 256 weights; Q6_K costs 224 rather than 210. For Ribn's
+  [248,320 × 2,048 vocabulary](../crates/ribn-cuda/src/qwen4/block/decoder.rs)
+  that would add 26.52 MiB **if replacing** the original, not if keeping
+  both. [Expert tiles](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/kernels/common/s8tc_moe_layout.h#L30-L76)
+  instead span 16 × 256. Ribn already [prepares PLE and index projections](../crates/ribn-cuda/src/qwen4/block/projection.rs),
+  but its [Q5_K input](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+  extracts codes and scales from GGUF blocks during each forward pass.
+- **Separate embedding placement from PLE access.** Both use host tables.
+  [Ribn](../crates/ribn-cuda/src/qwen4/block/prefix.rs) gathers suffix rows
+  on the CPU into pinned staging; the measured reference gathered from
+  mapped host memory on the GPU. Its [decode preparation](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L1952-L1981)
+  still stages host embeddings and history outside replay. Measure CPU
+  gather and transfer separately before committing to pinning the table.
+
+### Through the layers
+
+- **Width selects arithmetic.** After earlier vector paths, [eligible packed
+  projections](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L58-L80)
+  at 64 or more rows can [convert weights and activations to FP8, run
+  GEMM and fall back](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L278-L381).
+  This is transient computation, not a resident FP8 checkpoint. Multiple
+  [eligible consumers](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L184-L217)
+  can share activation quantization, including the [shared expert pair](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L1590-L1609).
+  At 32 rows that FP8 path cannot explain the remaining gap. Conversely,
+  [widening Ribn's packed path](qwen4-qualification.md#wider-packed-prefill)
+  did not test this strategy. Conversion, padding, fewer layer traversals
+  and greater expert reuse change together; the 105 ms is not an FP8 estimate.
+- **GDN and attention.** The reference can overlap [beta/alpha with QKVZ](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L868-L906)
+  and [fuse decode recurrence, gating and output quantization](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L969-L1085).
+  Compare against [Ribn's recurrent launches](../crates/ribn-cuda/src/qwen4/block.rs)
+  including intermediate writes, not just the input dot. The short cases
+  do not exercise [indexed long history](../crates/ribn-cuda/src/qwen4/block/attention.rs);
+  optimizing sparse selection cannot close this particular gap.
+- **Routing.** The reference's [fused S8TC expert predicate](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/kernels/moe/s8tc.cu#L1022-L1035)
+  rejects width one. Do not attribute plain decode performance to it.
+  [Ribn groups routes](../crates/ribn-cuda/src/qwen4/routed.rs) only at 32
+  rows and keeps direct tails. [vLLM's Apache-2.0 implementation](https://github.com/vllm-project/vllm/blob/2bb0055ea8eb580baa5d77daab5cf565b9c191c7/vllm/model_executor/layers/fused_moe/fused_moe.py#L1918-L1957)
+  also considers skipping alignment for sparse assignments, but uses a
+  batch-wide heuristic with placement and format exclusions. It is not
+  evidence for a particular GGUF tile threshold.
+
+### Returning a token
+
+[Seppia's prompt head](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L2739-L2746)
+selects the last row. Subsequent [plain greedy steps](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/spec.cpp#L320-L409)
+can return one device-selected ID and still synchronize. Constraints,
+modifiers and logprobs matter. A [Q6_K top-1 path](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L1897-L1936)
+is distinct from vocabulary pruning. The logs do not identify which head ran.
+[llama.cpp (MIT)](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/src/llama-context.cpp#L2665-L2678)
+also conditions raw score transfer on sampler needs. Its [packed matrix path](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmq.cu#L406-L461)
+is a useful alternative to FP8, not proof of dispatch in the raw HTTP run.
+
+[Ribn](../crates/ribn-cuda/src/qwen4/runner.rs) copies 993,280 bytes per
+emitting row, synchronizes, rejects nonfinite values and samples on the
+host. A desktop release probe at `74ebdd8` timed just the finite check
+and `SeqStep::sample_host` with default greedy settings and no mask.
+Reuse one 248,320-element FP32 vector generated from seed 1 by wrapping
+`u32` multiply-add `(1664525, 1013904223)` per element, cast each state
+to FP32. Pass row and sequence through `black_box`, check the winner
+against an independent first-maximum scan, time eight groups of 256 calls
+and discard the first. Median **0.214 ms** per call (0.214–0.216 ms).
+This hot-buffer probe excludes allocation, transfer, waiting and head
+execution. It does not bound those costs or estimate the gain from fusion.
+
+## Experiments in order
+
+1. **Attribute before graph capture.** Interleave clean and instrumented
+   single-lane runs. Record host enqueue, stream events around the head
+   and copy, host wait and selection separately. Do not sum overlapping
+   intervals. Compare a device top-1 reduction against full logits with
+   lowest-ID ties, a nonfinite flag and host fallback for masks, reports
+   and sampling. Keep the step completion boundary. For replay, follow
+   [vLLM's address checks](https://github.com/vllm-project/vllm/blob/2bb0055ea8eb580baa5d77daab5cf565b9c191c7/vllm/compilation/cuda_graph.py#L350-L370):
+   stable lane buffers, updated device positions, separate history and
+   output modes. Replay across cancellation and slot reuse must not read
+   the prior occupant's history. Proceed only if submission is exposed.
+2. **Test layout at fixed arithmetic.** Start with one Q5_K GDN projection
+   at widths 1 and 32. Compare original blocks and a load-time layout
+   designed around Ribn's lane accesses. Require identical output bits,
+   include preparation time and peak bytes, then measure both endpoints.
+   Do not duplicate the whole bank or assume a decode win helps prefill.
+3. **Test wide execution separately.** Use the existing [64-row cuBLASLt
+   probe](qwen4_fp8.cu) and independent captures before changing chunk
+   policy. Compare packed and FP8 at equal width including conversion and
+   scratch, then the complete 225-token request. This changes numerics:
+   require independent continuation and quality evidence, not just a
+   matching first token. Keep default width, peer-independent boundaries
+   and the pressure and recovery gates until qualified.
