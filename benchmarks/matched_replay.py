@@ -130,6 +130,8 @@ def report(result, interval_ms=300):
         ],
         "transitions": [r["outcome"] for r in rows[: len(TRANSITIONS)]],
         "peer_gap_ms": rows[0].get("max_gap_ms"),
+        # A final piece may already be in flight when the long offer is sent.
+        "peer_pieces_after_long_offer": sum(t > rows[1]["sent_ms"] for t in peer),
         "long_offered_during_peer": bool(
             peer and peer[0] < rows[1]["sent_ms"] < peer[-1]
         ),

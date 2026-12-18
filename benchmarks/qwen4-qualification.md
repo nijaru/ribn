@@ -2477,6 +2477,64 @@ Warm medians were 47.17 and 47.10 ms TTFT, 49.19 and 49.37 tokens/s
 decode, 230.16 and 229.43 ms elapsed. These processes were already warm.
 The earlier llama.cpp control was not rerun.
 
+#### Packed Q6 branch mixing
+
+Compare with `ccf6555` on the same 4090. In the [block mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh),
+four lanes compute four independent gates per channel and sum the
+products pairwise before BF16 rounding. The mixer and vocabulary
+projection share Q6_K unpacking. Subtract 32 independently in each
+byte and use signed DP4A, keeping separate integer dots and rounded
+scales for each half of the group. Neither the 210-byte block stride
+nor the gate layout requires a repack.
+
+The old and new kernels matched on 65,536 BF16 mixed channels and
+1,024 synthetic vocabulary scores. The [18-prompt logit hash](#packed-gdn-input-projection)
+matched over 13,409,280 scores. The CUDA contract and all seven Gemma
+parity tests passed. Isolated runner medians (ms):
+
+| Rows | Previous | Packed Q6 |
+| --- | ---: | ---: |
+| 1 (decode) | 20.29 | 16.98 |
+| 5 | 47.47 | 45.67 |
+| 32 | 211.01 | 207.18 |
+
+Repeat the [pressure sweep](#short-batch-branch-projection). All four
+servers completed all 24 offers within the limits at 300, 275 and
+250 ms spacing. At 200 ms, one lane completed 21 and two lanes 22
+in both passes, including all five long prompts. All other offers
+were rejected. Disconnect, replacement and page recovery passed.
+
+**Check actual overlap.** The 200 ms transition offer preceded the
+peer's last piece in all eight two-lane runs. In six, only one piece
+remained and the maximum gap was 17.1–17.2 ms. In the other two,
+two pieces remained and the gap was 223.4–225.7 ms. A client timestamp
+does not establish that the runner processed both requests together.
+
+Keep those fixed offers. After each sweep, before the short control,
+run this separate earlier pair three times on the same server from
+`benchmarks/` with Python assertions enabled:
+
+```python
+from matched_replay import audit, http
+
+schedule = [(0, "peer"), (100, "long")]
+for _ in range(3):
+    result = http(schedule)
+    audit(result, schedule)
+    peer, long = result["rows"]
+    assert result["completed"] == 2
+    assert peer["arrivals_ms"][0] < long["sent_ms"] < peer["arrivals_ms"][-1]
+    print(peer["max_gap_ms"], long["end_ms"] - long["sent_ms"])
+```
+
+One lane: 17.03–17.16 ms peer gaps and 512.88–514.98 ms long latency.
+Two lanes: 222.94–223.24 ms gaps and 460.98–461.91 ms long latency.
+Six peer pieces remained after the offer in every two-lane pair.
+
+The two one-lane short HTTP controls gave warm medians of 45.27 and
+45.50 ms TTFT, 58.85 and 58.52 tokens/s decode and 198.29 and 199.30 ms
+elapsed. The previous llama.cpp short reference was not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
