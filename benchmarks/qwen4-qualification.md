@@ -2627,6 +2627,53 @@ and 62.96 tokens/s decode, 180.59 and 180.68 ms elapsed. The earlier
 llama.cpp short control was not rerun. Its different output on the
 synthetic long prompt still rules out ranking that workload.
 
+#### Eight-row GDN input tiles
+
+At `76676be` the [Q5_K input projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+unpacked the same weights for every row. Compare one, two, four and
+eight independent rows per quartet of lanes on the same RTX 4090.
+Keep each row's original integer dots, FP16 scale rounding, FMA chains
+and final addition order. For each width use 384 blocks of 128 threads
+per tile, the same synthetic bank and Q8 rows, and check all BF16
+outputs against the one-row kernel. Warm each variant once before a
+batch of 12 launches timed with CUDA events. Alternate ascending and
+descending tile widths for seven rounds and exclude the first round.
+
+| Isolated projection, 32 rows | 1 | 2 | 4 | 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Median ms per launch | 1.402 | 0.760 | 0.435 | 0.284 |
+
+Eight also won for 8, 16 and 24 rows. The [production launch](../crates/ribn-cuda/src/qwen4/block.rs)
+uses one grid row per full eight-row tile plus one per remaining
+token. It neither pads the input nor changes scheduler chunk boundaries.
+The combined kernel matched every BF16 output at each width from 1
+through 33, leaving the trailing sentinel unchanged. The [18-prompt
+logit hash](#packed-gdn-input-projection), CUDA contract and seven Gemma
+parity tests passed.
+
+| Isolated runner median | Previous | Tiled |
+| --- | ---: | ---: |
+| Decode | 15.91 ms | 15.85 ms |
+| 5 rows | 37.98 ms | 38.03 ms |
+| 32 rows | 179.84 ms | 146.18 ms |
+
+All 16 [pressure waves](#short-batch-branch-projection) completed 24/24
+train offers within the limits and recovered all pages. In the separate
+[100 ms overlap pairs](#packed-q6-branch-mixing), one lane paused for
+15.94–16.08 ms and two for 160.85–161.05 ms. After each one-lane sweep
+run the [natural control](#natural-prompt-comparison). All pieces matched.
+
+| Prompt tokens | Previous TTFT, ms | Tiled TTFT, ms |
+| --- | ---: | ---: |
+| 5 | 37.52 / 37.65 | 37.63 / 37.65 |
+| 59 | 341.05 / 340.89 | 282.22 / 282.07 |
+| 108 | 636.68 / 636.38 | 527.64 / 527.33 |
+| 192 | 1,074.48 / 1,074.00 | 873.10 / 872.79 |
+
+These are warm per-process medians, not paired cold starts. Decode
+was 62.99 and 63.01 tokens/s. The previous llama.cpp 192-token result
+remains about 6.7× faster to first text; it was not rerun here.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
