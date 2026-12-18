@@ -1958,6 +1958,55 @@ in its top 20. This shows a small winning margin, not the cause of the
 different scores. Keep the apostrophe regression check for Ribn and
 exclude this fixture from cross-engine timing comparisons.
 
+#### Seppia chat comparison
+
+Seppia v0.7.0 returned 404 for `/v1/completions`. Compare both engines
+on `/v1/chat/completions` instead. These are **not** the raw llama.cpp
+prompts above. Use the same RTX 4090, two UD-IQ4_XS shards, host embeddings,
+2,048-token context, FP8 KV, no drafter, one request at a time and a fresh
+loopback port per process. Ribn `ada8435` used the release CUDA CLI with
+`--max-requests 3 --max-concurrency 1`. Seppia executable SHA-256:
+`ea7c94f318fca2075ed8168668eab1c48d0e05151d6828006b43624f5d4c714f`.
+
+```sh
+seppia serve "$RIBN_QWEN4_SHARD" --drafter none --model-id qwen4-35b-a3b \
+  --ctx 2048 --host 127.0.0.1 --port "$port" --kv-host-budget off \
+  --quant kv=fp8 --embed-host --kv-disk off --no-qcache --no-vision
+# In another shell after readiness, for either server:
+python3 -B benchmarks/qwen4_chat_compare.py --port "$port"
+```
+
+Run the rows below in order, then in reverse with fresh processes.
+For Seppia, toggle `--no-cuda-graphs` and `--prefill-chunk 32` separately
+and together. Check each Seppia request log for `reuse=none reused=0`,
+full prefilled and generated counts and the expected decode graph mode.
+The [probe](qwen4_chat_compare.py) alternates four greedy, reasoning-off
+requests for six rounds. Discard round zero. Entries are the two process
+medians, in ms to first nonempty text except the last column.
+
+| Configuration | 42 tokens | 92 | 141 | 225 | Decode tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ribn | 123.76 / 123.82 | 250.41 / 250.54 | 390.41 / 390.40 | 606.37 / 606.54 | 91.94 / 92.07 |
+| Seppia plain | 20.35 / 20.48 | 25.52 / 25.66 | 28.99 / 29.19 | 31.59 / 31.74 | 257.74 / 257.60 |
+| No graphs | 20.33 / 20.49 | 25.59 / 25.69 | 29.09 / 29.09 | 31.58 / 31.77 | 221.80 / 220.32 |
+| Chunk 32 | 29.62 / 29.68 | 57.38 / 57.47 | 86.10 / 86.40 | 136.92 / 137.20 | 257.61 / 257.44 |
+| Both | 29.75 / 29.61 | 57.57 / 57.38 | 86.30 / 86.09 | 137.23 / 137.00 | 221.37 / 223.08 |
+
+All 240 streams matched expected text, usage and length finish. The
+42-token prompt generates a deterministic counting prefix. Seppia sent
+64 tokens in 46 nonempty text events; Ribn sent 64. Verify the first
+event is just `1`, then divide 63 by seconds from that event through
+stream completion. The other prompts stop at one token (`Green`, `g`,
+`Friday`). These check latency, not answer quality. Matching prompt
+counts do not prove identical template IDs. In an exploratory run with
+the unmodified delivery text and 32 output tokens the answers differed.
+
+At 225 tokens Seppia took 4.3× longer with 32-token chunks, yet still
+beat Ribn by 4.4×. Disabling graphs reduced its decode rate by about 14%.
+Neither effect predicts a Ribn speedup. [Seppia's published benchmarks](https://github.com/sfumato-ai/seppia#benchmarks)
+include speculative modes and [independent Strata measurements](https://github.com/adeism/qwen4-35b-a3b-rtx4090-audit/blob/main/COMPARISONS.md)
+use different contexts and MTP. Neither belongs in this plain chat table.
+
 #### Packed Q8 attention output
 
 Change only the attention output projection shared by recurrent and
