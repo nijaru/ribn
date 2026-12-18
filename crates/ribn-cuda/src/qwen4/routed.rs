@@ -145,7 +145,7 @@ impl<'a> RoutedExperts<'a> {
         } else {
             (
                 &self.prefill,
-                config(INNER / 128, ids.len(), 128),
+                config(INNER * 8 / 128, ids.len(), 128), // eight lanes per gate/up output
                 config(HIDDEN * 4 / 128, ids.len(), 128), // four lanes per down output
             )
         };

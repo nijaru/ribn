@@ -114,12 +114,14 @@ With 32-token chunks and graphs disabled Seppia still reached 221–223
 tokens/s and 137 ms. Keep the [llama.cpp control](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
 for raw prompts, not as a performance ceiling.
 
-Next measure wider fixed prefill chunks against the 32-row control.
-Check scratch and admission cost, logits across chunk boundaries and
-[peer pauses](../benchmarks/qwen4-qualification.md#paired-q4_k-prefill-down)
-before changing the default. Larger chunks alone cannot close the gap:
-retain the routed gate/up experiment at equal widths. Keep one lane by
-default and the divergent synthetic prompt as a diagnostic.
+[Wider chunks](../benchmarks/qwen4-qualification.md#wider-packed-prefill)
+barely helped with the existing packed projections and changed logits.
+Keep 32 rows and one lane by default. [Parallel IQ4_XS groups](../benchmarks/qwen4-qualification.md#parallel-iq4_xs-groups)
+cut 225-token TTFT to 491–492 ms without changing decode. Next isolate
+the cost of the dense projections at 32 rows and test a tensor-core
+path against an independent numerical control before reconsidering
+width. A wider reference switches arithmetic; merely lifting row caps
+does not reproduce it. Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

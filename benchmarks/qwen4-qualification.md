@@ -2854,6 +2854,74 @@ both one-lane processes. Warm TTFT medians were 29.88 / 29.84,
 and 192 tokens. Short decode was 93.81 / 93.72 tokens/s. The llama.cpp
 reference was not rerun.
 
+#### Wider packed prefill
+
+At `753c19e`, test the chunk-size hypothesis from the [Seppia chat
+comparison](#seppia-chat-comparison) without changing the serving default.
+In disposable release builds set the runner's fixed `CHUNK` to 32, 64,
+128 or 256 and lift only the packed MoE and routed workspace row guards
+to 256. Retain the 32-row GDN scan tiles and the existing packed projection
+dispatch. This is **not** the [64-row reference path](#dense-continuation):
+the reference uses FP8 for eligible dense projections there.
+
+For each width capture three steps of FP32 scores with one lane, using
+IDs `100 + (i * 197 + i // 19) % 30000` at lengths 1, 5, 8, 9, 31–34,
+39–41, 59, 63–66, 71–73, 92, 108, 127–129, 136, 137, 141, 192, 225,
+255–257, 265, 511–513 and 1,024. All wider variants differed from
+32-row execution on **every tested length above 32**, including changes
+to generated text. Short tails can also change which arithmetic runs.
+
+With two lanes, run four serial rounds of the chat cases, discard the
+first and take median TTFT. In three separate pairs offer the 225-token
+case 250 ms after starting the 64-output count. Device and pinned bytes
+are requested payload increases over width 32, not measured peaks.
+
+| Width | Extra device / pinned bytes | 225-token TTFT | Paired count completion |
+| ---: | ---: | ---: | ---: |
+| 32 | 0 / 0 | 606.84 ms | 1,406–1,407 ms |
+| 64 | 7,186,240 / 262,144 | 596.23 ms | 1,395–1,396 ms |
+| 128 | 21,558,720 / 786,432 | 594.84 ms | 1,393–1,398 ms |
+| 256 | 50,303,680 / 1,835,008 | rejected | not run |
+
+At 256 the first delivery response began with a space instead of
+`Friday` alone. Stop rather than rank unmatched output. The smaller
+increases saved less than 2% on the 225-token case. Do not promote
+any wider configuration or infer that wider matrix kernels cannot help.
+
+#### Parallel IQ4_XS groups
+
+Keep width 32. The [routed gate/up kernel](../crates/ribn-cuda/kernels/qwen4.cuh)
+assigns eight lanes to each output. Each lane decodes one group from
+the same 136-byte block. Broadcast the integer dots and scales in group
+order, preserving all 64 FP32 FMAs rather than summing partial results.
+
+Use the [paired down](#paired-q4_k-prefill-down) timing protocol with
+256 gate and up matrices, eight slots per token and 128 threads per block.
+Medians in ms per launch on the RTX 4090:
+
+| Schedule | 5 rows | 32 rows |
+| --- | ---: | ---: |
+| Original | 0.1507 | 0.6387 |
+| 2 / 4 lanes per integer dot | 0.0950 / 0.0648 | 0.5778 / 0.5569 |
+| 2 / 4 independent groups | 0.0774 / 0.0456 | 0.5984 / 0.3346 |
+| 8 / 16 / 32 independent groups | 0.0383 / 0.0408 / 0.0562 | 0.2325 / 0.2344 / 0.3099 |
+
+All schedules matched 20,480 and 131,072 BF16 outputs respectively.
+The selected kernel passed independent 40-layer routed captures,
+the 18-prompt logit hash, CUDA module contract and seven Gemma parity
+tests. Isolated runner medians fell from 86.00 to 69.48 ms at 32 rows
+and 30.36 to 25.71 ms at five. Decode was 10.68 versus 10.66 ms.
+
+All 16 pressure waves recovered all pages after disconnect and met
+both limits for all 24 train offers. In the 100 ms overlap pairs, peer
+gaps were 10.71–10.78 ms with one lane and 78.57–78.90 ms with two.
+After each one-lane sweep, warm [raw prompt](#natural-prompt-comparison)
+TTFT medians at 5/59/108/192 tokens were 25.25/131.98/242.42/410.62
+and 25.30/132.49/243.15/411.92 ms. The matched chat cases at
+42/92/141/225 tokens took 100.80/202.90/315.50/491.60 and
+100.93/202.89/315.61/491.27 ms. Chat decode held at 92.15 and 91.83
+tokens/s. Neither external engine was rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
