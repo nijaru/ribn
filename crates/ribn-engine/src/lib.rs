@@ -502,6 +502,8 @@ impl ServingEngine {
                     worker_metrics,
                     grammar_masks,
                 );
+                // Publish the initial arena state before a caller can observe readiness.
+                worker.update_metrics();
                 if startup.send(Ok(())).is_err() {
                     return;
                 }
