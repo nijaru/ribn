@@ -8,7 +8,7 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 ## Current execution order
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
-Measure expert reuse at 64 rows before changing grouped execution. Keep
+Verify expert reuse on native 64-row natural prompts before tuning dispatch. Keep
 serving at 32 rows. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
 
@@ -122,8 +122,9 @@ puts about 9 ms before the head and only 0.10 ms in the drained download.
 reached 105 chat tokens/s and 240 ms at 225 tokens. [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
-changes the synthetic winner. Keep serving at 32. Next measure route
-reuse at 64 and test grouping without changing the verified arithmetic.
+changes the synthetic winner. Keep serving at 32. [Fixed-route analysis](../benchmarks/qwen4-qualification.md#expert-reuse-across-64-rows)
+suggests fewer jobs with one wide plan. Capture native wide natural routes,
+then compare direct, split and whole grouping at identical arithmetic.
 Require longer natural continuations and pressure recovery before a
 serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.

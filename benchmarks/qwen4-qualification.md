@@ -3316,6 +3316,34 @@ the earlier 32-row run. This is not an equivalent-output throughput ranking.
 Wider pressure recovery, longer natural answers and external engines were
 not tested in this comparison.
 
+#### Expert reuse across 64 rows
+
+At `e4346eb` only 32-row prefill uses the [grouped path](../crates/ribn-cuda/src/qwen4/routed.rs).
+To isolate the effect of grouping width, hold the 512 selected IDs fixed
+per layer. Count each expert separately in two halves, then across all
+64 tokens. Take groups of eight followed by one group for a remainder
+of 3–7 or one direct job per remaining slot for 1–2. Report the fraction
+of slots grouped and mean jobs (groups plus direct slots) per 512 slots.
+
+| Source | Layer records | Grouped, halves → whole | Jobs, halves → whole |
+| --- | ---: | ---: | ---: |
+| Independent 64-token synthetic prefill | 40 | 81.35% → 87.55% | 164.55 → 133.07 |
+| Raw, paired narrow captures | 156 | 80.58% → 88.38% | 173.53 → 132.19 |
+| Chat, paired narrow captures | 234 | 76.55% → 85.61% | 192.76 → 147.23 |
+| Synthetic, paired narrow captures | 624 | 83.77% → 90.09% | 152.01 → 119.56 |
+| Repeated token, paired narrow captures | 156 | 94.20% → 96.60% | 99.01 → 84.86 |
+
+The first row uses the independent wide decoder's prefill expert IDs.
+For the others, pair consecutive full chunks without overlap within each
+[grouped prefill](#grouped-expert-prefill) prompt, matching layers 0–38.
+Exclude unmatched chunks and the emitting-only final layer. These are
+**not native wide routes**: FP8 projections can change expert selection.
+The natural-text estimates justify testing one 512-slot plan against
+both direct dispatch and two 256-slot plans on actual wide inputs.
+Job counts do not measure latency: the current planner compares every
+slot with every other slot, doubling comparisons versus two half plans.
+Check rank outputs and wide logits before timing uninstrumented runs.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
