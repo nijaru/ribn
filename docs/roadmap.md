@@ -93,6 +93,10 @@ engine's loading policy and reject unsupported bindings before submission.
 Use a qualified library for matrix products where it fits. If a custom
 operation is warranted, consider the [CUDA Rust path](cuda-rust-migration.md)
 first. Compare the full expression, not just an isolated launch.
+Use [cross-ecosystem baselines](tensor-design.md#compare-the-whole-program-across-ecosystems):
+start with PyTorch on the same GPU, eager and compiled where available.
+Report numerical disagreements before ranking. Rust comparisons alone
+cannot establish competitive performance.
 
 **Embedding and local use (Sprint 4).** Move model construction out of the
 CLI behind the library entry point. Test a small downstream Rust caller
