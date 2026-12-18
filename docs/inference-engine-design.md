@@ -12,8 +12,12 @@ implemented boundary see [source owners](architecture.md#source-owners) and
 
 ## Scope and success criterion
 
-Ribn aims to be a state-of-the-art Rust inference engine for local and datacenter
-workloads across model families and hardware. Judge competitiveness on the intended
+Ribn is one Rust project for running and building models. The inference
+engine is the main route to adoption. Develop the tensor framework against
+both engine workloads and programs that never generate a token. Keep them
+in one workspace while the interfaces evolve.
+
+Judge engine competitiveness on the intended
 workload: time to first token and memory footprint on a local machine, for example,
 or throughput within latency objectives under concurrent load. Initial serving
 comparisons target vLLM, SGLang and similar engines.
@@ -38,6 +42,39 @@ kernel-language migration. The qualified contiguous path is a valid initial base
 
 All v0 APIs may be replaced. Remove superseded paths rather than adding compatibility
 shims; retain correctness evidence and explicitly scoped qualified fallbacks.
+
+## Three ways to use Ribn
+
+| User task | What Ribn should provide | What the user should not have to do |
+| --- | --- | --- |
+| Run a model | CLI for local execution, inspection and serving | Write Rust, manage device buffers or start a server for local use |
+| Embed inference | Rust engine library that loads a supported model and returns a handle for generation, streaming and cancellation | Invoke the CLI, link an HTTP stack or assemble a scheduler and runner |
+| Write computation | Rust tensor operations that compose into model layers or ordinary numerical programs | Load a checkpoint, construct a request or depend on token scheduling |
+
+These are target experiences, not package names. The arrows below show
+who calls whom. HTTP is an adapter; it does not own the engine.
+
+```text
+CLI local ────────────────┐
+CLI serve → HTTP adapter ─┼─→ engine → model implementation ─┬─→ tensor operations
+Rust application ─────────┘                                 └─→ native region
+Rust numerical program ───────────────────────────────────────→ tensor operations
+```
+
+A model can combine tensor operations with a native region on the same
+device. The backend must honor the same storage, arithmetic and completion
+contracts at the join. The framework never calls up into the scheduler.
+A user who needs only tensor math should not pay for model loaders or
+networking. A user who needs only inference should not have to choose
+a tensor execution strategy.
+
+**Current gap.** The [CLI](../crates/ribn-cli/src/main.rs) has `serve`,
+`verify` and `doctor`, not a local generation command. It assembles
+model-specific loaders and runners. [ServingEngine](../crates/ribn-server/src/engine.rs)
+already serves Rust callers but lives in the HTTP package. Move construction
+behind a library entry point shared with the CLI before adding another
+frontend. A facade that still requires callers to wire device resources
+or pulls in HTTP unconditionally does not close the gap.
 
 ## Four boundaries
 
@@ -376,19 +413,31 @@ this experiment.
 
 ### Computational foundation
 
-The inference engine is the primary product. People should be able to
-embed Ribn in a Rust application or run it through the CLI or HTTP without
-learning a tensor framework. All three paths use the same runtime.
+Judge the framework by the work it saves a Rust author. Can they express
+a useful computation, compose it with another, diagnose a shape error and
+move it to another supported device without rewriting the algorithm?
+Can a backend author add an implementation without changing model code?
+A common API hiding two complete ports fails the second test.
 
-Explore a Rust tensor framework as a possible second use of that runtime's
-computational foundation. Its prospective user is a model author who wants
-to express a block once and specialize it for different devices without
-reimplementing storage management or adopting Ribn's serving stack. Judge
-the design by what that author no longer has to implement on a second
-backend. A common API that hides two complete model ports fails that test.
+Use two contrasting programs to guide the API:
 
-Keep reusable computation independent of request
-identity, token scheduling, HTTP and checkpoint naming. Start at the smallest
+- **Numerical caller:** project a batch of feature vectors, normalize
+  each row and rank against a second matrix. Reuse a transposed view and
+  keep the first result across a second call. No tokenizer or model
+  registry is involved. Check values, zero-norm policy and shape errors
+  against a small independent implementation.
+- **Model caller:** compose a gated block with a residual. A backend may
+  fuse it or use a prepared native region. The author should not have to
+  schedule scratch reuse, but must be able to specify when routes combine
+  and which precision changes are legal.
+
+Compare the same code in [existing Rust libraries](competitive-design.md#build-adopt-or-integrate).
+Prefer an adapter when it preserves these properties with less code to
+maintain. Eager evaluation, graph capture, compilation, a public memory
+planner and automatic differentiation are independent choices. None is
+a prerequisite for the first programs.
+
+Keep reusable computation independent of request identity, token scheduling, HTTP and checkpoint naming. Start at the smallest
 useful boundary: a region of computation with known inputs, outputs and
 resource needs. Keep it local until another real caller needs it. Neither a
 public tensor API nor a graph compiler is required to run a native model.
