@@ -472,13 +472,14 @@ impl<'a> Blocks<'a> {
             launch!(
                 self,
                 mix,
-                64, // One lane per branch for each of 2,048 channels.
-                rows,
-                128,
+                512, // Two warps per block, two channels per warp.
+                rows.div_ceil(16),
+                64,
                 &w.up,
                 &self.q,
                 &self.normalized,
-                &mut self.mixed
+                &mut self.mixed,
+                &i32::try_from(rows).unwrap()
             );
         }
         Ok(())

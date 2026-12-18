@@ -117,12 +117,12 @@ for raw prompts, not as a performance ceiling.
 [Wider chunks](../benchmarks/qwen4-qualification.md#wider-packed-prefill)
 barely helped with the existing packed projections and changed logits.
 Keep 32 rows and one lane by default. [Parallel IQ4_XS groups](../benchmarks/qwen4-qualification.md#parallel-iq4_xs-groups)
-and [integer tensor cores](../benchmarks/qwen4-qualification.md#q8-tensor-core-prefill)
-cut 225-token TTFT to 399 ms without changing decode. Next test reuse of
-the Q6 branch mixer weights across tokens: at 12.68 ms per instrumented
-32-row step it was the largest interval before the Q8 change. Preserve
-the two distinct half-group scales and ordered reductions. Keep the
-divergent synthetic prompt as a diagnostic.
+and integer tensor cores for [Q8 projections](../benchmarks/qwen4-qualification.md#q8-tensor-core-prefill)
+and [Q6 mixing](../benchmarks/qwen4-qualification.md#q6-tensor-core-mixing)
+cut 225-token TTFT to 314 ms and raised chat decode to 97 tokens/s.
+Next compare tensor cores against the eight-row Q5_K GDN input tile,
+including short tails and decode. Preserve the minimum correction and
+four ordered FP32 chains. Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
