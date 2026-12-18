@@ -64,24 +64,18 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: decide what a model author should write (design sprint).**
-Start with the [Qwen4 routed projection](inference-engine-design.md#computational-foundation).
-Trace gate/up, activation and down projection for one decode row and a
-prompt chunk. Sketch the same block with eager tensor calls, an explicit
-graph and a prepared region. Include today's native path as the control
-and [an existing library](competitive-design.md#build-adopt-or-integrate)
-as an alternative to building our own.
+**Next: test the [prepared projection decision](inference-engine-design.md#authoring-a-routed-projection)
+against the native path.** Use a model-local contract for packed Qwen4
+and a host fixture with the same row and routes under both arithmetic
+modes. Check against the existing reference, including rank order. Test
+a second invocation while the first result is live: either preserve both
+in charged storage or reject reuse before mutation. Compare the necessary
+bindings with [the existing CUDA test](../crates/ribn-cuda/src/qwen4/routed/tests.rs).
 
-For each sketch, show who owns packed storage, rounding, temporary views,
-scratch reuse and completion. Trace a retained output across the next
-invocation. Check the proposed split against Gemma's CUDA and Metal paths:
-what would a second backend reuse, and what would it still need to port?
-Do not assume a Qwen4 Metal implementation exists.
-
-Finish with a recommended interface or a decision to keep the current
-paths, one counterexample that rules out the strongest alternative, and
-the smallest implementation slice that could disprove the recommendation.
-No new package, compiler or benchmark campaign is needed for this decision.
+Stop if the proposal merely renames CUDA arguments or duplicates the
+reference. Keep the native interface unless the experiment removes a
+model-author responsibility without hiding storage or arithmetic.
+No public API or new planner is required.
 
 **Queued: compare direct and HTTP mixed-load tails (Sprint 4).**
 Replay the same supported prompts and arrival schedule through both
@@ -118,9 +112,8 @@ Do not enable prefix reuse without restoring the complete [hybrid state](resourc
 The 4090 result does not qualify BF16 or FP8. Use [reference probes](../benchmarks/qwen4-qualification.md#local-quantized-reference)
 for missing checks, not as standalone optimization targets.
 
-If multi-sequence work still launches serial model forwards, fix
-[physical lanes](inference-engine-design.md#two-lane-qwen4-design-test)
-before retuning scheduler policy. If executable
+[Paired decode](inference-engine-design.md#two-lane-qwen4-design-test)
+shares device work; mixed prefill and decode still serialize. If executable
 external preparation passes full state/lifetime/quality requirements
 and wins overall serving *and* integration economics, adopt it for
 its qualified scope; otherwise use model-wide native execution.
