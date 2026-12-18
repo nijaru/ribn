@@ -119,7 +119,7 @@ fn gdn_prefix() {
     };
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     for rows in [4, 33] {
         let bytes = GdnPrefix::device_bytes(rows).unwrap();
         let pinned = GdnPrefix::pinned_bytes(rows).unwrap();

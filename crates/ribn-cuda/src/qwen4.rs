@@ -1,6 +1,6 @@
 //! Packed weights and native execution components for Qwen4 UD-IQ4_XS.
 //! No serving registration or request admission.
-use cudarc::driver::{CudaSlice, CudaStream, CudaView, DriverError};
+use cudarc::driver::{CudaSlice, CudaStream, CudaView, DriverError, LaunchConfig, PushKernelArg};
 use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::shard::Shard;
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
@@ -25,7 +25,7 @@ fn upload_error(err: DriverError) -> RibnError {
     }
 }
 
-/// One allocation in GGUF byte order, with skipped tensors removed. Views
+/// One allocation in file order, with GDN inputs in CUDA tile order. Views
 /// borrow the allocation; no second host copy or per-expert allocation.
 pub struct PackedWeights {
     data: CudaSlice<u8>,
@@ -33,22 +33,70 @@ pub struct PackedWeights {
 }
 
 impl PackedWeights {
+    const ENCODED: usize = 19_561_755_136;
+    const GDN_SOURCE: usize = 12288 * 8 * 176;
+    const GDN_BYTES: usize = 12288 * 8 * 192;
+    const STRIPE: usize = Self::GDN_SOURCE / 12;
+    pub const RESIDENT_BYTES: usize = Self::ENCODED + 30 * (Self::GDN_BYTES - Self::GDN_SOURCE);
+    /// Peak upload payload, including one temporary 1,024-channel stripe.
+    pub const LOAD_BYTES: usize = Self::RESIDENT_BYTES + Self::STRIPE;
+
     /// The caller supplies the weight-only allowance after accounting for
     /// non-weight allocations. Free device memory is not an admission grant.
     pub fn load(stream: &Arc<CudaStream>, shard: &mut Shard, allowance: usize) -> Result<Self> {
-        let bytes = shard.base_weight_bytes();
+        if shard.base_weight_bytes() != Self::ENCODED {
+            return Err(RibnError::TensorFormat("unexpected Qwen4 payload".into()));
+        }
+        let bytes = Self::LOAD_BYTES;
         if bytes > allowance {
             return Err(RibnError::OutOfMemory(format!(
                 "Qwen4 packed weights need {bytes} bytes, allowance {allowance}"
             )));
         }
-        let mut data = stream.alloc_zeros::<u8>(bytes).map_err(upload_error)?;
+        let pack = stream
+            .context()
+            .load_module(crate::kernels()?)
+            .map_err(upload_error)?
+            .load_function("q4_pack_gdn")
+            .map_err(upload_error)?;
+        let mut stripe = stream
+            .alloc_zeros::<u8>(Self::STRIPE)
+            .map_err(upload_error)?;
+        let mut data = stream
+            .alloc_zeros::<u8>(Self::RESIDENT_BYTES)
+            .map_err(upload_error)?;
         let mut tensors = BTreeMap::new();
         let mut staging = vec![0u8; STAGING];
         let mut cursor = 0;
         shard.visit_base_weights(|name, len, src| {
             let start = cursor;
-            let end = start + len;
+            let gdn = name.ends_with(".attn_qkv_gate.weight");
+            let end = start + if gdn { Self::GDN_BYTES } else { len };
+            if end > data.len() || (gdn && (len != Self::GDN_SOURCE || start % 16 != 0)) {
+                return Err(RibnError::TensorFormat(format!(
+                    "invalid packed range: {name}"
+                )));
+            }
+            if gdn {
+                let buf = &mut staging[..Self::STRIPE];
+                for pos in (start..end).step_by(Self::GDN_BYTES / 12) {
+                    let mut dst = data.slice_mut(pos..pos + Self::GDN_BYTES / 12);
+                    src.read_exact(buf)?;
+                    stream.memcpy_htod(buf, &mut stripe).map_err(upload_error)?;
+                    // SAFETY: 64 threads per channel, 1,024 channels, aligned
+                    // destination of 16 tiles per eight channels. Same stream.
+                    unsafe {
+                        stream
+                            .launch_builder(&pack)
+                            .arg(&stripe)
+                            .arg(&mut dst)
+                            .launch(LaunchConfig::for_num_elems(1024 * 64))
+                            .map_err(upload_error)?;
+                    }
+                    stream.synchronize().map_err(upload_error)?;
+                }
+                cursor = end;
+            }
             while cursor < end {
                 let n = (end - cursor).min(STAGING);
                 let buf = &mut staging[..n];
@@ -63,11 +111,13 @@ impl PackedWeights {
             tensors.insert(name.to_owned(), start..end);
             Ok(())
         })?;
-        debug_assert_eq!(cursor, bytes);
+        if cursor != data.len() {
+            return Err(RibnError::TensorFormat("incomplete Qwen4 layout".into()));
+        }
         Ok(Self { data, tensors })
     }
 
-    /// Original encoded tensor, including its expert axis where present.
+    /// Resident bytes, including the expert axis or prepared GDN tiles.
     pub fn tensor(&self, name: &str) -> Result<CudaView<'_, u8>> {
         let range = self
             .tensors
@@ -93,8 +143,43 @@ mod tests {
         eprintln!("{phase}: device free {free} of {total} bytes, host {peak}");
     }
 
+    // Decode the resident bit planes independently of the device packer.
+    fn check_stripe(src: &[u8], tiles: &[u8]) {
+        use ribn_core::dtype::{f32_to_fp16, fp16_to_f32};
+        for (i, block) in src.as_chunks::<176>().0.iter().enumerate() {
+            let half = |j| fp16_to_f32(u16::from_le_bytes([block[j], block[j + 1]]));
+            for g in 0..8 {
+                let tile = &tiles[(i / 64 * 16 + i % 8 * 2 + g / 4) * 768..];
+                let lane = i / 8 % 8 * 4 + g % 4;
+                let high = &tile[512 + lane * 4..];
+                let coeff = &tile[640 + lane * 4..];
+                let (scale, min) = if g < 4 {
+                    (block[4 + g] & 63, block[8 + g] & 63)
+                } else {
+                    (
+                        (block[8 + g] & 15) | ((block[g] >> 6) << 4),
+                        (block[8 + g] >> 4) | ((block[4 + g] >> 6) << 4),
+                    )
+                };
+                assert_eq!(
+                    coeff[..2],
+                    f32_to_fp16(-half(2) * f32::from(min)).to_le_bytes()
+                );
+                assert_eq!(
+                    coeff[2..4],
+                    f32_to_fp16(half(0) * f32::from(scale)).to_le_bytes()
+                );
+                for j in 0..32 {
+                    let low = (tile[lane * 16 + j % 16] >> (4 * (j / 16))) & 15;
+                    assert_eq!(low, (block[48 + g / 2 * 32 + j] >> (4 * (g % 2))) & 15);
+                    assert_eq!((high[j / 8] >> (j % 8)) & 1, (block[16 + j] >> g) & 1);
+                }
+            }
+        }
+    }
+
     #[test]
-    #[ignore = "requires verified UD-IQ4_XS first shard and a free CUDA device with >18.22 GiB"]
+    #[ignore = "requires verified UD-IQ4_XS first shard and a free CUDA device with >18.27 GiB"]
     fn resident_base() {
         const BYTES: usize = 17_448_304_640 + 2_113_450_496;
         let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
@@ -103,11 +188,11 @@ mod tests {
         let stream = ctx.new_stream().unwrap();
         memory(&ctx, "before");
         assert!(matches!(
-            PackedWeights::load(&stream, &mut shard, BYTES - 1),
+            PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES - 1),
             Err(RibnError::OutOfMemory(_))
         ));
         let start = Instant::now();
-        let weights = PackedWeights::load(&stream, &mut shard, BYTES).unwrap();
+        let weights = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
         eprintln!("uploaded {BYTES} bytes in {:?}", start.elapsed());
         memory(&ctx, "resident");
         assert_eq!(weights.tensors.len(), 880);
@@ -119,6 +204,21 @@ mod tests {
         shard
             .visit_base_weights(|name, len, src| {
                 let tensor = weights.tensor(name)?;
+                if name.ends_with(".attn_qkv_gate.weight") {
+                    assert_eq!(tensor.len(), PackedWeights::GDN_BYTES);
+                    let n = PackedWeights::GDN_BYTES / 12;
+                    for pos in (0..tensor.len()).step_by(n) {
+                        let raw = &mut expected[..PackedWeights::STRIPE];
+                        src.read_exact(raw)?;
+                        stream
+                            .memcpy_dtoh(&tensor.slice(pos..pos + n), &mut got[..n])
+                            .unwrap();
+                        stream.synchronize().unwrap();
+                        check_stripe(raw, &got[..n]);
+                    }
+                    checked += len;
+                    return Ok(());
+                }
                 assert_eq!(tensor.len(), len);
                 for start in (0..len).step_by(STAGING) {
                     let n = STAGING.min(len - start);

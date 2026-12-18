@@ -111,7 +111,7 @@ fn dense_continuation() {
     use std::fmt::Write;
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let mut engine = prepare(&weights, 32);
     let token = |i: usize| (100 + (i * 197 + i / 19) % 30000) as u32;
     let mut a = stream.alloc_zeros(VOCAB).unwrap();
@@ -183,7 +183,7 @@ fn dense_continuation() {
 fn sparse_prefill() {
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let mut engine = Decoder::new_sparse(
         &weights,
         shard(),
@@ -325,7 +325,7 @@ fn check_index(
 fn sparse_transition() {
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let mut engine = Decoder::new_sparse(
         &weights,
         shard(),
@@ -408,7 +408,7 @@ fn sparse_transition() {
 fn greedy() {
     use ribn_core::{SamplingParams, sample_from_logits};
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let prompt = [760, 6511, 314, 9338, 369];
     let mut engine = prepare(&weights, prompt.len());
     let mut prompt_rows = stream.alloc_zeros(prompt.len() * 8192).unwrap();
@@ -444,7 +444,7 @@ fn full_decoder() {
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let mut logits = stream.alloc_zeros(VOCAB).unwrap();
     // One binding must select exact Lt layouts for shorter prompts and tails.
     let mut engine = prepare(&weights, 33);

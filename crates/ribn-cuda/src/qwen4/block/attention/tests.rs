@@ -112,7 +112,7 @@ fn hybrid_group() {
     let shard = || Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let ctx = CudaContext::new(0).unwrap();
     let stream = ctx.new_stream().unwrap();
-    let weights = PackedWeights::load(&stream, &mut shard(), 19_561_755_136).unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     for rows in [4, 33] {
         let table = HostTable::open_iq4_nl_shard(
             std::env::var_os("RIBN_PLE_SHARD").unwrap().as_ref(),

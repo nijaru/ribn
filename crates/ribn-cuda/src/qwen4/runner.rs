@@ -120,7 +120,7 @@ impl ServingPlan {
 
     /// Requested device payload, excluding allocator, driver and library overhead.
     pub fn device_bytes(self) -> Result<usize> {
-        Ok(19_561_755_136
+        Ok(PackedWeights::RESIDENT_BYTES
             + self.history.workspace()?
             + self.count() * (self.history.bytes() + Decoder::VOCAB_SIZE * 4)
             + (CHUNK + 1) * BRANCHES * 2)
@@ -148,7 +148,7 @@ impl ServingPlan {
             ));
         }
         let stream = context.new_stream().map_err(upload_error)?;
-        let weights = PackedWeights::load(&stream, &mut shard, 19_561_755_136)?;
+        let weights = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES)?;
         Ok(ServingWeights {
             plan: self,
             weights,
