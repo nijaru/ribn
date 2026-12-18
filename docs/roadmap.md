@@ -75,8 +75,18 @@ Separately probe mutation through a sibling handle: report whether a view
 is shared or isolated, not just whether it survives. Include incompatible
 inner dimensions and an invalid axis.
 Inspect the standalone dependency tree for serving dependencies. Finish
-with a runnable example and a build/adopt decision naming any unresolved
-GPU assumptions. No checkpoint, device session or kernel tuning required.
+with a runnable example and a CPU authoring decision. Do not infer CUDA
+integration from that result. No checkpoint or device session required.
+
+**GPU integration (Sprint 3).** Distinguish standalone execution from
+in-process engine compatibility. Before a combined build, check the
+[linking, queue and destination constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine).
+A separate CUDA example answers only the first question. Preserve the
+engine's loading policy and reject unsupported bindings before submission.
+
+**Dense layer (Sprint 4).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
+including a retained raw gate and conflicting scratch bindings. Decide
+what to share before extending the design to routed execution.
 
 **Model integration guard (Sprint 4).** Before adding
 a [prepared projection](inference-engine-design.md#authoring-a-routed-projection)

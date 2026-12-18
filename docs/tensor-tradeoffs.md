@@ -144,6 +144,77 @@ For Ribn, test the following handoff before exposing native interop:
    Dropping the future is not a fence. An implementation supporting only
    one queue should reject unsupported handoffs, not pretend to test them.
 
+## Can Candle execute inside the current engine?
+
+Not as a drop-in CUDA backend. This is a narrower conclusion than rejecting
+Candle for standalone computation. There are three independent obstacles.
+
+1. **Build.** [Candle 0.11.1](https://docs.rs/crate/candle-core/0.11.1/source/Cargo.toml#174)
+   requests `cudarc` with `dynamic-linking`. [Ribn](../crates/ribn-cuda/Cargo.toml)
+   selects `dynamic-loading`. For a shared 0.19.10 resolution, the combined
+   features [fail in the build script](https://docs.rs/crate/cudarc/0.19.10/source/build.rs#93).
+   Reproduced by compiling that script alone with `rustc --edition 2021`,
+   `--cfg 'feature="cuda-13020"'` and both linking features as separate
+   `--cfg` arguments. Running it panicked at line 94; the loading-only
+   control passed. This is not a full Cargo or device trial. Separate
+   builds avoid unification but do not demonstrate in-process interop.
+   Do not change the engine's deployment dependencies for a CPU example.
+2. **Queue.** Candle's [new_with_stream](https://docs.rs/crate/candle-core/0.11.1/source/src/cuda_backend/device.rs#365)
+   creates a stream, not a wrapper around the caller's stream. The helper
+   accepting an existing context and stream is private. Ribn's
+   [routed projection](../crates/ribn-cuda/src/qwen4/routed.rs) checks
+   `Arc::ptr_eq` against the stream of the loaded weights. Even the same
+   device ordinal is insufficient. The plausible reverse direction is
+   to load the native weights on Candle's exported stream from the start.
+   That changes setup ownership; it is not a transparent conversion.
+3. **Destination.** Candle's [CUDA matmul](https://docs.rs/crate/candle-core/0.11.1/source/src/cuda_backend/mod.rs#2258)
+   allocates output. [CustomOp3](https://docs.rs/crate/candle-core/0.11.1/source/src/custom_op.rs#96)
+   accepts three inputs with layouts, but returns storage and shape.
+   [Wrapping a CUDA slice](https://docs.rs/crate/candle-core/0.11.1/source/src/cuda_backend/mod.rs#1308)
+   takes an owned slice, not the projection's borrowed output. A custom
+   destination operation could work, but it would have to prove exclusive
+   writes, account for workspace and respect completion. Copying every
+   result to new storage would defeat the [prepared path](../crates/ribn-core/src/ops.rs)
+   requirement to avoid allocations during a step.
+
+Fixing any one of these does not fix the others. Reconsider direct
+integration if a supported configuration preserves deployment, the
+initialization path establishes the same queue, and a complete region can
+write into reserved storage without hidden allocations or host waits.
+
+## What should the two callers share?
+
+Start with the [dense gated layer](../crates/ribn-models/src/layers/ffn.rs),
+not the packed projection. For input `[B,H]`, gate and up weights `[I,H]`
+and down weights `[H,I]`, the author writes two projections, a gated
+activation and a down projection. The residual belongs to the caller.
+Different implementations must agree on weight orientation, activation
+(including the GELU approximation), arithmetic and output shape.
+
+| Value | Ordinary function | Current prepared implementation |
+| --- | --- | --- |
+| Input | Borrowed; still usable for the residual | Read-only binding that must survive both projections and the residual |
+| Gate and up | Independent values | Two disjoint `[B,I]` scratch ranges |
+| Activation | Logically a new value | Overwrites gate after its last original use; up dies after activation |
+| Down result | May outlive the call | Written to a caller-supplied destination |
+
+The two intermediate ranges require `2 × B × I × element_bytes` of payload,
+excluding alignment, backend workspace and output. This is a property of
+that schedule, not a lower bound. If a diagnostic also returns the raw gate,
+the overwrite becomes invalid. Preserve it separately, change the schedule,
+or reject that variant before submission. Likewise, two references to the
+same scratch range satisfy individual size checks but cannot hold both
+projections. Check range relationships where scratch is bound.
+
+**First shared implementation candidate:** validate dimensions and
+activation once when binding a layer. Keep names and checkpoint lookup in
+the model. Let ordinary operations produce values and the prepared path
+choose destinations. Compare both with a scalar function using unequal
+`H` and `I`, multiple rows and both activations. If this only shares a
+few checks, keep the two functions and share tests. If another block
+repeats the same binding and scheduling logic, evaluate a common operation
+description then. A trait mirroring every backend call is not the goal.
+
 A backend extension therefore needs a way to validate a binding, declare
 reads and writes, and keep resources through completion. Start with a
 single internal operation or whole native region. Do not standardize a
