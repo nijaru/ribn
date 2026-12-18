@@ -1,8 +1,10 @@
 //! Packed base decoder. The first group also owns embedding lookup and PLE;
 //! the remaining nine need only their private GDN and KV histories.
 use super::{
-    Blocks, GROUPS, GdnCarry, GdnPrefix, GroupState, HybridGroup, PackedWeights, attention::Kv,
-    error, sparse::Sparse,
+    Blocks, GROUPS, GdnCarry, GdnPrefix, GroupState, HybridGroup, PackedWeights,
+    attention::{AttentionOutput, Kv},
+    error,
+    sparse::Sparse,
 };
 use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 use ribn_core::{HostTable, Result, RibnError};
@@ -155,7 +157,19 @@ impl<'a> Decoder<'a> {
         branches: &mut CudaSlice<u16>,
         logits: &mut CudaSlice<f32>,
     ) -> Result<DecoderState> {
-        let [next] = self.enqueue_rows([prior], tokens, branches, [logits])?;
+        let [next] = self.enqueue_rows([prior], tokens, branches, Some([logits]))?;
+        Ok(next)
+    }
+
+    /// Advance a non-emitting prompt chunk. Scratch is not a final branch
+    /// output: only the continuation is observable after stream completion.
+    pub(in crate::qwen4) fn enqueue_prefix(
+        &mut self,
+        prior: DecoderState,
+        tokens: &[u32],
+        scratch: &mut CudaSlice<u16>,
+    ) -> Result<DecoderState> {
+        let [next] = self.enqueue_rows([prior], tokens, scratch, None)?;
         Ok(next)
     }
 
@@ -168,7 +182,7 @@ impl<'a> Decoder<'a> {
         branches: &mut CudaSlice<u16>,
         logits: [&mut CudaSlice<f32>; 2],
     ) -> Result<[DecoderState; 2]> {
-        self.enqueue_rows(prior, &tokens, branches, logits)
+        self.enqueue_rows(prior, &tokens, branches, Some(logits))
     }
 
     fn enqueue_rows<const N: usize>(
@@ -176,9 +190,9 @@ impl<'a> Decoder<'a> {
         mut prior: [DecoderState; N],
         tokens: &[u32],
         branches: &mut CudaSlice<u16>,
-        logits: [&mut CudaSlice<f32>; N],
+        logits: Option<[&mut CudaSlice<f32>; N]>,
     ) -> Result<[DecoderState; N]> {
-        if logits.iter().any(|out| {
+        if logits.iter().flatten().any(|out| {
             out.len() != VOCAB || !Arc::ptr_eq(out.stream(), &self.first.blocks().stream)
         }) {
             return Err(RibnError::InvalidArgument(
@@ -200,9 +214,14 @@ impl<'a> Decoder<'a> {
                 let start = h.position() - per_sequence;
                 (&mut h.rest[group - 1].kv, start)
             });
-            blocks.attend(group, kv, branches)?;
+            let output = if group == GROUPS - 1 && logits.is_none() {
+                AttentionOutput::HistoryOnly
+            } else {
+                AttentionOutput::Branches
+            };
+            blocks.attend(group, kv, branches, output)?;
         }
-        for (lane, out) in logits.into_iter().enumerate() {
+        for (lane, out) in logits.into_iter().flatten().enumerate() {
             let end = (lane + 1) * (branches.len() / N);
             blocks.head(&self.head, &branches.slice(end - 8192..end), out)?;
         }

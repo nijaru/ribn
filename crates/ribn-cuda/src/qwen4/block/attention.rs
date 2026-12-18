@@ -157,12 +157,19 @@ impl<'a> HybridGroup<'a> {
             0,
             histories.each_mut().map(|h| (&mut h.kv, h.position)),
             branches,
+            AttentionOutput::Branches,
         )?;
         for h in histories {
             h.position += n;
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AttentionOutput {
+    Branches,
+    HistoryOnly,
 }
 
 impl Blocks<'_> {
@@ -256,6 +263,7 @@ impl Blocks<'_> {
         group: usize,
         histories: [(&mut Kv, usize); N],
         state: &mut CudaSlice<u16>,
+        output: AttentionOutput,
     ) -> Result<()> {
         let rows = state.len() / 8192;
         let layer = group * 4 + 3;
@@ -337,6 +345,10 @@ impl Blocks<'_> {
                 if let Some(index) = &mut self.sparse {
                     index.append(group, history.index.as_mut().unwrap(), start, n, lane)?;
                 }
+                // Rotary and index append are the last writes to history.
+                if output == AttentionOutput::HistoryOnly {
+                    continue;
+                }
                 if n == 1 {
                     self.decode_attention(group, history, start, lane)?;
                 } else {
@@ -344,7 +356,10 @@ impl Blocks<'_> {
                 }
             }
         }
-        self.finish::<N>(layer, state, rows, split)
+        match output {
+            AttentionOutput::Branches => self.finish::<N>(layer, state, rows, split),
+            AttentionOutput::HistoryOnly => Ok(()),
+        }
     }
 }
 

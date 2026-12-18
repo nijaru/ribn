@@ -127,7 +127,12 @@ fn dense_continuation() {
                 writeln!(schedule, "{start}\t{n}").unwrap();
                 let tokens = (start..start + n).map(token).collect::<Vec<_>>();
                 let mut rows = stream.alloc_zeros(n * 8192).unwrap();
-                state = engine.enqueue(state, &tokens, &mut rows, scores).unwrap();
+                state = if start + n < len {
+                    engine.enqueue_prefix(state, &tokens, &mut rows)
+                } else {
+                    engine.enqueue(state, &tokens, &mut rows, scores)
+                }
+                .unwrap();
             }
             assert_eq!(
                 std::fs::read_to_string(dir.join("prefill.tsv")).unwrap(),
@@ -211,7 +216,12 @@ fn sparse_prefill() {
                 .map(|i| (100 + (i * 197 + i / 19) % 30000) as u32)
                 .collect::<Vec<_>>();
             let mut rows = stream.alloc_zeros(n * 8192).unwrap();
-            state = engine.enqueue(state, &ids, &mut rows, &mut scores).unwrap();
+            state = if start + n < prompt {
+                engine.enqueue_prefix(state, &ids, &mut rows)
+            } else {
+                engine.enqueue(state, &ids, &mut rows, &mut scores)
+            }
+            .unwrap();
             let end = start + n;
             assert_eq!(state.position(), end);
             if end > 2048 {
