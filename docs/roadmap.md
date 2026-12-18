@@ -64,18 +64,26 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: test the [prepared projection decision](inference-engine-design.md#authoring-a-routed-projection)
-against the native path.** Use a model-local contract for packed Qwen4
-and a host fixture with the same row and routes under both arithmetic
-modes. Check against the existing reference, including rank order. Test
-a second invocation while the first result is live: either preserve both
-in charged storage or reject reuse before mutation. Compare the necessary
-bindings with [the existing CUDA test](../crates/ribn-cuda/src/qwen4/routed/tests.rs).
+**Next: preserve expert identity across a gated block.** Before adding
+a [prepared projection](inference-engine-design.md#authoring-a-routed-projection)
+API, check the portable [MoeBlock](../crates/ribn-models/src/layers/moe.rs)
+against an independent two-expert oracle. Its gate/up and down calls both
+use a weighted reduction. CPU/device agreement alone cannot validate
+the placement of that reduction. This concerns the routed path, not the
+qualified dense Gemma E4B workload.
 
-Stop if the proposal merely renames CUDA arguments or duplicates the
-reference. Keep the native interface unless the experiment removes a
-model-author responsibility without hiding storage or arithmetic.
-No public API or new planner is required.
+Start with equal routes, identity down weights and (gate, up) pairs
+(1, 0) and (0, 1). Each expert contributes zero. Mixing before SwiGLU
+instead gives SiLU(0.5) × 0.5. Require the right answer with multiple
+rows, nonuniform routes and both activations. Preserve the expert axis
+through down and apply each route weight once. Account for scratch on
+each backend or reject unsupported shapes before submission.
+
+Then compare the corrected portable block with packed Qwen4. Keep
+phase-specific rounding and rank order model-local. Accept a shared
+interface only if it removes work from both callers, with explicit
+ownership when a result survives the next invocation. Otherwise retain
+separate implementations.
 
 **Queued: compare direct and HTTP mixed-load tails (Sprint 4).**
 Replay the same supported prompts and arrival schedule through both
