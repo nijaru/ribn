@@ -126,8 +126,9 @@ reduced that latency to 273 ms. [Grouped experts](../benchmarks/qwen4-qualificat
 brought it to 251 ms with chat decode near 97 tokens/s. The
 [execution audit](../benchmarks/qwen4-execution.md) still finds a 114 ms
 prefill gap at equal chunk width and about 5.8 ms/token against eager
-decode. Separate submission, head and transfer costs before graph capture;
-test load-time layout independently of wider FP8 arithmetic.
+decode. [Stream timing](../benchmarks/qwen4-execution.md#decode-attribution)
+puts about 9 ms before the head and only 0.10 ms in the drained download.
+Test load-time Q5_K layout next, independently of wider FP8 arithmetic.
 Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

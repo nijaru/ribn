@@ -103,23 +103,62 @@ and discard the first. Median **0.214 ms** per call (0.214–0.216 ms).
 This hot-buffer probe excludes allocation, transfer, waiting and head
 execution. It does not bound those costs or estimate the gain from fusion.
 
+## Decode attribution
+
+At `74ebdd8`, use the release `replay` example with `cuda,step-trace`,
+one lane, five alternating long/short pairs spaced 1,500 ms apart from
+[matched replay](qwen4-qualification.md#matched-rust-and-http-arrivals).
+Discard the first pair. Audit completions, no overlap and complete traces;
+select the 36 remaining single-row decode steps per process. Run clean,
+probe, probe, clean, then two separate drain controls. All times below
+are per-process medians in milliseconds on the RTX 4090.
+
+| Interval | Probe | Drain before copy |
+| --- | ---: | ---: |
+| Runner wall | 10.638 / 10.643 | 10.626 / 10.672 |
+| Host submission through head | 2.377 / 2.210 | 2.160 / 2.203 |
+| Extra stream wait before copy | — | 8.109 / 8.123 |
+| Host score download call and trailing event | 7.995 / 8.188 | 0.102 / 0.097 |
+| Final stream wait | 0.004 / 0.004 | 0.003 / 0.003 |
+| Host validation and selection | 0.265 / 0.246 | 0.243 / 0.231 |
+| Stream start → head entry | 8.97 / 8.98 | 8.97 / 9.04 |
+| Stream head entry → head exit | 1.29 / 1.29 | 1.29 / 1.29 |
+| Stream head exit → download end | 0.10 / 0.10 | 0.10 / 0.10 |
+
+Clean runner medians were 10.590 and 10.644 ms. Record timing-enabled
+CUDA events on the runner stream before dispatch, at `Blocks::head`
+entry, after decoder enqueue and after `clone_dtoh`. Read them after
+completion. Use host `Instant` boundaries around those calls and the
+existing synchronization and sampling. The drain control synchronizes
+immediately before `clone_dtoh`. Do not use these head labels for
+non-emitting chunks, which skip the head.
+
+The apparent 8 ms download moved into the extra wait. It was outstanding
+work, not 8 ms of transfer. Host submission overlaps device work; stream
+intervals can contain launch gaps. Neither interval isolates graph savings.
+Even removing the entire head, copy and host selection would leave about
+9 ms before the head versus 4.5 ms for the reference's **whole** eager
+step. Prioritize the body over a sampling-only change.
+
+For new implementation work, [Seppia v0.8.0's greedy entry](https://github.com/sfumato-ai/seppia/blob/348968139be8211ce9c1a151b4c6069526f70e2e/src/models/qwen4/spec.cpp#L130-L161)
+selects the graph by head and history mode, gates replay on PLE placement
+and retains device argmax for the dense fallback. Its [fused expert check](https://github.com/sfumato-ai/seppia/blob/348968139be8211ce9c1a151b4c6069526f70e2e/src/kernels/moe/s8tc_down.cu#L462-L477)
+still excludes width one. These are source observations, not v0.8.0 timings.
+
 ## Experiments in order
 
-1. **Attribute before graph capture.** Interleave clean and instrumented
-   single-lane runs. Record host enqueue, stream events around the head
-   and copy, host wait and selection separately. Do not sum overlapping
-   intervals. Compare a device top-1 reduction against full logits with
+1. **Test layout at fixed arithmetic.** Start with one Q5_K GDN projection
+   at widths 1 and 32. Compare original blocks and a load-time layout
+   designed around Ribn's lane accesses. Require identical output bits,
+   include preparation time and peak bytes, then measure both endpoints.
+   Do not duplicate the whole bank or assume a decode win helps prefill.
+2. **Keep selection and replay separable.** Compare device top-1 against full logits with
    lowest-ID ties, a nonfinite flag and host fallback for masks, reports
    and sampling. Keep the step completion boundary. For replay, follow
    [vLLM's address checks](https://github.com/vllm-project/vllm/blob/2bb0055ea8eb580baa5d77daab5cf565b9c191c7/vllm/compilation/cuda_graph.py#L350-L370):
    stable lane buffers, updated device positions, separate history and
    output modes. Replay across cancellation and slot reuse must not read
    the prior occupant's history. Proceed only if submission is exposed.
-2. **Test layout at fixed arithmetic.** Start with one Q5_K GDN projection
-   at widths 1 and 32. Compare original blocks and a load-time layout
-   designed around Ribn's lane accesses. Require identical output bits,
-   include preparation time and peak bytes, then measure both endpoints.
-   Do not duplicate the whole bank or assume a decode win helps prefill.
 3. **Test wide execution separately.** Use the existing [64-row cuBLASLt
    probe](qwen4_fp8.cu) and independent captures before changing chunk
    policy. Compare packed and FP8 at equal width including conversion and
