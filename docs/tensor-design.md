@@ -108,6 +108,34 @@ optimized region intact when decomposing it would expand packed weights,
 lose arithmetic guarantees or duplicate device storage. The first GPU
 trial must account for conversions, allocations and host waits at the join.
 
+## Compare the whole program across ecosystems
+
+Use Rust libraries to decide what to reuse. Judge the user experience and
+execution against the strongest relevant alternatives regardless of language.
+For the scoring example, the authoring baseline is:
+
+```python
+torch.nn.functional.normalize(x @ w, dim=1, eps=1e-12) @ candidates.T
+```
+
+[PyTorch normalize](https://docs.pytorch.org/docs/2.16/generated/torch.nn.functional.normalize.html)
+specifies the same denominator floor. The expression names the user's
+intent more directly than either CPU implementation. That argues for a
+composable normalization function, not a special retrieval API. A matching
+formula does not establish overflow behavior. Check extreme inputs against
+the scalar oracle separately from ordinary inputs.
+
+| Design question | Comparison | What to test |
+| --- | --- | --- |
+| Does compilation remove intermediates? | PyTorch eager versus compiled execution of the same function | Separate first call, warm reuse and a changed batch. Report materializations and synchronization, not just launch time. |
+| When is reuse allowed? | [JAX buffer donation](https://docs.jax.dev/en/latest/buffer_donation.html) | Preserve the reusable candidates and first result. Compare donated inputs only when the caller can give them up. |
+| Where does evaluation happen? | [MLX lazy evaluation](https://ml-explore.github.io/mlx/build/html/usage/lazy_evaluation.html) | On Apple, force both outputs to complete before timing ends. Distinguish graph construction from execution. |
+| When does row fusion help? | [Triton's fused softmax tutorial](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html) | Borrow the data-movement analysis, not the softmax math. Compare scaled normalization for rows that fit on chip and rows requiring multiple passes. |
+
+These are design references, not measured results or a requirement to
+install every framework. Choose a direct competitor for each performance
+claim. Match precision, input layout, observable outputs and residency.
+
 ## Build versus adopt
 
 For the CPU example, use ndarray 0.17.2 directly. Its rank-two views
