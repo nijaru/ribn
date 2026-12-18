@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from qwen4_http import post
 
 
-def chat(status=200, **options):
+def chat(status=200, *, port=18080, **options):
     body = {
         "model": "qwen4-35b-a3b",
         "messages": [{"role": "user", "content": "Reply yes."}],
@@ -14,7 +14,7 @@ def chat(status=200, **options):
         "max_tokens": 200,
         **options,
     }
-    conn = HTTPConnection("127.0.0.1", 18080, timeout=60)
+    conn = HTTPConnection("127.0.0.1", port, timeout=60)
     conn.request(
         "POST",
         "/v1/chat/completions",

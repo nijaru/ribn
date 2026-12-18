@@ -107,16 +107,19 @@ the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
-placed the pause inside the synchronous runner. The [natural prompt comparison](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
-found a larger gap at 192 tokens than on short decode. After [paired Q4_K
-prefill down](../benchmarks/qwen4-qualification.md#paired-q4_k-prefill-down),
-192-token TTFT is 510–511 ms versus the earlier llama.cpp 130 ms.
-Short decode held at 94 tokens/s versus 150. Both lane counts met
-every deadline in the spacing sweep. Keep one lane by default: in
-the 100 ms pairs two lanes paused decode for 95 ms versus 11 ms with
-one without improving long latency. Next compare lane schedules for
-the [routed gate/up projection](../benchmarks/qwen4-qualification.md#packed-q8-attention-and-rates)
-at full prefill width. Keep the divergent synthetic prompt as a diagnostic.
+placed the pause inside the synchronous runner. The [matched chat comparison](../benchmarks/qwen4-qualification.md#seppia-chat-comparison)
+puts plain Seppia ahead of Ribn on the same 4090, packed weights and FP8
+KV: 258 vs 92 tokens/s and 32 vs 606 ms to first text at 225 tokens.
+With 32-token chunks and graphs disabled Seppia still reached 221–223
+tokens/s and 137 ms. Keep the [llama.cpp control](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
+for raw prompts, not as a performance ceiling.
+
+Next measure wider fixed prefill chunks against the 32-row control.
+Check scratch and admission cost, logits across chunk boundaries and
+[peer pauses](../benchmarks/qwen4-qualification.md#paired-q4_k-prefill-down)
+before changing the default. Larger chunks alone cannot close the gap:
+retain the routed gate/up experiment at equal widths. Keep one lane by
+default and the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
