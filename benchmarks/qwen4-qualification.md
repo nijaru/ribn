@@ -1898,17 +1898,53 @@ long, four useful, with a 37.54 ms peer gap. Two lanes completed 21/24,
 four long, 17 useful, with a 278.83 ms gap. Different admitted mixes
 and a missed 250 ms gap limit preclude changing the default.
 
-**Next decode experiment.** At `5df8d0c` the same [event probes](#packed-gdn-input-projection)
+**Why test Q8 output?** At `5df8d0c` the same [event probes](#packed-gdn-input-projection)
 measured a median 9.55 ms per decode step across the 40 attention output
 projections. The [output kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 assigns one thread per output, with four FP32 chains over 128 Q8 groups.
 The pinned [llama.cpp Q8 vector dot](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/vecdotq.cuh#L876-L893)
 uses packed reads; its [dispatcher](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mm.cu#L466-L512)
 also distinguishes vector and matrix paths. This is source evidence,
-not a trace of the competing server. Test packed integer dots and
-parallel chains on the output projection alone, preserving the split
-reduction order. Check full logits and repeat this HTTP control before
-generalizing to other Q8 callers.
+not a trace of the competing server.
+
+#### Packed Q8 attention output
+
+Change only the attention output projection shared by recurrent and
+dense layers. Four lanes now own the four original FP32 chains. Each
+32-element signed dot uses eight DP4A operations. The 34-byte group
+stride precludes assuming aligned 32-bit weight loads. Keep the short
+path's two pairwise reductions and the long path's left-to-right fold,
+then round once to BF16 before updating the four residual branches.
+
+On the same 4090, compare with `c642008` using the [isolated replay and
+numerical gate](#packed-gdn-input-projection). For each split setting,
+the original and new kernels matched all 65,536 BF16 projection and
+262,144 updated state elements on 32 synthetic rows. The 18-prompt run
+reproduced the recorded SHA-256 over all 13,409,280 FP32 logits. The
+CUDA module contract and seven Gemma parity tests also passed.
+
+| Runner median | Previous | Packed Q8 output |
+| --- | ---: | ---: |
+| 32 rows | 242.63 ms | 217.92 ms |
+| 5 rows | 99.27 ms | 92.14 ms |
+| Decode | 37.73 ms | 29.51 ms |
+
+Repeat the [HTTP control](#fresh-short-http-comparison) in fresh Ribn
+processes in order short, two-lane replay, one-lane replay, short.
+First TTFT was 101.79 and 100.18 ms. Warm process medians were 91.36
+and 91.37 ms TTFT, 33.97 and 34.01 tokens/s decode, 356.30 and 356.01 ms
+elapsed. Both also passed all six isolated long checks. The preceding
+llama.cpp runs still lead by about 4.4× on short decode; they were not
+rerun here. The long cross-engine mismatch remains unresolved.
+
+| HTTP replay | Completed | Long completed | Useful | Transition peer gap | Pages recovered |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One lane | 21/24 | 5 | 15 | 29.50 ms | 1,330 |
+| Two lanes | 24/24 | 5 | 24 | 245.63 ms | 2,660 |
+
+Both passed disconnect and reuse. The two-lane run met the diagnostic
+limits, but with less than 5 ms gap margin on a single schedule.
+Repeat under varied arrival timing before considering a default change.
 
 ### Width-one decode attribution
 

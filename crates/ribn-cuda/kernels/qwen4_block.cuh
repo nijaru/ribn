@@ -221,10 +221,39 @@ extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const fl
 
 extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int split,
                                          const float *inject, BF *projection, BF *state) {
-    int row = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    // One lane per shared_dot chain. Short batches split the 128 groups
+    // in half and fold each half pairwise; long batches fold left to right.
+    int row = blockIdx.y, lane = threadIdx.x % 4;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     bank += i * 128 * 34;
     q += row * 128;
-    float v = split ? shared_dot<128,2>(bank,q) : shared_dot<128,1>(bank,q);
+    float total = 0;
+    int span = split ? 64 : 128;
+    for (int start = 0; start < 128; start += span) {
+        float acc = 0;
+#pragma unroll 4
+        for (int t = start + lane; t < start + span; t += 4) {
+            const Byte *b = bank + t * 34;
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 32; j += 4) {
+                // Q8_0 blocks have a two-byte scale and a 34-byte stride.
+                // Do not assume four-byte alignment for the packed weights.
+                int weights, values;
+                memcpy(&weights, b + 2 + j, 4);
+                memcpy(&values, q[t].values + j, 4);
+                dot = __dp4a(weights, values, dot);
+            }
+            acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+        }
+        float b = __shfl_sync(0xffffffff, acc, 1, 4);
+        float c = __shfl_sync(0xffffffff, acc, 2, 4);
+        float d = __shfl_sync(0xffffffff, acc, 3, 4);
+        if (split) total += (acc + b) + (c + d);
+        else total = acc + b + c + d;
+    }
+    if (lane != 0) return;
+    float v = rounded(total);
     projection[row * Hidden + i] = __float2bfloat16_rn(v);
     for (int b = 0; b < 4; ++b) {
         int j = (row * 4 + b) * Hidden + i;
