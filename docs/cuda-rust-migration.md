@@ -11,11 +11,11 @@ vendor and CUDA C++ kernels remain valid production choices.
 [Target design](inference-engine-design.md#backend-native-optimized-execution)
 owns that policy.
 
-The evidence and ordered gates below retain the experiment's tested conditions. They do not require completing a Rust-only backend or establish current upstream capability. Keep one authoritative production resource lifecycle, remove superseded implementations when replacements qualify, and preserve scoped fallbacks—not parallel language-defined serving engines.
-
-This experiment concerns NVIDIA; it does not select the engine's hardware breadth or reorder the product roadmap. A second real backend must test the semantic boundary for portability claims; a speculative Metal/AMD framework is not a prerequisite to this experiment or minimal serving.
-
-“Rust-first” does not require rewriting cuBLAS, qualified external kernels or the CUDA driver/compiler. Resource-owner convergence is an execution requirement, independent of device language. Removing all CUDA C++/NVRTC authoring is no longer an acceptance criterion; remove each superseded operation/path only after its chosen replacement qualifies.
+Keep one resource owner regardless of kernel language. Remove a superseded
+implementation only after its replacement qualifies. The gates below record
+specific toolchains and workloads, not current upstream capability or a
+requirement to migrate the entire backend. [Portability](tensor-design.md#what-should-be-portable)
+is a property of the caller's program, not of the NVIDIA kernel source.
 
 ## Deferred candidate (2026-09-22)
 

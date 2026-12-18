@@ -1,6 +1,8 @@
 # Ribn
 
-Ribn is an experimental Rust tensor framework and inference engine.
+Ribn is developing a portable Rust tensor framework and inference engine.
+You can run the engine today. The framework is at the standalone example
+stage, not yet a library you can depend on.
 
 - **Score feature vectors.** The [CPU example](examples/tensor-cpu/README.md)
   projects a batch of vectors and compares them with a set of candidates.

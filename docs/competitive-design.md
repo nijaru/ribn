@@ -6,9 +6,10 @@ covers the author's API. The [source comparison](tensor-tradeoffs.md)
 traces storage aliases, runtime checks and device handoffs. This document
 compares execution mechanisms.
 
-These are implementation comparisons at the linked revisions, not speed
-rankings or claims about every path in a project. Refresh the relevant source
-when a decision changes. Use the [acceptance matrix](roadmap.md#first-competitive-acceptance-matrix)
+These are alternatives, not planned dependencies. Check whether an option
+removes device-specific work from a second caller or model, including setup,
+conversions and maintenance. Refresh the linked revisions before adoption.
+Use the [acceptance matrix](roadmap.md#first-competitive-acceptance-matrix)
 for claims about performance.
 
 ## Engine decisions

@@ -5,8 +5,8 @@ Read the owner for the change at hand:
 | Question | Owner |
 | --- | --- |
 | Where is the implementation? | [Source owners](architecture.md#source-owners) and [current paths](architecture.md) |
-| What architecture and product trade-offs are intentional? | [Target design](inference-engine-design.md) |
-| How should standalone tensor code work? | [Tensor architecture review](tensor-design.md) |
+| How should a Rust function work across devices? | [Tensor framework](tensor-design.md) and [trade-offs](tensor-tradeoffs.md) |
+| What does the engine own, and where can it specialize? | [Engine design](inference-engine-design.md#four-boundaries) |
 | Which upstream implementations should we adopt or adapt? | [Competitive design review](competitive-design.md) |
 | Who owns admission, preparation, completion, memory and shutdown? | [Resource protocol](resource-protocol.md) |
 | What should ship next, and what evidence would change course? | [Roadmap](roadmap.md#current-execution-order) |
@@ -14,7 +14,8 @@ Read the owner for the change at hand:
 | How do I collect and audit evidence? | [Benchmark methodology](../benchmarks/README.md), [runtime/device gates](../benchmarks/runtime-contract.md) |
 | Is CUDA Rust a qualified replacement? | [Migration gates](cuda-rust-migration.md) |
 
-[Foundation](execution-foundation.md) and [composition](pipeline-composition.md)
+[Earlier qualification records](qualification-history.md) describe their
+original revisions. [Foundation](execution-foundation.md) and [composition](pipeline-composition.md)
 are counterexamples, not API specifications. Keep qualification data tied to its
 artifact, workload, source revision and device; the roadmap records decisions,
 not a second copy of experiment timelines.

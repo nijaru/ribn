@@ -12,10 +12,11 @@ implemented boundary see [source owners](architecture.md#source-owners) and
 
 ## Scope and success criterion
 
-Ribn is one Rust project for running and building models. The inference
-engine is the main route to adoption. Develop the tensor framework against
-both engine workloads and programs that never generate a token. Keep them
-in one workspace while the interfaces evolve.
+Ribn has two products in one workspace. The [tensor framework](tensor-design.md)
+lets Rust programs express numerical work independently of a device. The
+inference engine runs models locally and as a service. Reuse framework
+operations when they simplify model code. A backend can replace a whole
+block without changing what the model computes or how clients invoke it.
 
 Judge engine competitiveness on the intended
 workload: time to first token and memory footprint on a local machine, for example,
@@ -35,9 +36,8 @@ speedups nor a feature checklist establishes competitiveness or optimality.
 
 **Server-first** means designing for sustained concurrency, fairness, overload,
 cancellation and bounded memory. Local inference needs neither a server process
-nor IPC. CLI, Rust, Python and HTTP reuse model behavior and
-execution ownership rather than implementing separate schedulers. Minimal serving and
-competitive measurement must not wait for prefix caching, broad model coverage or a
+nor IPC. The CLI, embedded Rust and HTTP paths share one execution owner.
+Competitive measurement must not wait for prefix caching, broad model coverage or a
 kernel-language migration. The qualified contiguous path is a valid initial baseline.
 
 All v0 APIs may be replaced. Remove superseded paths rather than adding compatibility
@@ -51,9 +51,7 @@ shims; retain correctness evidence and explicitly scoped qualified fallbacks.
 | Embed inference | Rust engine library that loads a supported model and returns a handle for generation, streaming and cancellation | Invoke the CLI, link an HTTP stack or assemble a scheduler and runner |
 | Write computation | Rust tensor operations that compose into model layers or ordinary numerical programs | Load a checkpoint, construct a request or depend on token scheduling |
 
-These are three ways to use two products. The CLI and HTTP server are
-engine clients. The tensor framework is useful independently; it is not
-a mandatory layer between the engine and device code.
+These are target experiences, not a required call stack.
 
 ```text
 CLI local ────────────────┐
@@ -680,7 +678,7 @@ numerical comparison, but Python is not a mandatory production runtime.
 graph. Concrete pipelines must prove device dependencies and shared-pool downstream
 workspace progress before claiming composition support.
 
-**Hardware order.** Build for NVIDIA first, including Rust authoring,
+**Hardware order.** NVIDIA is the first performance target, including Rust authoring,
 profiling and native integration. Prefer [CUDA Rust](cuda-rust-migration.md)
 for new custom kernels when viable. Keep qualified libraries and native
 kernels where they win. Apple is the second product target for development
