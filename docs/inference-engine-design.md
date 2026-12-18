@@ -376,7 +376,18 @@ this experiment.
 
 ### Computational foundation
 
-Build the engine first. Keep reusable computation independent of request
+The inference engine is the primary product. People should be able to
+embed Ribn in a Rust application or run it through the CLI or HTTP without
+learning a tensor framework. All three paths use the same runtime.
+
+Explore a Rust tensor framework as a possible second use of that runtime's
+computational foundation. Its prospective user is a model author who wants
+to express a block once and specialize it for different devices without
+reimplementing storage management or adopting Ribn's serving stack. Judge
+the design by what that author no longer has to implement on a second
+backend. A common API that hides two complete model ports fails that test.
+
+Keep reusable computation independent of request
 identity, token scheduling, HTTP and checkpoint naming. Start at the smallest
 useful boundary: a region of computation with known inputs, outputs and
 resource needs. Keep it local until another real caller needs it. Neither a

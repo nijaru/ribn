@@ -39,6 +39,10 @@ and link the evidence. Parallel work must serve that same outcome.
 
 ### When to extract a library
 
+Explore the tensor API before deciding whether to extract code. A design
+can serve a prospective model author; a shared implementation needs actual
+callers. A public framework is a separate product decision.
+
 1. **Local implementation:** solve a concrete engine need. Use an existing
    implementation if it satisfies the [compute boundary](inference-engine-design.md#computational-foundation)
    more economically. No requirement to wrap vendor operations or replace
@@ -60,7 +64,26 @@ language or new hardware port is implied by extracting a component.
 
 ### Decision milestones
 
-**Next: compare direct and HTTP mixed-load tails (Sprint 4).**
+**Next: decide what a model author should write (design sprint).**
+Start with the [Qwen4 routed projection](inference-engine-design.md#computational-foundation).
+Trace gate/up, activation and down projection for one decode row and a
+prompt chunk. Sketch the same block with eager tensor calls, an explicit
+graph and a prepared region. Include today's native path as the control
+and [an existing library](competitive-design.md#build-adopt-or-integrate)
+as an alternative to building our own.
+
+For each sketch, show who owns packed storage, rounding, temporary views,
+scratch reuse and completion. Trace a retained output across the next
+invocation. Check the proposed split against Gemma's CUDA and Metal paths:
+what would a second backend reuse, and what would it still need to port?
+Do not assume a Qwen4 Metal implementation exists.
+
+Finish with a recommended interface or a decision to keep the current
+paths, one counterexample that rules out the strongest alternative, and
+the smallest implementation slice that could disprove the recommendation.
+No new package, compiler or benchmark campaign is needed for this decision.
+
+**Queued: compare direct and HTTP mixed-load tails (Sprint 4).**
 Replay the same supported prompts and arrival schedule through both
 paths with one and two lanes. Report rejected offers, peer inter-token
 gaps, deadline goodput and recovery separately. Distinguish time spent
