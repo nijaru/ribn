@@ -45,6 +45,15 @@ not the BLAS implementation. It cannot repair an overflowing projection.
   extreme rows, and recoverable input errors. This is not a general error
   bound, performance comparison or GPU qualification.
 
+## Shared computation
+
+[One Rust function](src/compose.rs) checks matrix shapes and composes
+matrix multiplication, scaled L2 normalization and matrix multiplication.
+The CPU adapter allocates owned products and consumes the projection.
+The CUDA adapter supplies three writable views; the projection can be
+scratch or a retained result. Only the bindings know which. The CUDA
+test also rejects a wrong-sized final output before writing the projection.
+
 ## Native CUDA control
 
 This optional test uses a [Rust PTX kernel](normalize.rs) and two

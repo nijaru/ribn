@@ -119,14 +119,22 @@ symbolic nodes but a borrowed CPU matrix and an owned result have different
 types. Do not force an input clone to make a signature uniform. The direct
 [CPU example](../examples/tensor-cpu/src/main.rs) already handles this well.
 
-**Decision for CUDA:** write the composition once above device operations.
-Keep projection and normalization inspectable as separate steps. A direct
-implementation with explicit destinations is enough for this fixed chain;
-it can choose those destinations before dispatch. Do not introduce a tape
-unless it eliminates repeated scheduling logic across different programs.
-When comparing a prepared alternative, fix the requested outputs before
-planning. A scores-only execution must not be reused for a diagnostic call
-merely because the input shapes match.
+**What survived implementation.** The [shared function](../examples/tensor-cpu/src/compose.rs)
+checks the three logical shapes and runs two products around a row
+normalization. A borrowed view need not be the type of an owned result.
+The CPU product returns an array; normalization consumes it and updates
+it in place. The [CUDA caller](../examples/tensor-cpu/src/tests/cuda.rs)
+instead binds disjoint writable views before the call. It can retain the
+raw projection simply by supplying a different destination, without
+branching inside the math or copying the projection.
+
+The private interface costs more code than the original direct functions.
+Its three ordered destinations expose the schedule: inserting another
+operation would change the binding list. That is acceptable for a fixed
+prepared chain, not for ordinary numerical authoring. Do not publish this
+trait or generalize it into an operation registry. Test the distinction
+between views, values and destinations on the gated layer before extracting
+anything. Add recording only if it removes repeated planning decisions.
 
 ## What the author can rely on
 
