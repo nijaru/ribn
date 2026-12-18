@@ -2769,6 +2769,42 @@ Short decode medians were 93.74 and 94.00 tokens/s. These results
 cover the combined changes, not isolated contributions. The previous
 llama.cpp reference was not rerun.
 
+#### Paired Q4_K prefill down
+
+At `f575023`, replacing scalar integer dots and sums with signed DP4A
+alone barely moved the 32-row runner (95.01 to 94.09 ms). Adjacent
+groups use opposite nibbles of the same 32 bytes. The [prefill kernel](../crates/ribn-cuda/kernels/qwen4.cuh)
+now reads them together and uses four lanes per output. Only integer
+sums and dots cross lanes. Each group still has two ordered FP32 FMAs
+before the final BF16 store. Decode uses a different input and is unchanged.
+
+For the schedule comparison, fill 256 packed expert matrices and
+256 slots of Q8 activations (MT19937 seed 314159), selecting expert
+`(7 * slot + slot / 8) % 256` with integer division. Use 128-thread
+blocks, 16 launches between CUDA events, seven rounds alternating
+variant order. Discard round zero. Median ms per launch on the RTX 4090:
+
+| Scalar | DP4A alone | Paired, 1 lane | 2 lanes | 4 lanes | 8 lanes |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0.394 | 0.370 | 0.260 | 0.187 | 0.165 | 0.235 |
+
+All variants matched 524,288 BF16 outputs exactly. The production
+quartet also passed the repeated-ID check, independent 40-layer
+`resident_routes` captures, 18-prompt logit hash, CUDA module contract
+and seven Gemma parity tests. In a fresh [isolated replay](#packed-gdn-input-projection)
+the 32-row median fell from 95.16 to 85.35 ms and five rows from
+31.60 to 30.11 ms. Decode was 10.72 versus 10.67 ms.
+
+All 16 [pressure waves](#short-batch-branch-projection) passed disconnect,
+page recovery and both limits for all 24 train offers. In the separate
+[100 ms pairs](#packed-q6-branch-mixing), peer gaps were 10.72–10.77 ms
+with one lane and 95.22–95.41 ms with two. Long latency was 196–199 ms
+for both. The [natural controls](#natural-prompt-comparison) matched in
+both one-lane processes. Warm TTFT medians were 29.88 / 29.84,
+163.27 / 163.03, 298.44 / 298.03 and 510.87 / 509.64 ms at 5, 59, 108
+and 192 tokens. Short decode was 93.81 / 93.72 tokens/s. The llama.cpp
+reference was not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
