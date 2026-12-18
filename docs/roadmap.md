@@ -107,10 +107,10 @@ the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
-placed the pause inside the synchronous runner: the long prompt starts
-sooner, but its 32-row chunk delays the decoder. Next isolate the cost
-of the 32-row prefill against decode and test whether a shorter execution
-interval can preserve the isolated arithmetic. Do not change chunk
+placed the pause inside the synchronous runner. The [packed input projection](../benchmarks/qwen4-qualification.md#packed-gdn-input-projection)
+cut the two-lane gap to about 279 ms, still over the 250 ms probe limit.
+Next repeat the matched HTTP gate and external control with the same
+output checks before ranking performance. Do not change chunk
 boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

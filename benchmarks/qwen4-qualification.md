@@ -2248,6 +2248,57 @@ disconnect and recovered every page. Train completions varied from 14 to
 15 of 24, including two to five long prompts. Do not rank throughput on
 these different admitted mixes.
 
+#### Packed GDN input projection
+
+At `5df8d0c`, adjacent CUDA events around [block launches](../crates/ribn-cuda/src/qwen4/block.rs)
+attributed 195.71 ms of a 399.62 ms 32-row step to the 30 GDN input
+projections combined. The next largest named interval was routed gate/up
+at 51.76 ms. Record on the execution stream, read after the existing
+step synchronization, sum per step, then take medians. Intervals include
+possible submission gaps. The uninstrumented control was 395.81 ms.
+No hardware performance counters were available.
+
+The [Q5_K input kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh) now
+assigns four lanes to each output. Each lane owns one of the original
+four FMA chains. Four packed unsigned five-bit codes fit in signed bytes;
+signed DP4A computes their integer dot product with Q8 activations and a
+second DP4A with ones computes the activation sum. Keep scale rounding,
+the two FMAs per group and final left-to-right FP32 addition before BF16
+conversion. No change to chunk size, model state or workspace.
+
+For an isolated comparison use the traced release replay above with one
+lane. Alternate the 64-token long and five-token short fixtures five times
+at 1,500 ms intervals, starting at zero. Require completion before the next
+offer, check all pieces, exclude the first pair and group by step width.
+On RTX 4090, driver 620.85.02, with no CUDA event probes:
+
+| Runner median | Previous | Four lanes per output |
+| --- | ---: | ---: |
+| 32 rows (8 steps) | 396.34 ms | 242.49 ms |
+| 5 rows (4 steps) | 118.61 ms | 99.18 ms |
+| Decode (36 steps) | 43.19 ms | 37.75 ms |
+
+For the numerical gate, compare the old and new projections on the same
+packed input (393,216 BF16 outputs matched). Separately use literal IDs
+`100 + (i * 197 + i // 19) % 30000` for prompt lengths 1, 2, 3, 5, 7, 8,
+9, 12, 15, 16, 17, 23, 31, 32, 33, 63, 64 and 65, each starting at i=0.
+Capture the full FP32 row before host sampling for three greedy outputs
+per prompt, in order, without timing this run. All 13,409,280 scores
+matched byte for byte. The concatenated little-endian SHA-256 was
+`440221ebba0cb3147e56a83976caa9851f56e88bed94daf7c3996060008d08cc`.
+This is regression evidence, not a new independent checkpoint oracle.
+
+Use embedded CUDA modules for **both** builds. An earlier comparison
+was invalid: copying executables did not isolate a mutable cubin path.
+Verify each binary contains its own module and not the other before
+comparing launch geometries.
+
+Direct matched replay in lane order 1, 2, 2, 1 with no capture code:
+one lane completed 18 of 24 train offers, four useful in each run.
+Two lanes completed 21, with 17 and 15 useful respectively. Maximum
+peer gaps were 278.9 and 278.5 ms with two lanes, still above 250 ms.
+These runs do not establish HTTP goodput or a competitive ranking.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

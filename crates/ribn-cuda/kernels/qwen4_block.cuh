@@ -112,28 +112,41 @@ extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm
     out[row * Hidden + i] = __float2bfloat16_rn(((v[0] + v[1]) + (v[2] + v[3])) * 0.25f);
 }
 
+// Four lanes own the four independent FMA chains for one Q5_K output.
+// Packed codes are in [0,31], so signed dp4a is exact with signed Q8 input.
 extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    int lane = threadIdx.x % 4, row = blockIdx.y;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     weights += i * 8 * 176;
     q += row * 64;
-    float sums[4] = {};
-    for (int t = 0; t < 64; ++t) {
+    float acc = 0;
+    for (int t = lane; t < 64; t += 4) {
         const Byte *b = weights + (t / 8) * 176;
         int g = t % 8;
         int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
         int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
         int dot = 0, sum = 0;
 #pragma unroll
-        for (int j = 0; j < 32; ++j) {
-            int low = (b[48 + 32 * (g / 2) + j] >> (4 * (g % 2))) & 15;
-            int code = low | (((b[16 + j] >> g) & 1) << 4);
-            dot += code * q[t].values[j];
-            sum += q[t].values[j];
+        for (int j = 0; j < 32; j += 4) {
+            unsigned low, high;
+            int values;
+            memcpy(&low, b + 48 + 32 * (g / 2) + j, 4);
+            memcpy(&high, b + 16 + j, 4);
+            memcpy(&values, q[t].values + j, 4);
+            int codes = ((low >> (4 * (g % 2))) & 0x0f0f0f0fu)
+                      | (((high >> g) & 0x01010101u) << 4);
+            dot = __dp4a(codes, values, dot);
+            sum = __dp4a(0x01010101, values, sum);
         }
-        float y = fmaf(-half_round(fp16(b + 2) * mn), q[t].scale * sum, sums[g % 4]);
-        sums[g % 4] = fmaf(half_round(fp16(b) * sc) * q[t].scale, float(dot), y);
+        float y = fmaf(-half_round(fp16(b + 2) * mn), q[t].scale * sum, acc);
+        acc = fmaf(half_round(fp16(b) * sc) * q[t].scale, float(dot), y);
     }
-    out[row * 12288 + i] = __float2bfloat16_rn(sums[0] + sums[1] + sums[2] + sums[3]);
+    // Preserve left-to-right FP32 addition, not a pairwise tree.
+    float total = acc;
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        total += __shfl_sync(0xffffffff, acc, j, 4);
+    if (lane == 0) out[row * 12288 + i] = __float2bfloat16_rn(total);
 }
 
 extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,

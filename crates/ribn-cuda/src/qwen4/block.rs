@@ -543,7 +543,8 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            launch!(self, input, 96, rows, 128, &w.qkv, &self.q, &mut self.qkv);
+            // 12,288 outputs × four ordered accumulation lanes per output.
+            launch!(self, input, 384, rows, 128, &w.qkv, &self.q, &mut self.qkv);
             launch!(
                 self,
                 rates,
