@@ -8,12 +8,17 @@ from unittest.mock import patch
 import qwen4_endpoint as probe
 
 
-def stream(pieces=probe.PIECES, *, separate=False, prompt_tokens=5):
+def stream(
+    pieces=probe.PIECES, *, separate=False, prompt_tokens=5, completion_tokens=10
+):
     frames = [{"choices": [{"text": piece}]} for piece in pieces]
     frames.append({"choices": [{"text": "", "finish_reason": "length"}]})
     if separate:
         frames.append({"choices": []})
-    frames[-1]["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": 10}
+    frames[-1]["usage"] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+    }
     return b"".join(
         b"data: " + json.dumps(frame).encode() + b"\n\n" for frame in frames
     )
@@ -32,6 +37,28 @@ class EndpointControl(unittest.TestCase):
             self.assertEqual(result["decode_tps"], 1)
             self.assertEqual(result["decode_ms"], [1000] * 9)
             self.assertEqual(result["elapsed_ms"], 11000)
+
+    def test_natural_first_token_requires_the_answer_and_has_no_decode_rate(self):
+        cases = probe.natural_cases()
+        self.assertEqual([len(c["ids"]) for c in cases], [59, 108, 192])
+
+        def response(case, piece):
+            data = stream([piece], prompt_tokens=len(case["ids"]), completion_tokens=1)
+            return io.BytesIO(data + b"data: [DONE]\n")
+
+        for case in cases:
+            expected = [case["answer"]]
+            with patch.object(
+                probe, "post", return_value=response(case, case["answer"])
+            ):
+                result = probe.trial(case["ids"], expected)
+            self.assertIsNone(result["decode_tps"])
+            self.assertEqual(result["decode_ms"], [])
+            with (
+                patch.object(probe, "post", return_value=response(case, " wrong")),
+                self.assertRaises(AssertionError),
+            ):
+                probe.trial(case["ids"], expected)
 
     def test_reject_incomplete_or_unequal_work(self):
         merged = [" Paris.", *probe.PIECES[2:]]
