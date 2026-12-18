@@ -348,6 +348,10 @@ async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
     use ribn_engine::{FinishReason, StreamEvent};
     let (state, _, _) = setup_with(vec![97; 2], false, 1, false);
     let engine = &state.engine;
+    let cold = engine.metrics().snapshot();
+    assert!(cold.arena_total_pages > 0);
+    assert_eq!(cold.arena_free_pages, cold.arena_total_pages);
+    assert_eq!(cold.arena_pending_free_pages, 0);
     assert!(engine.generate("hi", 0).await.is_err());
     for _ in 0..2 {
         let mut request = engine.generate("hi", 2).await.unwrap();
