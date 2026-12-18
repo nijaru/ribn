@@ -108,12 +108,13 @@ the private scoring interface.
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
 placed the pause inside the synchronous runner. The [packed input projection](../benchmarks/qwen4-qualification.md#packed-gdn-input-projection)
-cut the two-lane gap to about 279 ms, still over the 250 ms probe limit.
-The [HTTP rerun](../benchmarks/qwen4-qualification.md#fresh-short-http-comparison)
-confirmed the pause. On matched short outputs llama.cpp decoded about
-5.7× faster; the synthetic long outputs differed. Next isolate the Q8
-attention output projection and repeat the short control. Investigate
-the long divergence before using it for ranking. Do not change chunk
+cut the two-lane gap to about 279 ms. [Packed Q8 output](../benchmarks/qwen4-qualification.md#packed-q8-attention-output)
+brought it to 245.63 ms with 24/24 useful HTTP completions on one replay.
+Keep one lane by default until varied arrivals confirm the narrow margin.
+Short decode reached 34 tokens/s, still about 4.4× behind the pinned
+llama.cpp control. Next isolate routed gate/up cost on the new build.
+Investigate the long output divergence before ranking long prompts.
+Do not change chunk
 boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

@@ -347,7 +347,7 @@ impl<'a> Blocks<'a> {
             launch!(
                 self,
                 output,
-                16,
+                64, // 2,048 outputs × four accumulation lanes / 128 threads
                 rows,
                 128,
                 bank,
