@@ -22,7 +22,7 @@ one. The order below supersedes the engine-only sprint sequence.
 | --- | --- | --- |
 | 1. Framework design (reviewed) | [Authoring and ownership decisions](tensor-design.md), alternatives and failure cases. | Test value semantics and direct evaluation first. No backend or dependency selected yet. |
 | 2. CPU tensor program (verified) | [Standalone Rust example](../examples/tensor-cpu/README.md) independent of model loading and serving. | Use ndarray directly on CPU; keep Candle test-only. No new tensor wrapper. |
-| 3. NVIDIA tensor execution | Run the same expression on Linux CUDA without changing the algorithm. | Verify strided input, retained output and completion. Account for transfers, layout copies and temporary memory. Explain which operations use a library or a custom kernel and why. |
+| 3. NVIDIA tensor execution (fixed fixtures verified) | Shared scoring composition over ndarray and CUDA. | Keep explicit device bindings private. No general portability or performance claim. |
 | 4. Embedding and local CLI | Load an already supported model from Rust without HTTP, then generate locally from the CLI. | Use the existing engine, not a new model port. Check interruption, reuse, unsupported options, dependency tree and matched Rust/CLI/HTTP token IDs and stop reasons. |
 | 5. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
 | 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP on NVIDIA. | Attribute stalls before changing policy. Take one identified bottleneck through an end-to-end comparison against the [competitive matrix](#first-competitive-acceptance-matrix). Report regressions and rejected changes. |
@@ -76,44 +76,28 @@ uses ndarray for CPU computation. Candle remains an independent test
 implementation alongside the scalar reference. Both pass the retained
 output and shape checks. Neither is selected as the device runtime.
 
-**NVIDIA control (Sprint 3).** The [native Rust PTX and cuBLAS test](../examples/tensor-cpu/README.md#native-cuda-control)
-passed the fixed FP32 fixtures on RTX 4090, including retained raw
-projections, repeated batch sizes and rejection above capacity. This is
-separate device code. It does not establish shared authoring or speed.
+**NVIDIA authoring result (Sprint 3).** The [same Rust expression](../examples/tensor-cpu/src/compose.rs)
+passed on ndarray and [RTX 4090](../examples/tensor-cpu/README.md#native-cuda-control).
+Shape checks and operation order are shared. The device caller still binds
+destinations and physical layouts. Keep that interface private until a
+second workload tests whether the extra machinery pays for itself.
 
-**Next: shared authoring (Sprint 3).** Express the [same composition](tensor-design.md#what-should-be-portable)
-once for ndarray and CUDA. The missing piece is how to bind an owned
-CPU result or preallocated device destination without copying the
-inputs. Keep the choice of scratch versus retained projection visible
-to the execution owner and out of the mathematical function. Compare
-the generic call site with both existing implementations. Reject a
-wrapper that only dispatches to two complete scoring programs. Preserve
-the offset transpose, changing batches, independent normalization and
-[diagnostic output checks](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan).
-Keep [cancellation probes](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness)
-separate from the well-conditioned fixtures. No public trait or compiler
-is required.
+**Next: embedding and local use (Sprint 4).** Start with a small downstream
+Rust caller for an already supported model. Trace [CLI construction](../crates/ribn-cli/src/main.rs)
+and the [engine owner](../crates/ribn-server/src/engine.rs). Move model
+construction behind the library entry point without importing the HTTP
+adapter into the caller. Verify the normal dependency tree, then check
+generation, cancellation, reuse and drain without a listening socket.
+Use that entry point for local CLI generation and compare IDs and stop
+reasons with HTTP. Do not require migration to the tensor experiment.
 
-Distinguish standalone execution from
-in-process engine compatibility. Before a combined build, check the
-[linking, queue and destination constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine).
-A separate CUDA example answers only the first question. Preserve the
-engine's loading policy and reject unsupported bindings before submission.
-Use a qualified library for matrix products where it fits. If a custom
-operation is warranted, consider the [CUDA Rust path](cuda-rust-migration.md)
-first. Compare the full expression, not just an isolated launch.
-Use [cross-ecosystem baselines](tensor-design.md#compare-the-whole-program-across-ecosystems):
-start with the scaled PyTorch expression on the same GPU, eager and
-compiled where available. The [CPU result](../examples/tensor-cpu/README.md#pytorch-control)
-does not qualify CUDA or the default unscaled expression.
-Report numerical disagreements before ranking. Rust comparisons alone
-cannot establish competitive performance.
-
-**Embedding and local use (Sprint 4).** Move model construction out of the
-CLI behind the library entry point. Test a small downstream Rust caller
-and local generation without a listening socket. Reuse the same admission,
-generation and teardown owner as HTTP. Do not depend on the tensor trial
-for a model the engine already runs.
+**Still unqualified:** standalone CUDA execution does not settle [engine
+interop](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
+or performance. Before ranking, separate [cancellation-sensitive reductions](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness)
+from the fixed fixtures and compare the full expression with scaled
+[PyTorch](../benchmarks/tensor_scores.py) on the same GPU, eager and
+compiled where available. Keep the engine's loading policy and existing
+[CUDA Rust qualification gates](cuda-rust-migration.md).
 
 **Dense layer (Sprint 5).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
 including a retained raw gate and conflicting scratch bindings. Decide
