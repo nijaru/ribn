@@ -112,11 +112,12 @@ cut the two-lane gap to about 279 ms. [Packed Q8 output](../benchmarks/qwen4-qua
 brought it to 245.63 ms with 24/24 useful HTTP completions on one replay.
 The [shared Q8 expert](../benchmarks/qwen4-qualification.md#packed-q8-shared-expert)
 raised short decode to 49.4 tokens/s, still about 3.1× behind the pinned
-llama.cpp control. Both lane counts now meet all 24 deadlines on the
-fixed train. Keep one lane by default: the two-lane transition still
-pauses decode for 230 ms. Next refresh per-step attribution, separating
-routed prefill from shared decode, and vary arrival timing to test
-headroom. Resolve the long output difference before ranking long prompts.
+llama.cpp control. [Short-batch branch projection](../benchmarks/qwen4-qualification.md#short-batch-branch-projection)
+cut five-token TTFT to 47 ms. Both lane counts met all 24 deadlines
+at 250 ms spacing but rejected offers at 200 ms. Keep one lane by
+default: the two-lane transition still pauses decode for 230 ms.
+Next test branch mix for decode and routed gate/up for 32-row prefill
+separately. Resolve the long output difference before ranking long prompts.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

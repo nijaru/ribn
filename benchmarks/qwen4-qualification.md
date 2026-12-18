@@ -2067,9 +2067,9 @@ specific stall mechanism.
 
 ### Width-one projection qualification
 
-The [production kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
-`q4_hc_down_decode` uses the half-warp reduction above. The [block mixer](../crates/ribn-cuda/src/qwen4/block.rs)
-selects it only for one-row split projections. The vocabulary head still
+The original [half-warp kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+was qualified first on one-row split projections. The [block mixer](../crates/ribn-cuda/src/qwen4/block.rs)
+now uses it for [all short batches](#short-batch-branch-projection). The vocabulary head still
 launches 256 output threads on the original path, not 260 outputs. No
 additional tensor storage, repacking, state or pinned memory is required.
 
@@ -2421,6 +2421,61 @@ one lane completed 18 of 24 train offers, four useful in each run.
 Two lanes completed 21, with 17 and 15 useful respectively. Maximum
 peer gaps were 278.9 and 278.5 ms with two lanes, still above 250 ms.
 These runs do not establish HTTP goodput or a competitive ranking.
+
+#### Short-batch branch projection
+
+At `4d5d5c7`, repeat the [isolated replay](#packed-gdn-input-projection)
+with and without adjacent CUDA events. Median runner times for 1, 5 and
+32 rows were 20.26, 82.97 and 211.15 ms without probes versus 24.03,
+87.28 and 215.05 ms with probes. Use the instrumented intervals to
+select experiments, not to predict uninstrumented speedups.
+
+| Named interval, ms per step | Decode | 5 rows | 32 rows |
+| --- | ---: | ---: | ---: |
+| Branch mix | 4.51 | 4.43 | 16.57 |
+| GDN rates | 3.76 | 3.72 | 3.56 |
+| Routed gate/up | 1.82 | 13.78 | 51.77 |
+| GDN input | 1.54 | 6.74 | 42.13 |
+| Original down launch, including head | 0.48 | 38.29 | 37.03 |
+| Half-warp branch down | 1.15 | — | — |
+
+The branch down projection already uses 16 splits for one through eight
+rows. Dispatch the half-warp implementation by that arithmetic contract
+rather than by whether each sequence has one row. Each grid row reads
+its own quantized inputs and writes its own 256 channels and four logits.
+Do not change the 256-output vocabulary head or unsplit path.
+
+In an uninstrumented-kernel A/B replay the five-row runner median fell
+from 82.96 to 47.38 ms. Decode was 20.31 versus 20.25 ms and 32 rows
+211.07 versus 210.98 ms. The 18-prompt FP32 logit hash matched, including
+both sides of the eight-row boundary. The CUDA contract and seven Gemma
+parity tests passed.
+
+**Pressure sweep.** Use the [matched replay](#matched-rust-and-http-arrivals)
+with `--interval-ms` set to 300, 275, 250 and 200 in order. Run all four
+on one server, waiting for idle and full page recovery between waves.
+Start fresh servers with lane counts 1, 2, 2, 1; reverse the intervals
+on the last two. Repeat for each build. Only the 24 train offers change
+spacing; transition times, prompts and deadlines stay fixed.
+
+| Spacing | Previous useful, 1 lane | Previous, 2 lanes | New, 1 lane | New, 2 lanes |
+| --- | ---: | ---: | ---: | ---: |
+| 300 and 275 ms | 24/24 | 24/24 | 24/24 | 24/24 |
+| 250 ms | 22/24 | 23/24 | 24/24 | 24/24 |
+| 200 ms | 18/24 | 19–20/24 | 19/24 | 20/24 |
+
+Across all 32 waves every accepted train request met both limits; the
+rest were rejected. All transition checks passed, including disconnect
+and replacement. Dispatch lag stayed below 0.34 ms. At 200 ms the new
+one-lane runs completed five and four long prompts versus five in both
+two-lane runs. The two-lane transition still paused decode for about
+230 ms versus 20–22 ms with one. Keep one lane as default. These finite
+trains do not establish sustained capacity.
+
+After each new one-lane sweep, run the [short HTTP control](#short-endpoint-control).
+Warm medians were 47.17 and 47.10 ms TTFT, 49.19 and 49.37 tokens/s
+decode, 230.16 and 229.43 ms elapsed. These processes were already warm.
+The earlier llama.cpp control was not rerun.
 
 #### Fixed arrivals
 

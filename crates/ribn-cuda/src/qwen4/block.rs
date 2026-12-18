@@ -93,7 +93,7 @@ struct Kernels {
     quantize: CudaFunction,
     norm: CudaFunction,
     down: CudaFunction,
-    down_decode: CudaFunction,
+    down_split: CudaFunction,
     mix: CudaFunction,
     input: CudaFunction,
     rates: CudaFunction,
@@ -120,7 +120,7 @@ impl Kernels {
             quantize: get("q4_quantize")?,
             norm: get("q4_hc_norm")?,
             down: get("q4_hc_down")?,
-            down_decode: get("q4_hc_down_decode")?,
+            down_split: get("q4_hc_down_split")?,
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
             rates: get("q4_gdn_rates")?,
@@ -313,7 +313,7 @@ impl<'a> Blocks<'a> {
         }
         let rows = state.len() / 8192;
         let split = i32::from(matches!(DenseBatch::for_rows(rows), DenseBatch::Short));
-        self.mix::<N>(layer, state, rows, split, false)?;
+        self.mix(layer, state, rows, split, false)?;
         self.recurrent(layer, carries, rows, split)?;
         self.finish::<N>(layer, state, rows, split)
     }
@@ -358,7 +358,7 @@ impl<'a> Blocks<'a> {
                 &mut *state
             );
         }
-        self.mix::<N>(layer, state, rows, split, true)?;
+        self.mix(layer, state, rows, split, true)?;
         let phase = if rows == N {
             RoutedPhase::Decode
         } else {
@@ -374,7 +374,7 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    fn mix<const N: usize>(
+    fn mix(
         &mut self,
         layer: usize,
         state: &CudaSlice<u16>,
@@ -412,12 +412,12 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            if rows == N && split != 0 {
+            if split != 0 {
                 // Two half-warps per block cover exactly 260 branch outputs.
                 // The vocabulary head has only 256 and uses its own launch.
                 launch!(
                     self,
-                    down_decode,
+                    down_split,
                     130,
                     rows,
                     32,
