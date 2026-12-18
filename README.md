@@ -1,6 +1,6 @@
 # Ribn
 
-Ribn is a Rust inference engine for serving text on a single GPU. The current
+Ribn is a Rust inference engine for running text models on a single GPU. The current
 server loads the Gemma 4 text tower from local SafeTensors or, on Linux CUDA,
 [packed Qwen4](docs/serving.md#packed-qwen4) for raw completions and single-turn text chat. Linux CUDA is the
 primary performance target; macOS Metal is the local and regression backend.
@@ -22,9 +22,7 @@ It does not run a checkpoint, compare devices or measure serving speed.
 For a standalone numerical program, try the [CPU tensor example](examples/tensor-cpu/README.md).
 It scores feature vectors without loading a model or starting the engine.
 
-For generation, start with a local **Gemma 4 E4B IT BF16** directory containing
-`config.json`, `model.safetensors` and `tokenizer.json`. Keep the checkpoint's
-`generation_config.json` with it for special token IDs. Build for your host:
+For generation, build for your host:
 
 ```sh
 # Linux with the CUDA toolkit, nvcc and a supported NVIDIA GPU (target: sm_89+)
@@ -34,7 +32,26 @@ cargo build --release --locked -p ribn-cli --features cuda
 cargo build --release --locked -p ribn-cli
 ```
 
-Start a loopback server, then send a request from another terminal:
+### Generate locally
+
+On Linux CUDA, use the two [pinned Qwen4 GGUF shards](docs/serving.md#packed-qwen4)
+in order. No server is needed.
+
+```sh
+target/release/ribn generate "$RIBN_QWEN4_SHARD" --ple-shard "$RIBN_PLE_SHARD" \
+  --prompt 'The capital of France is' --max-tokens 10
+```
+
+Add `--json` for token IDs and usage. To embed the same model in Rust,
+see the [standalone application](crates/ribn-engine/examples/embedded.rs)
+and [engine guide](docs/serving.md#embed-in-rust).
+
+### Serve Gemma
+
+Use a local **Gemma 4 E4B IT BF16** directory containing `config.json`,
+`model.safetensors` and `tokenizer.json`. Keep `generation_config.json` with
+it for special token IDs. Start a loopback server, then send a request
+from another terminal:
 
 ```sh
 target/release/ribn serve /path/to/checkpoint --model-name gemma \

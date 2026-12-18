@@ -11,8 +11,16 @@ ALLOWED = {
     "ribn-models": {"ribn-core"},
     "ribn-cuda": {"ribn-core", "ribn-models"},
     "ribn-metal": {"ribn-core", "ribn-models"},
-    "ribn-server": {"ribn-core", "ribn-models"},
-    "ribn-cli": {"ribn-core", "ribn-cuda", "ribn-metal", "ribn-models", "ribn-server"},
+    "ribn-engine": {"ribn-core", "ribn-models", "ribn-cuda"},
+    "ribn-server": {"ribn-core", "ribn-engine"},
+    "ribn-cli": {
+        "ribn-core",
+        "ribn-cuda",
+        "ribn-metal",
+        "ribn-models",
+        "ribn-engine",
+        "ribn-server",
+    },
 }
 
 
@@ -44,12 +52,16 @@ def main() -> int:
     )
     inherited = workspace.get("dependencies", {})
     for name, (path, manifest) in members.items():
-        invalid = (dependency_names(manifest, inherited) & members.keys()) - ALLOWED.get(name, set())
+        dependencies = dependency_names(manifest, inherited)
+        invalid = (dependencies & members.keys()) - ALLOWED.get(name, set())
+        if name == "ribn-engine":
+            invalid |= dependencies & {"axum", "hyper", "hyper-util", "tower", "http"}
         if invalid:
             errors.append(
                 f"{path.relative_to(ROOT)}: disallowed workspace dependency: {sorted(invalid)}"
             )
     for obsolete in (
+        "crates/ribn-server/src/engine.rs",
         "crates/core/src/nvidia.rs",
         "crates/gguf/src/qwen.rs",
         "crates/cli/src/local.rs",
@@ -60,7 +72,7 @@ def main() -> int:
     ):
         if (ROOT / obsolete).exists():
             errors.append(f"{obsolete}: implementation is back in the wrong owner")
-    # The six-crate v2 workspace is the whole crate tree; a new crate must be
+    # The workspace is the whole crate tree; a new crate must be
     # added to members and to ALLOWED above, not appear unowned.
     for path in sorted((ROOT / "crates").glob("*/Cargo.toml")):
         if path.parent.name not in {m.rsplit("/", 1)[-1] for m in workspace["members"]}:

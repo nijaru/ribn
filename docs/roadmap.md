@@ -23,7 +23,7 @@ one. The order below supersedes the engine-only sprint sequence.
 | 1. Framework design (reviewed) | [Authoring and ownership decisions](tensor-design.md), alternatives and failure cases. | Test value semantics and direct evaluation first. No backend or dependency selected yet. |
 | 2. CPU tensor program (verified) | [Standalone Rust example](../examples/tensor-cpu/README.md) independent of model loading and serving. | Use ndarray directly on CPU; keep Candle test-only. No new tensor wrapper. |
 | 3. NVIDIA tensor execution (fixed fixtures verified) | Shared scoring composition over ndarray and CUDA. | Keep explicit device bindings private. No general portability or performance claim. |
-| 4. Embedding and local CLI | Load an already supported model from Rust without HTTP, then generate locally from the CLI. | Use the existing engine, not a new model port. Check interruption, reuse, unsupported options, dependency tree and matched Rust/CLI/HTTP token IDs and stop reasons. |
+| 4. Embedding and local CLI (packed Qwen4 verified) | One engine for Rust, local CLI and HTTP. | Verified interruption, reuse, input rejection and downstream dependencies. Compare only fields exposed by each adapter. |
 | 5. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
 | 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP on NVIDIA. | Attribute stalls before changing policy. Take one identified bottleneck through an end-to-end comparison against the [competitive matrix](#first-competitive-acceptance-matrix). Report regressions and rejected changes. |
 | 7. Apple development and local inference | Run the numerical example on Metal, then one supported local generation path. | Check the same application code, numerical policy, cancellation, memory use and installation on an actual Mac. State precisely which models and operations work. |
@@ -82,14 +82,11 @@ Shape checks and operation order are shared. The device caller still binds
 destinations and physical layouts. Keep that interface private until a
 second workload tests whether the extra machinery pays for itself.
 
-**Next: embedding and local use (Sprint 4).** Start with a small downstream
-Rust caller for an already supported model. Trace [CLI construction](../crates/ribn-cli/src/main.rs)
-and the [engine owner](../crates/ribn-server/src/engine.rs). Move model
-construction behind the library entry point without importing the HTTP
-adapter into the caller. Verify the normal dependency tree, then check
-generation, cancellation, reuse and drain without a listening socket.
-Use that entry point for local CLI generation and compare IDs and stop
-reasons with HTTP. Do not require migration to the tensor experiment.
+**Embedding result (Sprint 4).** [Packed Qwen4](../benchmarks/qwen4-qualification.md#embedded-and-local-generation)
+ran through a downstream Rust application without HTTP dependencies, local
+CLI and loopback serving. Rust and CLI expose sampled IDs; the HTTP check
+compares text, counts and finish reason, not IDs. Gemma still uses CLI
+construction. No framework migration was needed.
 
 **Still unqualified:** standalone CUDA execution does not settle [engine
 interop](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
@@ -99,7 +96,7 @@ from the fixed fixtures and compare the full expression with scaled
 compiled where available. Keep the engine's loading policy and existing
 [CUDA Rust qualification gates](cuda-rust-migration.md).
 
-**Dense layer (Sprint 5).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
+**Next: dense layer (Sprint 5).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
 including a retained raw gate and conflicting scratch bindings. Decide
 what to share before extending the design to routed execution.
 

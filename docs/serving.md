@@ -8,6 +8,35 @@ Use the [build and request example](../README.md#try-it) or run
 `--model-name` for a stable ID. The server accepts loopback HTTP/1 only,
 one request per connection. It has no authentication or TLS.
 
+## Embed in Rust
+
+For the [packed Qwen4 pair](#packed-qwen4) on Linux CUDA, use a path
+dependency on `crates/ribn-engine` with feature `cuda` and Tokio 1 with
+feature `rt`. The [complete application](../crates/ribn-engine/examples/embedded.rs)
+needs no HTTP libraries. From the workspace root with both shard variables set:
+
+```sh
+cargo run --release --locked -p ribn-engine --features cuda --example embedded
+```
+
+`Qwen4Options::default().load(first, second)` blocks through verification,
+upload and worker startup. Load once outside the async executor. On Tokio,
+`engine.generate(prompt, max_tokens).await?` returns a bounded greedy
+stream. Read `stream.recv().await` until `Finished` or `Failed`. Append
+all text deltas, including final text with no token ID. A slow consumer
+can receive `Finished` with reason `Cancelled`. Drop the stream to cancel
+early or release its admission slot. Reuse the engine for subsequent
+requests; `engine.drain().await?` closes admission and waits for teardown.
+
+`ribn generate FIRST --ple-shard SECOND --prompt TEXT` uses this same
+loader with one dense lane. It writes literal completion text to stdout
+without adding a newline. Ctrl-C during generation cancels and drains.
+`--json` buffers one result with `text`, `token_ids`, `finish_reason`,
+`prompt_tokens` and `completion_tokens`. The default is 64 new tokens;
+the prompt and output together must fit 2048. Use HTTP for chat, indexed
+history or Gemma. A missing or unsupported flag exits 2; a loading or
+generation error exits 1.
+
 ## Packed Qwen4
 
 On Linux CUDA (sm_89 or newer), supply the two [pinned UD-IQ4_XS

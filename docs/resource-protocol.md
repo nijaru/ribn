@@ -2,12 +2,13 @@
 
 ## Current boundary
 
-The [six-crate runtime](architecture.md) runs one synchronous step at a time.
+The [runtime](architecture.md) runs one synchronous step at a time.
 These rules govern current code; the older protocols below are design records.
 
 ### Admission and delivery
 
-The transport owns a connection until completion, disconnection or deadline.
+For HTTP, the transport owns a connection until completion, disconnection
+or deadline. Embedded callers and local generation need no connection.
 Generation separately acquires a nonblocking admission permit before blocking
 preparation. Preparation, worker state and the response stream share the
 lease; cancelling a caller cannot release capacity still held by a blocking
@@ -20,6 +21,10 @@ events and reserves two slots for final output and termination. A closed
 receiver or exhausted ordinary capacity cancels the request rather than
 blocking the worker. Retaining an unread stream holds admission even after
 execution finishes. This is a count bound, not a byte budget for the process.
+Dropping a [request stream](../crates/ribn-engine/src/lib.rs) signals cancellation.
+A final text flush has no sampled token ID. Consumers append the text but
+must not increment the token count for that event. A closed mailbox without
+a terminal event reports failure, not successful completion.
 
 Only values crossing into the execution thread must be `Send`. A worker-local
 runner may borrow an owner moved to that thread. Construction waits for
@@ -187,7 +192,7 @@ Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.r
 
 **Scope break:** the remainder records the pre-rewrite architecture and
 proposals. References to current code, accepted APIs and qualification below
-apply only to their original revisions. In particular, the six-crate runtime
+apply only to their original revisions. In particular, the current runtime
 does not implement the old driver, snapshot replacement, encoder lifecycle,
 distributed submission or overlapping execution.
 

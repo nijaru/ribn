@@ -1,6 +1,6 @@
 # Runtime architecture
 
-The six-crate workspace serves one prepared model per process. One worker
+The workspace runs one prepared model per engine. One worker
 owns logical progress and one synchronous runner owns physical execution.
 The HTTP runtime never drives device work directly.
 
@@ -8,8 +8,9 @@ The HTTP runtime never drives device work directly.
 
 | Owner | Responsibility |
 | --- | --- |
-| [ribn-cli](../crates/ribn-cli/src/main.rs) | Parse limits, open the local snapshot, select the platform runner, assemble the service. The [tokenizer bridge](../crates/ribn-cli/src/tokenizer.rs) handles Gemma token IDs and turn formatting. |
-| [ribn-server](../crates/ribn-server/src) | HTTP lifetimes in `router.rs`, wire formats in `api.rs`, admission, blocking preparation, execution thread, delivery and drain in `engine.rs`. |
+| [ribn-cli](../crates/ribn-cli/src/main.rs) | Parse flags, stream local completions and assemble the service. Gemma loading and platform selection remain here. The [tokenizer bridge](../crates/ribn-cli/src/tokenizer.rs) handles Gemma token IDs and turn formatting. |
+| [ribn-engine](../crates/ribn-engine/src/lib.rs) | Admission, blocking preparation, execution thread, response streams and drain. [Packed Qwen4 loading](../crates/ribn-engine/src/qwen4.rs) is shared by local and HTTP callers. |
+| [ribn-server](../crates/ribn-server/src) | HTTP lifetimes in `router.rs` and wire formats in `api.rs`. Depends on the engine, never the reverse. |
 | [ribn-core](../crates/ribn-core/src) | Logical scheduling, state layouts, page ownership, radix reuse, step contracts, shared sampling and CPU reference operations. |
 | [ribn-models](../crates/ribn-models/src) | Checkpoint inspection, model-specific preparation and forward execution, CPU oracle runner. |
 | [ribn-cuda](../crates/ribn-cuda/src) | Linux device binding, streaming uploads, CUDA launches, graph reuse, sampling and readback. |
@@ -21,7 +22,7 @@ The HTTP runtime never drives device work directly.
    validates the text tensor inventory, context and capacity. It runs the
    forward buffer allocation logic against a sizing cursor. CUDA streams the
    selected weights; Metal binds a filtered host store.
-2. The server reserves admission before tokenization and grammar compilation.
+2. The engine reserves admission before tokenization and grammar compilation.
    The worker takes prepared commands and enqueues validated token prompts.
 3. The [scheduler](../crates/ribn-core/src/scheduler.rs) budgets decode first,
    then continuing prefills and new work. It ranks waiting requests by reusable

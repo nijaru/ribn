@@ -12,16 +12,17 @@ name = "ribn"
 path = "src/main.rs"
 
 [features]
-cuda = ["dep:ribn-cuda", "ribn-cuda/cuda"]
+cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "ribn-engine/cuda"]
 
 [dependencies]
 ribn-core = { path = "../ribn-core" }
 ribn-cuda = { path = "../ribn-cuda", optional = true }
 ribn-models = { path = "../ribn-models" }
+ribn-engine = { path = "../ribn-engine" }
 ribn-server = { path = "../ribn-server" }
 serde_json.workspace = true
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ribn-metal = { path = "../ribn-metal" }

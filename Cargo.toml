@@ -4,6 +4,7 @@ members = [
     "crates/ribn-models",
     "crates/ribn-cuda",
     "crates/ribn-metal",
+    "crates/ribn-engine",
     "crates/ribn-server",
     "crates/ribn-cli",
 ]
