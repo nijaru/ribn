@@ -62,14 +62,18 @@ Choose its implementation separately from its packaging.
 
 **Next: CPU tensor authoring (Sprint 2).** Write the [score function](tensor-design.md#start-with-a-program-not-an-operator-inventory)
 in plain Rust as an independent loop oracle and in Candle without a Ribn
-wrapper. Record the resolved versions and run instructions. Try Burn's
+wrapper. Start with Candle 0.11.1 to match the [source review](tensor-tradeoffs.md).
+Record the resolved versions and run instructions. Try Burn's
 ranked alternative if rank checks drive the decision. Compare the smallest
 Ribn implementation only where the existing option leaves a concrete gap.
 
-Use rectangular matrices with distinct extents, a zero row and a second
-batch size. Drop the original candidate handle after transposing, keep the
-first result through the second call, and check both full matrices against
-the oracle. Include incompatible inner dimensions and an invalid axis.
+Use a rectangular projection, a zero row, then a square projection with
+unequal row norms. Transpose a candidate submatrix at a nonzero offset
+between sentinel rows. Drop its original handle, keep the first result
+through the second call and compare both full matrices to the oracle.
+Separately probe mutation through a sibling handle: report whether a view
+is shared or isolated, not just whether it survives. Include incompatible
+inner dimensions and an invalid axis.
 Inspect the standalone dependency tree for serving dependencies. Finish
 with a runnable example and a build/adopt decision naming any unresolved
 GPU assumptions. No checkpoint, device session or kernel tuning required.

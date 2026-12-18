@@ -14,6 +14,11 @@ implementation. Neither should have to know about requests, token positions,
 HTTP or a particular GPU. The [engine](inference-engine-design.md#three-ways-to-use-ribn)
 remains usable without either authoring experience.
 
+The [source review](tensor-tradeoffs.md) tests those choices against
+aliasing, invalid shapes, graph rewrites and asynchronous device reuse.
+The key distinction is between keeping storage alive, keeping its contents
+stable and knowing when the device has finished with it.
+
 ## Start with a program, not an operator inventory
 
 A retrieval application projects feature rows `X[B,D]` with `W[D,H]`,
@@ -25,7 +30,7 @@ This is a numerical program, not a special retrieval operator. Illustrative Rust
 fn scores(x: &Tensor, w: &Tensor, candidates_t: &Tensor) -> Result<Tensor> {
     let projected = x.matmul(w)?;
     let norm = projected.square()?.sum_keepdim(1)?.sqrt()?;
-    let rows = projected.div(&norm.maximum_scalar(1e-12)?)?;
+    let rows = projected.broadcast_div(&norm.maximum_scalar(1e-12)?)?;
     rows.matmul(candidates_t)
 }
 
@@ -34,6 +39,7 @@ let a = scores(&first, &weights, &candidates_t)?;
 let b = scores(&second, &weights, &candidates_t)?;
 ```
 
+Use rank-two products and explicit broadcasting along the feature axis.
 The caller chooses the denominator floor, so a zero row stays zero. The
 framework supplies reduction and broadcasting, not a hidden normalization
 policy. Compare the full score matrices; ranking can stay with the caller.
@@ -106,9 +112,9 @@ covers fusion, replay and external execution.
 
 | Alternative | What it gives the caller | Deciding test |
 | --- | --- | --- |
-| [Candle Tensor](https://docs.rs/candle-core/latest/candle_core/struct.Tensor.html) | Fallible tensor operations with runtime shapes and device support. Closest starting point. | Try the example unwrapped. If its views, errors and device interop suffice, use it directly rather than re-exporting the same methods. |
-| [Burn Tensor](https://docs.rs/burn/latest/burn/tensor/struct.Tensor.html) | Rank in the Rust type. A useful alternative to dynamic rank. | Compare a rank-two function, a reduction retaining rank and dimensions read at runtime. Count checks actually removed, not just type annotations. |
-| [ndarray](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html) and [faer](https://docs.rs/faer/latest/faer/) | Owned arrays, borrowed views and established CPU linear algebra. | Prefer existing CPU math if it handles the required strides. A borrowed matrix view alone cannot carry asynchronous device ownership. |
+| [Candle Tensor](https://docs.rs/candle-core/0.11.1/candle_core/struct.Tensor.html) | Fallible tensor operations with runtime shapes and device support. Closest starting point. | Try the example unwrapped. Check [mutation through sibling handles](tensor-tradeoffs.md#can-a-retained-view-change) before promising immutable results. Do not re-export the same methods. |
+| [Burn Tensor](https://docs.rs/burn/0.22.1/burn/tensor/struct.Tensor.html) | Rank in the Rust type. A useful alternative to dynamic rank. | Compare a rank-two function, a reduction retaining rank and dimensions read at runtime. Count checks actually removed, not just type annotations. |
+| [ndarray](https://docs.rs/ndarray/0.17.2/ndarray/struct.ArrayBase.html) and [faer](https://docs.rs/faer/0.24.4/faer/) | Owned arrays, borrowed views and established CPU linear algebra. | Prefer existing CPU math if it handles the required strides. A borrowed matrix view alone cannot carry asynchronous device ownership. |
 | [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
 | Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
 
