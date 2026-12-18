@@ -97,6 +97,37 @@ machinery, drop the proposed Ribn abstraction. Do not freeze a public
 trait until a second, different computation can be expressed without
 adding workload-specific methods.
 
+## Where preparation belongs
+
+The same Rust function can express direct evaluation and recording. A
+[small host experiment](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan)
+tested this shape, with `Rows` standing for just the two operations below:
+
+```rust
+fn scores<T: Rows>(x: &T, w: &T, c: &T, keep: bool)
+    -> Result<(T, Option<T>), &'static str>
+{
+    let p = x.mm(w)?;
+    let y = p.norm().mm(c)?;
+    Ok((y, keep.then_some(p)))
+}
+```
+
+This is a test of expressibility, not the public error type or a proposed
+universal tensor trait. In particular, a single `T` is convenient for
+symbolic nodes but a borrowed CPU matrix and an owned result have different
+types. Do not force an input clone to make a signature uniform. The direct
+[CPU example](../examples/tensor-cpu/src/main.rs) already handles this well.
+
+**Decision for CUDA:** write the composition once above device operations.
+Keep projection and normalization inspectable as separate steps. A direct
+implementation with explicit destinations is enough for this fixed chain;
+it can choose those destinations before dispatch. Do not introduce a tape
+unless it eliminates repeated scheduling logic across different programs.
+When comparing a prepared alternative, fix the requested outputs before
+planning. A scores-only execution must not be reused for a diagnostic call
+merely because the input shapes match.
+
 ## What the author can rely on
 
 | Question | First choice | Why and when to revisit |

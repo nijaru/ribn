@@ -154,6 +154,75 @@ If whole-region reuse matters, compare a prepared region with a compiler.
 Do not expose three execution modes up front. A lazy API is not required
 for asynchronous submission, and a graph does not make all rewrites legal.
 
+## Can one Rust function also describe a plan?
+
+A disposable Rust 1.100.1 probe ran the [same function](tensor-design.md#where-preparation-belongs)
+on owned CPU matrices and on symbolic handles recording two matrix
+products and a normalization. It recorded once per requested output set
+and replayed batches of two rows then one, retaining the first result.
+Both evaluators used the same scalar math. This tests scheduling, not
+numerical independence, CUDA performance or allocation-free execution.
+
+Name the values `P = XW`, `Q = normalize(P)`, `Y = QCᵀ`. A naive planner
+counted only later operations as readers. It moved the private projected
+matrix into normalization at its apparent last use. Both calls still
+produced the expected scores. The diagnostic call lost its other output.
+
+| Requested results | Can Q overwrite P in this schedule? | Probe result after accounting for outputs |
+| --- | --- | --- |
+| Y | Yes, P is private and dead after normalization. | Moved storage; no projection clone. |
+| Y and P | No, returning P is a use after normalization. | Cloned once for Q and preserved P. |
+
+The clone was a property of the prototype, not a requirement. A prepared
+implementation can project directly into the requested raw output and
+normalize into a separate scratch range. For FP32, these two matrices
+then occupy `2 × B × H × 4` bytes while both are live, plus any separate
+workspaces. A fused consumer might avoid materializing Q. For this simple
+chain the following rule suffices:
+
+1. Treat requested results as reads at function exit. Account for later
+   reads through views of the same storage, not just identical node IDs.
+2. Overwrite only a private, writable range after its last conflicting
+   read, and only for an operation supporting that exact overlap.
+3. Otherwise bind a disjoint destination or reject before submission.
+   A second invocation still cannot use a previous live output as scratch.
+
+This is narrower than [MLIR bufferization](https://mlir.llvm.org/docs/Bufferization/):
+the probe had no arbitrary views, asynchronous readers or alias analysis.
+A direct routine can implement the same decision with two bindings. A
+general planner has not earned its cost here.
+
+### Recording is a separate scope
+
+Two independent recorders both assigned input ID zero. A bare integer
+would have accepted a foreign operand. A runtime recorder identity check
+rejected the mix. A second compile-only probe used a private constructor,
+an invariant lifetime on both recorder and node, and a higher-ranked entry:
+
+```rust
+struct Scope<'s>(PhantomData<fn(&'s ()) -> &'s ()>);
+struct Node<'s>(PhantomData<fn(&'s ()) -> &'s ()>);
+fn record<R>(f: impl for<'s> FnOnce(Scope<'s>) -> R) -> R {
+    f(Scope(PhantomData))
+}
+```
+
+With `input(&self) -> Node<'s>` and `finish(self, Node<'s>) -> usize`
+on `Scope<'s>`, finishing a local node compiled. Returning the node from
+`record` failed the lifetime check and finishing a nested recorder's node
+in the outer scope failed with E0521. This addresses a class of
+[tracer leaks](https://docs.jax.dev/en/latest/errors.html#jax.errors.UnexpectedTracerError)
+without putting lifetimes on ordinary owned results. It does not prove
+that a plan can bind any runtime buffer or that device work has completed.
+
+Finally, a recorded Rust branch reflects the value observed at recording
+time. A batch-dependent fast path traced at `B=1` is not valid at `B=2`
+without a guard or both paths represented. The probe could change batches
+because it had no such branch. As in [PyTorch export](https://docs.pytorch.org/docs/2.16/user_guide/torch_compiler/export/api_reference.html),
+state the allowed shape range. Test the boundary and the first rejected
+size before claiming dynamic reuse. Do not silently record a new plan
+inside an admitted engine step.
+
 ## What should a native operation replace?
 
 A fused implementation should replace **a meaning**, not just a familiar
