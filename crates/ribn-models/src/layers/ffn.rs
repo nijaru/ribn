@@ -1,10 +1,10 @@
 //! Gated feed-forward layers (`GeGLU` and `SwiGLU`).
 
-use ribn_core::{DType, Result, RibnError, ScratchSlice, TensorView, TensorViewMut};
+use ribn_core::{BufferRef, DType, Result, RibnError, ScratchSlice, TensorView, TensorViewMut};
 
-use crate::layers::{LayerCtx, scratch_slice, view, view_mut};
+use crate::layers::{LayerCtx, view, view_mut};
 
-/// Gated activation applied between the fused gate/up projection and the down projection.
+/// Gated activation applied between the gate/up projections and the down projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum GatedActivation {
     /// `gelu_tanh(gate) * up` (Gemma 4 dense MLP).
@@ -12,6 +12,48 @@ pub enum GatedActivation {
     GeGlu,
     /// `silu(gate) * up` (`SwiGLU`).
     SwiGl,
+}
+
+#[cfg(test)]
+mod tests;
+
+struct Workspace {
+    gate: ScratchSlice,
+    up: ScratchSlice,
+    // A diagnostic that consumes the raw gate must supply a third destination.
+    activated: Option<ScratchSlice>,
+}
+
+fn bytes(rows: usize, width: usize) -> Result<usize> {
+    rows.checked_mul(width)
+        .and_then(|n| n.checked_mul(ACTIVATION_DTYPE.byte_size()))
+        .ok_or_else(|| RibnError::InvalidArgument("FFN matrix size overflow".into()))
+}
+
+fn check_buffers<const N: usize>(used: usize, buffers: [(BufferRef, usize); N]) -> Result<()> {
+    for (i, &(buffer, needed)) in buffers.iter().enumerate() {
+        if let BufferRef::Scratch(s) = buffer
+            && (s.len < needed
+                || !s.offset.is_multiple_of(ACTIVATION_DTYPE.byte_size())
+                || s.offset.checked_add(s.len).is_none_or(|end| end > used))
+        {
+            return Err(RibnError::InvalidArgument(
+                "invalid FFN scratch range".into(),
+            ));
+        }
+        for &(other, size) in &buffers[..i] {
+            let overlaps = match (buffer, other) {
+                (BufferRef::Scratch(a), BufferRef::Scratch(b)) => {
+                    a.offset < b.offset + size && b.offset < a.offset + needed
+                }
+                _ => buffer == other,
+            };
+            if overlaps {
+                return Err(RibnError::InvalidArgument("overlapping FFN buffers".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Shared gated MLP execution using caller-provided or freshly allocated `[rows, intermediate]`
@@ -25,43 +67,72 @@ fn gated_forward(
     down_name: &str,
     x: &TensorView,
     out: &TensorViewMut,
-    reuse: Option<(ScratchSlice, ScratchSlice)>,
+    reuse: Option<Workspace>,
 ) -> Result<()> {
-    let rows = *x
-        .shape
-        .first()
-        .ok_or_else(|| RibnError::InvalidArgument("FFN input must carry a row dimension".into()))?;
-    let dtype = x.dtype;
+    let &[rows, hidden] = x.shape.as_slice() else {
+        return Err(RibnError::InvalidArgument(
+            "expected FFN input [rows, hidden]".into(),
+        ));
+    };
+    let dtype = ACTIVATION_DTYPE;
+    if rows == 0 || hidden == 0 || out.shape != x.shape || x.dtype != dtype || out.dtype != dtype {
+        return Err(RibnError::InvalidArgument(
+            "expected matching nonempty FP32 FFN views".into(),
+        ));
+    }
     let gate_w = ctx.weights().get(gate_name)?;
     let up_w = ctx.weights().get(up_name)?;
     let down_w = ctx.weights().get(down_name)?;
-    if gate_w.shape.len() != 2 || up_w.shape.len() != 2 {
+    let intermediate = gate_w.shape.first().copied().unwrap_or_default();
+    if intermediate == 0
+        || gate_w.shape != [intermediate, hidden]
+        || up_w.shape != gate_w.shape
+        || down_w.shape != [hidden, intermediate]
+    {
         return Err(RibnError::InvalidConfig(
-            "gate/up weights must be 2D [intermediate, hidden]".into(),
+            "expected FFN weights [I,H], [I,H], [H,I]".into(),
         ));
     }
-    let intermediate = gate_w.shape[0];
-    if up_w.shape[0] != intermediate {
-        return Err(RibnError::InvalidConfig(
-            "gate and up projections must share the intermediate dimension".into(),
-        ));
-    }
-
-    let elems = rows.saturating_mul(intermediate);
-    let needed_bytes = elems.saturating_mul(dtype.byte_size());
-    let (gate, up) = match reuse {
-        Some((g, u)) if g.len >= needed_bytes && u.len >= needed_bytes => (g, u),
-        Some((g, u)) => {
-            return Err(RibnError::InvalidArgument(format!(
-                "reused FFN scratch too small: need {needed_bytes} bytes, got gate={} up={}",
-                g.len, u.len
-            )));
+    // Persistent model weights cannot be step scratch or a writable destination.
+    for weight in [gate_w, up_w, down_w] {
+        for buffer in [Some(weight.buffer), weight.scales].into_iter().flatten() {
+            if matches!(buffer, BufferRef::Scratch(_)) || buffer == out.buffer {
+                return Err(RibnError::InvalidConfig(
+                    "FFN weights require immutable storage".into(),
+                ));
+            }
         }
-        None => (
-            scratch_slice(ctx.ops(), elems, dtype)?,
-            scratch_slice(ctx.ops(), elems, dtype)?,
-        ),
+    }
+    bytes(hidden, intermediate)?;
+    let io = bytes(rows, hidden)?;
+    let work = bytes(rows, intermediate)?;
+    let arena = ctx.ops().scratch();
+    let input = (x.buffer, io);
+    let output = (out.buffer, io);
+    let Workspace {
+        gate,
+        up,
+        activated,
+    } = if let Some(workspace) = reuse {
+        workspace
+    } else {
+        check_buffers(arena.used(), [input, output])?;
+        Workspace {
+            gate: arena.alloc_range(work)?,
+            up: arena.alloc_range(work)?,
+            activated: None,
+        }
     };
+    let g = (BufferRef::Scratch(gate), work);
+    let u = (BufferRef::Scratch(up), work);
+    if let Some(dst) = activated {
+        check_buffers(
+            arena.used(),
+            [input, output, g, u, (BufferRef::Scratch(dst), work)],
+        )?;
+    } else {
+        check_buffers(arena.used(), [input, output, g, u])?;
+    }
     let gate_mut = view_mut(gate, dtype, vec![rows, intermediate]);
     let up_mut = view_mut(up, dtype, vec![rows, intermediate]);
     ctx.ops().linear(x, gate_w, &gate_mut)?;
@@ -69,13 +140,16 @@ fn gated_forward(
 
     let gate_view = view(gate, dtype, vec![rows, intermediate]);
     let up_view = view(up, dtype, vec![rows, intermediate]);
-    // Split elementwise activation writes in-place into `gate`, avoiding a third `[rows, intermediate]`
-    // buffer and preserving per-row indexing across batched (`rows > 1`) steps.
+    // Only gate is a documented in-place destination for split activation.
+    let dst = activated.map(|s| view_mut(s, dtype, vec![rows, intermediate]));
+    let dst = dst.as_ref().unwrap_or(&gate_mut);
     match activation {
-        GatedActivation::GeGlu => ctx.ops().geglu(&gate_view, Some(&up_view), &gate_mut)?,
-        GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_view, Some(&up_view), &gate_mut)?,
+        GatedActivation::GeGlu => ctx.ops().geglu(&gate_view, Some(&up_view), dst)?,
+        GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_view, Some(&up_view), dst)?,
     }
-    ctx.ops().linear(&gate_view, down_w, out)
+    let mut projected = gate_view;
+    projected.buffer = dst.buffer;
+    ctx.ops().linear(&projected, down_w, out)
 }
 
 /// Dense `GeGLU` feed-forward block (`gelu_tanh(gate) * up`, then down projection).
@@ -168,7 +242,11 @@ impl GeGluFfn {
             &self.down_name,
             x,
             out,
-            Some((gate, up)),
+            Some(Workspace {
+                gate,
+                up,
+                activated: None,
+            }),
         )
     }
 }
@@ -263,7 +341,11 @@ impl SwiGluFfn {
             &self.down_name,
             x,
             out,
-            Some((gate, up)),
+            Some(Workspace {
+                gate,
+                up,
+                activated: None,
+            }),
         )
     }
 }
