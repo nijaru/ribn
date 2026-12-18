@@ -109,13 +109,13 @@ the private scoring interface.
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
 placed the pause inside the synchronous runner. The [natural prompt comparison](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
 found a larger gap at 192 tokens than on short decode. [Eight-row GDN tiles](../benchmarks/qwen4-qualification.md#eight-row-gdn-input-tiles)
-cut 192-token TTFT from 1,074 to 873 ms versus the earlier llama.cpp
-130 ms. Short decode held at 63 tokens/s versus 150. Both lane counts
+and [parallel Q8 branch reduction](../benchmarks/qwen4-qualification.md#parallel-q8-branch-reduction)
+cut 192-token TTFT from 1,074 to 671 ms versus the earlier llama.cpp
+130 ms. Short decode reached 65 tokens/s versus 150. Both lane counts
 met every deadline in the spacing sweep. Keep one lane by default:
-the 100 ms overlap probe still shows a 161 ms two-lane pause versus
-16 ms with one. Next test the unsplit Q8 branch down projection for
-long prefill without changing its reduction order. Keep the divergent
-synthetic prompt as a diagnostic.
+the 100 ms overlap probe still shows a 127 ms two-lane pause versus
+16 ms with one. Refresh attribution before selecting the next full-chunk
+projection. Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
