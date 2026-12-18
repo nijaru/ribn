@@ -187,7 +187,7 @@ async fn collect(
                 text: delta,
                 logprobs,
             }) => {
-                if let Some(lps) = logprobs {
+                if let (Some(token_id), Some(lps)) = (token_id, logprobs) {
                     on_logprobs(token_id, &delta, lps, text.len());
                 }
                 text.push_str(&delta);
@@ -444,9 +444,9 @@ enum ChatField {
     Answer,
 }
 
-fn chat_field(end: &mut Option<u32>, token_id: u32) -> Option<ChatField> {
+fn chat_field(end: &mut Option<u32>, token_id: Option<u32>) -> Option<ChatField> {
     match *end {
-        Some(id) if id == token_id => {
+        Some(id) if Some(id) == token_id => {
             *end = None;
             None
         }
@@ -483,7 +483,7 @@ fn chat_sse_stream(
                 };
                 let key = match field { ChatField::Reasoning => "reasoning_content", ChatField::Answer => "content" };
                 let mut choice = json!({"index":0,"delta":{(key):text},"finish_reason":null});
-                if let Some(lps) = logprobs {
+                if let (Some(token_id), Some(lps)) = (token_id, logprobs) {
                     choice["logprobs"] = json!({"content":[chat_logprob_entry(tokenizer.as_ref(),token_id,&text,&lps)]});
                 }
                 events.push(Ok(chunk(choice)));
@@ -1324,7 +1324,7 @@ mod tests {
     async fn premature_eof_is_not_success() {
         let partial = || {
             stream::iter([StreamEvent::Token {
-                token_id: 104,
+                token_id: Some(104),
                 text: "h".into(),
                 logprobs: None,
             }])

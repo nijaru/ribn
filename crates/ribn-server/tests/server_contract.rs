@@ -14,8 +14,8 @@ use ribn_core::{
     DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, Result, StateLayout,
     StateSlotSpec, StepOutput, StepPlan, TokenLogprobs, TokenizerBridge,
 };
+use ribn_engine::{EngineOptions, ServingEngine};
 use ribn_server::api::AppState;
-use ribn_server::engine::{EngineOptions, ServingEngine};
 use ribn_server::router::build_router;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -344,12 +344,41 @@ fn chat_body(stream: bool, extra: Value) -> Value {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
+    use ribn_engine::{FinishReason, StreamEvent};
+    let (state, _, _) = setup_with(vec![97; 2], false, 1, false);
+    let engine = &state.engine;
+    assert!(engine.generate("hi", 0).await.is_err());
+    for _ in 0..2 {
+        let mut request = engine.generate("hi", 2).await.unwrap();
+        for _ in 0..2 {
+            assert!(matches!(request.recv().await,
+                Some(StreamEvent::Token { token_id: Some(97), text, .. }) if text == "a"));
+        }
+        assert!(matches!(
+            request.recv().await,
+            Some(StreamEvent::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 2,
+                ..
+            })
+        ));
+        assert!(request.recv().await.is_none());
+        drop(request);
+        // The worker may still hold its half of the lease after sending Finished.
+        engine.flush_and_arena_stats().await.unwrap();
+    }
+    assert_eq!(engine.drain().await.unwrap().completed_requests, 2);
+    assert!(engine.generate("hi", 2).await.is_err());
+}
+
+#[tokio::test]
 async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
     let (state, _, _) = setup_with(vec![97; 64], false, 1, false);
     let app = build_router(state.clone());
     let stream = state
         .engine
-        .submit(ribn_server::EngineRequest {
+        .submit(ribn_engine::EngineRequest {
             prompt: "hi".into(),
             prompt_tokens: None,
             sampling: ribn_core::SamplingParams::default(),
@@ -372,8 +401,12 @@ async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
     let events = stream.collect::<Vec<_>>().await;
     assert_eq!(events.len(), 66);
     assert!(matches!(
+        &events[64],
+        ribn_engine::StreamEvent::Token { token_id: None, text, logprobs: None } if text == "a"
+    ));
+    assert!(matches!(
         events.last(),
-        Some(ribn_server::StreamEvent::Finished {
+        Some(ribn_engine::StreamEvent::Finished {
             prompt_tokens: 2,
             completion_tokens: 64,
             ..
@@ -1001,7 +1034,7 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
 
     let slow = state
         .engine
-        .submit(ribn_server::engine::EngineRequest {
+        .submit(ribn_engine::EngineRequest {
             prompt: "hi".to_owned(),
             prompt_tokens: None,
             sampling: ribn_core::SamplingParams {

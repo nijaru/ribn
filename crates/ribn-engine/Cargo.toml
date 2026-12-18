@@ -1,0 +1,25 @@
+[package]
+name = "ribn-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "dep:ribn-models"]
+
+[dependencies]
+ribn-core = { path = "../ribn-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "sync"] }
+futures-core = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ribn-cuda = { path = "../ribn-cuda", optional = true }
+ribn-models = { path = "../ribn-models", optional = true }
+
+[lints]
+workspace = true

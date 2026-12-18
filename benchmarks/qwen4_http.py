@@ -84,6 +84,7 @@ def main():
         with post(prompt) as response:
             result = json.load(response)
             assert result["choices"][0]["text"] == EXPECTED, result
+            assert result["choices"][0]["finish_reason"] == "length", result
             assert result["usage"]["prompt_tokens"] == 5
             assert result["usage"]["completion_tokens"] == 10
     with post(PROMPT, stream=True) as stream:

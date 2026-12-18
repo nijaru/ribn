@@ -1976,6 +1976,32 @@ page recovery checks. With the new kernel cancellation was observed in
 transients. This qualifies the short packed path, not other checkpoints,
 physical reclamation under pressure or a matched ranking against llama.cpp.
 
+### Embedded and local generation
+
+Set both shard variables as for the single-lane test. Run serially on an
+idle Linux CUDA GPU, from the repository root:
+
+```sh
+cargo tree --locked -p ribn-engine --features cuda -e normal
+cargo run --release --locked -p ribn-engine --features cuda --example embedded
+cargo build --release --locked -p ribn-cli --features cuda
+python3 benchmarks/qwen4_local.py target/release/ribn
+cargo test --release --locked -p ribn-cli --features cuda --test qwen4_engine -- single_lane --ignored --exact
+```
+
+Then run the [HTTP control](#raw-http-completions) separately. On RTX
+4090, an independent Cargo application using the [example source](../crates/ribn-engine/examples/embedded.rs)
+with just `ribn-engine` and Tokio as direct dependencies returned
+` Paris. The capital of Germany is Berlin. The`. Its normal dependency
+tree contained no CLI, server, Axum, Hyper or Tower. The Rust integration
+test and [CLI check](qwen4_local.py) matched all ten sampled IDs and
+the length limit. The CLI also handled SIGINT after the first token.
+The direct test drained eight completed and two cancelled requests with
+all 1,330 pages free and none pending. HTTP matched the text, counts and
+length reason and passed disconnect recovery and SSE. The HTTP response
+does not report sampled IDs; matching text is not an independent ID check.
+These are functionality checks, not startup or throughput measurements.
+
 ### Single-lane serving engine
 
 The [engine integration test](../crates/ribn-cli/tests/qwen4_engine.rs)

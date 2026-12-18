@@ -1,10 +1,10 @@
 //! Real serving engine and scheduler-driven CUDA runner checks.
 #![cfg(all(feature = "cuda", target_os = "linux"))]
-use ribn_core::{FinishReason, SamplingParams, TokenizerBridge};
-use ribn_cuda::qwen4::{ServingLanes, ServingWeights};
+use ribn_core::{FinishReason, SamplingParams};
+use ribn_cuda::qwen4::ServingLanes;
+use ribn_engine::{EngineRequest, Qwen4Options, ServingEngine, StreamEvent};
 use ribn_models::arch::qwen4::shard::Checkpoint;
-use ribn_server::{EngineOptions, EngineRequest, ServingEngine, StreamEvent};
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 use tokio_stream::StreamExt;
 
 fn request(ids: Vec<u32>, max_tokens: u32) -> EngineRequest {
@@ -44,7 +44,7 @@ async fn complete(engine: &ServingEngine, req: EngineRequest, len: usize) -> (Ve
                 let report = logprobs.unwrap();
                 assert_eq!(report.top.len(), 2);
                 assert!(report.sampled_logprob.is_finite());
-                tokens.push(token_id);
+                tokens.push(token_id.unwrap());
                 text.push_str(&delta);
             }
             StreamEvent::Finished {
@@ -91,7 +91,7 @@ fn process_mib() -> u64 {
         .map_or(0, |(_, mib)| mib.trim().parse().unwrap())
 }
 
-async fn peer(mut stream: ribn_server::RequestStream) -> Vec<u32> {
+async fn peer(mut stream: ribn_engine::RequestStream) -> Vec<u32> {
     let mut tokens = Vec::new();
     let mut gaps = Vec::new();
     let mut last = None;
@@ -102,7 +102,7 @@ async fn peer(mut stream: ribn_server::RequestStream) -> Vec<u32> {
                 if let Some(prev) = last.replace(now) {
                     gaps.push(now.duration_since(prev).as_micros());
                 }
-                tokens.push(token_id);
+                tokens.push(token_id.unwrap());
             }
             StreamEvent::Finished {
                 reason: FinishReason::Length,
@@ -160,7 +160,7 @@ async fn pressure_cycle(engine: &ServingEngine, expected: &[u32]) {
     // The cancelled mailbox still owns an admission permit, not a history.
     for &id in &expected[..64] {
         assert!(
-            matches!(stalled.next().await,Some(StreamEvent::Token{token_id,..}) if token_id==id)
+            matches!(stalled.next().await,Some(StreamEvent::Token{token_id,..}) if token_id==Some(id))
         );
     }
     assert!(matches!(
@@ -178,30 +178,14 @@ async fn pressure_cycle(engine: &ServingEngine, expected: &[u32]) {
 #[ignore = "requires pinned Qwen4 shards, nvidia-smi and an idle CUDA device"]
 fn pressure_recovery() {
     let path = |key| PathBuf::from(std::env::var_os(key).unwrap());
-    let (checkpoint, vocab) =
-        Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
-    let lanes = ServingLanes::Two.indexed();
-    let weights = lanes
-        .load(
-            checkpoint,
-            lanes.device_bytes().unwrap(),
-            lanes.pinned_bytes().unwrap(),
-        )
-        .unwrap();
-    let options = EngineOptions {
+    let engine = Qwen4Options {
         max_requests: 3,
-        max_output_tokens: None,
-        scheduler_config: lanes.scheduler_config(),
-        arena: lanes.arena().unwrap(),
-        tokenizer: Arc::new(vocab),
-        grammar_factory: None,
-        grammar_masks: None,
-        model_name: "qwen4-35b-a3b".into(),
-        model_fingerprint: 0x9ac1_d6d2_0765_6af4,
-    };
-    let engine =
-        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)
-            .unwrap();
+        max_concurrency: 2,
+        max_model_len: 2112,
+        ..Default::default()
+    }
+    .load(path("RIBN_QWEN4_SHARD"), path("RIBN_PLE_SHARD"))
+    .unwrap();
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let expected = peer(engine.submit(pressure_request(110)).await.unwrap()).await;
         let mut warm = None;
@@ -228,32 +212,17 @@ fn pressure_recovery() {
 #[ignore = "requires pinned Qwen4 shards and an idle CUDA device"]
 fn single_lane() {
     let path = |key| PathBuf::from(std::env::var_os(key).unwrap());
-    let (checkpoint, vocab) =
-        Checkpoint::open(&path("RIBN_QWEN4_SHARD"), &path("RIBN_PLE_SHARD")).unwrap();
+    let engine = Qwen4Options {
+        max_requests: 2,
+        ..Default::default()
+    }
+    .load(path("RIBN_QWEN4_SHARD"), path("RIBN_PLE_SHARD"))
+    .unwrap();
+    let vocab = engine.tokenizer();
     assert_eq!(vocab.vocab_size(), 248_320);
     assert_eq!(vocab.eos_token_ids(), &[248_046]);
     assert_eq!(vocab.token_bytes(11751).unwrap(), b" Paris");
     assert_eq!(vocab.token_bytes(248_044).unwrap(), b"");
-    eprintln!("verified both shards and vocabulary");
-    let lanes = ServingLanes::One.dense();
-    let device = lanes.device_bytes().unwrap();
-    let pinned = lanes.pinned_bytes().unwrap();
-    let weights = lanes.load(checkpoint, device, pinned).unwrap();
-    let options = EngineOptions {
-        max_requests: 2,
-        max_output_tokens: None,
-        scheduler_config: lanes.scheduler_config(),
-        arena: lanes.arena().unwrap(),
-        tokenizer: Arc::new(vocab),
-        grammar_factory: None,
-        grammar_masks: None,
-        model_name: "qwen4-35b-a3b".into(),
-        model_fingerprint: 0x9ac1_d6d2_0765_6af4,
-    };
-    let engine =
-        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)
-            .unwrap();
-    eprintln!("ready: {device} device bytes, {pinned} pinned");
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let prompt = vec![760, 6511, 314, 9338, 369];
         assert!(engine.submit(request(vec![248_320], 1)).await.is_err());
@@ -265,11 +234,11 @@ fn single_lane() {
                 .await
                 .is_err()
         );
-        let mut abandoned = engine.submit(text_request(raw, 128)).await.unwrap();
+        let mut abandoned = engine.generate(raw, 128).await.unwrap();
         assert!(matches!(
-            abandoned.next().await,
+            abandoned.recv().await,
             Some(StreamEvent::Token {
-                token_id: 11751,
+                token_id: Some(11751),
                 ..
             })
         ));
@@ -294,7 +263,10 @@ fn single_lane() {
         let mut long = engine.submit(request(dense.clone(), 3)).await.unwrap();
         assert!(matches!(
             long.next().await,
-            Some(StreamEvent::Token { token_id: 6, .. })
+            Some(StreamEvent::Token {
+                token_id: Some(6),
+                ..
+            })
         ));
         drop(long);
         let (ids, text) = complete(&engine, request(dense, 3), 2045).await;
@@ -334,7 +306,7 @@ async fn check_chat(engine: &ServingEngine) {
         let mut ids = Vec::new();
         loop {
             match stream.next().await.unwrap() {
-                StreamEvent::Token { token_id, .. } => ids.push(token_id),
+                StreamEvent::Token { token_id, .. } => ids.push(token_id.unwrap()),
                 StreamEvent::Finished {
                     prompt_tokens,
                     completion_tokens,

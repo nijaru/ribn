@@ -5,7 +5,7 @@ Status: target design. The model-wide GPU execution decision dates to 2026-11-05
 [roadmap](roadmap.md) owns delivery order, open implementation choices and gates;
 [architecture](architecture.md) maps current source. Public v0 interfaces are unstable.
 
-The six-crate runtime implements a synchronous text serving subset. Treat
+The runtime implements a synchronous text serving subset. Treat
 older source references below as design context, not current APIs. For the
 implemented boundary see [source owners](architecture.md#source-owners) and
 [current resource ownership](resource-protocol.md#current-boundary).
@@ -68,13 +68,11 @@ A user who needs only tensor math should not pay for model loaders or
 networking. A user who needs only inference should not have to choose
 a tensor execution strategy.
 
-**Current gap.** The [CLI](../crates/ribn-cli/src/main.rs) has `serve`,
-`verify` and `doctor`, not a local generation command. It assembles
-model-specific loaders and runners. [ServingEngine](../crates/ribn-server/src/engine.rs)
-already serves Rust callers but lives in the HTTP package. Move construction
-behind a library entry point shared with the CLI before adding another
-frontend. A facade that still requires callers to wire device resources
-or pulls in HTTP unconditionally does not close the gap.
+**Implemented for packed Qwen4 on Linux CUDA.** A [Rust caller](../crates/ribn-engine/examples/embedded.rs),
+`ribn generate` and `ribn serve` use the same loader and execution owner.
+[The engine](../crates/ribn-engine/src/lib.rs) does not import the HTTP
+adapter. Gemma still uses CLI-specific construction and is not supported
+by the local generation command.
 
 ## Four boundaries
 

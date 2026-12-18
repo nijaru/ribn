@@ -8,15 +8,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use futures_util::Stream;
+use futures_core::Stream;
+
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+mod qwen4;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use qwen4::Qwen4Options;
+pub use ribn_core::{FinishReason, SamplingParams};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use ribn_core::{
-    CancellableGrammar, FinishReason, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
+    CancellableGrammar, GrammarCancelHandle, GrammarFactory, GrammarMaskHandle,
     GrammarMaskRegistry, ModelRunner, PageArena, PrefixNamespace, RequestId, RequestSpec, Result,
-    RibnError, SamplingParams, Scheduler, SchedulerConfig, StepEvent, StopMatcher, TokenLogprobs,
-    TokenizerBridge, Utf8StreamDecoder,
+    RibnError, Scheduler, SchedulerConfig, StepEvent, StopMatcher, TokenLogprobs, TokenizerBridge,
+    Utf8StreamDecoder,
 };
 
 /// Two additional slots are reserved for decoder tail and terminal event.
@@ -178,7 +184,8 @@ pub struct EngineRequest {
 #[derive(Clone, Debug)]
 pub enum StreamEvent {
     Token {
-        token_id: u32,
+        /// Absent only for trailing text flushed by decoding or stop matching.
+        token_id: Option<u32>,
         /// Incrementally decoded, stop-trimmed UTF-8 delta.
         text: String,
         /// Sampled-token logprob report when the request asked for logprobs.
@@ -283,6 +290,11 @@ pub struct RequestStream {
 }
 
 impl RequestStream {
+    /// Receive a token or terminal event. Dropping the stream cancels the request.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *self).poll_next(cx)).await
+    }
+
     #[must_use]
     pub const fn req_id(&self) -> RequestId {
         self.req_id
@@ -380,6 +392,18 @@ pub struct ServingEngine {
     drained: watch::Receiver<Option<DrainReport>>,
 }
 
+fn validate_limits(max_requests: usize, max_output_tokens: Option<u32>) -> Result<()> {
+    if !(1..=Semaphore::MAX_PERMITS).contains(&max_requests) {
+        return Err(RibnError::InvalidConfig("invalid max_requests".into()));
+    }
+    if max_output_tokens == Some(0) {
+        return Err(RibnError::InvalidConfig(
+            "max_output_tokens must be positive".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ServingEngine {
     /// Start the synchronous execution thread with fresh metrics.
     ///
@@ -421,14 +445,7 @@ impl ServingEngine {
             model_name,
             model_fingerprint,
         } = options;
-        if !(1..=Semaphore::MAX_PERMITS).contains(&max_requests) {
-            return Err(RibnError::InvalidConfig("invalid max_requests".into()));
-        }
-        if max_output_tokens == Some(0) {
-            return Err(RibnError::InvalidConfig(
-                "max_output_tokens must be positive".into(),
-            ));
-        }
+        validate_limits(max_requests, max_output_tokens)?;
         let max_model_len = scheduler_config.max_model_len;
         let grammar_masks = grammar_masks.unwrap_or_default();
         let constrained = grammar_factory.is_some();
@@ -537,6 +554,31 @@ impl ServingEngine {
                 .map_err(|_| RibnError::CapacityExceeded("request slots exhausted".into()))?,
         );
         Ok(lease)
+    }
+
+    /// Share the model's exact processor with an adapter.
+    #[must_use]
+    pub fn tokenizer(&self) -> Arc<dyn TokenizerBridge> {
+        self.tokenizer.clone()
+    }
+
+    /// Greedy completion of a literal text prompt. Requires a Tokio runtime.
+    pub async fn generate(
+        &self,
+        prompt: impl Into<String>,
+        max_tokens: u32,
+    ) -> Result<RequestStream> {
+        self.submit(EngineRequest {
+            prompt: prompt.into(),
+            prompt_tokens: None,
+            sampling: SamplingParams {
+                max_tokens,
+                ..SamplingParams::default()
+            },
+            stop: Vec::new(),
+            response_schema: None,
+        })
+        .await
     }
 
     /// Nonblocking admission. Reject excess work before tokenization or grammar compilation.
@@ -979,7 +1021,7 @@ impl<'a> Worker<'a> {
                 };
                 if !tail.is_empty() {
                     ar.delivery.terminal(StreamEvent::Token {
-                        token_id: u32::MAX,
+                        token_id: None,
                         text: tail,
                         logprobs: None,
                     });
@@ -1054,7 +1096,7 @@ impl<'a> Worker<'a> {
             if !text.is_empty() {
                 let ar = self.active.get_mut(&req_id).expect("presence checked");
                 ar.delivery.terminal(StreamEvent::Token {
-                    token_id,
+                    token_id: Some(token_id),
                     text,
                     logprobs,
                 });
@@ -1086,7 +1128,7 @@ impl<'a> Worker<'a> {
         }
         ar.generated += 1;
         let send_failed = !ar.delivery.token(StreamEvent::Token {
-            token_id,
+            token_id: Some(token_id),
             text,
             logprobs,
         });

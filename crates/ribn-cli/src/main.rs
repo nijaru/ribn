@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 //! Thin `ribn` CLI: strict hand-rolled argument parsing (any unrecognized flag exits 2) with
-//! `serve`, `verify`, and `doctor` subcommands.
+//! `generate`, `serve`, `verify`, and `doctor` subcommands.
+
+mod generate;
 
 use std::fmt;
 use std::process::{Command, ExitCode};
@@ -62,6 +64,7 @@ struct ServeArgs {
 enum CliCommand {
     Help,
     Serve(Box<ServeArgs>),
+    Generate(generate::Args),
     Verify,
     Doctor,
 }
@@ -88,14 +91,17 @@ fn parse_u32(flag: &str, value: &str) -> std::result::Result<u32, CliError> {
 /// Strict hand-rolled parser: every flag must be recognized, every value well-formed.
 fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
     let Some(command) = args.first() else {
-        return Err(CliError("usage: ribn <serve|verify|doctor> [flags]".into()));
+        return Err(CliError(
+            "usage: ribn <generate|serve|verify|doctor> [flags]".into(),
+        ));
     };
     let rest = &args[1..];
     match command.as_str() {
         "--help" | "-h" if rest.is_empty() => Ok(CliCommand::Help),
-        "serve" if matches!(rest, [flag] if flag == "--help" || flag == "-h") => {
+        "generate" | "serve" if matches!(rest, [flag] if flag == "--help" || flag == "-h") => {
             Ok(CliCommand::Help)
         }
+        "generate" => generate::parse(rest).map(CliCommand::Generate),
         "serve" => parse_serve(rest).map(Box::new).map(CliCommand::Serve),
         "verify" if rest.is_empty() => Ok(CliCommand::Verify),
         "doctor" if rest.is_empty() => Ok(CliCommand::Doctor),
@@ -104,7 +110,7 @@ fn parse(args: &[String]) -> std::result::Result<CliCommand, CliError> {
             rest[0]
         ))),
         other => Err(CliError(format!(
-            "unknown command '{other}'; expected serve, verify, or doctor"
+            "unknown command '{other}'; expected generate, serve, verify, or doctor"
         ))),
     }
 }
@@ -615,8 +621,8 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
 
     use ribn_core::SafeTensorsProvider;
+    use ribn_engine::{EngineOptions, ServingEngine};
     use ribn_models::{Gemma4Architecture, GpuBackend};
-    use ribn_server::{EngineOptions, ServingEngine};
 
     fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
         result.map_err(|err| CliError(err.to_string()))
@@ -718,48 +724,24 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError> {
-    use ribn_cuda::qwen4::{ServingLanes, ServingWeights};
-    use ribn_models::arch::qwen4::shard::Checkpoint;
-    use ribn_server::{EngineOptions, ServingEngine};
-    use std::sync::Arc;
-    let lanes = if args.max_concurrency == Some(2) {
-        ServingLanes::Two
-    } else {
-        ServingLanes::One
-    };
-    let lanes = if args.max_model_len == Some(2112) {
-        lanes.indexed()
-    } else {
-        lanes.dense()
-    };
-    let (checkpoint, vocab) = Checkpoint::open(args.model.as_ref(), ple.as_ref())?;
-    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(vocab);
-    let model_name = args
-        .model_name
-        .clone()
-        .unwrap_or_else(|| "qwen4-35b-a3b".into());
-    let options = EngineOptions {
-        max_requests: args.max_requests.unwrap_or(256),
-        max_output_tokens: args.max_output_tokens,
-        scheduler_config: lanes.scheduler_config(),
-        arena: lanes.arena()?,
-        tokenizer: tokenizer.clone(),
-        grammar_factory: None,
-        grammar_masks: None,
-        model_name: model_name.clone(),
-        // Checkpoint::open verifies the pinned pair.
-        model_fingerprint: 0x9ac1_d6d2_0765_6af4,
-    };
-    let weights = lanes.load(checkpoint, lanes.device_bytes()?, lanes.pinned_bytes()?)?;
-    let engine =
-        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)?;
+    let mut options = ribn_engine::Qwen4Options::default();
+    if let Some(name) = &args.model_name {
+        options.model_name.clone_from(name);
+    }
+    options.max_concurrency = args.max_concurrency.unwrap_or(options.max_concurrency);
+    options.max_model_len = args.max_model_len.unwrap_or(options.max_model_len);
+    options.max_requests = args.max_requests.unwrap_or(options.max_requests);
+    options.max_output_tokens = args.max_output_tokens;
+    let model_name = options.model_name.clone();
+    let engine = options.load(&args.model, ple)?;
+    let tokenizer = engine.tokenizer();
     serve_engine(args, engine, tokenizer, model_name, false)
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn serve_engine(
     args: &ServeArgs,
-    engine: ribn_server::ServingEngine,
+    engine: ribn_engine::ServingEngine,
     tokenizer: std::sync::Arc<dyn ribn_core::TokenizerBridge>,
     model_name: String,
     message_routes: bool,
@@ -802,10 +784,15 @@ fn main() -> ExitCode {
     let result = match command {
         CliCommand::Help => {
             println!(
-                "Usage: ribn <serve|verify|doctor>
+                "Usage: ribn <generate|serve|verify|doctor>
+  generate Local packed Qwen4 completion without a server (Linux CUDA)
   verify   Fixed synthetic host checks (not a benchmark)
   doctor   Host inventory, not device qualification
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
+
+ribn generate FIRST --ple-shard SECOND --prompt TEXT [--max-tokens N] [--json]
+  Literal greedy text, 64 new tokens by default, 2048 including prompt.
+  --json reports token IDs, text, counts and finish reason instead of streaming.
 
 ribn serve PATH [options]  (or --model PATH)
   --ple-shard PATH              Qwen4 second shard; supply first as model (1 or 2 lanes, 2048 default or 2112 indexed context, 32 per prompt)
@@ -824,6 +811,7 @@ ribn serve PATH [options]  (or --model PATH)
             return ExitCode::SUCCESS;
         }
         CliCommand::Serve(args) => run_serve(&args),
+        CliCommand::Generate(args) => generate::run(args),
         CliCommand::Verify => run_verify(),
         CliCommand::Doctor => {
             run_doctor();
