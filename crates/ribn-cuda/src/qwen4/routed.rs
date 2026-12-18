@@ -41,6 +41,11 @@ pub struct RoutedExperts<'a> {
     banks: Vec<Banks<'a>>,
     quantize: CudaFunction,
     prefill: [CudaFunction; 2],
+    route_plan: CudaFunction,
+    down_singles: CudaFunction,
+    down_tiles: CudaFunction,
+    gate_singles: CudaFunction,
+    gate_tiles: CudaFunction,
     decode: [CudaFunction; 2],
     reduce: CudaFunction,
     q: CudaSlice<u8>,
@@ -95,6 +100,11 @@ impl<'a> RoutedExperts<'a> {
             banks,
             quantize: function("q4_quantize")?,
             prefill: [function("q4_prefill_gate")?, function("q4_prefill_down")?],
+            route_plan: function("q4_route_plan")?,
+            down_singles: function("q4_down_singles")?,
+            down_tiles: function("q4_down_tiles")?,
+            gate_singles: function("q4_gate_singles")?,
+            gate_tiles: function("q4_gate_tiles")?,
             decode: [function("q4_decode_gate")?, function("q4_decode_down")?],
             reduce: function("q4_reduce")?,
             module,
@@ -103,6 +113,75 @@ impl<'a> RoutedExperts<'a> {
             slots: stream.alloc_zeros(capacity * TOP * HIDDEN).map_err(error)?,
             output: stream.alloc_zeros(capacity * HIDDEN).map_err(error)?,
         })
+    }
+
+    // SAFETY: project validated 32 rows, 256 slots and the stream. The
+    // resulting plan stays live in output until grouped_down completes.
+    unsafe fn grouped_gate(
+        &mut self,
+        layer: usize,
+        ids: &CudaView<'_, u8>,
+        gate: LaunchConfig,
+    ) -> Result<()> {
+        let stream = self.weights.data.stream();
+        let bank = &self.banks[layer];
+        // SAFETY: the caller supplies one full chunk. Two warps cover 32 channels.
+        unsafe {
+            // The output buffer is idle until the final rank reduction.
+            // Its aligned base fits RoutePlan (checked in the CUDA module).
+            stream
+                .launch_builder(&self.route_plan)
+                .arg(ids)
+                .arg(&mut self.output)
+                .launch(config(1, 1, 256))
+                .map_err(error)?;
+            // Each tile consumes at least three of the 256 slots.
+            for (kernel, grid) in [
+                (&self.gate_singles, gate),
+                (&self.gate_tiles, config(INNER / 32, ids.len() / 3, 64)),
+            ] {
+                stream
+                    .launch_builder(kernel)
+                    .arg(&bank.gate)
+                    .arg(&bank.up)
+                    .arg(ids)
+                    .arg(&self.q)
+                    .arg(&mut self.act)
+                    .arg(&self.output)
+                    .launch(grid)
+                    .map_err(error)?;
+            }
+        }
+        Ok(())
+    }
+
+    // SAFETY: consume the plan for these IDs after activation quantization.
+    unsafe fn grouped_down(
+        &mut self,
+        layer: usize,
+        ids: &CudaView<'_, u8>,
+        down: LaunchConfig,
+    ) -> Result<()> {
+        let stream = self.weights.data.stream();
+        let bank = &self.banks[layer];
+        // SAFETY: same slot partition as grouped_gate, now writing HIDDEN channels.
+        unsafe {
+            for (kernel, grid) in [
+                (&self.down_singles, down),
+                (&self.down_tiles, config(HIDDEN / 32, ids.len() / 3, 64)),
+            ] {
+                stream
+                    .launch_builder(kernel)
+                    .arg(&bank.down)
+                    .arg(ids)
+                    .arg(&self.q)
+                    .arg(&mut self.slots)
+                    .arg(&self.output)
+                    .launch(grid)
+                    .map_err(error)?;
+            }
+        }
+        Ok(())
     }
 
     /// Enqueue BF16 rows and eight (ID, FP32 weight) pairs per row in rank
@@ -131,10 +210,10 @@ impl<'a> RoutedExperts<'a> {
                 "invalid routed rows, slots or stream".into(),
             ));
         }
-        let bank = self
-            .banks
-            .get(layer)
-            .ok_or_else(|| RibnError::InvalidArgument("invalid routed layer".into()))?;
+        if layer >= self.banks.len() {
+            return Err(RibnError::InvalidArgument("invalid routed layer".into()));
+        }
+        let grouped = phase == RoutedPhase::Prefill && rows == 32;
         let decode = i32::from(phase == RoutedPhase::Decode);
         let (kernels, gate, down) = if phase == RoutedPhase::Decode {
             (
@@ -161,15 +240,19 @@ impl<'a> RoutedExperts<'a> {
                 .arg(&decode)
                 .launch(config(input.len() / 32, 1, 32))
                 .map_err(error)?;
-            stream
-                .launch_builder(&kernels[0])
-                .arg(&bank.gate)
-                .arg(&bank.up)
-                .arg(ids)
-                .arg(&self.q)
-                .arg(&mut self.act)
-                .launch(gate)
-                .map_err(error)?;
+            if grouped {
+                self.grouped_gate(layer, ids, gate)?;
+            } else {
+                stream
+                    .launch_builder(&kernels[0])
+                    .arg(&self.banks[layer].gate)
+                    .arg(&self.banks[layer].up)
+                    .arg(ids)
+                    .arg(&self.q)
+                    .arg(&mut self.act)
+                    .launch(gate)
+                    .map_err(error)?;
+            }
             if phase == RoutedPhase::Prefill {
                 stream
                     .launch_builder(&self.quantize)
@@ -178,18 +261,22 @@ impl<'a> RoutedExperts<'a> {
                     .arg(&decode)
                     .launch(config(ids.len() * INNER / 32, 1, 32))
                     .map_err(error)?;
-                stream
-                    .launch_builder(&kernels[1])
-                    .arg(&bank.down)
-                    .arg(ids)
-                    .arg(&self.q)
-                    .arg(&mut self.slots)
-                    .launch(down)
-                    .map_err(error)?;
+                if grouped {
+                    self.grouped_down(layer, ids, down)?;
+                } else {
+                    stream
+                        .launch_builder(&self.prefill[1])
+                        .arg(&self.banks[layer].down)
+                        .arg(ids)
+                        .arg(&self.q)
+                        .arg(&mut self.slots)
+                        .launch(down)
+                        .map_err(error)?;
+                }
             } else {
                 stream
-                    .launch_builder(&kernels[1])
-                    .arg(&bank.down)
+                    .launch_builder(&self.decode[1])
+                    .arg(&self.banks[layer].down)
                     .arg(ids)
                     .arg(&self.act)
                     .arg(&mut self.slots)

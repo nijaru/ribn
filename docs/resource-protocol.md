@@ -96,7 +96,10 @@ The [Qwen4 routed branch](../crates/ribn-cuda/src/qwen4/routed.rs) borrows
 those weights and reserves 49,664 bytes per row of workspace capacity:
 4,608 for reusable Q8 groups, 8,192 for BF16 activations, 32,768 for rank
 slots and 4,096 for output. Input rows, router IDs and coefficients are
-caller-owned views on the same stream. The output borrows the workspace;
+caller-owned views on the same stream. For 32-row prefill only, the
+output allocation holds the expert grouping plan until gate/up and down
+have scattered to their original rank slots. The final weighted reduction
+overwrites the plan on the same stream. The output borrows the workspace;
 enqueuing kernels does not establish completion. Reuse follows stream order
 and publication requires a successful completion check.
 

@@ -40,6 +40,58 @@ fn workspace_bound() {
 }
 
 #[test]
+#[ignore = "requires pinned first shard and idle CUDA device"]
+fn grouped_routes() {
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let packed = PackedWeights::load(&stream, &mut shard, 19_561_755_136).unwrap();
+    let bytes = RoutedExperts::workspace_bytes(33).unwrap();
+    let mut experts = RoutedExperts::new(&packed, 33, bytes).unwrap();
+    let x: Vec<_> = (0..33 * HIDDEN)
+        .map(|i| {
+            let magnitude = 0x3d00 + u16::try_from(i * 197 % 640).unwrap();
+            if i % 3 == 0 {
+                magnitude | 0x8000
+            } else {
+                magnitude
+            }
+        })
+        .collect();
+    let input = stream.clone_htod(&x).unwrap();
+    let weights = stream.clone_htod(&[0.125_f32; 33 * TOP]).unwrap();
+    // Cover all singles, the maximum 85 tiles, mixed tails, and full tiles.
+    for count in [256, 128, 86, 85, 32, 28, 9, 8] {
+        let ids: Vec<_> = (0..33 * TOP)
+            .map(|i| u8::try_from(i % count).unwrap())
+            .collect();
+        let ids = stream.clone_htod(&ids).unwrap();
+        // Appending one row selects direct execution without changing the
+        // first 32 inputs. Compare rank slots, not just the weighted sum.
+        let mut run = |rows: usize| {
+            let output = experts
+                .project(
+                    0,
+                    RoutedPhase::Prefill,
+                    &input.slice(..rows * HIDDEN),
+                    &ids.slice(..rows * TOP),
+                    &weights.slice(..rows * TOP),
+                )
+                .unwrap();
+            let y = stream.clone_dtoh(&output.slice(..32 * HIDDEN)).unwrap();
+            let act = stream
+                .clone_dtoh(&experts.act.slice(..32 * TOP * INNER))
+                .unwrap();
+            let down = stream
+                .clone_dtoh(&experts.slots.slice(..32 * TOP * HIDDEN))
+                .unwrap();
+            stream.synchronize().unwrap();
+            (act, down, y)
+        };
+        assert!(run(32) == run(33), "{count} distinct experts");
+    }
+}
+
+#[test]
 #[ignore = "requires pinned first shard, Seppia MoE captures and idle CUDA device"]
 fn resident_routes() {
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
