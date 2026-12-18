@@ -138,6 +138,7 @@ struct ClearMeta {
 };
 
 struct MoeGemmMeta {
+    uint expand;
     uint num_tokens;
     uint out_features;
     uint in_features;
@@ -790,7 +791,7 @@ kernel void clear_u32(
 }
 
 // ---------------------------------------------------------------------------
-// moe_grouped_gemm: one thread per (row, col); accumulate over top-k experts
+// One thread per (token, column): expand to route rows or reduce projected routes.
 // ---------------------------------------------------------------------------
 
 kernel void moe_grouped_gemm(
@@ -811,22 +812,27 @@ kernel void moe_grouped_gemm(
     uint col = tid - row * m->out_features;
     uint K = m->in_features;
     uint esize = elem_size(m->w_dtype);
-    device const float* xr = (device const float*)(x + size_t(row) * K * 4u);
-
     float acc = 0.0f;
     for (uint slot = 0u; slot < m->top_k; slot++) {
         size_t ridx = size_t(row) * m->top_k + slot;
         uint eid = expert_ids[ridx];
-        float rw = expert_weights[ridx];
+        size_t input_row = m->expand ? row : ridx;
+        device const float* xr = (device const float*)(x + input_row * K * 4u);
         device const uchar* er = experts + size_t(eid) * m->out_features * K * esize
                                + size_t(col) * K * esize;
         float dot = 0.0f;
         for (uint k = 0; k < K; k++) {
             dot += xr[k] * load_elem(er + size_t(k) * esize, m->w_dtype);
         }
-        acc += rw * dot;
+        if (m->expand) {
+            ((device float*)out)[ridx * m->out_features + col] = dot;
+        } else {
+            acc += expert_weights[ridx] * dot;
+        }
     }
-    ((device float*)(out + size_t(row) * m->out_features * 4u))[col] = acc;
+    if (!m->expand) {
+        ((device float*)(out + size_t(row) * m->out_features * 4u))[col] = acc;
+    }
 }
 
 // ---------------------------------------------------------------------------

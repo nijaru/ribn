@@ -107,6 +107,16 @@ fn ordinary_prepared_and_retained_gate_agree() -> Result<()> {
             )?;
             assert_eq!(cpu.read_tensor_f32(&result)?, ordinary);
             assert_eq!(cpu.read_tensor_f32(&x)?, X);
+            // The residual is a later consumer of x, not part of the FFN.
+            cpu.residual_add(&out, &x, 1.0)?;
+            for ((actual, expected), input) in cpu
+                .read_tensor_f32(&result)?
+                .into_iter()
+                .zip(reference(activation))
+                .zip(X)
+            {
+                assert!((f64::from(actual) - (expected + f64::from(input))).abs() < 1e-6);
+            }
             assert_eq!(cpu.scratch().used(), used);
             if activated.is_some() {
                 assert_eq!(

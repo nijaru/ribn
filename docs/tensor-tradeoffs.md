@@ -360,6 +360,28 @@ few checks, keep the two functions and share tests. If another block
 repeats the same binding and scheduling logic, evaluate a common operation
 description then. A trait mirroring every backend call is not the goal.
 
+### What survived the routed comparison?
+
+The [portable block](../crates/ribn-models/src/layers/moe.rs) now expands
+each token into K unweighted rows, keeps the same slot order through
+activation, then sums K weighted down projections. The [scalar test](../crates/ribn-models/src/layers/moe/tests.rs)
+caught an error shared by the original reference and device algorithms:
+mixing (1,0) and (0,1) before SwiGLU gave 0.15561484 in the first output
+instead of zero. Nonuniform routes reverse rank between rows and exercise
+both activations. For B tokens and intermediate width I, gate/up and
+activation now cost 3 × B × K × I FP32 elements, excluding alignment,
+routing and output. Preparation and execution use the same sizing routine.
+
+Keep this operation separate from [packed Qwen4](../crates/ribn-cuda/src/qwen4/routed.rs).
+The portable caller owns the FP32 destination and selects experts inside
+the block. Qwen4 receives eight ranked pairs per row, distinguishes
+prefill from decode even at equal widths, checks the weight stream and
+returns a BF16 view borrowing its executor. A caller retaining that result
+across another projection must first copy it to separately budgeted storage.
+Sharing a destination list would hide that difference without removing
+a projection or a binding. Revisit if a second packed caller can use the
+same ownership and arithmetic contract.
+
 [DLPack](https://dmlc.github.io/dlpack/latest/python_spec.html) is a
 candidate for exchanging dense strided arrays. Its stream handshake can
 order an import; it does not promise an immutable snapshot or convey the

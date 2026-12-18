@@ -22,8 +22,8 @@ pub use grammar::{
 };
 pub use memory::{FenceId, MemoryRegionId, PAGE_SIZE_64K, PAGE_SIZE_128K, PageArena, PageId};
 pub use ops::{
-    AttnMeta, BufferRef, DeviceSlice, DeviceTensor, GpuOps, MoeRoutingBuf, RecurrentMeta, RopeSpec,
-    ScratchArena, ScratchSlice, TensorView, TensorViewMut, WeightView,
+    AttnMeta, BufferRef, DeviceSlice, DeviceTensor, GpuOps, MoeProjection, MoeRoutingBuf,
+    RecurrentMeta, RopeSpec, ScratchArena, ScratchSlice, TensorView, TensorViewMut, WeightView,
 };
 pub use radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
 pub use runner::{

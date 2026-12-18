@@ -198,6 +198,7 @@ struct PostScaleMeta {
 };
 
 struct MoeGemmMeta {
+  uint32_t expand;
   uint32_t num_tokens;
   uint32_t out_features;
   uint32_t in_features;
@@ -1618,7 +1619,7 @@ extern "C" __global__ void fp8_post_scale(float* out, const float* w_scales,
 }
 
 // ---------------------------------------------------------------------------
-// moe_grouped_gemm: one thread per (row, col); accumulate over top-k experts
+// One thread per (token, column): expand to route rows or reduce projected routes.
 // ---------------------------------------------------------------------------
 
 extern "C" __global__ void moe_grouped_gemm(const unsigned char* x,
@@ -1637,22 +1638,27 @@ extern "C" __global__ void moe_grouped_gemm(const unsigned char* x,
   uint32_t col = static_cast<uint32_t>(tid - static_cast<size_t>(row) * m->out_features);
   uint32_t K = m->in_features;
   uint32_t esize = elem_size(m->w_dtype);
-  const float* xr = reinterpret_cast<const float*>(x + static_cast<size_t>(row) * K * 4u);
-
   float acc = 0.0f;
   for (uint32_t slot = 0u; slot < m->top_k; slot++) {
     size_t ridx = static_cast<size_t>(row) * m->top_k + slot;
     uint32_t eid = expert_ids[ridx];
-    float rw = expert_weights[ridx];
+    size_t input_row = m->expand ? row : ridx;
+    const float* xr = reinterpret_cast<const float*>(x + input_row * K * 4u);
     const unsigned char* er = experts + static_cast<size_t>(eid) * m->out_features * K * esize +
                               static_cast<size_t>(col) * K * esize;
     float dot = 0.0f;
     for (uint32_t k = 0; k < K; k++) {
       dot += xr[k] * load_elem(er + static_cast<size_t>(k) * esize, m->w_dtype);
     }
-    acc += rw * dot;
+    if (m->expand) {
+      reinterpret_cast<float*>(out)[ridx * m->out_features + col] = dot;
+    } else {
+      acc += expert_weights[ridx] * dot;
+    }
   }
-  reinterpret_cast<float*>(out + static_cast<size_t>(row) * m->out_features * 4u)[col] = acc;
+  if (!m->expand) {
+    reinterpret_cast<float*>(out + static_cast<size_t>(row) * m->out_features * 4u)[col] = acc;
+  }
 }
 
 // ---------------------------------------------------------------------------

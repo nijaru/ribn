@@ -1288,7 +1288,7 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
             &TensorView {
                 buffer: x_buf,
                 dtype: DType::Fp32,
-                shape: vec![1, 2],
+                shape: vec![2, 2],
             },
             &WeightView {
                 buffer: exp_w,
@@ -1297,6 +1297,7 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
                 shape: vec![3, 2, 2],
             },
             &routing,
+            ribn_core::MoeProjection::Reduce,
             &TensorViewMut {
                 buffer: BufferRef::Scratch(out_s),
                 dtype: DType::Fp32,

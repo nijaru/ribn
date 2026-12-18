@@ -1,8 +1,11 @@
 //! Mixture-of-experts block: on-device top-k routing plus grouped expert GEMMs.
 
+#[cfg(test)]
+mod tests;
+
 use ribn_core::{
-    BufferRef, MoeRoutingBuf, Result, RibnError, StoredWeight, TensorView, TensorViewMut,
-    WeightFormat, WeightStore,
+    BufferRef, MoeProjection, MoeRoutingBuf, Result, RibnError, StoredWeight, TensorView,
+    TensorViewMut, WeightFormat, WeightStore,
 };
 
 use crate::layers::ffn::{ACTIVATION_DTYPE, GatedActivation};
@@ -42,7 +45,10 @@ impl MoeBlock {
                 .ok_or_else(|| RibnError::OutOfMemory("MoE scratch overflow".into()))
         };
         let route = matrix(rows, self.top_k as usize, ACTIVATION_DTYPE)?;
-        let act = matrix(rows, expert_dim, dtype)?;
+        let routes = rows
+            .checked_mul(self.top_k as usize)
+            .ok_or_else(|| RibnError::OutOfMemory("MoE route count overflow".into()))?;
+        let act = matrix(routes, expert_dim, dtype)?;
         Ok([
             alloc(matrix(rows, count, ACTIVATION_DTYPE)?)?,
             alloc(route)?,
@@ -134,26 +140,40 @@ impl MoeBlock {
         x: &TensorView,
         out: &TensorViewMut,
     ) -> Result<()> {
-        let rows = *x.shape.first().ok_or_else(|| {
-            RibnError::InvalidArgument("MoE input must carry a row dimension".into())
-        })?;
+        let &[rows, hidden] = x.shape.as_slice() else {
+            return Err(RibnError::InvalidArgument(
+                "expected MoE input [rows, hidden]".into(),
+            ));
+        };
+        if rows == 0
+            || hidden == 0
+            || out.shape != x.shape
+            || x.dtype != ACTIVATION_DTYPE
+            || out.dtype != x.dtype
+        {
+            return Err(RibnError::InvalidArgument(
+                "expected matching nonempty FP32 MoE views".into(),
+            ));
+        }
+        let routes = rows
+            .checked_mul(self.top_k as usize)
+            .ok_or_else(|| RibnError::OutOfMemory("MoE route count overflow".into()))?;
         let dtype = x.dtype;
         let expert_count = self.num_experts as usize;
 
         let router_w = ctx.weights().get(&self.router_name)?;
         let gate_up_w = ctx.weights().get(&self.gate_up_name)?;
         let down_w = ctx.weights().get(&self.down_name)?;
-        if gate_up_w.shape.len() != 3 || down_w.shape.len() != 3 {
+        let expert_dim = gate_up_w.shape.get(1).copied().unwrap_or_default() / 2;
+        if expert_dim == 0
+            || router_w.shape != [expert_count, hidden]
+            || gate_up_w.shape != [expert_count, 2 * expert_dim, hidden]
+            || down_w.shape != [expert_count, hidden, expert_dim]
+        {
             return Err(RibnError::InvalidConfig(
-                "packed expert weights must be 3D [num_experts, out, in]".into(),
+                "expected MoE weights [E,H], [E,2I,H], [E,H,I]".into(),
             ));
         }
-        if gate_up_w.shape[0] != expert_count || down_w.shape[0] != expert_count {
-            return Err(RibnError::InvalidConfig(
-                "packed expert tensor leading dimension must equal num_experts".into(),
-            ));
-        }
-        let expert_dim = gate_up_w.shape[1] / 2;
 
         // Router logits: `[rows, num_experts]` in f32 (routing weights are f32-encoded).
         let [router_slice, ids, weights, counts, gate_up, act] =
@@ -177,18 +197,19 @@ impl MoeBlock {
         ctx.ops()
             .top_k_route(&router_view, self.top_k, &mut routing)?;
 
-        let gate_up_mut = view_mut(gate_up, dtype, vec![rows, expert_dim * 2]);
+        let gate_up_mut = view_mut(gate_up, dtype, vec![routes, expert_dim * 2]);
         ctx.ops()
-            .moe_grouped_gemm(x, gate_up_w, &routing, &gate_up_mut)?;
+            .moe_grouped_gemm(x, gate_up_w, &routing, MoeProjection::Expand, &gate_up_mut)?;
 
-        let act_mut = view_mut(act, dtype, vec![rows, expert_dim]);
-        let gate_up_view = view(gate_up, dtype, vec![rows, expert_dim * 2]);
+        let act_mut = view_mut(act, dtype, vec![routes, expert_dim]);
+        let gate_up_view = view(gate_up, dtype, vec![routes, expert_dim * 2]);
         match self.activation {
             GatedActivation::GeGlu => ctx.ops().geglu(&gate_up_view, None, &act_mut)?,
             GatedActivation::SwiGl => ctx.ops().silu_mul(&gate_up_view, None, &act_mut)?,
         }
-        let act_view = view(act, dtype, vec![rows, expert_dim]);
-        ctx.ops().moe_grouped_gemm(&act_view, down_w, &routing, out)
+        let act_view = view(act, dtype, vec![routes, expert_dim]);
+        ctx.ops()
+            .moe_grouped_gemm(&act_view, down_w, &routing, MoeProjection::Reduce, out)
     }
 }
 

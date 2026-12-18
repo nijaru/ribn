@@ -209,6 +209,59 @@ pub struct RecurrentMeta {
     pub seq_recurrent_pages: Vec<Vec<PageId>>,
 }
 
+/// Which side of a routed nonlinearity this expert projection implements.
+/// Route rows are flattened in token-major, then top-k slot order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeProjection {
+    /// Project each token once per selected expert without route weights.
+    Expand,
+    /// Project each route row with its own expert and sum weighted outputs per token.
+    Reduce,
+}
+
+impl MoeProjection {
+    /// Check the packed expert and activation geometry before dispatch.
+    pub fn validate(
+        self,
+        routing: &MoeRoutingBuf,
+        x: &TensorView,
+        experts: &WeightView,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let invalid = || RibnError::InvalidArgument("invalid routed projection geometry".into());
+        let &[count, n, k] = experts.shape.as_slice() else {
+            return Err(invalid());
+        };
+        let tokens = routing.num_tokens;
+        let routes = tokens
+            .checked_mul(routing.top_k as usize)
+            .ok_or_else(invalid)?;
+        let (inputs, outputs) = match self {
+            Self::Expand => (tokens, routes),
+            Self::Reduce => (routes, tokens),
+        };
+        if count != routing.num_experts as usize
+            || routing.top_k > routing.num_experts
+            || routes == 0
+            || n == 0
+            || k == 0
+            || x.dtype != DType::Fp32
+            || out.dtype != DType::Fp32
+            || x.shape != [inputs, k]
+            || out.shape != [outputs, n]
+            || inputs.checked_mul(k).is_none_or(|v| v > u32::MAX as usize)
+            || outputs.checked_mul(n).is_none_or(|v| v > u32::MAX as usize)
+            || count
+                .checked_mul(n)
+                .and_then(|v| v.checked_mul(k))
+                .is_none()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 /// On-device `MoE` routing buffer references (counts/offsets written by `top_k_route` and consumed
 /// by `moe_grouped_gemm` with zero host sync).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -357,6 +410,7 @@ pub trait GpuOps {
         x: &TensorView,
         experts: &WeightView,
         routing: &MoeRoutingBuf,
+        projection: MoeProjection,
         out: &TensorViewMut,
     ) -> Result<()>;
 

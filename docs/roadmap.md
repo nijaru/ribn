@@ -24,7 +24,7 @@ one. The order below supersedes the engine-only sprint sequence.
 | 2. CPU tensor program (verified) | [Standalone Rust example](../examples/tensor-cpu/README.md) independent of model loading and serving. | Use ndarray directly on CPU; keep Candle test-only. No new tensor wrapper. |
 | 3. NVIDIA tensor execution (fixed fixtures verified) | Shared scoring composition over ndarray and CUDA. | Keep explicit device bindings private. No general portability or performance claim. |
 | 4. Embedding and local CLI (packed Qwen4 verified) | One engine for Rust, local CLI and HTTP. | Verified interruption, reuse, input rejection and downstream dependencies. Compare only fields exposed by each adapter. |
-| 5. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
+| 5. Model authoring (CPU and synthetic CUDA verified) | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
 | 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP on NVIDIA. | Attribute stalls before changing policy. Take one identified bottleneck through an end-to-end comparison against the [competitive matrix](#first-competitive-acceptance-matrix). Report regressions and rejected changes. |
 | 7. Apple development and local inference | Run the numerical example on Metal, then one supported local generation path. | Check the same application code, numerical policy, cancellation, memory use and installation on an actual Mac. State precisely which models and operations work. |
 
@@ -96,32 +96,16 @@ from the fixed fixtures and compare the full expression with scaled
 compiled where available. Keep the engine's loading policy and existing
 [CUDA Rust qualification gates](cuda-rust-migration.md).
 
-**Next: dense layer (Sprint 5).** Compare [ordinary and prepared execution](tensor-tradeoffs.md#what-should-the-two-callers-share)
-including a retained raw gate and conflicting scratch bindings. Decide
-what to share before extending the design to routed execution.
+**Model authoring result (Sprint 5).** [Dense and routed checks](tensor-tradeoffs.md#what-should-the-two-callers-share)
+cover residual input reuse, raw gate retention, scratch conflicts and
+independent two-expert arithmetic. A premature mixture in the portable
+block failed the scalar oracle. The corrected block passed the synthetic
+[RTX 4090 suite](../crates/ribn-cuda/tests/cuda_parity.rs) with both routed
+activations. Metal shader verification remains open. This is not a routed
+checkpoint qualification. Keep packed Qwen4 separate and do not promote
+the private scoring interface.
 
-**Model integration guard (Sprint 5).** Before adding
-a [prepared projection](inference-engine-design.md#authoring-a-routed-projection)
-API, check the portable [MoeBlock](../crates/ribn-models/src/layers/moe.rs)
-against an independent two-expert oracle. Its gate/up and down calls both
-use a weighted reduction. CPU/device agreement alone cannot validate
-the placement of that reduction. This concerns the routed path, not the
-qualified dense Gemma E4B workload.
-
-Start with equal routes, identity down weights and (gate, up) pairs
-(1, 0) and (0, 1). Each expert contributes zero. Mixing before SwiGLU
-instead gives SiLU(0.5) × 0.5. Require the right answer with multiple
-rows, nonuniform routes and both activations. Preserve the expert axis
-through down and apply each route weight once. Account for scratch on
-each backend or reject unsupported shapes before submission.
-
-For the framework trial, compare the corrected block with packed Qwen4. Keep
-phase-specific rounding and rank order model-local. Accept a shared
-interface only if it removes work from both callers, with explicit
-ownership when a result survives the next invocation. Otherwise retain
-separate implementations.
-
-**Serving comparison (Sprint 6).**
+**Next: serving comparison (Sprint 6).**
 Replay the same supported prompts and arrival schedule through both
 paths with one and two lanes. Report rejected offers, peer inter-token
 gaps, deadline goodput and recovery separately. Distinguish time spent

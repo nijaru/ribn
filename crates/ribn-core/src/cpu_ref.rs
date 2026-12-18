@@ -10,8 +10,8 @@ use crate::dtype::{
 use crate::error::{Result, RibnError};
 use crate::memory::PageId;
 use crate::ops::{
-    AttnMeta, BufferRef, DeviceSlice, GpuOps, MoeRoutingBuf, RecurrentMeta, RopeSpec, ScratchArena,
-    TensorView, TensorViewMut, WeightView,
+    AttnMeta, BufferRef, DeviceSlice, GpuOps, MoeProjection, MoeRoutingBuf, RecurrentMeta,
+    RopeSpec, ScratchArena, TensorView, TensorViewMut, WeightView,
 };
 use crate::state::{StateLayout, StateSlotId, StateSlotSpec};
 
@@ -841,8 +841,10 @@ impl GpuOps for CpuRefBackend {
         x: &TensorView,
         experts: &WeightView,
         routing: &MoeRoutingBuf,
+        projection: MoeProjection,
         out: &TensorViewMut,
     ) -> Result<()> {
+        projection.validate(routing, x, experts, out)?;
         let xv = self.read_tensor_f32(x)?;
         let wv = self.read_weight_f32(experts)?;
         let n = experts.shape[1];
@@ -858,11 +860,17 @@ impl GpuOps for CpuRefBackend {
             shape: vec![routing.num_tokens, top_k],
         };
         let weights = self.read_tensor_f32(&w_view)?;
-        let mut dst = vec![0.0_f32; routing.num_tokens * n];
+        let mut dst = vec![0.0_f32; out.shape[0] * n];
 
         for t in 0..routing.num_tokens {
-            let x_row = &xv[t * k..(t + 1) * k];
             for slot in 0..top_k {
+                let route = t * top_k + slot;
+                let row = if projection == MoeProjection::Expand {
+                    t
+                } else {
+                    route
+                };
+                let x_row = &xv[row * k..(row + 1) * k];
                 let eid = ids[t * top_k + slot] as usize;
                 let rw = weights[t * top_k + slot];
                 let e_base = eid * n * k;
@@ -872,7 +880,10 @@ impl GpuOps for CpuRefBackend {
                     for i in 0..k {
                         acc += x_row[i] * w_row[i];
                     }
-                    dst[t * n + col] += rw * acc;
+                    match projection {
+                        MoeProjection::Expand => dst[route * n + col] = acc,
+                        MoeProjection::Reduce => dst[t * n + col] += rw * acc,
+                    }
                 }
             }
         }
