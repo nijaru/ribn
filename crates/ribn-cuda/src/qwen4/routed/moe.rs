@@ -202,6 +202,7 @@ impl<'a> Moe<'a> {
         let split = i32::from(
             phase == RoutedPhase::Decode || matches!(DenseBatch::for_rows(rows), DenseBatch::Short),
         );
+        let gate_lanes = if split != 0 { 32 } else { 4 };
         let bank = &self.layers[layer];
         let r = &mut self.routed;
         // SAFETY: enqueue checked all row spans. The routed reduction has
@@ -222,7 +223,7 @@ impl<'a> Moe<'a> {
                 .arg(&r.q)
                 .arg(&split)
                 .arg(&mut r.act)
-                .launch(config(INNER / 128, rows, 128))
+                .launch(config(INNER * gate_lanes / 128, rows, 128))
                 .map_err(error)?;
             stream
                 .launch_builder(&r.quantize)

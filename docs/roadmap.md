@@ -110,12 +110,14 @@ reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/q
 placed the pause inside the synchronous runner. The [packed input projection](../benchmarks/qwen4-qualification.md#packed-gdn-input-projection)
 cut the two-lane gap to about 279 ms. [Packed Q8 output](../benchmarks/qwen4-qualification.md#packed-q8-attention-output)
 brought it to 245.63 ms with 24/24 useful HTTP completions on one replay.
-Keep one lane by default until varied arrivals confirm the narrow margin.
-Short decode reached 34 tokens/s, still about 4.4× behind the pinned
-llama.cpp control. Next isolate routed gate/up cost on the new build.
-Investigate the long output divergence before ranking long prompts.
-Do not change chunk
-boundaries based on peer arrivals or publish a partial step. Keep the
+The [shared Q8 expert](../benchmarks/qwen4-qualification.md#packed-q8-shared-expert)
+raised short decode to 49.4 tokens/s, still about 3.1× behind the pinned
+llama.cpp control. Both lane counts now meet all 24 deadlines on the
+fixed train. Keep one lane by default: the two-lane transition still
+pauses decode for 230 ms. Next refresh per-step attribution, separating
+routed prefill from shared decode, and vary arrival timing to test
+headroom. Resolve the long output difference before ranking long prompts.
+Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
 

@@ -124,7 +124,21 @@ __device__ float q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     return fmaf(fp16(b) * q.scale, float(dot), acc);
 }
 
-template<int groups, int splits, bool Ordered = false>
+__device__ float packed_q8_accumulate(const Byte *b, const Q8 &q, float acc) {
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < 32; j += 4) {
+        // Q8_0 blocks have a two-byte scale and a 34-byte stride.
+        // Do not assume four-byte alignment for the packed weights.
+        int weights, values;
+        memcpy(&weights, b + 2 + j, 4);
+        memcpy(&values, q.values + j, 4);
+        dot = __dp4a(weights, values, dot);
+    }
+    return fmaf(fp16(b) * q.scale, float(dot), acc);
+}
+
+template<int groups, int splits>
 __device__ float shared_dot(const Byte *row, const Q8 *q) {
     float partial[4] = {};
 #pragma unroll
@@ -136,22 +150,45 @@ __device__ float shared_dot(const Byte *row, const Q8 *q) {
             lanes[i % 4] = q8_accumulate(row + t * 34, q[t], lanes[i % 4]);
         }
         if (splits == 1) return rounded(lanes[0] + lanes[1] + lanes[2] + lanes[3]);
-        // Fused shared SwiGLU folds the split totals in order before
-        // BF16 rounding. Ordinary projections use four partial sums.
-        partial[Ordered ? 0 : s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+        partial[s % 4] += (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
     }
-    if constexpr (Ordered) return rounded(partial[0]);
     return rounded((partial[0] + partial[1]) + (partial[2] + partial[3]));
+}
+
+// Each quartet owns the four original FMA chains. Short batches give
+// one warp to an output and fold eight quartet totals in split order.
+template<bool Split>
+__device__ float gate_dot(const Byte *bank, const Q8 *q) {
+    constexpr int width = Split ? 32 : 4;
+    int start = (threadIdx.x % width / 4) * 8;
+    float acc = 0;
+#pragma unroll 2
+    for (int j = threadIdx.x % 4; j < (Split ? 8 : 64); j += 4) {
+        int t = start + j;
+        acc = packed_q8_accumulate(bank + t * 34, q[t], acc);
+    }
+    float b = __shfl_sync(0xffffffff, acc, 1, 4);
+    float c = __shfl_sync(0xffffffff, acc, 2, 4);
+    float d = __shfl_sync(0xffffffff, acc, 3, 4);
+    if constexpr (!Split) return rounded(acc + b + c + d);
+    float part = (acc + b) + (c + d);
+    float total = 0;
+#pragma unroll
+    for (int s = 0; s < 8; ++s)
+        total += __shfl_sync(0xffffffff, part, 4 * s);
+    return rounded(total);
 }
 
 extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, const Q8 *q,
                                           int split, BF *act) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
+    int width = split ? 32 : 4, row = blockIdx.y;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / width;
     gate += i * 64 * 34;
     up += i * 64 * 34;
     q += row * 64;
-    float g = split ? shared_dot<64, 8, true>(gate, q) : shared_dot<64, 1>(gate, q);
-    float u = split ? shared_dot<64, 8, true>(up, q) : shared_dot<64, 1>(up, q);
+    float g = split ? gate_dot<true>(gate, q) : gate_dot<false>(gate, q);
+    float u = split ? gate_dot<true>(up, q) : gate_dot<false>(up, q);
+    if (threadIdx.x % width != 0) return;
     act[row * Inner + i] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
 }
 
