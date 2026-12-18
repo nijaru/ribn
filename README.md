@@ -19,6 +19,9 @@ cargo run --locked -p ribn-cli -- verify
 `verify` checks a small CPU linear operation and scheduler prefix reuse.
 It does not run a checkpoint, compare devices or measure serving speed.
 
+For a standalone numerical program, try the [CPU tensor example](examples/tensor-cpu/README.md).
+It scores feature vectors without loading a model or starting the engine.
+
 For generation, start with a local **Gemma 4 E4B IT BF16** directory containing
 `config.json`, `model.safetensors` and `tokenizer.json`. Keep the checkpoint's
 `generation_config.json` with it for special token IDs. Build for your host:

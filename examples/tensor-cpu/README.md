@@ -1,0 +1,50 @@
+# Score feature vectors on CPU
+
+From the repository root, with the pinned Rust toolchain:
+
+```sh
+cd examples/tensor-cpu
+cargo run --locked
+cargo test --locked
+cargo tree --locked -e normal
+```
+
+The first batch projects to `[3,4]` and `[0,0]`. Their scores against
+three unit candidates are approximately `[0.6,0.8,-0.6]` and `[0,0,0]`.
+A second batch reuses the transposed candidates and returns approximately
+`[0.7071,-0.7071,-0.7071]`. Both results remain available.
+
+[The function](src/main.rs) accepts nonempty FP32 matrix views. Supply
+features `[B,D]`, weights `[D,H]` and transposed candidates `[H,N]`.
+A shape error prints all three shapes: if the last one is `[N,H]`, pass
+its transpose. Candidates must already have unit norm for cosine scores.
+
+## Why scale before squaring?
+
+For a finite projected row `p`, the target is `p / max(norm(p), ε)` with
+`ε = 1e-12`. Directly squaring `[f32::MAX, f32::MAX]` yields infinities
+and the wrong direction. Instead, let `s = max(max(abs(p)), ε)` and
+`q = p / s`. Compute `q / max(norm(q), ε / s)`. Dividing the floor too
+preserves tiny rows. This uses the [safe scaling principle](https://github.com/Reference-LAPACK/lapack/blob/master/BLAS/SRC/snrm2.f90),
+not the BLAS implementation. It cannot repair an overflowing projection.
+
+## What the comparison establishes
+
+- **Use ndarray 0.17.2 for this CPU caller.** The rank and element type
+  are checked by Rust. The function checks extents before calling `dot`.
+  It normalizes the private projection in place, without a second matrix
+  of squared values. No Ribn runtime, tokenizer or HTTP stack is required.
+- **Keep Candle 0.11.1 test-only.** [Its equivalent expression](src/tests/candle.rs)
+  uses explicit reductions and broadcasting, a better starting point for
+  reasoning about device operations than a host loop over rows. Its CPU
+  dependency tree includes `tokenizers` and `safetensors`. A transpose
+  retains storage but observes mutation through a sibling; `copy` isolates it.
+- [Tests](src/tests.rs) compare every score to independent FP64 scalar
+  loops with absolute error below `1e-6` for these fixtures. They exercise
+  nonzero offsets, unequal row norms, changing batch sizes, zero and
+  extreme rows, and recoverable input errors. This is not a general error
+  bound, performance comparison or GPU qualification.
+
+This non-published example has its own lockfile. Run its tests explicitly;
+the engine workspace does not build it. See the [framework design](../../docs/tensor-design.md)
+for the device integration questions still open.
