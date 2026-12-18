@@ -128,7 +128,10 @@ brought it to 251 ms with chat decode near 97 tokens/s. The
 prefill gap at equal chunk width and about 5.8 ms/token against eager
 decode. [Stream timing](../benchmarks/qwen4-execution.md#decode-attribution)
 puts about 9 ms before the head and only 0.10 ms in the drained download.
-Test load-time Q5_K layout next, independently of wider FP8 arithmetic.
+[Preparing Q5_K at load](../benchmarks/qwen4-qualification.md#prepared-gdn-inputs)
+reached 105 chat tokens/s and 240 ms at 225 tokens. Next test wide dense
+FP8 with conversion included against the packed path at equal width.
+Keep the 50 ms peer overlap control: 100 ms now lands near completion.
 Keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

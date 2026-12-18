@@ -147,7 +147,7 @@ fn check(moe: &mut Moe<'_>, layer: usize, rows: usize, phase: RoutedPhase) {
 fn resident_moe() {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let packed = PackedWeights::load(&stream, &mut shard, 19_561_755_136).unwrap();
+    let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
     for rows in [4, 33] {
         let bytes = Moe::device_bytes(rows).unwrap();
         assert!(matches!(

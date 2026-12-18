@@ -44,7 +44,7 @@ fn workspace_bound() {
 fn grouped_routes() {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let packed = PackedWeights::load(&stream, &mut shard, 19_561_755_136).unwrap();
+    let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
     let bytes = RoutedExperts::workspace_bytes(33).unwrap();
     let mut experts = RoutedExperts::new(&packed, 33, bytes).unwrap();
     let x: Vec<_> = (0..33 * HIDDEN)
@@ -97,7 +97,7 @@ fn resident_routes() {
     let root = PathBuf::from(std::env::var_os("RIBN_QWEN4_CAPTURE").unwrap());
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
-    let packed = PackedWeights::load(&stream, &mut shard, 19_561_755_136).unwrap();
+    let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
     let bytes = RoutedExperts::workspace_bytes(4).unwrap();
     assert!(matches!(
         RoutedExperts::new(&packed, 4, bytes - 1),

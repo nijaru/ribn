@@ -78,7 +78,7 @@ impl<'a> Gdn<'a> {
     fn load(w: &'a PackedWeights, layer: usize) -> Result<Self> {
         let tensor = |name, bytes| tensor(w, layer, name, bytes);
         Ok(Self {
-            qkv: tensor("attn_qkv_gate.weight", 12288 * 8 * 176)?,
+            qkv: tensor("attn_qkv_gate.weight", PackedWeights::GDN_BYTES)?,
             ba: tensor("ssm_beta_alpha.weight", 64 * 64 * 34)?,
             filter: tensor("ssm_conv1d.weight", 8192 * 4 * 4)?,
             rate: tensor("ssm_a", 32 * 4)?,

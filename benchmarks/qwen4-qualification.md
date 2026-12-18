@@ -3191,6 +3191,58 @@ in ms except the last row:
 
 External engines were not rerun.
 
+#### Prepared GDN inputs
+
+The [execution audit](qwen4-execution.md) identified repeated Q5_K
+unpacking in the model body. At load, [prepare](../crates/ribn-cuda/src/qwen4.rs)
+the 30 input projections in 1,024-channel stripes. Each 768-byte
+[tile](../crates/ribn-cuda/kernels/qwen4_block.cuh) spans eight channels
+and four groups of 32 codes. Separate the low nibbles, fifth bits and
+binary16 coefficient pairs. Keep the same four FP32 chains and sum order
+for one-row DP4A and multirow MMA. No change to Q5_K token embeddings.
+
+The encoded 19,561,755,136 bytes in earlier measurements now require
+45 MiB more resident memory; see [upload accounting](../docs/resource-protocol.md#current-boundary).
+The resident test loaded in 4.28 s on one run, not a cold-start comparison.
+It rejected a one-byte-short allowance, checked every prepared code and
+coefficient against the shard and read back the other tensors unchanged.
+
+For the isolated comparison, use 12,288 × 2,048 matrices with MT19937
+seed 314159. Fill bytes from successive draws, then replace bytes 1 and
+3 per block with 24 plus a draw modulo 24. For 33 rows of Q8 groups use
+a draw modulo 65,536 divided by 65,536 for each scale and a draw modulo
+256 minus 128 per signed code. Rotate through 30 separate copies. Time
+eight sweeps per CUDA event pair, alternating variant order over nine
+rounds, discard round zero. Median per sweep fell from 1.497 to 0.656 ms
+at width one and 4.601 to 2.776 ms at 32. Preparing all 30 already
+device-resident inputs took 1.19 ms excluding upload. All BF16 outputs
+matched at widths 1–33.
+
+Against `5a86955`, the 32-row replay median fell from 35.93 to 33.44 ms
+and single-row from 10.63 to 9.72 ms. Repeat the [grouped expert](#grouped-expert-prefill)
+controls and four-process HTTP comparison. Warm medians in milliseconds
+except rates:
+
+| Case | Original | Prepared |
+| --- | ---: | ---: |
+| Raw 192 | 204.12 / 204.07 | 194.93 / 195.08 |
+| Raw decode, tokens/s | 98.82 / 98.99 | 107.22 / 107.30 |
+| Chat 42 | 56.20 / 56.26 | 54.07 / 53.97 |
+| Chat 92 | 106.72 / 106.83 | 102.21 / 102.38 |
+| Chat 141 | 161.37 / 161.37 | 154.57 / 154.73 |
+| Chat 225 | 251.14 / 251.13 | 239.86 / 239.91 |
+| Chat decode, tokens/s | 96.55 / 96.84 | 104.76 / 104.86 |
+
+Dense and sparse continuations, grouped routes, the 18-prompt logit
+hash, module contract and seven Gemma parity tests passed. All 16 waves
+recovered all pages and met both limits on every train offer. At 100 ms
+the peer could already be executing its final token. Instead warm each
+fresh server with one peer request, then run three peer/long pairs at
+0/50 ms in lane order 1, 2, 2, 1. Verify the long offer falls between
+the peer's first and last tokens. Maximum peer gaps per pair were
+9.29–9.36 ms with one lane and 41.80–42.62 ms with two. Mixed work
+still pauses decode. External engines were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

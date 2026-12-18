@@ -205,26 +205,69 @@ __device__ void q5_scales(const Byte *w, int g, float &offset, float &scale) {
     scale = half_round(fp16(w) * sc);
 }
 
+// A warp reads eight channels by four groups of 32 codes. Keep the
+// low nibbles, fifth bits and rounded (offset, scale) pairs in separate
+// planes so all four decode lanes can load their groups contiguously.
+struct Q5Tile {
+    uint4 low[32];
+    unsigned high[32];
+    __half2 coeff[32];
+};
+static_assert(sizeof(Q5Tile) == 768);
+
+extern "C" __global__ void q4_pack_gdn(const Byte *src, Q5Tile *dst) {
+    int k = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = k / 64, t = k % 64;
+    const Byte *w = src + row * 1408 + (t / 8) * 176;
+    Q5Tile &tile = dst[(row / 8) * 16 + t / 4];
+    int lane = (row % 8) * 4 + t % 4;
+    float offset, scale;
+    q5_scales(w, t % 8, offset, scale);
+    tile.coeff[lane] = __floats2half2_rn(offset, scale);
+    unsigned low[4], high = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        unsigned a = q5_codes(w, t % 8, j * 4);
+        unsigned b = q5_codes(w, t % 8, 16 + j * 4);
+        low[j] = (a & 0x0f0f0f0f) | ((b & 0x0f0f0f0f) << 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            high |= ((a >> (8 * u + 4)) & 1) << (j * 4 + u);
+            high |= ((b >> (8 * u + 4)) & 1) << (16 + j * 4 + u);
+        }
+    }
+    tile.low[lane] = make_uint4(low[0], low[1], low[2], low[3]);
+    tile.high[lane] = high;
+}
+
+// Spread four successive bits to bit 4 of four signed DP4A/MMA bytes.
+__device__ unsigned q5_high(unsigned h) {
+    return (((h & 15) * 0x00204081u) & 0x01010101u) << 4;
+}
+
 // For one token, four lanes own the four independent FMA chains.
 // Avoid issuing a mostly empty tensor-core tile on every decode step.
-extern "C" __global__ void q4_gdn_input_single(const Byte *weights, const Q8 *q, BF *out) {
+extern "C" __global__ void q4_gdn_input_single(const Q5Tile *weights, const Q8 *q, BF *out) {
     int lane = threadIdx.x % 4;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
-    weights += i * 8 * 176;
+    weights += (i / 8) * 16;
+    int index = (i % 8) * 4 + lane;
     float acc = 0;
     for (int t = lane; t < 64; t += 4) {
-        const Byte *b = weights + (t / 8) * 176;
-        int g = t % 8;
+        const Q5Tile &tile = weights[t / 4];
+        uint4 v = tile.low[index];
+        unsigned low[] = {v.x, v.y, v.z, v.w}, high = tile.high[index];
+        float2 coeff = __half22float2(tile.coeff[index]);
         int dot = 0, sum = 0;
 #pragma unroll
         for (int j = 0; j < 32; j += 4) {
             int values;
             memcpy(&values, q[t].values + j, 4);
-            dot = __dp4a(q5_codes(b, g, j), values, dot);
+            int codes = ((low[j / 4 % 4] >> (j / 16 * 4)) & 0x0f0f0f0f) | q5_high(high >> j);
+            dot = __dp4a(codes, values, dot);
             sum = __dp4a(0x01010101, values, sum);
         }
-        float offset, scale;
-        q5_scales(b, g, offset, scale);
+        float offset = coeff.x, scale = coeff.y;
         float y = fmaf(offset, q[t].scale * sum, acc);
         acc = fmaf(scale * q[t].scale, float(dot), y);
     }
@@ -237,20 +280,23 @@ extern "C" __global__ void q4_gdn_input_single(const Byte *weights, const Q8 *q,
 
 // One warp computes 16 tokens × 8 channels. A second MMA against ones
 // supplies the activation sum for the Q5_K minimum correction.
-extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out, int rows) {
+extern "C" __global__ void q4_gdn_input(const Q5Tile *weights, const Q8 *q, BF *out, int rows) {
     int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
     int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 8;
     int base = blockIdx.y * 16;
-    weights += (first + group) * 8 * 176;
+    weights += (first / 8) * 16;
     float acc[4][4] = {};
 #pragma unroll 4
     for (int t = 0; t < 64; ++t) {
-        const Byte *w = weights + (t / 8) * 176;
-        int g = t % 8;
-        float offset, scale;
-        q5_scales(w, g, offset, scale);
-        // Codes are in [0,31], so both products use signed bytes.
-        int b[2] = {q5_codes(w, g, 4 * p), q5_codes(w, g, 16 + 4 * p)};
+        const Q5Tile &tile = weights[t / 4];
+        int index = group * 4 + t % 4;
+        unsigned low;
+        memcpy(&low, reinterpret_cast<const Byte *>(&tile.low[index]) + 4 * p, 4);
+        unsigned high = tile.high[index] >> (4 * p);
+        int b[2] = {int((low & 0x0f0f0f0f) | q5_high(high)),
+                    int(((low >> 4) & 0x0f0f0f0f) | q5_high(high >> 16))};
+        float2 coeff = __half22float2(tile.coeff[index]);
+        float offset = coeff.x, scale = coeff.y;
         int a[4], dot[4], sum[4];
         float xs[2];
 #pragma unroll
