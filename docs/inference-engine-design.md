@@ -51,8 +51,9 @@ shims; retain correctness evidence and explicitly scoped qualified fallbacks.
 | Embed inference | Rust engine library that loads a supported model and returns a handle for generation, streaming and cancellation | Invoke the CLI, link an HTTP stack or assemble a scheduler and runner |
 | Write computation | Rust tensor operations that compose into model layers or ordinary numerical programs | Load a checkpoint, construct a request or depend on token scheduling |
 
-These are target experiences, not package names. The arrows below show
-who calls whom. HTTP is an adapter; it does not own the engine.
+These are three ways to use two products. The CLI and HTTP server are
+engine clients. The tensor framework is useful independently; it is not
+a mandatory layer between the engine and device code.
 
 ```text
 CLI local ────────────────┐
@@ -76,40 +77,26 @@ by the local generation command.
 
 ## Four boundaries
 
-1. **Artifacts and model definition:** validated configuration, processors, parameter
-   interpretation, operations and continuation semantics; no serving lifecycle.
-2. **Prepared execution:** owning a model-wide backend program, persistent sequence
-   state, physical GPU batch layouts, kernels, workspaces and completion dependencies;
-   CPU and qualified single-sequence device paths remain legitimate fallbacks.
-3. **Execution policy:** specialized AR, batch/encoder and later iterative/training
-   runtimes; own admission, progress, fairness and logical commitment.
-4. **Application access:** operation-specific owned requests/results, bounded submission,
-   cancellation, diagnostics and frontend adapters.
+1. **Application:** translate user input and present results. Keep requests
+   and response delivery bounded.
+2. **Engine:** own admission, scheduling, cancellation and which completed
+   results and history updates become visible.
+3. **Model:** interpret artifacts, inputs, arithmetic and continuation state.
+4. **Backend:** choose compatible kernels, prepare weights and workspace,
+   execute the batch and establish completion before storage is reused.
 
-```text
-CLI / Rust / Python / HTTP
-            |
-operation-specific model handle + processor
-            |
-   +--------+----------------+----------------+
-   |                         |                |
-AR token runtime       batch / encoder    iterative runtime
-continuation           pooling / scores    diffusion / other
-   |                         |                |
-   +------ model/backend prepared execution --+
-                         |
-             storage / devices / kernels
-```
+These are responsibilities, not four required wrappers. For text generation,
+[the engine](../crates/ribn-engine/src/lib.rs) asks a
+[model runner](../crates/ribn-core/src/runner.rs) to execute a step.
+The [packed Qwen4 runner](../crates/ribn-cuda/src/qwen4/runner.rs) can do
+that directly. Using CUDA Rust changes how a kernel is written, not what
+the engine asks the runner to do.
 
-A single-runtime model crosses one application boundary to one mutable execution owner.
-Do not insert pass-through orchestrator/worker/executor layers. A shallow composition
-owner is justified by actual cross-runtime dependencies, placement, bounded handoff,
-cancellation or output ordering, not merely by a model having multiple components.
-
-`crates/runtime` (`ribn`) remains the AR runtime, not the universal inference API.
-Encoders, speech encoder-decoder models and iterative media generation have different
-units of progress. Share mechanisms where concrete consumers demonstrate reuse, not
-scheduling policy or fictional token requests.
+A runner can also use an existing tensor library internally. Prefer it when
+it removes work and meets the [execution constraints](#computational-foundation).
+Do not require a common tensor type or a plugin interface to try one.
+Only introduce another execution owner when a real workload needs different
+progress or cancellation semantics; do not model every workload as tokens.
 
 ### What two workloads actually share
 

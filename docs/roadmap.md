@@ -56,8 +56,9 @@ and link the evidence. Parallel work must serve that same outcome.
 
 ### When to extract a library
 
-The framework has its own user and examples now. Keep it in this workspace.
-Choose its implementation separately from its packaging.
+The [standalone example](../examples/tensor-cpu/README.md) is a caller,
+not a shipped Ribn tensor library. Judge framework work by what that caller
+can do more easily or efficiently than with existing libraries.
 
 1. **Use an existing library first** for the [numerical caller](tensor-design.md#start-with-a-program-not-an-operator-inventory).
    Do not add a wrapper just to change method names.
