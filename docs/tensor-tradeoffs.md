@@ -154,6 +154,53 @@ If whole-region reuse matters, compare a prepared region with a compiler.
 Do not expose three execution modes up front. A lazy API is not required
 for asynchronous submission, and a graph does not make all rewrites legal.
 
+### Does pointwise composition need a graph compiler?
+
+The [SwiGLU experiment](../benchmarks/tensor-region/compare.rs) compares
+`a = g / (1 + exp(-g)); y = a * up` with and without returning `a` too.
+This is the split-input [CPU formula](../crates/ribn-core/src/cpu_ref.rs),
+not the entire FFN. Run on Apple arm64 with LLVM 23 tools on `PATH`:
+
+```sh
+PATH="$(brew --prefix llvm)/bin:$PATH" SHOW_ASM=1 bash benchmarks/tensor-region/run.sh
+```
+
+The [MLIR input](../benchmarks/tensor-region/swiglu.mlir) starts with two
+`linalg.generic` operations, not a fused kernel. Without fusion, bufferization
+allocated a temporary for the private activation. Elementwise fusion removed
+both the allocation and the second loop. Returning `a` instead let both
+pipelines write directly to caller storage, but both kept two loops. This
+is a result for these passes, not a limitation of MLIR. Only allocation-free
+MLIR objects from the fusion pipeline ran. Rust's split control used a
+preallocated temporary. The composed Rust iterator wrote both results in
+one pass: the arm64 loop stores the quotient, multiplies and stores the
+product. Both toolchains still called scalar `expf`.
+
+M3 Max, rustc 1.100.1 (LLVM 23.1.5), Homebrew LLVM 23.1.7, native CPU,
+no fast math. Ranges of three process medians, ns/element, lower is better:
+
+| Elements | Return `a` | Rust split | Rust fused loop | Rust iterators | MLIR AOT |
+| ---: | :---: | ---: | ---: | ---: | ---: |
+| 16,384 | no | 1.397–1.439 | 1.305–1.355 | 1.308–1.351 | 1.313–1.402 |
+| 16,384 | yes | 1.386–1.438 | 1.394–1.450 | 1.353–1.389 | 1.388–1.448 |
+| 1,048,576 | no | 1.408–1.448 | 1.324–1.350 | 1.324–1.352 | 1.335–1.365 |
+| 1,048,576 | yes | 1.416–1.447 | 1.379–1.411 | 1.348–1.390 | 1.409–1.455 |
+
+Rotate all four implementations for 12 timed rounds after one warmup.
+Include invocation and descriptor construction, exclude compilation, storage
+allocation and checks. All returned values matched the scalar formula bit
+for bit on the fixture, including 512 and 32,769 elements. This tests lowering,
+not independent accuracy of `exp`. The generated objects link into a Rust
+binary without an MLIR runtime or a change to the workspace build.
+
+**Decision:** use ordinary Rust composition as the CPU pointwise baseline.
+This result does not justify a graph IR or a mandatory LLVM dependency. The
+next useful comparison crosses a reduction and opaque matrix products:
+can the scoring program below reuse a prepared destination across batches,
+preserve requested intermediates and avoid copies of the transpose? Compare
+against direct destination binding, not just separately allocated eager ops.
+Do not infer CUDA, packed Qwen4 or end-to-end inference performance here.
+
 ## Can one Rust function also describe a plan?
 
 A disposable Rust 1.100.1 probe ran the [same function](tensor-design.md#where-preparation-belongs)
