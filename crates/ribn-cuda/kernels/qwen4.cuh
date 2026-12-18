@@ -171,28 +171,47 @@ extern "C" __global__ void q4_prefill_gate(const Byte *gate_bank, const Byte *up
     act[slot * Inner + i] = __float2bfloat16_rn((gate * sig) * up);
 }
 
+// Adjacent Q4_K groups share the low and high nibbles of 32 bytes.
+// A quartet reduces their integer dots and sums, then lane zero stores
+// the result of the original ordered scale/minimum FMAs.
 extern "C" __global__ void q4_prefill_down(const Byte *bank, const Byte *ids,
                                            const Q8 *q, BF *result) {
-    int row = blockIdx.x * blockDim.x + threadIdx.x, slot = blockIdx.y;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 4, slot = blockIdx.y;
     bank += (ids[slot] * Hidden + row) * 288;
     q += slot * 16;
     float acc = 0;
-    for (int t = 0; t < 16; ++t) {
+    for (int t = 0; t < 16; t += 2) {
         const Byte *b = bank + (t / 8) * 144;
-        int g = t % 8;
-        int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
-        int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
-        int sum = 0, dot = 0;
+        int sums[2] = {}, dots[2] = {};
 #pragma unroll
-        for (int i = 0; i < 32; ++i) {
-            int v = q[t].values[i];
-            sum += v;
-            dot += v * ((b[16 + 32 * (g / 2) + i] >> (4 * (g % 2))) & 15);
+        for (int i = (threadIdx.x % 4) * 4; i < 32; i += 16) {
+            unsigned packed;
+            memcpy(&packed, b + 16 + 32 * ((t % 8) / 2) + i, 4);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int values;
+                memcpy(&values, q[t + j].values + i, 4);
+                int codes = (packed >> (4 * j)) & 0x0f0f0f0f;
+                sums[j] = __dp4a(0x01010101, values, sums[j]);
+                dots[j] = __dp4a(codes, values, dots[j]);
+            }
         }
-        acc = fmaf(-q[t].scale * sum, fp16(b + 2) * mn, acc);
-        acc = fmaf(float(dot), (fp16(b) * sc) * q[t].scale, acc);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int g = t % 8 + j;
+            int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
+            int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
+            int sum = sums[j], dot = dots[j];
+#pragma unroll
+            for (int delta = 2; delta; delta /= 2) {
+                sum += __shfl_down_sync(0xffffffff, sum, delta, 4);
+                dot += __shfl_down_sync(0xffffffff, dot, delta, 4);
+            }
+            acc = fmaf(-q[t + j].scale * sum, fp16(b + 2) * mn, acc);
+            acc = fmaf(float(dot), (fp16(b) * sc) * q[t + j].scale, acc);
+        }
     }
-    result[slot * Hidden + row] = __float2bfloat16_rn(acc);
+    if (threadIdx.x % 4 == 0) result[slot * Hidden + row] = __float2bfloat16_rn(acc);
 }
 
 extern "C" __global__ void q4_reduce(const BF *slots, const float *weights, int decode, BF *out) {

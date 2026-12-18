@@ -146,7 +146,7 @@ impl<'a> RoutedExperts<'a> {
             (
                 &self.prefill,
                 config(INNER / 128, ids.len(), 128),
-                config(HIDDEN / 128, ids.len(), 128),
+                config(HIDDEN * 4 / 128, ids.len(), 128), // four lanes per down output
             )
         };
         // SAFETY: exact dimensions above bound every grid and output. A byte
