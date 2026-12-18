@@ -1,11 +1,10 @@
 # Tensor framework: first architecture review
 
-**Decision for the prototype:** start with ordinary Rust functions over
-immutable tensor values. Use checked dynamic shapes, cheap read-only views
-and explicit device placement. Execute directly on CPU first. Compare an
-existing implementation with the smallest Ribn alternative before owning
-storage or a new backend interface. These are reversible design choices,
-not a released API or a claim of competitive performance.
+**Decision:** design around ordinary functions that borrow inputs and
+return results the caller can keep. Check dynamic extents at the boundary
+and make placement explicit. The [CPU trial](../examples/tensor-cpu/README.md)
+used typed matrix views without a Ribn wrapper. It did not establish a
+general tensor type, a GPU backend or a reason to own an allocator.
 
 Ribn has two independent callers. A numerical programmer wants to transform
 arrays and keep intermediate results. A model author wants to reuse those
@@ -61,11 +60,48 @@ the correct sum is zero. Mixing the pairs first gives `silu(0.5) * 0.5`.
 A graph optimizer, a hand-written kernel and a reference can all make the
 same mistake. Keep the scalar oracle independent of the implementation.
 
+## What should be portable?
+
+Port the **function**, not its CPU loop. The numerical caller should be
+able to write the equivalent of the following without selecting kernels
+or deciding whether intermediate storage can be overwritten:
+
+```rust
+let projected = x.mm(w)?;
+let rows = projected.normalize_l2(1, eps)?;
+let scores = rows.mm(candidates_t)?;
+```
+
+These names illustrate three operations, not three launches. Keep the
+checked rank-two product distinct from general [Array API matmul](https://data-apis.org/array-api/latest/API_specification/generated/array_api.matmul.html),
+which also promotes vectors and broadcasts leading axes. Preserve the
+reduced axis internally during normalization. Do not silently turn
+`normalize_l2` into RMSNorm: the latter uses a mean square and typically
+adds epsilon inside the square root. Keep the floor explicit.
+
+**Why not just use ndarray everywhere?** Its row loop can borrow a mutable
+projection and amortize storage on CPU. Applying that same loop to a
+device can mean one launch or host read per row. Conversely, making every
+CPU caller build a graph merely to normalize a matrix loses the advantage
+of a straightforward library function. Keep the algorithm visible as
+composable operations. Let CPU mutate a private temporary and CUDA choose
+a row kernel. If a caller also returns the unnormalized projection, the
+same source expression must still work without corrupting it.
+
+**What would disprove the design?** A standalone CUDA program that
+reimplements scoring inside a single opaque kernel proves device execution,
+not framework portability. Show the author-level composition separately
+from any hand-tuned control. If both backends need different application
+code, report the gap. If a direct library call covers both without new
+machinery, drop the proposed Ribn abstraction. Do not freeze a public
+trait until a second, different computation can be expressed without
+adding workload-specific methods.
+
 ## What the author can rely on
 
 | Question | First choice | Why and when to revisit |
 | --- | --- | --- |
-| Shape and type | Runtime extents and rank, checked at the operation. Start with FP32 matrices. Reject implicit dtype changes. | A loaded artifact and a changing batch need runtime checks anyway. Try typed rank if it removes real caller mistakes without spreading generics through model code. |
+| Shape and type | Use rank-two FP32 inputs where the caller knows that much. Validate dynamic inputs on entry. Keep extents runtime-sized. | The trial removes rank and dtype checks with matrix views, not extent checks. Do not force arbitrary-rank loaders or backend selection into every Rust signature. |
 | Layout | Read-only view with storage identity, offset, shape and element strides. A transpose swaps axes without copying. | Check rank, byte extent and overflow before access. Support only layouts with defined behavior. A packed block format is not a strided array of scalar low-bit elements. |
 | Ownership | An ordinary value keeps its storage alive. Cloning a handle or making a view does not authorize writes. Results have value semantics. | A surviving transpose defeats reuse based on the lifetime of the original variable. Defer public mutation; internal reuse needs proof there are no conflicting readers. |
 | Errors | Fallible operations identify the operation, operand and incompatible shapes or devices. Reject unsupported combinations before dispatch. | A missing implementation must not trigger a surprise transfer or a silent precision change. |
@@ -73,7 +109,9 @@ same mistake. Keep the scalar oracle independent of the implementation.
 | Execution | Start with direct evaluation. Readback observes completed work. Do not promise one allocation, launch or synchronization per operation. | If composition forces materializations, compare a fused native region with deferred evaluation. Add graph machinery only for work it actually removes. |
 
 Keep numerical behavior separate from physical scheduling. A reduction
-can have a tolerance or an ordered accumulation requirement. Do not infer
+can have a tolerance or an ordered accumulation requirement. The
+[projection counterexample](tensor-tradeoffs.md#when-does-the-scalar-oracle-stop-deciding-correctness)
+shows why a single final tolerance cannot define every operation. Do not infer
 permission to reassociate from shape or dtype. The [packed projection](inference-engine-design.md#authoring-a-routed-projection)
 is a stress test for that distinction, not the framework's base vocabulary.
 
