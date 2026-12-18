@@ -1,10 +1,14 @@
 # Ribn
 
-Ribn is a Rust inference engine for running text models on a single GPU. The current
-server loads the Gemma 4 text tower from local SafeTensors or, on Linux CUDA,
-[packed Qwen4](docs/serving.md#packed-qwen4) for raw completions and single-turn text chat. Linux CUDA is the
-primary performance target; macOS Metal is the local and regression backend.
-The CPU runner is a numerical reference, not a serving option.
+Ribn is an experimental Rust tensor framework and inference engine.
+
+- **Score feature vectors.** The [CPU example](examples/tensor-cpu/README.md)
+  projects a batch of vectors and compares them with a set of candidates.
+  It runs without a GPU or model weights.
+- **Generate text on one GPU.** The CLI and HTTP server share an engine.
+  Run Gemma 4 from local SafeTensors on CUDA or Metal, or
+  [packed Qwen4](docs/serving.md#packed-qwen4) on Linux with CUDA.
+  The server supports raw completions and single-turn text chat.
 
 ## Try it
 
@@ -18,9 +22,6 @@ cargo run --locked -p ribn-cli -- verify
 
 `verify` checks a small CPU linear operation and scheduler prefix reuse.
 It does not run a checkpoint, compare devices or measure serving speed.
-
-For a standalone numerical program, try the [CPU tensor example](examples/tensor-cpu/README.md).
-It scores feature vectors without loading a model or starting the engine.
 
 For generation, build for your host:
 
