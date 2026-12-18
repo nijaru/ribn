@@ -286,18 +286,35 @@ impl Blocks<'_> {
                 &mut self.q,
                 &0i32
             );
-            launch!(
-                self,
-                qkv_dense,
-                288, // 9,216 outputs × four lanes
-                rows,
-                128,
-                &w.query,
-                &w.key,
-                &w.value,
-                &self.q,
-                &mut self.qkv
-            );
+            if split == 0 {
+                // Each warp owns 16 channels in one bank and up to eight rows.
+                launch!(
+                    self,
+                    qkv_prefill,
+                    576,
+                    rows.div_ceil(8),
+                    32,
+                    &w.query,
+                    &w.key,
+                    &w.value,
+                    &self.q,
+                    &i32::try_from(rows).unwrap(),
+                    &mut self.qkv
+                );
+            } else {
+                launch!(
+                    self,
+                    qkv_dense,
+                    288, // 9,216 outputs × four lanes
+                    rows,
+                    128,
+                    &w.query,
+                    &w.key,
+                    &w.value,
+                    &self.q,
+                    &mut self.qkv
+                );
+            }
             for (lane, (history, position)) in histories.into_iter().enumerate() {
                 let start = i32::try_from(position).unwrap();
                 // Attention packs 9216 BF16 QKV and 4096 BF16 queries per row.

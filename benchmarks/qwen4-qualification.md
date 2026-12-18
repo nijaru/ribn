@@ -2922,6 +2922,57 @@ and 25.30/132.49/243.15/411.92 ms. The matched chat cases at
 100.93/202.89/315.61/491.27 ms. Chat decode held at 92.15 and 91.83
 tokens/s. Neither external engine was rerun.
 
+#### Q8 tensor-core prefill
+
+At `8ea94ea`, repeat the [event probe](#packed-q8-attention-and-rates).
+The 32-row runner took 69.32 ms without events and 73.36 ms with them.
+Branch mixing accounted for 12.68 ms, the common GDN/attention output
+projection 10.83 ms, GDN input 8.53 ms, routed gate/up 7.87 ms, dense
+QKV 6.48 ms and routed down 6.20 ms. These are instrumented intervals,
+not hardware counter measurements.
+
+The [output projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+and [dense QKV](../crates/ribn-cuda/kernels/qwen4_attention.cuh) share
+a 32-element Q8 group. One signed INT8 `m16n8k32` MMA gives the exact
+integer dot for each of 16 channels and eight tokens. Start each group
+at zero, apply its two scales, then accumulate into the original four
+FP32 chains. A single GEMM over the entire inner dimension would lose
+the group scales. Tail lanes read the last valid token but never store.
+No weights are repacked and no new workspace is reserved. Widths 1–8
+retain the quartet kernels and the output's pairwise split reduction.
+
+Compare output plus injection for the same 2,048 channels and 128 groups.
+Use MT19937 seed 314159, check BF16 projection and all four residual
+branches against the previous kernel, then time 32 launches between
+CUDA events. Alternate variant order over seven rounds, discard the
+first. Median ms per launch on the RTX 4090, one warp per block:
+
+| Rows | DP4A quartets | 16 channels × 8 tokens | 8 channels × 16 tokens |
+| ---: | ---: | ---: | ---: |
+| 9 | 0.1047 | 0.0650 | 0.0616 |
+| 16 | 0.1561 | 0.0752 | 0.1153 |
+| 24 | 0.2238 | 0.0775 | 0.1217 |
+| 31 | 0.2721 | 0.0827 | 0.1042 |
+| 32 | 0.2731 | 0.0713 | 0.1061 |
+
+The selected 16-channel tile also beat its two- and four-warp block
+variants at 32 rows. Production QKV, output, residuals and guard regions
+matched the previous kernels at every width 1–33. The independent
+[dense continuation](#dense-continuation) captures through position
+2,048, 18-prompt logit hash, CUDA module contract and seven Gemma parity
+tests passed. Isolated runner medians at 32, five and one row went
+from 69.56 / 25.95 / 10.71 to 59.61 / 26.08 / 10.69 ms.
+
+All 16 pressure waves passed disconnect and recovery and met both
+limits for all 24 train offers. Peer gaps in the 100 ms overlap pairs
+were 10.70–10.88 ms with one lane and 65.41–65.70 ms with two.
+After the one-lane sweeps the [raw prompts](#natural-prompt-comparison)
+at 5/59/108/192 tokens took 25.42/107.66/199.83/330.79 and
+25.51/108.06/200.22/331.53 ms to first text. The [chat cases](#seppia-chat-comparison)
+at 42/92/141/225 tokens took 85.90/165.41/258.81/398.55 and
+85.96/165.58/259.22/399.07 ms. Chat decode was 91.88 and 91.87
+tokens/s. External references were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
