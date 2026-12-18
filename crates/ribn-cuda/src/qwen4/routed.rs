@@ -87,9 +87,7 @@ impl<'a> RoutedExperts<'a> {
         let stream = weights.data.stream();
         let module = stream
             .context()
-            .load_module(cudarc::nvrtc::Ptx::from_binary(std::fs::read(env!(
-                "RIBN_CUDA_CUBIN"
-            ))?))
+            .load_module(crate::kernels()?)
             .map_err(error)?;
         let function = |name| module.load_function(name).map_err(error);
         Ok(Self {

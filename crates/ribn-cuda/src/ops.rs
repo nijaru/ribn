@@ -861,21 +861,7 @@ impl CudaGpuOps {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             use cudarc::driver::sys;
-            let cubin_path = env!("RIBN_CUDA_CUBIN");
-            if cubin_path.is_empty() {
-                return Err(RibnError::Execution(
-                    "RIBN_CUDA_CUBIN is empty: build.rs found no nvcc, so no cubin was built"
-                        .into(),
-                ));
-            }
-            let cubin = std::fs::read(cubin_path).map_err(|err| {
-                RibnError::Execution(format!("failed to read CUDA cubin at {cubin_path}: {err}"))
-            })?;
-            if cubin.is_empty() {
-                return Err(RibnError::Execution(format!(
-                    "CUDA cubin at {cubin_path} is empty"
-                )));
-            }
+            let kernels = crate::kernels()?;
             // SAFETY: `is_culib_present` only probes the loader for libcuda; it takes no
             // pointers and has no preconditions (same guard as the runner probe).
             if !unsafe { sys::is_culib_present() } {
@@ -902,11 +888,9 @@ impl CudaGpuOps {
             let stream = ctx.new_stream().map_err(|err| {
                 RibnError::Execution(format!("failed to create CUDA stream: {err}"))
             })?;
-            let module = ctx
-                .load_module(cudarc::nvrtc::Ptx::from_binary(cubin))
-                .map_err(|err| {
-                    RibnError::Execution(format!("failed to load CUDA cubin {cubin_path}: {err}"))
-                })?;
+            let module = ctx.load_module(kernels).map_err(|err| {
+                RibnError::Execution(format!("failed to load embedded CUDA module: {err}"))
+            })?;
             let mut functions = HashMap::with_capacity(KERNELS.len());
             for &kernel in &KERNELS {
                 let function = module.load_function(kernel).map_err(|err| {
