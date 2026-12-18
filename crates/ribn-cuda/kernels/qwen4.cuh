@@ -13,8 +13,43 @@ struct Q8 {
     float scale;
     int8_t values[32];
 };
-__device__ __constant__ int8_t levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                             1,    13,   25,  38,  53,  69,  89,  113};
+
+// IQ4_XS codes are indices, not signed nibbles. Each byte permutation
+// selects from eight levels; bit 3 selects which half of the table to use.
+__device__ constexpr unsigned level_word(int i) {
+    constexpr int8_t levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113};
+    unsigned word = 0;
+    for (int j = 0; j < 4; ++j)
+        word |= unsigned(Byte(levels[i + j])) << (8 * j);
+    return word;
+}
+
+__device__ int iq4_values(unsigned codes) {
+    unsigned nibbles = codes & 0x0f0f0f0fu;
+    unsigned pairs = nibbles | (nibbles >> 4);
+    unsigned selectors = (pairs & 0xff) | ((pairs >> 8) & 0xff00);
+    unsigned low = __byte_perm(level_word(0), level_word(4), selectors);
+    unsigned high = __byte_perm(level_word(8), level_word(12), selectors);
+    unsigned mask = ((nibbles >> 3) & 0x01010101u) * 255u;
+    return (low & ~mask) | (high & mask);
+}
+
+template<int Count>
+__device__ int iq4_dot(const Byte *codes, const int8_t *values) {
+    int dot = 0;
+#pragma unroll
+    for (int j = 0; j < Count; j += 4) {
+        unsigned packed;
+        int lo, hi;
+        memcpy(&packed, codes + j, 4);
+        memcpy(&lo, values + j, 4);
+        memcpy(&hi, values + 16 + j, 4);
+        dot = __dp4a(iq4_values(packed), lo, dot);
+        dot = __dp4a(iq4_values(packed >> 4), hi, dot);
+    }
+    return dot;
+}
 
 __device__ float fp16(const Byte *b) { return __half2float(__ushort_as_half(b[0] | (b[1] << 8))); }
 __device__ float rounded(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
@@ -45,13 +80,8 @@ __device__ float project(const Byte *row, const Q8 *q, int lane) {
         int hi = (b[2 + g / 4] >> (2 * (g % 4))) & 3;
         float scale = fp16(b) * ((lo | (hi << 4)) - 32);
         const Q8 &a = q[block * 8 + g];
-        int dot = 0;
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            int i = (lane % 2) * 8 + j;
-            Byte pair = b[8 + g * 16 + i];
-            dot += a.values[i] * levels[pair & 15] + a.values[i + 16] * levels[pair >> 4];
-        }
+        int start = (lane % 2) * 8;
+        int dot = iq4_dot<8>(b + 8 + g * 16 + start, a.values + start);
         acc = fmaf(scale * a.scale, float(dot), acc);
     }
     for (int d = 16; d; d >>= 1)
@@ -124,12 +154,7 @@ __device__ float prefill_project(const Byte *row, const Q8 *q) {
         int lo = (b[4 + g / 2] >> (4 * (g % 2))) & 15;
         int hi = (b[2 + g / 4] >> (2 * (g % 4))) & 3;
         float scale = fp16(b) * ((lo | (hi << 4)) - 32);
-        int dot = 0;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            Byte pair = b[8 + g * 16 + i];
-            dot += q[t].values[i] * levels[pair & 15] + q[t].values[i + 16] * levels[pair >> 4];
-        }
+        int dot = iq4_dot<16>(b + 8 + g * 16, q[t].values);
         acc = fmaf(scale * q[t].scale, float(dot), acc);
     }
     return rounded(acc);

@@ -2535,6 +2535,47 @@ The two one-lane short HTTP controls gave warm medians of 45.27 and
 45.50 ms TTFT, 58.85 and 58.52 tokens/s decode and 198.29 and 199.30 ms
 elapsed. The previous llama.cpp short reference was not rerun.
 
+#### Packed IQ4_XS expert projections
+
+Compare with `4ef4ef4` on the same RTX 4090. The [routed gate/up
+kernels](../crates/ribn-cuda/kernels/qwen4.cuh) decode four IQ4_XS
+indices at once. Two byte permutations select from the lower and upper
+halves of the signed level table. Bit 3 of each index chooses the result
+for that byte. Signed DP4A replaces scalar integer products. Keep the
+ordered prefill FMA chain and the distinct decode warp reduction.
+
+All 65,536 four-index combinations matched scalar table lookup. On
+32 synthetic rows with eight routed slots each, 131,072 BF16 SwiGLU
+activations per phase matched the old kernels exactly. The ignored
+`qwen4::routed::tests::resident_routes` test passed against the saved
+Seppia prefill and decode captures across all 40 layers. The [18-prompt
+logit hash](#packed-gdn-input-projection), CUDA contract and seven Gemma
+parity tests also passed.
+
+| Isolated runner median | Previous | Packed lookup |
+| --- | ---: | ---: |
+| 1 row (decode) | 16.99 ms | 15.85 ms |
+| 5 rows | 45.60 ms | 37.98 ms |
+| 32 rows | 207.48 ms | 179.86 ms |
+
+Repeat the [pressure sweep](#short-batch-branch-projection) and
+[earlier overlap pairs](#packed-q6-branch-mixing). At 200 ms spacing,
+one lane completed 24 and 23 offers within the limits, rejecting one
+short request in the second run. Two lanes completed all 24 in both.
+All five long prompts completed in every train. At 250, 275 and 300 ms,
+all offers met both limits. Disconnect and page recovery passed.
+
+In 13 of 16 waves the peer had already finished emitting text before
+the 200 ms transition offer. Use the separate 100 ms pairs to compare
+interference: one lane had 15.96–16.04 ms peer gaps and 440.43–441.40 ms
+long latency; two lanes had 194.34–194.55 ms gaps and 390.89–392.80 ms
+long latency. These ranges cover six pairs per configuration.
+
+The two one-lane warm HTTP medians were 37.65 and 37.70 ms TTFT, 62.98
+and 62.96 tokens/s decode, 180.59 and 180.68 ms elapsed. The earlier
+llama.cpp short control was not rerun. Its different output on the
+synthetic long prompt still rules out ranking that workload.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
