@@ -51,6 +51,52 @@ def audit(result, schedule):
         assert result[key] == sum(r["outcome"] == outcome for r in rows), key
 
 
+def step_breakdown(trace, peer, long):
+    """Join by request and step, never by nearest wall-clock timestamp."""
+    assert not trace["truncated"], "incomplete worker trace"
+    entries = trace["entries"]
+    by_step = {}
+    for entry in entries:
+        group = by_step.setdefault(entry["step"], {})
+        assert entry["request"] not in group
+        assert all(other["runner_us"] == entry["runner_us"] for other in group.values())
+        group[entry["request"]] = entry
+
+    def steps(row):
+        if row["outcome"] == "rejected":
+            return []
+        selected = [e for e in entries if e["request"] == row["request"]]
+        assert selected and all(a["step"] < b["step"] for a, b in pairwise(selected))
+        assert sum(e["emit"] for e in selected) == len(row["arrivals_ms"])
+        return selected
+
+    prefill = steps(long)
+    decode = steps(peer)
+    gaps = []
+    if decode:
+        # This control emits one piece on every step, including its short prompt.
+        assert all(e["emit"] for e in decode)
+        for entry, (start, end) in zip(
+            decode[1:], pairwise(peer["arrivals_ms"]), strict=True
+        ):
+            group = by_step[entry["step"]]
+            gaps.append(
+                {
+                    "batch_rows": sorted(e["rows"] for e in group.values()),
+                    "client_gap_ms": end - start,
+                    "before_runner_ms": entry["since_token_us"] / 1000,
+                    "runner_ms": entry["runner_us"] / 1000,
+                }
+            )
+    return {
+        "peer_gaps": gaps,
+        "long_first_runner_ms_from_submit": prefill[0]["age_us"] / 1000
+        if prefill
+        else None,
+        "long_runner_ms": [e["runner_us"] / 1000 for e in prefill],
+    }
+
+
 def report(result):
     # The pinned dense plan exposes its lane count through the arena capacity.
     assert result["pages"] == 1330 * result["lanes"], (
@@ -61,7 +107,11 @@ def report(result):
     rows = result["rows"]
     peer = rows[0].get("arrivals_ms", [])
     train = rows[len(TRANSITIONS) :]
+    timing = {}
+    if "trace" in result:
+        timing = step_breakdown(result["trace"], rows[0], rows[1])
     return {
+        **timing,
         "train": summarize(train),
         "completed_long": sum(
             r["kind"] == "long" and r["outcome"] == "completed" for r in train

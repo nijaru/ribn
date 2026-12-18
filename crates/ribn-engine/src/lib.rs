@@ -10,6 +10,11 @@ use std::time::Instant;
 
 use futures_core::Stream;
 
+#[cfg(feature = "step-trace")]
+mod trace;
+#[cfg(feature = "step-trace")]
+pub use trace::StepTrace;
+
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 mod qwen4;
 #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -390,6 +395,8 @@ pub struct ServingEngine {
     // Linearize final publication with drain; never held during preparation or await.
     publication: Mutex<()>,
     drained: watch::Receiver<Option<DrainReport>>,
+    #[cfg(feature = "step-trace")]
+    trace: Arc<std::sync::OnceLock<StepTrace>>,
 }
 
 fn validate_limits(max_requests: usize, max_output_tokens: Option<u32>) -> Result<()> {
@@ -465,8 +472,12 @@ impl ServingEngine {
             admission: Arc::new(Semaphore::new(max_requests)),
             publication: Mutex::new(()),
             drained,
+            #[cfg(feature = "step-trace")]
+            trace: Arc::default(),
             metrics,
         };
+        #[cfg(feature = "step-trace")]
+        let trace = Arc::clone(&engine.trace);
         let worker_metrics = Arc::clone(&engine.metrics);
         engine
             .metrics
@@ -514,9 +525,13 @@ impl ServingEngine {
                     worker.fail_all(&err.to_string());
                     eprintln!("ribn: execution owner failed: {err}");
                 }
+                #[cfg(feature = "step-trace")]
+                let timings = std::mem::take(&mut worker.trace);
                 drop(worker);
                 drop(owner);
                 if let Ok(Some(receipt)) = result {
+                    #[cfg(feature = "step-trace")]
+                    let _ = trace.set(timings);
                     report.send_replace(Some(receipt));
                 }
             })?;
@@ -800,6 +815,8 @@ struct Worker<'a> {
     draining: bool,
     completed_total: u64,
     cancelled_total: u64,
+    #[cfg(feature = "step-trace")]
+    trace: StepTrace,
 }
 
 impl<'a> Worker<'a> {
@@ -822,6 +839,8 @@ impl<'a> Worker<'a> {
             draining: false,
             completed_total: 0,
             cancelled_total: 0,
+            #[cfg(feature = "step-trace")]
+            trace: StepTrace::new(),
         }
     }
 
@@ -962,7 +981,11 @@ impl<'a> Worker<'a> {
             .into()
         };
 
+        #[cfg(feature = "step-trace")]
+        let start = Instant::now();
         let output = self.runner.execute_step(&exec_plan)?;
+        #[cfg(feature = "step-trace")]
+        self.record_step(&exec_plan, start, Instant::now());
         let events = self.scheduler.complete_step(output)?;
         for event in events {
             self.dispatch_event(event)?;

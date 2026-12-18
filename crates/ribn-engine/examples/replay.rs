@@ -35,38 +35,42 @@ async fn offer(engine: Arc<ServingEngine>, origin: Instant, spec: Offer) -> Resu
     let sent = now();
     let mut pieces = Vec::new();
     let mut arrivals = Vec::new();
+    let mut request_id = None;
     let outcome = match engine.submit(request).await {
         Err(RibnError::CapacityExceeded(message)) if message == "request slots exhausted" => {
             "rejected"
         }
         Err(error) => return Err(error.into()),
-        Ok(mut stream) => loop {
-            match stream.recv().await.ok_or("missing finish")? {
-                StreamEvent::Token { text, .. } => {
-                    if !text.is_empty() {
-                        arrivals.push(now());
-                        pieces.push(text);
-                        if Some(pieces.len()) == spec.disconnect_after {
-                            break "disconnect";
+        Ok(mut stream) => {
+            request_id = Some(stream.req_id().0);
+            loop {
+                match stream.recv().await.ok_or("missing finish")? {
+                    StreamEvent::Token { text, .. } => {
+                        if !text.is_empty() {
+                            arrivals.push(now());
+                            pieces.push(text);
+                            if Some(pieces.len()) == spec.disconnect_after {
+                                break "disconnect";
+                            }
                         }
                     }
+                    StreamEvent::Finished {
+                        reason: FinishReason::Length,
+                        completion_tokens,
+                        prompt_tokens,
+                    } if completion_tokens == spec.max_tokens as usize
+                        && prompt_tokens == expected_prompt =>
+                    {
+                        break "completed";
+                    }
+                    event => return Err(format!("unexpected stream event: {event:?}").into()),
                 }
-                StreamEvent::Finished {
-                    reason: FinishReason::Length,
-                    completion_tokens,
-                    prompt_tokens,
-                } if completion_tokens == spec.max_tokens as usize
-                    && prompt_tokens == expected_prompt =>
-                {
-                    break "completed";
-                }
-                event => return Err(format!("unexpected stream event: {event:?}").into()),
             }
-        },
+        }
     };
     let end = now();
     Ok(
-        json!({"kind":spec.kind, "planned_ms":spec.planned_ms, "sent_ms":sent, "end_ms":end,
+        json!({"request":request_id,"kind":spec.kind, "planned_ms":spec.planned_ms, "sent_ms":sent, "end_ms":end,
         "pieces":pieces, "arrivals_ms":arrivals, "outcome":outcome}),
     )
 }
@@ -89,9 +93,14 @@ async fn replay(engine: Arc<ServingEngine>, offers: Vec<Offer>) -> Result<Value>
     {
         return Err("incomplete arena recovery".into());
     }
-    Ok(
-        json!({"rows": rows,"completed": report.completed_requests,"cancelled":report.cancelled_requests,"pages":arena.total_pages}),
-    )
+    let result = json!({"rows": rows,"completed": report.completed_requests,"cancelled":report.cancelled_requests,"pages":arena.total_pages});
+    #[cfg(feature = "step-trace")]
+    let result = {
+        let mut result = result;
+        result["trace"] = serde_json::to_value(engine.step_trace().ok_or("missing step trace")?)?;
+        result
+    };
+    Ok(result)
 }
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
