@@ -4,14 +4,30 @@
 namespace qwen4 {
 // The three packed banks share the same quantized input. Q and its
 // sigmoid gate are interleaved in 512-channel heads.
+__device__ const Byte *attention_bank(const Byte *q, const Byte *k, const Byte *v, int i) {
+    return i < 8192 ? q + i * 2176 : i < 8704 ? k + (i - 8192) * 2176 : v + (i - 8704) * 2176;
+}
+
 extern "C" __global__ void q4_attention_input(const Byte *q, const Byte *k, const Byte *v,
                                               const Q8 *input, BF *out) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
-    const Byte *bank = i < 8192   ? q + i * 2176
-                       : i < 8704 ? k + (i - 8192) * 2176
-                                  : v + (i - 8704) * 2176;
+    const Byte *bank = attention_bank(q, k, v, i);
     float dot = quartet_dot<64>(bank, input + blockIdx.y * 64);
     if (threadIdx.x % 4 == 0) out[blockIdx.y * 9216 + i] = __float2bfloat16_rn(dot);
+}
+
+extern "C" __global__ void q4_attention_prefill_input(const Byte *q, const Byte *k, const Byte *v,
+                                                      const Q8 *input, int rows, BF *out) {
+    // Both bank boundaries are multiples of 16 channels.
+    int first = blockIdx.x * 16;
+    float dots[4];
+    q8_prefill_tile<64>(attention_bank(q, k, v, first), input, rows, dots);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int row = blockIdx.y * 8 + threadIdx.x % 4 * 2 + j % 2;
+        int i = first + threadIdx.x / 4 + j / 2 * 8;
+        if (row < rows) out[row * 9216 + i] = __float2bfloat16_rn(dots[j]);
+    }
 }
 
 // One CTA per head. Round to BF16 between normalization and rotation.

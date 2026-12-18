@@ -104,6 +104,8 @@ struct Kernels {
     step: CudaFunction,
     gate: CudaFunction,
     output: CudaFunction,
+    output_prefill: CudaFunction,
+    qkv_prefill: CudaFunction,
     qkv_dense: CudaFunction,
     rotary: CudaFunction,
     decode: CudaFunction,
@@ -131,6 +133,8 @@ impl Kernels {
             step: get("q4_gdn_step")?,
             gate: get("q4_gdn_gate")?,
             output: get("q4_gdn_output")?,
+            output_prefill: get("q4_output_prefill")?,
+            qkv_prefill: get("q4_attention_prefill_input")?,
             qkv_dense: get("q4_attention_input")?,
             rotary: get("q4_attention_prepare")?,
             decode: get("q4_attention_decode")?,
@@ -344,19 +348,35 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            launch!(
-                self,
-                output,
-                64, // 2,048 outputs × four accumulation lanes / 128 threads
-                rows,
-                128,
-                bank,
-                &self.q,
-                &split,
-                &self.inject,
-                &mut self.projection,
-                &mut *state
-            );
+            if split == 0 {
+                // One warp per 16 channels × 8 tokens; tail stores are masked.
+                launch!(
+                    self,
+                    output_prefill,
+                    128,
+                    rows.div_ceil(8),
+                    32,
+                    bank,
+                    &self.q,
+                    &i32::try_from(rows).unwrap(),
+                    &self.inject,
+                    &mut self.projection,
+                    &mut *state
+                );
+            } else {
+                launch!(
+                    self,
+                    output,
+                    64, // 2,048 outputs × four accumulation lanes / 128 threads
+                    rows,
+                    128,
+                    bank,
+                    &self.q,
+                    &self.inject,
+                    &mut self.projection,
+                    &mut *state
+                );
+            }
         }
         self.mix(layer, state, rows, split, true)?;
         let phase = if rows == N {

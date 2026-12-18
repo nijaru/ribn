@@ -281,16 +281,74 @@ extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const fl
     }
 }
 
-extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int split,
+// One warp computes 16 output channels by eight tokens. Each signed
+// MMA covers exactly one Q8 group; never combine groups before scaling.
+// Lane 4*g+p owns channels g and g+8, tokens 2*p and 2*p+1.
+template<int Groups>
+__device__ void q8_prefill_tile(const Byte *bank, const Q8 *input, int rows, float (&out)[4]) {
+    int g = threadIdx.x / 4, p = threadIdx.x % 4;
+    // Replicate a valid row for tail lanes: every lane must execute MMA.
+    const Q8 *q = input + min(int(blockIdx.y) * 8 + g, rows - 1) * Groups;
+    float acc[4][4] = {};
+#pragma unroll 4
+    for (int t = 0; t < Groups; ++t) {
+        int a[4], b[2], dot[4];
+        float scales[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Byte *w = bank + ((g + 8 * i) * Groups + t) * 34;
+            scales[i] = fp16(w);
+            // The two-byte weight scale leaves alternate blocks unaligned.
+            memcpy(&a[i], w + 2 + p * 4, 4);
+            memcpy(&a[i + 2], w + 18 + p * 4, 4);
+            memcpy(&b[i], q[t].values + i * 16 + p * 4, 4);
+        }
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {0,0,0,0};"
+            : "=r"(dot[0]), "=r"(dot[1]), "=r"(dot[2]), "=r"(dot[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float x = __shfl_sync(0xffffffff, q[t].scale, (2 * p + j % 2) * 4);
+            acc[j][t % 4] = fmaf(scales[j / 2] * x, float(dot[j]), acc[j][t % 4]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        out[j] = rounded(acc[j][0] + acc[j][1] + acc[j][2] + acc[j][3]);
+}
+
+__device__ void store_output(int row, int i, float v, const float *inject, BF *projection,
+                             BF *state) {
+    projection[row * Hidden + i] = __float2bfloat16_rn(v);
+    for (int b = 0; b < 4; ++b) {
+        int j = (row * 4 + b) * Hidden + i;
+        state[j] = __float2bfloat16_rn(fmaf(inject[row * 4 + b], v, __bfloat162float(state[j])));
+    }
+}
+
+extern "C" __global__ void q4_output_prefill(const Byte *bank, const Q8 *q, int rows,
+                                             const float *inject, BF *projection, BF *state) {
+    int first = blockIdx.x * 16;
+    float v[4];
+    q8_prefill_tile<128>(bank + first * 128 * 34, q, rows, v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int row = blockIdx.y * 8 + threadIdx.x % 4 * 2 + j % 2;
+        int i = first + threadIdx.x / 4 + j / 2 * 8;
+        if (row < rows) store_output(row, i, v[j], inject, projection, state);
+    }
+}
+
+extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q,
                                          const float *inject, BF *projection, BF *state) {
-    // One lane per interleaved FMA chain. Short batches split the 128 groups
-    // in half and fold each half pairwise; long batches fold left to right.
+    // Short batches fold two halves pairwise, unlike the MMA prefill path.
     int row = blockIdx.y, lane = threadIdx.x % 4;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     bank += i * 128 * 34;
     q += row * 128;
     float total = 0;
-    int span = split ? 64 : 128;
+    constexpr int span = 64;
     for (int start = 0; start < 128; start += span) {
         float acc = 0;
 #pragma unroll 4
@@ -301,16 +359,9 @@ extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int spli
         float b = __shfl_sync(0xffffffff, acc, 1, 4);
         float c = __shfl_sync(0xffffffff, acc, 2, 4);
         float d = __shfl_sync(0xffffffff, acc, 3, 4);
-        if (split) total += (acc + b) + (c + d);
-        else total = acc + b + c + d;
+        total += (acc + b) + (c + d);
     }
-    if (lane != 0) return;
-    float v = rounded(total);
-    projection[row * Hidden + i] = __float2bfloat16_rn(v);
-    for (int b = 0; b < 4; ++b) {
-        int j = (row * 4 + b) * Hidden + i;
-        state[j] = __float2bfloat16_rn(fmaf(inject[row * 4 + b], v, __bfloat162float(state[j])));
-    }
+    if (lane == 0) store_output(row, i, rounded(total), inject, projection, state);
 }
 // The final mixer has no injection logits and its Q8 up projection
 // accumulates eight groups in order, unlike split Q8 block projections.
