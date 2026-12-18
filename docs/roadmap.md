@@ -21,7 +21,7 @@ one. The order below supersedes the engine-only sprint sequence.
 | Sprint | Deliverable | Exit or change of direction |
 | --- | --- | --- |
 | 1. Framework design (reviewed) | [Authoring and ownership decisions](tensor-design.md), alternatives and failure cases. | Test value semantics and direct evaluation first. No backend or dependency selected yet. |
-| 2. CPU tensor program | A Rust numerical example independent of model loading and serving. | Compare against an existing library and a scalar oracle. Adopt, adapt or implement only the missing behavior. |
+| 2. CPU tensor program (verified) | [Standalone Rust example](../examples/tensor-cpu/README.md) independent of model loading and serving. | Use ndarray directly on CPU; keep Candle test-only. No new tensor wrapper. |
 | 3. NVIDIA tensor execution | Run the same expression on Linux CUDA without changing the algorithm. | Verify strided input, retained output and completion. Account for transfers, layout copies and temporary memory. Explain which operations use a library or a custom kernel and why. |
 | 4. Embedding and local CLI | Load an already supported model from Rust without HTTP, then generate locally from the CLI. | Use the existing engine, not a new model port. Check interruption, reuse, unsupported options, dependency tree and matched Rust/CLI/HTTP token IDs and stop reasons. |
 | 5. Model authoring | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
@@ -71,25 +71,21 @@ Choose its implementation separately from its packaging.
 
 ### Decision milestones
 
-**Next: CPU tensor authoring (Sprint 2).** Write the [score function](tensor-design.md#start-with-a-program-not-an-operator-inventory)
-in plain Rust as an independent loop oracle and in Candle without a Ribn
-wrapper. Start with Candle 0.11.1 to match the [source review](tensor-tradeoffs.md).
-Record the resolved versions and run instructions. Try Burn's
-ranked alternative if rank checks drive the decision. Compare the smallest
-Ribn implementation only where the existing option leaves a concrete gap.
+**CPU authoring result (Sprint 2).** The [standalone example](../examples/tensor-cpu/README.md)
+uses ndarray for CPU computation. Candle remains an independent test
+implementation alongside the scalar reference. Both pass the retained
+output and shape checks. Neither is selected as the device runtime.
 
-Use a rectangular projection, a zero row, then a square projection with
-unequal row norms. Transpose a candidate submatrix at a nonzero offset
-between sentinel rows. Drop its original handle, keep the first result
-through the second call and compare both full matrices to the oracle.
-Separately probe mutation through a sibling handle: report whether a view
-is shared or isolated, not just whether it survives. Include incompatible
-inner dimensions and an invalid axis.
-Inspect the standalone dependency tree for serving dependencies. Finish
-with a runnable example and a CPU authoring decision. Do not infer CUDA
-integration from that result. No checkpoint or device session required.
+**Next: NVIDIA tensor execution (Sprint 3).** Take the same FP32 scoring
+function through a standalone CUDA execution. Start with library matrix
+products and a row normalization that preserves the denominator floor
+without squaring unscaled values. Keep candidates resident, reuse the
+nonzero-offset transpose across two batch sizes and validate both results
+after the second submission against the scalar oracle. Record shape
+rejections, precision mode, transfers, temporary storage and completion.
+Do not assume a host loop over row views is a viable GPU implementation.
 
-**GPU integration (Sprint 3).** Distinguish standalone execution from
+Distinguish standalone execution from
 in-process engine compatibility. Before a combined build, check the
 [linking, queue and destination constraints](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine).
 A separate CUDA example answers only the first question. Preserve the

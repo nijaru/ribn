@@ -24,7 +24,9 @@ stable and knowing when the device has finished with it.
 A retrieval application projects feature rows `X[B,D]` with `W[D,H]`,
 normalizes each projected row and scores it against unit vectors `C[N,H]`.
 It reuses the transposed candidates and keeps results from different batches.
-This is a numerical program, not a special retrieval operator. Illustrative Rust:
+The [runnable CPU example](../examples/tensor-cpu/README.md) uses ndarray
+views and compares against Candle. The following pseudocode specifies
+the math, not the floating-point evaluation order:
 
 ```rust
 fn scores(x: &Tensor, w: &Tensor, candidates_t: &Tensor) -> Result<Tensor> {
@@ -40,7 +42,10 @@ let b = scores(&second, &weights, &candidates_t)?;
 ```
 
 Use rank-two products and explicit broadcasting along the feature axis.
-The caller chooses the denominator floor, so a zero row stays zero. The
+The caller chooses the denominator floor, so a zero row stays zero.
+The implementation scales each projected row and its floor by the same
+factor before computing the norm. Squaring even a finite FP32 projection
+directly can overflow. See the [extreme inputs](../examples/tensor-cpu/src/tests.rs). The
 framework supplies reduction and broadcasting, not a hidden normalization
 policy. Compare the full score matrices; ranking can stay with the caller.
 Changing `B` must not invalidate `a`. The candidate view survives dropping
@@ -105,9 +110,10 @@ trial must account for conversions, allocations and host waits at the join.
 
 ## Build versus adopt
 
-These are API and source comparisons, not measured rankings. Run the same
-numerical example before selecting a dependency. Keep exact versions with
-the trial. The [backend comparison](competitive-design.md#build-adopt-or-integrate)
+For the CPU example, use ndarray 0.17.2 directly. Its rank-two views
+and exclusive row mutation suffice without a new tensor type. Candle
+0.11.1 remains a test dependency for the same expression. This is an
+authoring decision, not a speed ranking or a common backend selection. The [backend comparison](competitive-design.md#build-adopt-or-integrate)
 covers fusion, replay and external execution.
 
 | Alternative | What it gives the caller | Deciding test |
@@ -118,7 +124,7 @@ covers fusion, replay and external execution.
 | [Luminal](competitive-design.md#luminal-is-the-strongest-alternative-to-owning-a-planner) | A compiler and runtime that can bind external CUDA resources. | Consider a whole repeated region if direct composition cannot meet the memory or launch requirements. Compare with the native region, including preparation and retained results. |
 | Keep today's operation interface | No migration or second allocator. | Valid for the engine alone. It fails the standalone program if the author must manage scratch offsets, a weight registry or a scheduler. |
 
-**Decide separately for authoring and execution.** Use Candle as the
+**Decide separately for authoring and execution.** Keep Candle as the
 unwrapped CPU comparison. Do not select it as the shared CUDA runtime:
 [linking, stream ownership and output allocation](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
 all need independent solutions. Keep the prepared engine intact. Test
