@@ -191,8 +191,12 @@ torch.nn.functional.normalize(x @ w, dim=1, eps=1e-12) @ candidates.T
 specifies the same denominator floor. The expression names the user's
 intent more directly than either CPU implementation. That argues for a
 composable normalization function, not a special retrieval API. A matching
-formula does not establish overflow behavior. Check extreme inputs against
-the scalar oracle separately from ordinary inputs.
+formula does not establish overflow behavior. The [PyTorch control](../benchmarks/tensor_scores.py)
+found that both eager and compiled CPU normalization returned zeros for
+a pair of `1e20` values, even though the norm fits FP32. The scaled
+expression passed. Compare equivalent numerical behavior first; keep
+the shorter expression as an ergonomics reference, not a correctness
+oracle. See [reproduction and scope](../examples/tensor-cpu/README.md#pytorch-control).
 
 | Design question | Comparison | What to test |
 | --- | --- | --- |

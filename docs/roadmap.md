@@ -87,7 +87,9 @@ exit criteria:
    scoped to those inputs.
 2. **Resource ownership.** Keep candidates resident, reuse the offset
    transpose across two batch sizes and validate both results after the
-   second submission. Also request the raw projection in a diagnostic
+   second submission and a third call repeating the first shape with new
+   data, as in the [PyTorch control](../benchmarks/tensor_scores.py).
+   Also request the raw projection in a diagnostic
    variant. [Final scores alone miss a lost output](tensor-tradeoffs.md#can-one-rust-function-also-describe-a-plan).
    Verify the raw values independently, not just the presence of a handle.
    For a bounded plan, check the maximum batch and reject the next size
@@ -106,7 +108,9 @@ Use a qualified library for matrix products where it fits. If a custom
 operation is warranted, consider the [CUDA Rust path](cuda-rust-migration.md)
 first. Compare the full expression, not just an isolated launch.
 Use [cross-ecosystem baselines](tensor-design.md#compare-the-whole-program-across-ecosystems):
-start with PyTorch on the same GPU, eager and compiled where available.
+start with the scaled PyTorch expression on the same GPU, eager and
+compiled where available. The [CPU result](../examples/tensor-cpu/README.md#pytorch-control)
+does not qualify CUDA or the default unscaled expression.
 Report numerical disagreements before ranking. Rust comparisons alone
 cannot establish competitive performance.
 

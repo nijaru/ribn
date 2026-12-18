@@ -45,6 +45,31 @@ not the BLAS implementation. It cannot repair an overflowing projection.
   extreme rows, and recoverable input errors. This is not a general error
   bound, performance comparison or GPU qualification.
 
+## PyTorch control
+
+From the repository root, in an environment with PyTorch and a working
+TorchInductor host compiler, run:
+
+```sh
+python benchmarks/tensor_scores.py --device cpu --compiled
+```
+
+Linux x86-64, Python 3.12.16, PyTorch 2.15.0+cpu, FP32 matmul precision
+`highest`: eager and TorchInductor both passed the scaled expression
+against scalar Python calculations. Each ran batches of 2, 4, then 2
+different rows before inspecting any results, first returning only scores,
+then also returning and checking the raw projections. The last batch tests
+reuse of a previous shape without assuming the compiler reused a plan.
+
+For both `[1e20, 1e20]` and `[f32::MAX, f32::MAX]`, the separate
+`torch.nn.functional.normalize` probe returned `[0, 0]` in both modes
+instead of approximately `[0.7071, 0.7071]`. In the first case the norm
+itself fits FP32 but squaring either component overflows. The script reports
+the library result rather than requiring this behavior on other versions
+or devices. Use `--device cuda` with a CUDA build for a separate device
+check. No timing, GPU result or general compiler guarantee follows from
+this CPU observation.
+
 This non-published example has its own lockfile. Run its tests explicitly;
 the engine workspace does not build it. See the [framework design](../../docs/tensor-design.md)
 for the device integration questions still open.
