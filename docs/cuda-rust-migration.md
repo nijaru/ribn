@@ -2,7 +2,14 @@
 
 ## Decision and scope
 
-CUDA Rust is a conditional NVIDIA kernel-authoring experiment, not a mandatory production destination. The 2026-10-11 design review replaces the language-driven migration commitment with operation-specific adoption: qualify correctness, resource ownership and representative performance, then adopt a replacement only for a concrete performance or maintenance benefit without unacceptable regression. cuTile and cuda-oxide remain candidates; vendor and CUDA C++ kernels remain valid production choices. [Target design](inference-engine-design.md#backend-native-optimized-execution) owns that policy.
+Prefer CUDA Rust when evaluating new custom NVIDIA kernels. This is a
+kernel-authoring preference, not a requirement to replace working kernels.
+Qualify correctness, resource ownership and representative performance.
+Adopt a replacement only for a concrete performance or maintenance benefit
+without unacceptable regression. cuTile and cuda-oxide remain candidates;
+vendor and CUDA C++ kernels remain valid production choices.
+[Target design](inference-engine-design.md#backend-native-optimized-execution)
+owns that policy.
 
 The evidence and ordered gates below retain the experiment's tested conditions. They do not require completing a Rust-only backend or establish current upstream capability. Keep one authoritative production resource lifecycle, remove superseded implementations when replacements qualify, and preserve scoped fallbacks—not parallel language-defined serving engines.
 
@@ -10,13 +17,12 @@ This experiment concerns NVIDIA; it does not select the engine's hardware breadt
 
 “Rust-first” does not require rewriting cuBLAS, qualified external kernels or the CUDA driver/compiler. Resource-owner convergence is an execution requirement, independent of device language. Removing all CUDA C++/NVRTC authoring is no longer an acceptance criterion; remove each superseded operation/path only after its chosen replacement qualifies.
 
-## Current priority (2026-09-22)
+## Deferred candidate (2026-09-22)
 
 The current gate-2 candidate is **deferred, not accepted** after the bounded
 [representative timing comparison](#gate-2-candidate-deferred-2026-09-22). Correctness
 progress does not offset its single-row projection and GDN regressions. Do not start
-gate 3 or expand kernel coverage on this candidate. Continue the [serving, physical
-execution and continuation deliveries](roadmap.md#current-execution-order) on qualified
+gate 3 or expand kernel coverage on this candidate. Follow the [active sprint](roadmap.md#current-execution-order) on qualified
 kernels. Reconsider CUDA Rust per operation, not as an inevitable whole-backend migration.
 
 Reopen with evidence from a focused source specialization or upstream change that
