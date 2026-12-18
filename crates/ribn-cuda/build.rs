@@ -1,9 +1,8 @@
 //! Compiles `kernels/kernels.cu` into `$OUT_DIR/ribn_kernels.cubin` with `nvcc` when the `cuda`
 //! feature is enabled.
 //!
-//! On hosts without the `cuda` feature, or without a CUDA toolkit, the script is a no-op (other
-//! than emitting an empty `RIBN_CUDA_CUBIN` when the feature is on) so zero-SDK macOS/CI
-//! checkouts still build the crate.
+//! Embed the module with the launch code. A CUDA build without nvcc gets an
+//! empty module so host checks still compile and device construction fails.
 
 use std::{
     env,
@@ -35,15 +34,13 @@ fn main() {
         println!(
             "cargo::warning=ribn-cuda: `cuda` feature is enabled but no nvcc was found \
              (looked in $CUDA_HOME/bin, /usr/local/cuda-13.3/bin, /usr/local/cuda/bin, and PATH); \
-             RIBN_CUDA_CUBIN is empty"
+             device execution will be unavailable"
         );
-        println!("cargo::rustc-env=RIBN_CUDA_CUBIN=");
+        std::fs::write(cubin, []).expect("write empty CUDA module");
         return;
     };
 
     compile(&nvcc, &source, &cubin);
-
-    println!("cargo::rustc-env=RIBN_CUDA_CUBIN={}", cubin.display());
 }
 
 fn compile(nvcc: &Path, source: &Path, cubin: &Path) {

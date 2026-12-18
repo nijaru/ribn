@@ -27,18 +27,9 @@ fn cuda_device_probe_and_cubin_on_linux() {
     assert!(ribn_cuda::runner::cuda_driver_probe_ok());
     assert!(ribn_cuda::cuda_device_available());
 
-    let cubin_path = env!("RIBN_CUDA_CUBIN");
+    let cubin = include_bytes!(concat!(env!("OUT_DIR"), "/ribn_kernels.cubin"));
     assert!(
-        !cubin_path.is_empty(),
-        "RIBN_CUDA_CUBIN is empty; build.rs found no nvcc"
-    );
-    let metadata = std::fs::metadata(cubin_path).expect("RIBN_CUDA_CUBIN file exists");
-    assert!(
-        metadata.is_file(),
-        "RIBN_CUDA_CUBIN is a file: {cubin_path}"
-    );
-    assert!(
-        metadata.len() > 0,
-        "RIBN_CUDA_CUBIN is non-empty: {cubin_path}"
+        cubin.starts_with(b"\x7fELF"),
+        "expected an embedded CUDA ELF module"
     );
 }

@@ -34,6 +34,11 @@ cargo test --workspace --locked --no-run
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+CUDA builds embed the compiled kernel module in the executable. Rebuild with
+`nvcc` available for device tests. A build without it supports host checks only.
+When comparing revisions, preserve each executable, not a shared path to a
+build directory: host launch geometry and the kernel must change together.
+
 For CUDA assembly, backend or CLI changes, also run the CUDA-feature checks from
 CI:
 
