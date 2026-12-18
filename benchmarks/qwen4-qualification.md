@@ -3073,6 +3073,53 @@ train offers. The separate 100 ms overlap pairs gave peer gaps of
 10.17–10.29 ms with one lane and 48.99–49.18 ms with two. External
 engines were not rerun.
 
+#### History-only prompt chunks
+
+At `587d88e`, repeat the [isolated replay](#packed-gdn-input-projection)
+on the RTX 4090 with fresh processes in previous/current/current/previous
+order (previous: `caf18d0`). Single-row runner medians were 10.02, 10.60,
+10.63 and 10.61 ms. The first pair reproduced the earlier slowdown but
+the reverse pair did not. The 32-row medians were 44.12, 40.40, 40.36
+and 44.26 ms. Do not infer a stable decode regression from one pair.
+
+With adjacent CUDA events the current runner took 44.74 ms at 32 rows
+and 14.43 ms at one. Routed gate/up and down led at 32 rows (7.84 and
+6.20 ms), followed by GDN input (4.65 ms). At one row GDN input took
+1.64 ms, split branch down 1.36 ms and output 1.35 ms. The vocabulary
+projection took 1.24–1.25 ms at **both** widths, even when the scheduler
+requested no token. Intervals include probe and submission overhead.
+
+For those non-emitting chunks, the [runner](../crates/ribn-cuda/src/qwen4/runner.rs)
+now requests only continuation state. After the last KV and sparse
+index writes, no later layer reads the final attention result. Skip
+that attention read, output projection, expert update and vocabulary
+head. Earlier layers still run in full. This does not change the direct
+decoder's branch/logit contract, scheduler budget or completion fence.
+
+The [dense](#dense-continuation) and [sparse](#sparse-prefill) device
+tests use this path before the final prompt chunk and matched independent
+captures, including paired decode and indexed continuation. The 18-prompt
+logit hash, CUDA contract and seven Gemma parity tests passed. In the 64-token
+replay the first 32-row step fell from 41.85 to 39.41 ms; the emitting
+second step took 39.28 versus 39.17 ms. All 16 pressure waves passed recovery
+and both deadlines for every train offer. Peer gaps in the 100 ms pairs
+were 10.17–10.48 ms with one lane and 47.04–47.31 ms with two.
+
+Repeat the [four-process HTTP comparison](#q6-tensor-core-mixing) with
+the same embedded CUDA module. Warm TTFT medians in ms:
+
+| Case | Previous | History only on intermediate chunks |
+| --- | ---: | ---: |
+| Raw 5 | 18.33 / 18.16 | 18.22 / 18.36 |
+| Raw 192 | 235.86 / 235.74 | 226.75 / 226.61 |
+| Chat 42 | 61.19 / 60.92 | 59.13 / 59.07 |
+| Chat 92 | 115.67 / 115.46 | 111.78 / 111.86 |
+| Chat 141 | 180.72 / 180.37 | 172.92 / 173.03 |
+| Chat 225 | 286.96 / 286.35 | 273.05 / 273.02 |
+
+Chat decode was 96.43 / 96.68 versus 96.30 / 96.73 tokens/s.
+External engines were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

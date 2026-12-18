@@ -348,9 +348,13 @@ impl ModelRunner for Runner<'_> {
                         .map_err(upload_error)?;
                     &mut batch
                 };
-                let next =
+                let next = if seq.emit_token {
                     self.decoder
-                        .enqueue(prior, &seq.token_ids, branches, &mut self.logits[i])?;
+                        .enqueue(prior, &seq.token_ids, branches, &mut self.logits[i])?
+                } else {
+                    self.decoder
+                        .enqueue_prefix(prior, &seq.token_ids, branches)?
+                };
                 self.active[slots[i]] = Some((seq.req_id, next));
             }
         }

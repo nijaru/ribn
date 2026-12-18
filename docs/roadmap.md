@@ -121,10 +121,12 @@ and integer tensor cores for [Q8 projections](../benchmarks/qwen4-qualification.
 and [Q6 mixing](../benchmarks/qwen4-qualification.md#q6-tensor-core-mixing)
 cut 225-token TTFT to 314 ms and raised chat decode to 97 tokens/s.
 [Q5_K tensor-core input](../benchmarks/qwen4-qualification.md#q5_k-tensor-core-input)
-cut that latency to 287 ms but did not improve decode. Refresh attribution
-at one and 32 rows before selecting the next projection. Investigate the
-single-row runner regression separately from HTTP timing. Keep the
-divergent synthetic prompt as a diagnostic.
+and [history-only prompt chunks](../benchmarks/qwen4-qualification.md#history-only-prompt-chunks)
+reduced that latency to 273 ms. The single-row replay difference varied
+with run order. Next measure expert reuse per layer on actual 32-row
+prompts before testing grouped execution: routed gate/up and down now
+account for 14 ms together. Include grouping costs, preserve rank order
+and keep the divergent synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
