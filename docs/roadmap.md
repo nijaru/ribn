@@ -107,13 +107,14 @@ the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
-placed the pause inside the synchronous runner. [Packed Q6 mixing](../benchmarks/qwen4-qualification.md#packed-q6-branch-mixing)
-reached 58.5–58.9 tokens/s on short decode, still about 2.6× behind
-the earlier llama.cpp control. Both lane counts met all 24 deadlines at
-250 ms spacing but rejected offers at 200 ms. Keep one lane by default:
-the earlier 100 ms overlap probe still shows a 223 ms two-lane pause.
-Next test routed gate/up for 32-row prefill. Resolve the long output
-difference before ranking long prompts.
+placed the pause inside the synchronous runner. [Packed IQ4_XS routing](../benchmarks/qwen4-qualification.md#packed-iq4_xs-expert-projections)
+reached 63 tokens/s on short decode, about 2.4× behind the earlier
+llama.cpp control. At 200 ms spacing one lane met 23–24 of 24 deadlines
+and two met all 24. Keep one lane by default: the 100 ms overlap probe
+still shows a 194 ms two-lane pause versus 16 ms with one.
+Next refresh the external control with longer natural prompts and
+check output agreement before ranking prefill. Keep the divergent
+synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
