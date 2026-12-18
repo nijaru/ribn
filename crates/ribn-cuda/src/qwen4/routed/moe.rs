@@ -237,7 +237,7 @@ impl<'a> Moe<'a> {
                 .arg(&bank.down)
                 .arg(&r.q)
                 .arg(&mut self.shared)
-                .launch(config(HIDDEN / 128, rows, 128))
+                .launch(config(HIDDEN * 4 / 128, rows, 128))
                 .map_err(error)?;
             stream
                 .launch_builder(&self.inject)

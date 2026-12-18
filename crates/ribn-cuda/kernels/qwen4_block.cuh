@@ -40,20 +40,18 @@ __device__ void hc_store(int i, float dot, BF *lo, float *inject) {
     else inject[i - 256] = 2.f / denom;
 }
 
-// One short-batch row per grid y, two outputs per warp. Each half-warp evaluates the 16 splits
-// of shared_dot<256,16> concurrently, retaining its exact FP32 add order.
-extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
-    int i = blockIdx.x * 2 + threadIdx.x / 16;
+// A half-warp owns 16 splits. Fold their totals into four partial
+// sums in the original order, then combine those partials pairwise.
+template<int Groups>
+__device__ float split16_dot(const Byte *bank, const Q8 *q) {
+    static_assert(Groups == 64 || Groups == 256);
+    constexpr int span = Groups / 16;
     int split = threadIdx.x % 16;
-    q += blockIdx.y * 256;
-    lo += blockIdx.y * 256;
-    inject += blockIdx.y * 4;
-    bank += i * 256 * 34;
     float lanes[4] = {};
 #pragma unroll 4
-    for (int j = 0; j < 16; ++j) {
-        int t = split * 16 + j;
-        lanes[j % 4] = q8_accumulate(bank + t * 34, q[t], lanes[j % 4]);
+    for (int j = 0; j < span; ++j) {
+        int t = split * span + j;
+        lanes[j % 4] = packed_q8_accumulate(bank + t * 34, q[t], lanes[j % 4]);
     }
     float sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
     float partial = 0;
@@ -64,8 +62,13 @@ extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *l
 #pragma unroll
     for (int k = 0; k < 4; ++k)
         p[k] = __shfl_sync(0xffffffff, partial, k, 16);
-    if (split == 0)
-        hc_store(i, rounded((p[0] + p[1]) + (p[2] + p[3])), lo, inject);
+    return rounded((p[0] + p[1]) + (p[2] + p[3]));
+}
+
+extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
+    int i = blockIdx.x * 2 + threadIdx.x / 16, row = blockIdx.y;
+    float dot = split16_dot<256>(bank + i * 256 * 34, q + row * 256);
+    if (threadIdx.x % 16 == 0) hc_store(i, dot, lo + row * 256, inject + row * 4);
 }
 
 // Unsplit rows use four ordered FP32 chains per output. Each quartet
@@ -204,14 +207,20 @@ extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *ou
 
 extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,
                                         const float *rate, int split, float *g, float *beta) {
-    int h = threadIdx.x, row = blockIdx.x;
-    bank += h * 64 * 34;
+    // A half-warp per split projection, a quartet otherwise.
+    int width = split ? 16 : 4, row = blockIdx.y;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / width;
+    bank += i * 64 * 34;
     q += row * 64;
-    float b = split ? shared_dot<64,16>(bank,q) : shared_dot<64,1>(bank,q);
-    bank += 32 * 64 * 34;
-    float a = (split ? shared_dot<64,16>(bank,q) : shared_dot<64,1>(bank,q)) + bias[h];
+    float dot = split ? split16_dot<64>(bank, q) : quartet_dot<64>(bank, q);
+    if (threadIdx.x % width != 0) return;
+    if (i < 32) {
+        beta[row * 32 + i] = 1.f / (1.f + expf(-dot));
+        return;
+    }
+    int h = i - 32;
+    float a = dot + bias[h];
     g[row * 32 + h] = rate[h] * (a > 20.f ? a : log1pf(expf(a)));
-    beta[row * 32 + h] = 1.f / (1.f + expf(-b));
 }
 
 // Each thread owns the complete causal history of one raw QKV channel.
@@ -274,7 +283,7 @@ extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const fl
 
 extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q, int split,
                                          const float *inject, BF *projection, BF *state) {
-    // One lane per shared_dot chain. Short batches split the 128 groups
+    // One lane per interleaved FMA chain. Short batches split the 128 groups
     // in half and fold each half pairwise; long batches fold left to right.
     int row = blockIdx.y, lane = threadIdx.x % 4;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;

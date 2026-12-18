@@ -6,12 +6,12 @@ namespace qwen4 {
 // sigmoid gate are interleaved in 512-channel heads.
 extern "C" __global__ void q4_attention_input(const Byte *q, const Byte *k, const Byte *v,
                                               const Q8 *input, BF *out) {
-    int i = blockIdx.x * 128 + threadIdx.x;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     const Byte *bank = i < 8192   ? q + i * 2176
                        : i < 8704 ? k + (i - 8192) * 2176
                                   : v + (i - 8704) * 2176;
-    out[blockIdx.y * 9216 + i] =
-        __float2bfloat16_rn(shared_dot<64, 1>(bank, input + blockIdx.y * 64));
+    float dot = quartet_dot<64>(bank, input + blockIdx.y * 64);
+    if (threadIdx.x % 4 == 0) out[blockIdx.y * 9216 + i] = __float2bfloat16_rn(dot);
 }
 
 // One CTA per head. Round to BF16 between normalization and rotation.

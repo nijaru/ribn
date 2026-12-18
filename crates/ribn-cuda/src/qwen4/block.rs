@@ -559,8 +559,8 @@ impl<'a> Blocks<'a> {
             launch!(
                 self,
                 rates,
+                if split != 0 { 32 } else { 8 }, // 64 outputs × 16 or 4 lanes
                 rows,
-                1,
                 32,
                 &w.ba,
                 &self.q,

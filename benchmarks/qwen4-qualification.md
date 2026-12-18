@@ -2717,6 +2717,58 @@ one-lane sweep. All pieces matched. Warm TTFT medians were 37.20 / 37.29,
 108 and 192 tokens respectively. Both short decode medians were
 64.92 tokens/s. The earlier llama.cpp control was not rerun.
 
+#### Packed Q8 attention and rates
+
+Repeat the [isolated replay](#packed-gdn-input-projection) at `f18f982`
+with and without the adjacent CUDA events. Times are medians in ms per
+step on the same RTX 4090. The probes add several milliseconds, so use
+the intervals to select experiments, not as predicted speedups.
+
+| Measurement | Decode | 5 rows | 32 rows |
+| --- | ---: | ---: | ---: |
+| Runner without events | 15.36 | 37.56 | 112.52 |
+| Runner with events | 18.90 | 41.44 | 116.43 |
+| Routed gate/up | 0.69 | 6.07 | 24.38 |
+| Dense QKV input | 1.24 | 3.36 | 20.04 |
+| Routed down | 0.79 | 2.58 | 15.38 |
+| GDN rates | 3.76 | 3.72 | 3.56 |
+
+[Dense QKV](../crates/ribn-cuda/kernels/qwen4_attention.cuh) and
+[GDN rates](../crates/ribn-cuda/kernels/qwen4_block.cuh) both consume
+64 Q8 groups. Unsplit projections share the four-lane reduction with
+[shared expert projections](../crates/ribn-cuda/kernels/qwen4_moe.cuh).
+Short GDN rates instead use the branch projection's half-warp reduction:
+16 splits with four groups each rather than 16 groups each. Preserve
+the order of all FP32 folds and the BF16 rounding point. The shared
+expert gate's eight ordered splits remain distinct. The shared expert
+down projection now uses a quartet for its 16 groups.
+
+Synthetic comparisons with the previous kernels matched dense QKV,
+shared down, split branch down and both GDN rate schedules bit for bit.
+The 18-prompt FP32 logit hash, CUDA module contract and seven Gemma
+parity tests passed. A separate release A/B without CUDA events gave:
+
+| Runner median | Previous | Packed Q8 |
+| --- | ---: | ---: |
+| Decode | 15.42 ms | 10.65 ms |
+| 5 rows | 37.72 ms | 31.50 ms |
+| 32 rows | 112.60 ms | 95.12 ms |
+
+All 16 [pressure waves](#short-batch-branch-projection) completed 24/24
+within both limits, passed disconnect and recovered all pages. The peer
+finished before the 200 ms offer in every wave. In the [100 ms pairs](#packed-q6-branch-mixing),
+three peer pieces remained in every run. With one lane, peer gaps were
+10.68–10.81 ms and long latency 216.72–217.79 ms. With two lanes, gaps
+were 104.41–104.86 ms and long latency 216.97–218.65 ms. The second
+lane did not improve long latency in this probe.
+
+After each one-lane sweep the [natural control](#natural-prompt-comparison)
+passed with warm TTFT medians of 31.11 / 31.09, 179.93 / 180.06,
+329.20 / 329.09 and 565.14 / 565.09 ms at 5, 59, 108 and 192 tokens.
+Short decode medians were 93.74 and 94.00 tokens/s. These results
+cover the combined changes, not isolated contributions. The previous
+llama.cpp reference was not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
