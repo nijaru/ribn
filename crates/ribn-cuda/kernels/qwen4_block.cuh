@@ -122,39 +122,62 @@ extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm
 
 // Four lanes own the four independent FMA chains for one Q5_K output.
 // Packed codes are in [0,31], so signed dp4a is exact with signed Q8 input.
-extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out) {
-    int lane = threadIdx.x % 4, row = blockIdx.y;
+template<int Rows>
+__device__ void gdn_input_tile(const Byte *weights, const Q8 *q, BF *out, int row) {
+    int lane = threadIdx.x % 4;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
     weights += i * 8 * 176;
     q += row * 64;
-    float acc = 0;
+    float acc[Rows] = {};
     for (int t = lane; t < 64; t += 4) {
         const Byte *b = weights + (t / 8) * 176;
         int g = t % 8;
         int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
         int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
-        int dot = 0, sum = 0;
+        int dot[Rows] = {}, sum[Rows] = {};
 #pragma unroll
         for (int j = 0; j < 32; j += 4) {
             unsigned low, high;
-            int values;
             memcpy(&low, b + 48 + 32 * (g / 2) + j, 4);
             memcpy(&high, b + 16 + j, 4);
-            memcpy(&values, q[t].values + j, 4);
             int codes = ((low >> (4 * (g % 2))) & 0x0f0f0f0fu)
                       | (((high >> g) & 0x01010101u) << 4);
-            dot = __dp4a(codes, values, dot);
-            sum = __dp4a(0x01010101, values, sum);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                int values;
+                memcpy(&values, q[r * 64 + t].values + j, 4);
+                dot[r] = __dp4a(codes, values, dot[r]);
+                sum[r] = __dp4a(0x01010101, values, sum[r]);
+            }
         }
-        float y = fmaf(-half_round(fp16(b + 2) * mn), q[t].scale * sum, acc);
-        acc = fmaf(half_round(fp16(b) * sc) * q[t].scale, float(dot), y);
+        float offset = -half_round(fp16(b + 2) * mn);
+        float scale = half_round(fp16(b) * sc);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float s = q[r * 64 + t].scale;
+            float y = fmaf(offset, s * sum[r], acc[r]);
+            acc[r] = fmaf(scale * s, float(dot[r]), y);
+        }
     }
     // Preserve left-to-right FP32 addition, not a pairwise tree.
-    float total = acc;
 #pragma unroll
-    for (int j = 1; j < 4; ++j)
-        total += __shfl_sync(0xffffffff, acc, j, 4);
-    if (lane == 0) out[row * 12288 + i] = __float2bfloat16_rn(total);
+    for (int r = 0; r < Rows; ++r) {
+        float total = acc[r];
+#pragma unroll
+        for (int j = 1; j < 4; ++j)
+            total += __shfl_sync(0xffffffff, acc[r], j, 4);
+        if (lane == 0) out[(row + r) * 12288 + i] = __float2bfloat16_rn(total);
+    }
+}
+
+// Each full tile unpacks weights once for eight independent rows. The
+// remaining blocks each own one row, so no padded reads or stores are needed.
+extern "C" __global__ void q4_gdn_input(const Byte *weights, const Q8 *q, BF *out, int tiles) {
+    int y = blockIdx.y;
+    if (y < tiles)
+        gdn_input_tile<8>(weights, q, out, y * 8);
+    else
+        gdn_input_tile<1>(weights, q, out, tiles * 8 + (y - tiles));
 }
 
 extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,

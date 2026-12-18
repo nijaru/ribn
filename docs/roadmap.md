@@ -107,17 +107,15 @@ the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
-placed the pause inside the synchronous runner. [Packed IQ4_XS routing](../benchmarks/qwen4-qualification.md#packed-iq4_xs-expert-projections)
-reached 63 tokens/s on short decode, about 2.4× behind the earlier
-llama.cpp control. At 200 ms spacing one lane met 23–24 of 24 deadlines
-and two met all 24. Keep one lane by default: the 100 ms overlap probe
-still shows a 194 ms two-lane pause versus 16 ms with one.
-The [fresh natural prompt comparison](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
-matched all expected answers but exposed a larger prefill gap: 1,074 ms
-versus 130 ms to first text at 192 tokens. Next target full 32-row
-chunks. Test reuse of packed projection weights across rows against
-the current schedule, preserving per-row arithmetic and checking all
-three prompts. Keep the divergent synthetic prompt as a diagnostic.
+placed the pause inside the synchronous runner. The [natural prompt comparison](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
+found a larger gap at 192 tokens than on short decode. [Eight-row GDN tiles](../benchmarks/qwen4-qualification.md#eight-row-gdn-input-tiles)
+cut 192-token TTFT from 1,074 to 873 ms versus the earlier llama.cpp
+130 ms. Short decode held at 63 tokens/s versus 150. Both lane counts
+met every deadline in the spacing sweep. Keep one lane by default:
+the 100 ms overlap probe still shows a 161 ms two-lane pause versus
+16 ms with one. Next test the unsplit Q8 branch down projection for
+long prefill without changing its reduction order. Keep the divergent
+synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

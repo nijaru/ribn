@@ -544,7 +544,19 @@ impl<'a> Blocks<'a> {
                 &0i32
             );
             // 12,288 outputs × four ordered accumulation lanes per output.
-            launch!(self, input, 384, rows, 128, &w.qkv, &self.q, &mut self.qkv);
+            // Each y block handles eight rows or one trailing row.
+            let tiles = rows / 8;
+            launch!(
+                self,
+                input,
+                384,
+                tiles + rows % 8,
+                128,
+                &w.qkv,
+                &self.q,
+                &mut self.qkv,
+                &(tiles as i32)
+            );
             launch!(
                 self,
                 rates,
