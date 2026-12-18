@@ -2973,6 +2973,52 @@ at 42/92/141/225 tokens took 85.90/165.41/258.81/398.55 and
 85.96/165.58/259.22/399.07 ms. Chat decode was 91.88 and 91.87
 tokens/s. External references were not rerun.
 
+#### Q6 tensor-core mixing
+
+At `ccd65da`, compare the [branch mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+with two ways of reusing Q6_K weights. Either unpack once per thread
+for several tokens, or let a warp multiply 16 tokens by eight branches
+(two channels). The latter needs two signed INT8 `m16n8k16` operations
+per Q8 group because the 16-element halves have different scales.
+Keep the binary16-rounded scales, ordered FP32 FMAs and pairwise branch
+sum. All lanes participate in MMA, but only valid rows read residuals
+and store results. No new workspace or weight conversion is needed.
+
+Use MT19937 seed 314159 with 8,192 packed blocks and Q8 inputs. Compare
+against the previous BF16 output before timing 64 launches per variant.
+Alternate order for seven rounds and discard round zero. RTX 4090
+medians in microseconds per launch:
+
+| Rows | Previous | Reuse 2 / 4 / 8 tokens | MMA 1 / 2 / 4 warps per block |
+| ---: | ---: | ---: | ---: |
+| 1 | 12.90 | 13.74 / 15.92 / 17.71 | 6.08 / 5.73 / 6.01 |
+| 5 | 33.00 | 23.54 / 17.79 / 21.43 | 7.33 / 6.73 / 7.25 |
+| 32 | 159.29 | 121.29 / 57.11 / 41.26 | 13.23 / 13.14 / 13.13 |
+
+Use two warps per block across widths. Production output and guard
+regions matched at every width 1–33. Independent [dense continuation](#dense-continuation)
+captures through position 2,048, the 18-prompt logit hash, CUDA contract
+and seven Gemma parity tests passed. In the same isolated replay,
+32/5/1-row runner medians fell from 56.23/26.06/10.71 to
+46.84/23.93/10.13 ms. All 16 pressure waves passed disconnect and
+recovery and met both limits for every train offer. Peer gaps in the
+100 ms pairs were 10.12–10.24 ms with one lane and 52.83–53.22 ms with two.
+
+Since the baseline runner varied between experiments, repeat with
+four fresh one-lane HTTP processes in old/new/new/old order. Verify
+the distinct embedded modules and run [chat](#seppia-chat-comparison)
+then [raw prompts](#natural-prompt-comparison) on each. Warm process
+medians, TTFT in ms:
+
+| Workload | Previous | Q6 MMA |
+| --- | --- | --- |
+| Chat 42/92/141/225 | 85.57/164.87/258.07/397.48 and 85.70/165.00/258.18/397.38 | 67.83/130.87/203.04/314.23 and 67.54/130.73/202.66/313.68 |
+| Chat decode, tokens/s | 92.05 / 91.82 | 96.71 / 96.99 |
+| Raw 5/59/108/192 | 25.23/107.53/199.60/330.71 and 25.32/107.59/199.35/330.17 | 23.22/85.90/157.74/259.61 and 23.20/85.68/157.57/259.30 |
+| Raw decode, tokens/s | 94.07 / 93.88 | 98.81 / 99.14 |
+
+The earlier external references were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

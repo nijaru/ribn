@@ -104,22 +104,26 @@ extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, flo
 
 __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }
 
+__device__ int q6_codes(const Byte *b, int g, int j) {
+    // Q6_K blocks are 210 bytes apart: packed reads may be unaligned.
+    unsigned low, high;
+    memcpy(&low, b + g / 4 * 64 + g % 2 * 32 + j, 4);
+    memcpy(&high, b + 128 + g / 4 * 32 + j, 4);
+    unsigned lo = (low >> (g / 2 % 2 * 4)) & 0x0f0f0f0fu;
+    unsigned hi = (high >> (g % 4 * 2)) & 0x03030303u;
+    // Subtract the bias per byte, without borrowing across codes.
+    return __vsub4(lo | (hi << 4), 0x20202020u);
+}
+
 // One Q6_K block per gate. Each half of a Q8 group gets its own
 // binary16-rounded scale before the two integer dots are combined.
 __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
     int dots[2] = {};
 #pragma unroll
     for (int j = 0; j < 32; j += 4) {
-        // Q6_K blocks are 210 bytes apart: packed reads may be unaligned.
-        unsigned low, high;
         int values;
-        memcpy(&low, b + g / 4 * 64 + g % 2 * 32 + j, 4);
-        memcpy(&high, b + 128 + g / 4 * 32 + j, 4);
         memcpy(&values, q[g].values + j, 4);
-        unsigned lo = (low >> (g / 2 % 2 * 4)) & 0x0f0f0f0fu;
-        unsigned hi = (high >> (g % 4 * 2)) & 0x03030303u;
-        // Subtract the bias per byte, without borrowing across codes.
-        int codes = __vsub4(lo | (hi << 4), 0x20202020u);
+        int codes = q6_codes(b, g, j);
         dots[j / 16] = __dp4a(codes, values, dots[j / 16]);
     }
     float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
@@ -127,22 +131,64 @@ __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
     return fmaf(q[g].scale, fmaf(a, float(dots[0]), c * dots[1]), acc);
 }
 
-__device__ float hc_gate(const Byte *b, const Q8 *q) {
-    float acc = 0;
-    for (int g = 0; g < 8; ++g)
-        acc = q6_accumulate(b, q, g, acc);
-    return 1.f / (1.f + expf(-rounded(acc)));
-}
-
-extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm, BF *out) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4, row = blockIdx.y;
-    int lane = threadIdx.x % 4, j = lane * Hidden + i;
-    float gate = hc_gate(up + j * 210, q + row * 8);
-    float v = __fmul_rn(__bfloat162float(norm[row * 8192 + j]), gate);
-    // Keep the original pairwise FP32 fold before rounding to BF16.
-    float pair = v + __shfl_xor_sync(0xffffffff, v, 1, 4);
-    float sum = pair + __shfl_xor_sync(0xffffffff, pair, 2, 4);
-    if (lane == 0) out[row * Hidden + i] = __float2bfloat16_rn(sum * 0.25f);
+// A warp multiplies 16 tokens by the four branches of two channels.
+// Each half-group has its own rounded scale, so use two independent
+// integer MMAs and combine their dots in the original FP32 order.
+extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm, BF *out,
+                                     int rows) {
+    int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
+    int first = (blockIdx.x * blockDim.x + threadIdx.x) / 32 * 2;
+    int base = blockIdx.y * 16;
+    // Each four-lane group loads one branch; adjacent lanes own
+    // branches (0,1) and (2,3) of the same channel after MMA.
+    const Byte *b = up + ((group % 4) * Hidden + first + group / 4) * 210;
+    float acc[4] = {};
+#pragma unroll 2
+    for (int g = 0; g < 8; ++g) {
+        int dots[2][4];
+        float sc[2], xs[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int a[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const Q8 &x = q[min(base + group + 8 * i, rows - 1) * 8 + g];
+                memcpy(&a[i], x.values + h * 16 + p * 4, 4);
+                xs[i] = x.scale;
+            }
+            int codes = q6_codes(b, g, h * 16 + p * 4);
+            sc[h] = half_round(fp16(b + 208) * int8_t(b[192 + 2 * g + h]));
+            asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+                "{%0,%1,%2,%3}, {%4,%5}, {%6}, {0,0,0,0};"
+                : "=r"(dots[h][0]), "=r"(dots[h][1]), "=r"(dots[h][2]), "=r"(dots[h][3])
+                : "r"(a[0]), "r"(a[1]), "r"(codes));
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int src = (2 * p + j % 2) * 4;
+            float a = __shfl_sync(0xffffffff, sc[0], src);
+            float c = __shfl_sync(0xffffffff, sc[1], src);
+            acc[j] = fmaf(xs[j / 2], fmaf(a, float(dots[0][j]), c * dots[1][j]), acc[j]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int row = base + group + 8 * i;
+        // Whole four-lane groups share a row. Name both lanes of each pair.
+        unsigned active = __ballot_sync(0xffffffff, row < rows);
+        if (row >= rows) continue;
+        int channel = first + p / 2;
+        float v[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int index = (row * 4 + p % 2 * 2 + j) * Hidden + channel;
+            float gate = 1.f / (1.f + expf(-rounded(acc[2 * i + j])));
+            v[j] = __fmul_rn(__bfloat162float(norm[index]), gate);
+        }
+        float pair = v[0] + v[1];
+        float sum = pair + __shfl_xor_sync(active, pair, 1, 2);
+        if (!(p % 2)) out[row * Hidden + channel] = __float2bfloat16_rn(sum * 0.25f);
+    }
 }
 
 // Four lanes own the four independent FMA chains for one Q5_K output.
