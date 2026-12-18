@@ -96,6 +96,7 @@ struct Kernels {
     down_split: CudaFunction,
     mix: CudaFunction,
     input: CudaFunction,
+    input_single: CudaFunction,
     rates: CudaFunction,
     conv: CudaFunction,
     qk: CudaFunction,
@@ -125,6 +126,7 @@ impl Kernels {
             down_split: get("q4_hc_down_split")?,
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
+            input_single: get("q4_gdn_input_single")?,
             rates: get("q4_gdn_rates")?,
             conv: get("q4_conv")?,
             qk: get("q4_gdn_qk")?,
@@ -563,20 +565,32 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
-            // 12,288 outputs × four ordered accumulation lanes per output.
-            // Each y block handles eight rows or one trailing row.
-            let tiles = rows / 8;
-            launch!(
-                self,
-                input,
-                384,
-                tiles + rows % 8,
-                128,
-                &w.qkv,
-                &self.q,
-                &mut self.qkv,
-                &(tiles as i32)
-            );
+            if rows == 1 {
+                // Four lanes per channel, one row.
+                launch!(
+                    self,
+                    input_single,
+                    384,
+                    1,
+                    128,
+                    &w.qkv,
+                    &self.q,
+                    &mut self.qkv
+                );
+            } else {
+                // Two warps cover 16 of 12,288 channels. Tail stores are masked.
+                launch!(
+                    self,
+                    input,
+                    768,
+                    rows.div_ceil(16),
+                    64,
+                    &w.qkv,
+                    &self.q,
+                    &mut self.qkv,
+                    &i32::try_from(rows).unwrap()
+                );
+            }
             launch!(
                 self,
                 rates,

@@ -3019,6 +3019,60 @@ medians, TTFT in ms:
 
 The earlier external references were not rerun.
 
+#### Q5_K tensor-core input
+
+At `7cd0610`, compare the [eight-row GDN tile](#eight-row-gdn-input-tiles)
+against two orientations of signed INT8 MMA. For the Q5_K minimum
+correction, either sum each Q8 group using DP4A and shuffles or
+multiply the same activation fragment by packed ones. Both keep the
+two binary16-rounded scales and four ordered FP32 chains. The
+[production kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh) shares
+the 16×8×32 MMA instruction with Q8; it does not expand the weight bank
+or allocate a correction buffer.
+
+Test 12,288 channels with the same synthetic generator as the eight-row
+tile. Compare BF16 output and guards before each timed batch. Alternate
+variant order over seven rounds of 16 launches and discard the first.
+RTX 4090 medians in microseconds, 64 threads per MMA block:
+
+| Rows | Previous | 8 tokens, DP4A sum | 8 tokens, MMA sum | 16 tokens, DP4A sum | 16 tokens, MMA sum |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 46.4 | 45.4 | 41.6 | 43.7 | 43.1 |
+| 5 | 221.6 | 49.4 | 45.0 | 52.9 | 52.0 |
+| 16 | 143.7 | 101.0 | 92.8 | 78.1 | 77.0 |
+| 31 | 517.9 | 197.6 | 181.7 | 151.1 | 149.1 |
+| 32 | 283.9 | 199.6 | 183.5 | 154.1 | 152.0 |
+
+Use 16 tokens × eight channels with MMA sums for multiple rows,
+including partial tiles. Keep DP4A for a single row. The all-MMA
+candidate lost short chat decode throughput in both HTTP comparisons
+(96.14/96.38 vs 96.99/96.96 tokens/s), despite the isolated kernel win.
+
+The final dispatch matched BF16 output and guards for widths 1–33
+including signed byte extrema, [dense continuation](#dense-continuation)
+through position 2,048 and the 18-prompt logit hash. CUDA contract and
+seven Gemma parity tests passed. Runner medians for 32/5/1 rows were
+46.80/23.96/10.10 ms before and 42.69/19.85/10.58 ms after. The single-row
+runner was slower in this replay; do not claim a decode gain.
+
+Repeat the [four-process HTTP comparison](#q6-tensor-core-mixing).
+Warm process medians in ms to first text, except the last row:
+
+| Case | Previous | Final |
+| --- | ---: | ---: |
+| Raw 5 | 23.31 / 23.27 | 18.31 / 18.27 |
+| Raw 192 | 259.42 / 259.70 | 235.72 / 235.52 |
+| Chat 42 | 67.61 / 67.53 | 61.10 / 61.01 |
+| Chat 92 | 130.59 / 130.56 | 115.62 / 115.68 |
+| Chat 141 | 202.62 / 202.69 | 180.79 / 180.68 |
+| Chat 225 | 313.72 / 313.88 | 286.47 / 286.73 |
+| Chat decode, tokens/s | 96.97 / 96.68 | 96.60 / 96.68 |
+
+All 16 pressure waves passed recovery and both deadlines for all 24
+train offers. The separate 100 ms overlap pairs gave peer gaps of
+10.17–10.29 ms with one lane and 48.99–49.18 ms with two. External
+engines were not rerun.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
