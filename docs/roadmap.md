@@ -105,11 +105,12 @@ activations. Metal shader verification remains open. This is not a routed
 checkpoint qualification. Keep packed Qwen4 separate and do not promote
 the private scoring interface.
 
-**Next: serving comparison (Sprint 6).**
-Replay the same supported prompts and arrival schedule through both
-paths with one and two lanes. Report rejected offers, peer inter-token
-gaps, deadline goodput and recovery separately. Distinguish time spent
-in serial mixed steps from queueing and transport before changing policy.
+**Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
+reproduced the two-lane peer gap without HTTP. Next, distinguish time
+waiting for a step from time executing mixed work. Keep the offered
+schedule and record which offers actually ran: equally many completions
+did not mean equally much work. Require repeated runs and an independent
+control before changing policy.
 
 [Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)
 preserves full chunks alongside decode. [Direct pressure recovery](../benchmarks/qwen4-qualification.md#pressure-recovery)

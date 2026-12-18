@@ -21,6 +21,16 @@ TRANSITIONS = [
 TRAIN = [(3200 + 300 * i, "long" if i % 5 == 2 else "short") for i in range(24)]
 
 
+def request_spec(at, kind):
+    return {
+        "planned_ms": at,
+        "kind": kind,
+        "prompt": LONG if kind == "long" else IDS,
+        "max_tokens": {"long": 1, "cancel": 128}.get(kind, 10),
+        "disconnect_after": 5 if kind == "cancel" else None,
+    }
+
+
 def consume(response, origin, kind):
     if response.status == 503:
         error = json.load(response)["error"]
@@ -29,6 +39,7 @@ def consume(response, origin, kind):
             and "request slots exhausted" in error["message"]
         ), error
         return {"outcome": "rejected", "error": error["message"]}
+    disconnect_after = request_spec(0, kind)["disconnect_after"]
     pieces, arrivals = [], []
     finish = usage = None
     for line in response:
@@ -43,9 +54,13 @@ def consume(response, origin, kind):
             if choice["text"]:
                 arrivals.append((monotonic() - origin) * 1000)
                 pieces.append(choice["text"])
-                if kind == "cancel" and len(pieces) == 5:
-                    assert pieces == PIECES[:5]
-                    return {"outcome": "disconnect", "arrivals_ms": arrivals}
+                if len(pieces) == disconnect_after:
+                    assert pieces == PIECES[:disconnect_after]
+                    return {
+                        "outcome": "disconnect",
+                        "arrivals_ms": arrivals,
+                        "pieces": pieces,
+                    }
             finish = choice.get("finish_reason") or finish
     else:
         raise AssertionError("missing [DONE]")
@@ -67,15 +82,15 @@ def consume(response, origin, kind):
 
 
 def offer(origin, at, kind):
+    spec = request_spec(at, kind)
     sleep(max(0, origin + at / 1000 - monotonic()))
     sent = (monotonic() - origin) * 1000
-    limit = {"long": 1, "cancel": 128}.get(kind, 10)
     with post(
-        LONG if kind == "long" else IDS,
+        spec["prompt"],
         status=(200, 503),
         stream=True,
         stream_options={"include_usage": True},
-        max_tokens=limit,
+        max_tokens=spec["max_tokens"],
     ) as response:
         row = consume(response, origin, kind)
     return {

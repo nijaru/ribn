@@ -2167,6 +2167,46 @@ cycles. Mixed steps still run serially. Progress and reuse passed, but
 the decoder paid a substantial tail cost. This closed-loop test does
 not measure offered-load HTTP capacity or socket backpressure.
 
+#### Matched Rust and HTTP arrivals
+
+Use the [fixed arrivals](#fixed-arrivals) schedule below, now with the
+33-token mixed budget and **no** warmup requests. Build once on Linux CUDA:
+
+```sh
+cargo build --release --locked -p ribn-engine -p ribn-cli --features cuda --example replay --bin ribn
+python3 benchmarks/matched_replay.py --lanes 1 --direct target/release/examples/replay
+```
+
+After the direct process exits, start the [loopback server](#raw-http-completions)
+on port 18080 with `--max-requests 3 --max-concurrency 1`, default dense
+history. Run `python3 benchmarks/matched_replay.py --lanes 1` once and
+stop the server. Repeat both paths with two lanes. Keep both JSON lines.
+The [driver](matched_replay.py) audits every planned offer, not a required
+completion order. The [Rust consumer](../crates/ribn-engine/examples/replay.rs)
+and Python SSE reader timestamp nonempty text deltas; these fixtures have
+one piece per sampled token. Timing excludes loading. The transition
+sequence precedes the train and is not included in its goodput counts.
+
+One release run per cell on RTX 4090, driver 620.85.02. Useful means
+finished within 1 s of planned arrival with no gap over 250 ms. These
+are the earlier probe's thresholds, not a service guarantee.
+
+| Path | Lanes | Max peer gap (ms) | Train completed / rejected | Long completed | Useful / 24 | Useful/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1 | 52.9 | 15 / 9 | 2 | 2 | 0.245 |
+| HTTP | 1 | 43.8 | 15 / 9 | 2 | 2 | 0.245 |
+| Rust | 2 | 440.6 | 15 / 9 | 5 | 3 | 0.366 |
+| HTTP | 2 | 438.1 | 15 / 9 | 4 | 4 | 0.524 |
+
+All four runs completed the four transition controls, cancelled the
+fifth-piece disconnect and recovered all 1,330 or 2,660 pages. Maximum
+dispatch lag was 2.14 ms. With two lanes, peer pieces arrived near
+224, 665 and 1,102 ms directly and 228, 666 and 1,104 ms over HTTP.
+The long request ended with the third of these pieces in both cases.
+HTTP is not necessary for the stall. These client observations cannot
+separate scheduler wait from execution. Different admitted mixes also
+preclude inferring a transport speedup from the two-lane goodput numbers.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

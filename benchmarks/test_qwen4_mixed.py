@@ -4,10 +4,48 @@ import io
 import json
 import unittest
 
+from matched_replay import audit
 from qwen4_mixed import consume, summarize
 
 
 class MixedControl(unittest.TestCase):
+    def test_matching_requires_complete_ordered_offers_not_completion_order(self):
+        schedule = [(0, "long"), (100, "short")]
+        first = {
+            "kind": "long",
+            "planned_ms": 0,
+            "sent_ms": 1,
+            "end_ms": 600,
+            "outcome": "completed",
+            "pieces": ["'"],
+            "arrivals_ms": [590],
+        }
+        second = {
+            "kind": "short",
+            "planned_ms": 100,
+            "sent_ms": 101,
+            "end_ms": 103,
+            "outcome": "rejected",
+        }
+        result = {
+            "rows": [first, second],
+            "pages": 1330,
+            "completed": 1,
+            "cancelled": 0,
+        }
+        audit(result, schedule)
+        for change in [
+            {"rows": [first]},
+            {"rows": [second, first]},
+            {"completed": 2},
+            {"pages": 0},
+        ]:
+            with self.assertRaises((AssertionError, ValueError)):
+                audit(result | change, schedule)
+        for change in [{"pieces": [" "]}, {"arrivals_ms": [601]}, {"sent_ms": 30}]:
+            with self.assertRaises(AssertionError):
+                audit(result | {"rows": [first | change, second]}, schedule)
+
     def test_long_requires_isolated_output(self):
         for piece in ("'", " "):
             event = {
