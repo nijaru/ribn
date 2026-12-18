@@ -2207,6 +2207,47 @@ HTTP is not necessary for the stall. These client observations cannot
 separate scheduler wait from execution. Different admitted mixes also
 preclude inferring a transport speedup from the two-lane goodput numbers.
 
+#### Synchronous step attribution
+
+Build the direct consumer with opt-in [host timing](../crates/ribn-engine/src/trace.rs).
+Use the same shards, schedule and three admission slots as the matched replay.
+Run on an idle device, sequentially, retaining both JSON lines for each process:
+
+```sh
+cargo build --release --locked -p ribn-engine --features cuda,step-trace --example replay
+for lanes in 1 2 2 1 1 2; do
+  python3 benchmarks/matched_replay.py --direct target/release/examples/replay --lanes "$lanes"
+done
+```
+
+The worker records at most 4,096 sequence entries without prompts or
+token IDs. The driver rejects truncated traces and joins the two leading
+requests by ID. A step's runner time is shared by every sequence in it.
+Never sum that time across sequences. The interval before runner entry
+starts at the previous worker token dispatch, not client receipt. For a
+new prompt, age at first entry includes preparation and waiting. These
+are host wall times, not CUDA kernel or occupancy measurements.
+
+RTX 4090, driver 620.85.02, three processes per lane count, no warmup:
+
+| Leading requests | One lane | Two lanes |
+| --- | ---: | ---: |
+| Peer maximum piece gap per run (ms) | 46.0–52.1 | 437.1–439.1 |
+| Long prompt submission to first runner entry (ms) | 325.7–340.8 | 19.7–23.0 |
+| Long prompt client latency (ms) | 1,115–1,159 | 895–900 |
+| Runner time per step containing 32 prompt rows (ms) | 394.7–413.8 | 437.0–439.1 |
+
+In all six two-lane steps containing the long prompt, the peer contributed
+one decode row. Only 3–7 µs elapsed between its previous dispatch and
+runner entry. Each peer gap matched runner time within 0.06 ms. The
+[runner](../crates/ribn-cuda/src/qwen4/runner.rs) serializes the two
+branches and returns one receipt. Removing the HTTP adapter or speeding
+up the scheduling loop cannot remove this pause. One lane instead made
+the prompt wait until the peer finished. All runs cancelled the designated
+disconnect and recovered every page. Train completions varied from 14 to
+15 of 24, including two to five long prompts. Do not rank throughput on
+these different admitted mixes.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

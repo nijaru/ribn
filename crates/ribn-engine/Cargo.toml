@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [features]
+step-trace = []
 cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "dep:ribn-models"]
 
 [dependencies]

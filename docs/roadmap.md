@@ -106,10 +106,13 @@ checkpoint qualification. Keep packed Qwen4 separate and do not promote
 the private scoring interface.
 
 **Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
-reproduced the two-lane peer gap without HTTP. Next, distinguish time
-waiting for a step from time executing mixed work. Keep the offered
-schedule and record which offers actually ran: equally many completions
-did not mean equally much work. Require repeated runs and an independent
+reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
+placed the pause inside the synchronous runner: the long prompt starts
+sooner, but its 32-row chunk delays the decoder. Next isolate the cost
+of the 32-row prefill against decode and test whether a shorter execution
+interval can preserve the isolated arithmetic. Do not change chunk
+boundaries based on peer arrivals or publish a partial step. Keep the
+offered schedule, record the admitted mix and require an independent
 control before changing policy.
 
 [Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)

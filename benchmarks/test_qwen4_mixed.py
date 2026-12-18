@@ -4,7 +4,7 @@ import io
 import json
 import unittest
 
-from matched_replay import audit
+from matched_replay import audit, step_breakdown
 from qwen4_mixed import consume, summarize
 
 
@@ -45,6 +45,38 @@ class MixedControl(unittest.TestCase):
         for change in [{"pieces": [" "]}, {"arrivals_ms": [601]}, {"sent_ms": 30}]:
             with self.assertRaises(AssertionError):
                 audit(result | {"rows": [first | change, second]}, schedule)
+
+    def test_shared_runner_interval_is_counted_once_and_joined_by_id(self):
+        peer = {"outcome": "completed", "request": 8, "arrivals_ms": [1, 444]}
+        long = {"outcome": "completed", "request": 3, "arrivals_ms": [445]}
+        first = {"request": 8, "emit": True, "step": 1, "rows": 5, "runner_us": 800}
+        decode = first | {
+            "step": 2,
+            "rows": 1,
+            "runner_us": 440000,
+            "since_token_us": 2000,
+        }
+        prefill = decode | {"request": 3, "rows": 32, "age_us": 5000}
+        trace = {"truncated": False, "entries": [first, prefill, decode]}
+        result = step_breakdown(trace, peer, long)
+        self.assertEqual(result["long_first_runner_ms_from_submit"], 5)
+        self.assertEqual(
+            result["peer_gaps"],
+            [
+                {
+                    "batch_rows": [1, 32],
+                    "client_gap_ms": 443,
+                    "before_runner_ms": 2,
+                    "runner_ms": 440,
+                }
+            ],
+        )
+        for invalid in [
+            trace | {"truncated": True},
+            trace | {"entries": [first, decode]},
+        ]:
+            with self.assertRaises(AssertionError):
+                step_breakdown(invalid, peer, long)
 
     def test_long_requires_isolated_output(self):
         for piece in ("'", " "):
