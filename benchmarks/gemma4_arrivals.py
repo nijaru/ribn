@@ -123,6 +123,26 @@ def audit(ledger, offsets, cases):
 
 def compare(baseline, candidate, offered):
     common = baseline.keys() & candidate.keys()
+    seen = len(baseline.keys() | candidate.keys())
+    require(0 < offered and seen <= offered, "inconsistent offer count")
+
+    def delta(i):
+        # Bound the finite cohort without assuming missing answers are random.
+        observed = sum(row[i] for row in candidate.values()) - sum(
+            row[i] for row in baseline.values()
+        )
+        return {
+            "paired_mean": float(
+                sum(candidate[k][i] - baseline[k][i] for k in common) / len(common)
+            )
+            if common
+            else None,
+            "offered_bounds": [
+                float((observed - (offered - len(baseline))) / offered),
+                float((observed + (offered - len(candidate))) / offered),
+            ],
+        }
+
     losses = sorted(
         k for k in common if any(candidate[k][i] < baseline[k][i] for i in (0, 1))
     )
@@ -131,6 +151,11 @@ def compare(baseline, candidate, offered):
     )
     return {
         "paired": len(common),
+        "baseline_only": sorted(baseline.keys() - common),
+        "candidate_only": sorted(candidate.keys() - common),
+        "neither": offered - seen,
+        "em_delta": delta(0),
+        "f1_delta": delta(1),
         "complete": len(common) == offered,
         "losses": losses,
         "gains": gains,

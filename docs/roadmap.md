@@ -192,7 +192,9 @@ of the Qwen4 gate. Broader media support is not a delivery commitment.
 
 These checks remain open. They do not block Qwen4 integration.
 
-- **Quality.** Retain the CPU KL and per-question gates. The
+- **Quality.** Retain the CPU KL and per-question gates. Separate
+  [fixed-plan agreement, live coverage and repeatability](../benchmarks/gemma4-cuda-serving.md#deciding-a-serving-change-2026-12-19).
+  The
   [repeatability fix](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
   did not resolve all losses against vLLM. Changing only the prefill GEMM
   row count can [flip a stop](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12).
