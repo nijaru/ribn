@@ -14,6 +14,7 @@ use std::sync::Arc;
 use ribn_core::{
     DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
     ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, WeightStore,
+    kl_divergence,
 };
 use ribn_cuda::CudaModelRunner;
 use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
@@ -59,19 +60,6 @@ fn top5(logits: &[f32]) -> Vec<(u32, f32)> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     idx[..5].iter().map(|&i| (i, logits[i as usize])).collect()
-}
-
-fn kl_divergence(p: &[f32], q: &[f32]) -> f32 {
-    let cpu_max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let cuda_max = q.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let cpu_exp_sum: f32 = p.iter().map(|x| (x - cpu_max).exp()).sum();
-    let cuda_exp_sum: f32 = q.iter().map(|x| (x - cuda_max).exp()).sum();
-    let mut kl = 0.0f32;
-    for (&x, &y) in p.iter().zip(q) {
-        let px = (x - cpu_max).exp() / cpu_exp_sum;
-        kl += px * ((x - cpu_max - cpu_exp_sum.ln()) - (y - cuda_max - cuda_exp_sum.ln()));
-    }
-    kl
 }
 
 fn maybe_truncate(cfg: &mut serde_json::Value) {
@@ -288,7 +276,7 @@ fn e4b_rollout_divergence() {
         println!("step0 cpu  top5: {:?}", top5(&cpu_step0));
         println!(
             "step0 kl={} argmax_match={}",
-            kl_divergence(&cpu_step0, &cuda_step0),
+            kl_divergence(&cpu_step0, &cuda_step0).expect("finite, matching logits"),
             top5(&cpu_step0)[0].0 == top5(&cuda_step0)[0].0
         );
         let common = cuda_tokens
@@ -311,16 +299,20 @@ fn e4b_rollout_divergence() {
             println!("  cpu  top5: {:?}", top5(u_row));
             let margin = top5(u_row)[0].1 - top5(u_row)[1].1;
             println!("  cpu top1-top2 margin: {margin}");
-            println!("  kl at divergence: {}", kl_divergence(u_row, c_row));
+            println!(
+                "  kl at divergence: {}",
+                kl_divergence(u_row, c_row).expect("finite, matching logits")
+            );
         }
         // Per-step KL over the shared prefix (free-run logits comparable
         // only while prefixes agree).
-        let mut max_kl = 0.0f32;
+        let mut max_kl = 0.0f64;
         for i in 0..common {
             if cpu_logits_at[i].is_empty() || cuda_logits_at[i].is_empty() {
                 continue;
             }
-            let kl = kl_divergence(&cpu_logits_at[i], &cuda_logits_at[i]);
+            let kl = kl_divergence(&cpu_logits_at[i], &cuda_logits_at[i])
+                .expect("finite, matching logits");
             if kl > max_kl {
                 max_kl = kl;
             }

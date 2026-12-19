@@ -944,53 +944,52 @@ impl GpuOps for CpuRefBackend {
 /// Compute log-softmax probabilities from raw logits in f64 precision.
 #[must_use]
 pub fn log_softmax(logits: &[f32]) -> Vec<f32> {
-    let max_v = logits
-        .iter()
-        .copied()
-        .map(f64::from)
-        .fold(f64::NEG_INFINITY, f64::max);
-    let sum_exp: f64 = logits.iter().map(|&x| (f64::from(x) - max_v).exp()).sum();
-    let log_z = max_v + sum_exp.ln();
-    logits
-        .iter()
-        .map(|&x| (f64::from(x) - log_z) as f32)
-        .collect()
+    log_softmax_f64(logits).map(|p| p as f32).collect()
+}
+
+fn log_softmax_f64(logits: &[f32]) -> impl Iterator<Item = f64> + '_ {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    // Keep the normalizer in shifted coordinates: adding a large common
+    // offset back can erase the entire log sum, even in f64.
+    let shifted = logits.iter().map(move |&x| f64::from(x) - f64::from(max));
+    let log_sum = shifted.clone().map(f64::exp).sum::<f64>().ln();
+    shifted.map(move |x| x - log_sum)
+}
+
+fn validate_logits(reference: &[f32], candidate: &[f32]) -> Result<()> {
+    if reference.is_empty()
+        || reference.len() != candidate.len()
+        || !reference.iter().chain(candidate).all(|x| x.is_finite())
+    {
+        return Err(RibnError::InvalidArgument(
+            "parity requires non-empty equal-length finite logit vectors".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Compute KL divergence `KL(P_ref || Q_cand)` from raw logit vectors for parity testing.
-pub fn kl_divergence(ref_logits: &[f32], cand_logits: &[f32]) -> Result<f32> {
-    if ref_logits.len() != cand_logits.len() || ref_logits.is_empty() {
-        return Err(RibnError::InvalidArgument(
-            "kl_divergence requires non-empty equal-length logit vectors".into(),
-        ));
-    }
-    let log_p = log_softmax(ref_logits);
-    let log_q = log_softmax(cand_logits);
-    let mut kl = 0.0_f64;
-    for (&lp, &lq) in log_p.iter().zip(&log_q) {
-        let p = f64::from(lp).exp();
-        if p > 0.0 {
-            kl += p * (f64::from(lp) - f64::from(lq));
-        }
-    }
-    Ok(kl.max(0.0) as f32)
+/// Normalize and accumulate in f64; reject non-finite inputs on either side.
+pub fn kl_divergence(ref_logits: &[f32], cand_logits: &[f32]) -> Result<f64> {
+    validate_logits(ref_logits, cand_logits)?;
+    let kl = log_softmax_f64(ref_logits)
+        .zip(log_softmax_f64(cand_logits))
+        .map(|(lp, lq)| lp.exp() * (lp - lq))
+        .sum::<f64>();
+    Ok(kl.max(0.0))
 }
 
 /// Compute maximum absolute difference over the reference top-`k` logprobs.
 pub fn max_top_k_logprob_diff(ref_logits: &[f32], cand_logits: &[f32], k: usize) -> Result<f32> {
-    if ref_logits.len() != cand_logits.len() || ref_logits.is_empty() {
-        return Err(RibnError::InvalidArgument(
-            "max_top_k_logprob_diff requires non-empty equal-length logit vectors".into(),
-        ));
-    }
-    let log_p = log_softmax(ref_logits);
-    let log_q = log_softmax(cand_logits);
+    validate_logits(ref_logits, cand_logits)?;
+    let log_p: Vec<_> = log_softmax_f64(ref_logits).collect();
+    let log_q: Vec<_> = log_softmax_f64(cand_logits).collect();
     let mut indices: Vec<usize> = (0..log_p.len()).collect();
     indices.sort_by(|&a, &b| log_p[b].total_cmp(&log_p[a]));
     let max_diff = indices
         .into_iter()
         .take(k)
         .map(|i| (log_p[i] - log_q[i]).abs())
-        .fold(0.0_f32, f32::max);
-    Ok(max_diff)
+        .fold(0.0_f64, f64::max);
+    Ok(max_diff as f32)
 }

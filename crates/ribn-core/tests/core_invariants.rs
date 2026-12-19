@@ -856,6 +856,49 @@ fn sample_from_logits_mask_restricts_stochastic_pick() {
 }
 
 #[test]
+fn parity_metrics_reject_invalid_logits_in_either_row() {
+    for bad in [
+        &[][..],
+        &[0.0, 1.0],
+        &[f32::NAN],
+        &[f32::INFINITY],
+        &[f32::NEG_INFINITY],
+    ] {
+        for (a, b) in [(bad, &[0.0][..]), (&[0.0][..], bad)] {
+            assert!(kl_divergence(a, b).is_err());
+            assert!(max_top_k_logprob_diff(a, b, 1).is_err());
+        }
+    }
+    assert!(kl_divergence(&[], &[]).is_err());
+}
+
+#[test]
+fn kl_preserves_small_tail_mass_across_a_full_vocabulary() {
+    // Each individual tail term rounds away when added to 1 in f32, but
+    // together they put the candidate beyond the real-model KL limit.
+    let mut reference = vec![-1000.0; 262_144];
+    let mut candidate = vec![-19.0; reference.len()];
+    reference[0] = 0.0;
+    candidate[0] = 0.0;
+    let expected = (262_143.0 * (-19.0_f64).exp()).ln_1p();
+    let kl = kl_divergence(&reference, &candidate).unwrap();
+    assert!(kl > 0.001 && (kl - expected).abs() < 1e-10, "KL {kl}");
+    assert!(kl_divergence(&candidate, &reference).unwrap() > 1.0);
+}
+
+#[test]
+fn log_normalization_keeps_the_shift_out_of_the_sum() {
+    let uniform = [f32::MAX; 2];
+    assert_eq!(
+        ribn_core::log_softmax(&uniform),
+        ribn_core::log_softmax(&[0.0; 2])
+    );
+    assert!(kl_divergence(&uniform, &[0.0; 2]).unwrap().abs() < f64::EPSILON);
+    let diff = max_top_k_logprob_diff(&[0.0, 0.0], &[0.0, 1e-8], 2).unwrap();
+    assert!((diff - 5e-9).abs() < 1e-14);
+}
+
+#[test]
 fn top_logprobs_for_row_matches_reference_log_softmax() {
     let logits = [1.0_f32, 2.0, -0.5, 0.25];
     let reference = ribn_core::log_softmax(&logits);

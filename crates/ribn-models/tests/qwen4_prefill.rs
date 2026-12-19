@@ -617,7 +617,7 @@ fn run_sequence(
     capture: &std::path::Path,
     math: &mut Math<'_>,
     sequence: Sequence,
-) -> ribn_core::Result<f32> {
+) -> ribn_core::Result<f64> {
     let check_stages = sequence == Sequence::FourTokenStages;
     let prompt = match sequence {
         Sequence::DecodeReset => 0,
@@ -1018,7 +1018,7 @@ fn run_sequence(
         println!("changed expert sets: {changed_sets}/160");
     }
     let head = OutputHead::load(shard)?;
-    let mut worst_kl = 0f32;
+    let mut worst_kl = 0f64;
     for pos in prompt.saturating_sub(1)..count {
         let mixed = head.mix_with(&states[pos], math)?;
         let logits = head.logits(&mixed)?;
@@ -1047,7 +1047,7 @@ fn check_head(
     mixed: &Hidden,
     logits: &[f32],
     require_exact: bool,
-) -> ribn_core::Result<f32> {
+) -> ribn_core::Result<f64> {
     let prefix = if pos + 1 == prompt {
         format!("{pos}-prefill")
     } else {

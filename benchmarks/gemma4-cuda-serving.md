@@ -520,6 +520,22 @@ changed 1437 to 818 at step 2798. Sharing-only preserved decisions but cost
 Neither local rule advances to live testing. The remaining dependency on
 projection arithmetic cannot be fixed by changing attention dispatch alone.
 
+### Checking the KL scorer (2026-12-19)
+
+The real-model device tests previously summed probabilities and KL in
+FP32. The shared `ribn_core::kl_divergence` now normalizes and accumulates
+in FP64 and rejects non-finite logits. Keep the same strict 0.001 limit.
+On a synthetic 262,144-way row, put the winning logit first at zero and
+all other logits at −1000 for the reference and −19 for the candidate.
+Each candidate tail contribution disappears when added to 1 in FP32,
+yet together they give KL ≈ 0.001468, above the limit.
+
+Rescore the 210 saved rows from the two drift studies above against their
+seven CPU references. The previous device-test formula and shared FP64
+scorer both passed 147 rows with no decision changes (largest absolute
+KL difference 1.49 × 10⁻⁷ or less). This is a host arithmetic check, not
+a device rerun. It does not explain the batch-dependent disagreements.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did

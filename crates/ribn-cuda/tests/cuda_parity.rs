@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 /// Generous scratch so allocation failures never mask parity results.
 const SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Parity bound for CUDA-vs-CPU KL divergence on the first emitting step.
-const KL_LIMIT: f32 = 1e-4;
+const KL_LIMIT: f64 = 1e-4;
 /// Parity bound for the top-k logprob max-abs-delta gate.
 const LOGPROB_LIMIT: f32 = 1e-2;
 /// Top-k width for the logprob parity gate.
