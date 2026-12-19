@@ -12,6 +12,7 @@ use std::sync::Arc;
 use ribn_core::{
     DType, MemoryRegionId, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId, RequestSpec,
     ResidencyClass, SafeTensorsProvider, SamplingParams, Scheduler, SchedulerConfig, WeightStore,
+    kl_divergence,
 };
 use ribn_metal::MetalModelRunner;
 use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
@@ -19,7 +20,7 @@ use ribn_models::{CpuRefModelRunner, Gemma4Architecture, ModelArchitecture};
 const BLOCK_TOKENS: u32 = 16;
 const KV_PAGES: u32 = 512;
 const SCRATCH_BYTES: usize = 256 * 1024 * 1024;
-const KL_LIMIT: f32 = 1e-3;
+const KL_LIMIT: f64 = 1e-3;
 const MAX_TOKENS: u32 = 8;
 
 fn snapshot_dir() -> PathBuf {
@@ -39,20 +40,6 @@ fn snapshot_dir() -> PathBuf {
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("no snapshot under {}", base.display()))
-}
-
-fn kl_divergence(p: &[f32], q: &[f32]) -> f32 {
-    let cpu_max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let metal_max = q.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let cpu_exp_sum: f32 = p.iter().map(|x| (x - cpu_max).exp()).sum();
-    let metal_exp_sum: f32 = q.iter().map(|x| (x - metal_max).exp()).sum();
-    let mut kl = 0.0f32;
-    for (&x, &y) in p.iter().zip(q) {
-        let px = (x - cpu_max).exp() / cpu_exp_sum;
-        // log px - log qy == (x - cpu_max - log cpu_sum) - (y - metal_max - log metal_sum)
-        kl += px * ((x - cpu_max - cpu_exp_sum.ln()) - (y - metal_max - metal_exp_sum.ln()));
-    }
-    kl
 }
 
 fn emitting_row_index(plan: &ribn_core::StepPlan) -> usize {
@@ -158,7 +145,7 @@ fn e4b_metal_matches_cpu_greedy() {
             .expect("metal logits");
         let cpu_row = &cpu_all[row * vocab..(row + 1) * vocab];
         let metal_row = &metal_all[row * vocab..(row + 1) * vocab];
-        let kl = kl_divergence(cpu_row, metal_row);
+        let kl = kl_divergence(cpu_row, metal_row).expect("finite, matching logits");
         let max_diff = cpu_row
             .iter()
             .zip(metal_row)

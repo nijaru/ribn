@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 /// Generous scratch so allocation failures never mask parity results.
 const SCRATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Parity bound for prefix-hit vs cold-recompute KL divergence.
-const KL_LIMIT: f32 = 1e-5;
+const KL_LIMIT: f64 = 1e-5;
 /// Logical KV block granularity used by the test architecture.
 const BLOCK_TOKENS: u32 = 4;
 
