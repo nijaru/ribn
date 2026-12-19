@@ -474,6 +474,52 @@ shows logit drift, not a token flip. A batch-invariant implementation needs
 to preserve both projection arithmetic and each query's reduction order
 when peers change. Disabling splitting globally is not an accuracy fix.
 
+### Query-local attention partitions (2026-12-19)
+
+At `626cb53`, test whether splitting can retain parallelism without making
+one query's arithmetic depend on its peers. In a disposable E4B build,
+use one partition through 128 visible keys and two equal-size partitions
+(round up the first) thereafter. Launch a second grid plane and merge only
+when needed by some row. Short rows write normalized output directly;
+their second block and merge return without touching partials. The E4B
+windows exceed 128. Assert that split launches fit the 32 MiB partials
+buffer including max/sum pairs. At eight heads and width 512, two splits
+fit at most 1,020 queries; this is not a general capacity solution.
+
+Repeat the seven peer-length controls above, with either local splitting
+in all layers or unsplit KV owners and local splitting in the sharing
+layers only. The latter probe recognized owners by the preceding KV
+scatter, not a proposed backend contract. Each cell below lists results
+for 1 / 257 / 385 peer tokens. Stability requires identical target logits
+at all three lengths.
+
+| Projections / local splitting | Stable / 7 | CPU wins / 7 | KL < 0.001 / 7 | Worst KL |
+| --- | ---: | --- | --- | ---: |
+| Production / all | 0 | 6 / 6 / 5 | 2 / 5 / 0 | 0.041018 |
+| Production / sharing only | 0 | 7 / 6 / 6 | 5 / 4 / 0 | 0.031909 |
+| FP32 GEMV / all | 7 | 7 / 7 / 7 | 6 / 6 / 6 | 0.018874 |
+| FP32 GEMV / sharing only | 7 | 7 / 7 / 7 | 6 / 6 / 6 | 0.001605 |
+
+For performance, restore production projections. Run production, unsplit,
+local-all and reverse in fresh processes on the RTX 4090, then bracket two
+sharing-only runs with fresh controls. Sum wall time through greedy readback
+on the 359 mixed steps. Hash all emitted logits outside timing and continue
+feeding the recorded plan even after a disagreement.
+
+| Attention | Mixed seconds, two passes | Changed IDs / 5,089 | Plans with changed logits / 418 |
+| --- | --- | ---: | ---: |
+| Production | 9.925 / 9.901 | 0 | 0 |
+| Unsplit | 10.480 / 10.473 | 1 | 418 |
+| Local, all | 9.854 / 9.847 | 1 | 418 |
+| Production recheck | 9.910 / 9.909 | 0 | 0 |
+| Local, sharing only | 10.051 / 10.062 | 0 | 409 |
+
+Local-all saved 0.63% but changed stop 106 to 13581 at step 3047. Unsplit
+changed 1437 to 818 at step 2798. Sharing-only preserved decisions but cost
+1.48% and did not stabilize any question with production projections.
+Neither local rule advances to live testing. The remaining dependency on
+projection arithmetic cannot be fixed by changing attention dispatch alone.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
