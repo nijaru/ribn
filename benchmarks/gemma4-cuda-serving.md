@@ -813,6 +813,34 @@ path passed against the original vLLM sweep (14 losses each on 1,908
 pairs per run). Do not promote the shuffle. Separate device parity and
 recovery qualification were not run for the rejected candidate.
 
+### Reusing activations across output columns (2026-12-18)
+
+At `f3acaf4`, repeat the [mixed replay](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+on the RTX 4090 with three disposable `linear_gemv_b_impl` variants.
+For aligned BF16 weights and vectorizable FP32 inputs in buckets up to
+16, load each pair of activation `float4`s once per lane and apply it to
+one, two or four adjacent weight rows. Keep separate FP32 accumulators,
+the eight-product order and the warp shuffle reduction. Keep the original
+grid; blocks past the grouped output extent return immediately. The
+one-column specialization controls for the changed loop and reduction.
+
+Run fresh processes in table order, then reverse order. All 5,089 sampled
+IDs after priming and 125 full logit rows across the same 11 steps as the
+shuffle screen matched. Sum runner wall time for the 359 mixed steps only.
+
+| Columns per warp | Forward / reverse (s) | Mean reduction vs production |
+| --- | ---: | ---: |
+| Production | 9.906 / 9.894 | — |
+| 1 | 9.775 / 9.780 | 1.23% |
+| 2 | 9.652 / 9.664 | 2.44% |
+| 4 | 9.862 / 9.856 | 0.41% |
+
+Two columns saved only 1.22% relative to the one-column control. No
+variant cleared the 3% mixed-step screen. Retain production dispatch;
+no endpoint, CPU parity or recovery runs for these candidates. This
+screen does not measure a compact launch grid or explain the hardware
+cost of the wider variants.
+
 ### Mixed paged attention (2026-12-13)
 
 Replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
