@@ -433,6 +433,47 @@ At 18 emitters fixed 128 corrected `56f88690` but changed `5729789b`
 from the CPU choice 1183 to 106. Reject fixed 128 without an endpoint
 trial. These are numerical controls, not serving or throughput results.
 
+### Isolating projection and attention drift (2026-12-19)
+
+At `5edca9f`, replay the [seven CPU-adjudicated decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12)
+on the RTX 4090 with graphs disabled. Start each target cold, teacher-force
+its common answer prefix and compare its last 262,144 raw logits. Place the
+target first. Append 0, 15 or 17 independent one-token emitters (ID 107,
+position zero, disjoint pages) at every step. Cross two interventions:
+use FP32-input batched GEMV in chunks of at most 32 for **all** projections,
+including solo, and force one KV partition for every attention launch.
+The GEMV path is a [slow numerical control](#two-part-bf16-prefill-2026-12-12),
+not a serving candidate. Count a question as stable only if all three rows
+match byte for byte.
+
+| Projections / attention | Stable / 7 | CPU winners at 1 / 16 / 18 emitters | KL < 0.001 at 1 / 16 / 18 |
+| --- | ---: | --- | --- |
+| Production / adaptive | 0 | 7 / 6 / 6 | 5 / 4 / 2 |
+| Production / one partition | 0 | 7 / 6 / 5 | 5 / 4 / 3 |
+| FP32 GEMV / adaptive | 7 | 7 / 7 / 7 | 6 / 6 / 6 |
+| FP32 GEMV / one partition | 7 | 7 / 7 / 7 | 6 / 6 / 6 |
+
+Disabling split-K alone did not stabilize any question. At 18 emitters
+it changed `5729789b` from the CPU choice 1183 to end-of-turn 106 with
+production projections. Conversely, the FP32 GEMV control missed KL on
+`571cc881` (0.001605) even when fully stable. All supplied intermediate
+answer tokens matched in these replays.
+
+**Peer length exposes a second source of drift.** Hold FP32 GEMV and two
+emitters fixed. At each step supply a fresh independent peer prefill of
+1, 257 or 385 copies of ID 107. This changes both total rows and the
+longest context. For the sharing layers, eight heads and two queries leave
+the adaptive split count limited by the longest context: two, three or four
+partitions respectively. The target's own history never changes.
+
+With adaptive splitting, all seven targets produced three distinct rows;
+the one-token peer matched solo. With splitting disabled, all seven matched
+their respective unsplit solo rows at every peer length. Both modes still
+matched all seven CPU winners and passed KL on six. The peer-length probe
+shows logit drift, not a token flip. A batch-invariant implementation needs
+to preserve both projection arithmetic and each query's reduction order
+when peers change. Disabling splitting globally is not an accuracy fix.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
