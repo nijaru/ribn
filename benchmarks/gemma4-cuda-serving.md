@@ -677,6 +677,32 @@ Keep the scalar gate failed. For further attribution, hold the actual
 cached values fixed before comparing attention reductions; using the
 same cache dtype alone does not do that.
 
+### Replaying identical BF16 cache contents (2026-12-19)
+
+At `f5dd4f7`, repeat the two CPU attention precisions above with FP64
+projections and RMS. Capture K and V after BF16 rounding at all 24 owner
+writes. Both native runs for each prompt reproduced the prior logits
+byte for byte. Then cross the caches: at each write substitute the other
+run's captured K and V for that slot. Recompute queries, residuals and
+all subsequent layers normally. This is a diagnostic intervention, not
+an alternative serving path.
+
+| KL(FP64 attention ‖ FP32 attention) | `56f88690` | `571cc881` |
+| --- | ---: | ---: |
+| Each writes its own cache | 0.005332 | 0.000715 |
+| Both read the FP32 attention run's cache | 7.26 × 10⁻¹² | 6.01 × 10⁻¹⁰ |
+| Both read the FP64 attention run's cache | 4.00 × 10⁻¹⁰ | 5.26 × 10⁻¹⁰ |
+
+Conversely, with attention fixed at FP64, switching only the cache source
+produced KL 0.005333 and 0.000716 respectively (FP64 source first). On
+`56f88690`, owner 0 wrote identical values. Owner 1 differed in just 25
+keys and 45 values out of 94,720 scalar elements each; by owner 23 the
+counts reached 58,473 and 62,051 out of 189,440 each. All eight runs kept
+their prompt's greedy winner. On these two CPU histories, the large KL
+change follows the cache contents, not the precision used to read the
+same cache. This does not identify a single causal layer, establish CUDA
+cache equivalence or change the scalar acceptance gate.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
