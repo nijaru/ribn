@@ -1009,6 +1009,50 @@ consistently stopped both. The two cases were selected for observed losses;
 do not choose a production algorithm by these answers. No CPU KL, live
 quality, recovery or performance qualification for this selective policy.
 
+### Selective FFN policy on independent histories (2026-12-18)
+
+At `50678e5` on the RTX 4090, combine full-block attention with the
+[fixed selector](#fixed-cublaslt-algorithms-2026-12-12) for every mixed
+BF16 GEMM of shape 2,560 ↔ 10,240, not just the step that flipped a stop.
+Keep other projections on production dispatch. Use the five distinct
+algorithm/tile pairs from the nine reference widths above. Repeat the
+older selector's 15 configurations against its three archived FP32 CPU
+rows. These histories differ from Edinburgh and Doctor Who; the 15 rows
+are not independent questions. Compute raw KL(CPU ‖ CUDA) in FP64.
+
+| FFN selection | CPU winner / 15 | KL < 0.001 / 15 | Worst KL |
+| --- | ---: | ---: | ---: |
+| Default | 7 | 6 | 0.034402 |
+| 64 | 13 | 7 | 0.019272 |
+| 128 | 9 | 5 | 0.020747 |
+| 136 | 12 | 5 | 0.020104 |
+| 192 | 7 | 5 | 0.046310 |
+| 256 | 13 | 7 | 0.019272 |
+
+**Zero of five width groups were bit-identical under any selective
+policy.** Each of the four stop comparisons produced two distinct rows;
+the five-width prefix control produced four. Fixing the FFN shapes alone
+was insufficient even though it resolved the two targeted flips.
+
+Time the two policies with the most CPU wins on the recorded mixed plans.
+Run fresh processes in table order and then reverse. Keep feeding recorded
+tokens after disagreements; times are diagnostics, not equivalent serving
+results. Sum 359 mixed steps per pass through greedy readback.
+
+| Attention / FFN | Forward / reverse (s) | Changed IDs / 5,089 |
+| --- | ---: | ---: |
+| Production / default | 9.901 / 9.910 | 0 |
+| Full block / default | 9.255 / 9.246 | 0 |
+| Full block / 64 | 10.127 / 10.120 | 2 |
+| Full block / 256 | 9.602 / 9.595 | 2 |
+
+Both fixed policies changed step 2810 request 1245 (236788 → 236746)
+and step 2865 request 1311 (236764 → 106). They matched each other on
+all 125 checked logit rows, but not production. Full-block attention alone
+matched production on those rows and saved 6.6% of mixed time. Neither
+combined policy advances to live quality or recovery testing. The earlier
+live losses still block promotion of attention alone.
+
 ### Owner projection casts and cuBLAS (2026-12-13)
 
 At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
