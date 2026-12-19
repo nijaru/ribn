@@ -164,23 +164,24 @@ __device__ float prefill_project(const Byte *row, const Q8 *q) {
     return rounded(acc);
 }
 
-// Only full 32-token chunks use this plan. A slot is token * 8 + rank.
+// Plan one or two independent 32-token groups in one block. A slot is token * 8 + rank.
 // Sorting changes work assignment, never the destination or the reduction.
 struct RoutePlan {
-    int slots[256], singles[256];
+    int slots[512], singles[512];
     int single_count, tile_count;
-    struct Tile { int start, count; } tiles[256 / 3];
+    struct Tile { int start, count; } tiles[512 / 3];
 };
 static_assert(sizeof(RoutePlan) <= 32 * Hidden * sizeof(BF));
 
 extern "C" __global__ void q4_route_plan(const Byte *ids, RoutePlan *plan) {
     int slot = threadIdx.x;
-    __shared__ int keys[256], tiles, singles;
+    __shared__ int keys[512], tiles, singles;
     keys[slot] = ids[slot];
     if (!slot) tiles = singles = 0;
     __syncthreads();
-    int first = 0, rank = 0, size = 0;
-    for (int i = 0; i < 256; ++i) {
+    int base = slot / 256 * 256;
+    int first = base, rank = 0, size = 0;
+    for (int i = base; i < base + 256; ++i) {
         first += keys[i] < keys[slot];
         bool same = keys[i] == keys[slot];
         rank += same && i < slot;

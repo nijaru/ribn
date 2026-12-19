@@ -115,7 +115,7 @@ impl<'a> RoutedExperts<'a> {
         })
     }
 
-    // SAFETY: project validated 32 rows, 256 slots and the stream. The
+    // SAFETY: project validated 32 or 64 rows, eight slots per row and the stream. The
     // resulting plan stays live in output until grouped_down completes.
     unsafe fn grouped_gate(
         &mut self,
@@ -133,9 +133,9 @@ impl<'a> RoutedExperts<'a> {
                 .launch_builder(&self.route_plan)
                 .arg(ids)
                 .arg(&mut self.output)
-                .launch(config(1, 1, 256))
+                .launch(config(1, 1, ids.len() as u32))
                 .map_err(error)?;
-            // Each tile consumes at least three of the 256 slots.
+            // Each tile consumes at least three slots.
             for (kernel, grid) in [
                 (&self.gate_singles, gate),
                 (&self.gate_tiles, config(INNER / 32, ids.len() / 3, 64)),
@@ -213,7 +213,7 @@ impl<'a> RoutedExperts<'a> {
         if layer >= self.banks.len() {
             return Err(RibnError::InvalidArgument("invalid routed layer".into()));
         }
-        let grouped = phase == RoutedPhase::Prefill && rows == 32;
+        let grouped = phase == RoutedPhase::Prefill && matches!(rows, 32 | 64);
         let decode = i32::from(phase == RoutedPhase::Decode);
         let (kernels, gate, down) = if phase == RoutedPhase::Decode {
             (
