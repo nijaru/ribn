@@ -300,7 +300,7 @@ process order on the second pass. All 36 responses were exactly `Friday`.
 
 | Rows | Expert plan | TTFT, ms |
 | ---: | --- | ---: |
-| 32 | production | 227.24 / 227.04 |
+| 32 | baseline | 227.24 / 227.04 |
 | 64 | two groups in one CTA | 165.36 / 165.58 |
 | 224 | seven independent 32-row CTAs | 130.71 / 130.70 |
 
@@ -315,7 +315,7 @@ rank-indexed output and the original ordered reduction. Partial chunks
 use direct experts in this histogram build.
 
 In split, histogram, histogram, split order, **117.24 / 116.91 ms**
-for the histogram beat 130.04 / 130.31 ms split. A trailing production
+for the histogram beat 130.04 / 130.31 ms split. A trailing baseline
 control took 226.39 ms. Unlike the earlier 64-row grouping comparison,
 this changes the planner as well as group size. Do not attribute the
 win to job count alone.
@@ -374,8 +374,9 @@ Both widths completed all 24 train offers at 100 and 80 ms. At 60 ms:
 Both repetitions agreed and all completions met both deadlines. The
 largest two-lane peer gaps ranged from 99.9–100.7 ms at 32 and
 99.8–100.6 ms at 256 (rounded). Matching this pause is not a low-latency
-guarantee. Serving remains at 32 pending broader fixed-history quality
-and longer mixed-load checks.
+guarantee. The [current serving schedule](qwen4-qualification.md#current-serving-schedule)
+uses 256; broader fixed-history quality and longer mixed-load checks
+remain open.
 
 ## Experiments in order
 

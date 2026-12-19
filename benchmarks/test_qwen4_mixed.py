@@ -30,7 +30,7 @@ class MixedControl(unittest.TestCase):
             "sent_ms": 1,
             "end_ms": 600,
             "outcome": "completed",
-            "pieces": ["'"],
+            "pieces": [" "],
             "arrivals_ms": [590],
         }
         second = {
@@ -55,7 +55,7 @@ class MixedControl(unittest.TestCase):
         ]:
             with self.assertRaises((AssertionError, ValueError)):
                 audit(result | change, schedule)
-        for change in [{"pieces": [" "]}, {"arrivals_ms": [601]}, {"sent_ms": 30}]:
+        for change in [{"pieces": ["'"]}, {"arrivals_ms": [601]}, {"sent_ms": 30}]:
             with self.assertRaises(AssertionError):
                 audit(result | {"rows": [first | change, second]}, schedule)
 
@@ -101,7 +101,7 @@ class MixedControl(unittest.TestCase):
                 f"data: {json.dumps(event)}\n\ndata: [DONE]\n".encode()
             )
             response.status = 200
-            if piece == " ":
+            if piece == "'":
                 with self.assertRaises(AssertionError):
                     consume(response, 0, "long")
             else:

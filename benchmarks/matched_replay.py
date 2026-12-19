@@ -51,7 +51,7 @@ def audit(result, schedule):
             continue
         cut = request_spec(at, kind)["disconnect_after"]
         assert row["outcome"] == ("disconnect" if cut else "completed"), row
-        expected = ["'"] if kind == "long" else PIECES[:cut]
+        expected = [" "] if kind == "long" else PIECES[:cut]
         assert row["pieces"] == expected and len(arrivals) == len(expected), row
         row["max_gap_ms"] = max((b - a for a, b in pairwise(arrivals)), default=0)
     for key, outcome in [("completed", "completed"), ("cancelled", "disconnect")]:

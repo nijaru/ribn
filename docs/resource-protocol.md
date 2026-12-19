@@ -123,7 +123,7 @@ one projection at a time on the same stream. QKV banks share one output
 layout. FP8 descriptors share the existing Lt workspace. The GDN rate
 projection borrows the idle output buffer; shared gate/up borrow routed
 activations and shared output before down. Calls below 64 rows use packed
-arithmetic even on that binding. Serving still prepares 32 rows.
+arithmetic even on that binding. Serving prepares 256 rows.
 
 The caller supplies mixed rows,
 injection coefficients and four unpublished residual branches per row on
@@ -189,11 +189,11 @@ index pages for this layout. Each slot starts at its slot number times
 its page count in a dedicated arena. These are exclusive grants, not CUDA
 addresses. Validate the whole step, including distinct requests and slots,
 before taking any history. A missing row does not release its slot. Each
-request takes a fixed 32-token prefill chunk or the entire shorter
-remainder. The aggregate step budget is 32 for one lane, 33 for two.
+request takes a fixed 256-token prefill chunk or the entire shorter
+remainder. The aggregate step budget is 256 for one lane, 257 for two.
 One decode therefore leaves room for a full chunk. Two prefills must
 still fit together or defer without splitting the next chunk, reserving
-a new slot or bypassing the waiter. A single 33-token row is invalid.
+a new slot or bypassing the waiter. A single 257-token row is invalid.
 Mixed steps run serially with separate logits. For a non-emitting prompt
 chunk, the packed runner may stop after the last layer appends KV and
 updates any sparse index. The branch buffer is then scratch, not an

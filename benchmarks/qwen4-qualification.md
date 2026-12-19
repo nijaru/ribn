@@ -11,6 +11,29 @@ regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
 owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
 owns acceptance.
 
+## Current serving schedule
+
+The packed runner fixes prefill chunks at 256 tokens regardless of lane
+count. There is no chunk-size option. Earlier results below describe
+their measured schedules, not current output fixtures. See the
+[exact-width comparison](qwen4-execution.md#exact-active-widths-through-256)
+for latency, workspace and the limits of the quality evidence.
+
+On the RTX 4090 the four `qwen4_engine` tests passed with the new
+schedule. The two-lane replay matched serial tokens and top logprobs
+across a 256+64 prompt and ten paired decode steps. Indexed pressure
+returned all 2,700 pages after 46 completions and ten cancellations.
+The HTTP boundary checks passed: the 2,045-token synthetic prompt now
+ends in a 253-row chunk and emits IDs 6, 197, 197 (apostrophe and two
+tabs), not 6, 5, 13. The indexed 2,108-token prompt still emits ` 201`.
+
+For the mixed HTTP check, the 64-token control now requires ID 220
+(space), as in the independent one-shot capture. The old 200 ms offer
+missed the peer entirely. Warm the peer and long request separately,
+then offer the long request at 50 ms and the cancellation, survivor and
+replacement at 600, 630 and 685 ms. The two-lane wave passed all overlap
+and recovery checks; all 24 train offers at 300 ms met both deadlines.
+
 ## Reference engines
 
 Use Seppia to check arithmetic on the pinned UD-IQ4_XS artifact, not as

@@ -72,11 +72,12 @@ History, tools, media, stop strings, response formats, chat logprobs and
 token counting return 404. Discovery and health routes remain available.
 
 The default is one lane. Add `--max-concurrency 2` to share decode work
-between two requests. A single lane takes up to 32 tokens per step. Two
-lanes can take 33 in total, so a decode token and a full 32-token prompt
+between two requests. A single lane takes up to 256 tokens per step. Two
+lanes can take 257 in total, so a decode token and a full 256-token prompt
 chunk can both advance. The runner executes those two operations serially:
-the stream still waits for the prompt chunk. See the
-[mixed-load gate](../benchmarks/qwen4-qualification.md#mixed-load-and-chunk-stability).
+the stream still waits for the prompt chunk. Prefill chunks of 64 or more
+tokens use transient FP8 dense projections on the packed weights. This can
+change generated text. See the [wide execution checks](../benchmarks/qwen4-execution.md#exact-active-widths-through-256).
 The default
 [dense layout](../benchmarks/qwen4-qualification.md#dense-continuation)
 allows **2,048 tokens per request**, including chat framing, reasoning

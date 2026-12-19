@@ -13,10 +13,10 @@ LONG = [100 + (i * 197 + i // 19) % 30000 for i in range(64)]
 # depends on a previous request finishing, including the replacement.
 TRANSITIONS = [
     (0, "peer"),
-    (200, "long"),
-    (1600, "cancel"),
-    (1790, "survivor"),
-    (2100, "replacement"),
+    (50, "long"),
+    (600, "cancel"),
+    (630, "survivor"),
+    (685, "replacement"),
 ]
 
 
@@ -75,9 +75,9 @@ def consume(response, origin, kind):
     assert (usage["prompt_tokens"], usage["completion_tokens"]) == (prompt, count), (
         usage
     )
-    # The isolated 32+32 reference emits token 6 (apostrophe). Identical
+    # The native 64-row reference emits token 220 (space). Identical
     # but wrong mixed outputs must not pass by agreeing with each other.
-    assert pieces == (["'"] if kind == "long" else PIECES), pieces
+    assert pieces == ([" "] if kind == "long" else PIECES), pieces
     gap = max((b - a for a, b in pairwise(arrivals)), default=0)
     return {
         "outcome": "completed",
@@ -139,6 +139,10 @@ def idle(m):
 
 
 def wave():
+    # Keep cold initialization out of the fixed overlap window.
+    for kind in ("peer", "long"):
+        warmup = offer(monotonic(), 0, kind)
+        assert warmup["outcome"] == "completed", warmup
     before = wait_for(idle)
     schedule = replay_schedule()
     with ThreadPoolExecutor(max_workers=len(schedule)) as pool:

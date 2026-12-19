@@ -144,7 +144,7 @@ async fn pressure_cycle(engine: &ServingEngine, expected: &[u32]) {
     for _ in 0..8 {
         let ids = (0..64).map(|i| 100 + (i * 197 + i / 19) % 30000).collect();
         let (tokens, _) = complete(engine, request(ids, 1), 64).await;
-        assert_eq!(tokens, [6]);
+        assert_eq!(tokens, [220]);
     }
     assert_eq!(live.await.unwrap(), expected);
     let stats = engine.flush_and_arena_stats().await.unwrap();
@@ -250,8 +250,8 @@ fn single_lane() {
         );
         assert_eq!(text, " Paris. The capital of Germany is Berlin. The");
         eprintln!("cancel and restart: {text}");
-        let split = (0..64).map(|i| 100 + (i * 197 + i / 19) % 30000).collect();
-        assert_eq!(complete(&engine, request(split, 1), 64).await.0, [6]);
+        let wide = (0..64).map(|i| 100 + (i * 197 + i / 19) % 30000).collect();
+        assert_eq!(complete(&engine, request(wide, 1), 64).await.0, [220]);
         assert_eq!(
             complete(&engine, request(prompt, 10), 5).await,
             (tokens, text)
@@ -270,8 +270,8 @@ fn single_lane() {
         ));
         drop(long);
         let (ids, text) = complete(&engine, request(dense, 3), 2045).await;
-        assert_eq!(ids, [6, 5, 13]);
-        assert_eq!(text, "'&.");
+        assert_eq!(ids, [6, 197, 197]);
+        assert_eq!(text, "'\t\t");
         check_chat(&engine).await;
         let report = engine.drain().await.unwrap();
         assert_eq!(
@@ -413,7 +413,7 @@ fn indexed_grant_reuse() {
 
 fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
     use ribn_core::{PrefixNamespace, RequestId, RequestSpec};
-    for (id, len) in [(1, 5), (2, 9), (3, 17), (4, 64)] {
+    for (id, len) in [(1, 5), (2, 9), (3, 17), (4, 320)] {
         scheduler
             .enqueue(RequestSpec {
                 req_id: RequestId(id),
@@ -425,7 +425,7 @@ fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
                 prompt: (0..len)
                     .map(|i| {
                         if id == 4 {
-                            100 + i * 197 + i / 19
+                            100 + (i * 197 + i / 19) % 30000
                         } else {
                             100 * id as u32 + i * 197
                         }
@@ -496,14 +496,17 @@ fn two_lanes() {
         for seq in plan
             .seqs
             .iter()
-            .filter(|s| s.req_id == 4 && s.position_offset < 64)
+            .filter(|s| s.req_id == 4 && s.position_offset < 320)
         {
-            assert_eq!(seq.token_ids.len(), 32);
-            assert_eq!(plan.total_tokens(), 33);
+            let rows = if seq.position_offset == 0 { 256 } else { 64 };
+            assert_eq!(seq.token_ids.len(), rows);
+            assert_eq!(plan.total_tokens(), rows + 1);
             assert_eq!(plan.seqs[0].req_id, 3);
-            if seq.emit_token {
-                assert_eq!(output.sampled_tokens.last(), Some(&(4, vec![6])));
-            }
+            assert_eq!(seq.emit_token, seq.position_offset == 256);
+            assert_eq!(
+                output.sampled_tokens.iter().any(|(id, _)| *id == 4),
+                seq.emit_token
+            );
         }
         scheduler.complete_step(output.clone()).unwrap();
         steps.push((plan, output));

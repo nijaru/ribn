@@ -8,8 +8,8 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 ## Current execution order
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
-Verify expert reuse on native 64-row natural prompts before tuning dispatch. Keep
-serving at 32 rows. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
+Measure quality and peer latency on the 256-token packed schedule against
+current references. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
 
 ### Focused sprints
@@ -106,7 +106,7 @@ for raw prompts, not as a performance ceiling.
 
 [Wider chunks](../benchmarks/qwen4-qualification.md#wider-packed-prefill)
 barely helped with the existing packed projections and changed logits.
-Keep 32 rows and one lane by default. [Parallel IQ4_XS groups](../benchmarks/qwen4-qualification.md#parallel-iq4_xs-groups)
+[Parallel IQ4_XS groups](../benchmarks/qwen4-qualification.md#parallel-iq4_xs-groups)
 and integer tensor cores for [Q8 projections](../benchmarks/qwen4-qualification.md#q8-tensor-core-prefill)
 and [Q6 mixing](../benchmarks/qwen4-qualification.md#q6-tensor-core-mixing)
 cut 225-token TTFT to 314 ms and raised chat decode to 97 tokens/s.
@@ -130,7 +130,7 @@ equal-width eager gaps are now about 89 ms and 2.5 ms/token.
 [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
-changes the synthetic winner. Keep serving at 32. [Split expert grouping](../benchmarks/qwen4-qualification.md#wide-grouped-dispatch)
+changes the synthetic winner. [Split expert grouping](../benchmarks/qwen4-qualification.md#wide-grouped-dispatch)
 matched direct wide rank outputs and logits and cut experimental 225-token
 chat TTFT to 168–169 ms. Whole grouping scheduled fewer jobs but was no
 faster. At [matched arrivals](../benchmarks/qwen4-qualification.md#split-grouping-under-overlap)
@@ -142,10 +142,12 @@ retained the requested facts, but three of six changed wording and five
 of 220 fixed histories changed winners. Keep width fixed across load;
 [HTTP pressure recovery](../benchmarks/qwen4-qualification.md#wide-http-pressure-recovery)
 passed at both widths, but equal two-lane totals at 60 ms hid different
-admitted mixes (five long completions at 32 rows, three at 64). Retain
-32 rows and one lane. Reopen wider serving only with representative
-quality and peer-latency evidence. Keep the divergent synthetic prompt
-as a diagnostic.
+admitted mixes (five long completions at 32 rows, three at 64).
+[Exact active widths](../benchmarks/qwen4-execution.md#exact-active-widths-through-256)
+and histogram routing brought delivery TTFT to 114 ms. Serving now uses
+256-token chunks and one lane by default. Expand fixed-history quality
+coverage and longer mixed-load comparisons; keep the divergent synthetic
+prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

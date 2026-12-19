@@ -10,10 +10,10 @@ use ribn_core::{
 use ribn_models::arch::qwen4::shard::{Checkpoint, Shard};
 use std::sync::Arc;
 
-const CHUNK: usize = 32;
+const CHUNK: usize = 256;
 const BRANCHES: usize = 8192;
 
-// A mixed step runs serially on the same 32-row scratch. Reserve one
+// A mixed step runs serially on the same prefill scratch. Reserve one
 // input per peer without enlarging any individual projection.
 fn step_budget(lanes: usize) -> usize {
     CHUNK + lanes - 1
@@ -406,7 +406,7 @@ mod tests {
             assert_eq!(dense.arena().unwrap().free_pages(), 1330 * dense.count());
             assert_eq!(
                 indexed.device_bytes().unwrap() - dense.device_bytes().unwrap(),
-                40_412_160 + indexed.count() * 1_336_320
+                47_866_880 + indexed.count() * 1_336_320
             );
             assert_eq!(
                 dense.pinned_bytes().unwrap(),

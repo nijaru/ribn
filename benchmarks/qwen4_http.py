@@ -39,7 +39,7 @@ def post(prompt, *, path="completions", status=200, **options):
 
 
 def dense_boundary():
-    """The 2,045-token reference ends in a 29-row prefill tail."""
+    """The 2,045-token reference ends in a 253-row prefill tail."""
     prompt = [100 + (i * 197 + i // 19) % 30000 for i in range(2045)]
     post(prompt, status=400, max_tokens=4).close()
     with post(prompt, max_tokens=3) as response:
@@ -49,13 +49,13 @@ def dense_boundary():
         "completion_tokens": 3,
         "total_tokens": 2048,
     }
-    assert result["choices"][0]["text"] == "'&.", result
+    assert result["choices"][0]["text"] == "'\t\t", result
     assert result["choices"][0]["finish_reason"] == "length"
     print("PASS: dense boundary", result["choices"][0])
 
 
 def indexed_boundary():
-    """Check the indexed limit with the qualified 32+28 sparse suffix."""
+    """Check the indexed limit with the 60-row sparse suffix."""
     prompt = [100 + (i * 197 + i // 19) % 30000 for i in range(2108)]
     post(prompt, status=400, max_tokens=5).close()
     with post(prompt, max_tokens=4) as response:
