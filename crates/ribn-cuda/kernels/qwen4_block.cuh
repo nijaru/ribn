@@ -61,7 +61,7 @@ __device__ float rate_split_dot(const Byte *bank, const Q8 *q) {
     return rounded((p[0] + p[1]) + (p[2] + p[3]));
 }
 
-__device__ int hc_dot(const Byte *b, const Q8 &q) {
+__device__ int quartet_q8_dot(const Byte *b, const Q8 &q) {
     int dot = 0;
 #pragma unroll
     for (int j = 4 * (threadIdx.x % 4); j < 32; j += 16) {
@@ -86,7 +86,7 @@ extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *l
     for (int j = 0; j < 16; j += 4) {
         int t = split * 16 + (threadIdx.x / 4) % 4 + j;
         const Byte *b = bank + t * 34;
-        int dot = hc_dot(b, q[t]);
+        int dot = quartet_q8_dot(b, q[t]);
         acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
     }
     acc += __shfl_xor_sync(0xffffffff, acc, 4);
@@ -114,7 +114,7 @@ extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, flo
 #pragma unroll 4
     for (int t = lane / 4; t < 256; t += 4) {
         const Byte *b = bank + t * 34;
-        int dot = hc_dot(b, q[t]);
+        int dot = quartet_q8_dot(b, q[t]);
         acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
     }
     float sum = acc;
@@ -487,26 +487,23 @@ extern "C" __global__ void q4_output_prefill(const Byte *bank, const Q8 *q, int 
 
 extern "C" __global__ void q4_gdn_output(const Byte *bank, const Q8 *q,
                                          const float *inject, BF *projection, BF *state) {
-    // Short batches fold two halves pairwise, unlike the MMA prefill path.
-    int row = blockIdx.y, lane = threadIdx.x % 4;
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
+    // One warp per output. Each half-warp computes four ordered chains
+    // of 16 Q8 groups, sharing each integer dot across four lanes.
+    int row = blockIdx.y, lane = threadIdx.x % 32;
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     bank += i * 128 * 34;
     q += row * 128;
-    float total = 0;
-    constexpr int span = 64;
-    for (int start = 0; start < 128; start += span) {
-        float acc = 0;
+    float acc = 0;
 #pragma unroll 4
-        for (int t = start + lane; t < start + span; t += 4) {
-            const Byte *b = bank + t * 34;
-            acc = packed_q8_accumulate(b, q[t], acc);
-        }
-        float b = __shfl_sync(0xffffffff, acc, 1, 4);
-        float c = __shfl_sync(0xffffffff, acc, 2, 4);
-        float d = __shfl_sync(0xffffffff, acc, 3, 4);
-        total += (acc + b) + (c + d);
+    for (int j = 0; j < 64; j += 4) {
+        int t = (lane / 16) * 64 + (lane / 4) % 4 + j;
+        const Byte *b = bank + t * 34;
+        acc = fmaf(fp16(b) * q[t].scale, float(quartet_q8_dot(b, q[t])), acc);
     }
-    if (lane == 0) store_output(row, i, rounded(total), inject, projection, state);
+    acc += __shfl_xor_sync(0xffffffff, acc, 4);
+    acc += __shfl_xor_sync(0xffffffff, acc, 8);
+    acc += __shfl_xor_sync(0xffffffff, acc, 16);
+    if (!lane) store_output(row, i, rounded(acc), inject, projection, state);
 }
 // The final mixer has no injection logits and its Q8 up projection
 // accumulates eight groups in order, unlike split Q8 block projections.

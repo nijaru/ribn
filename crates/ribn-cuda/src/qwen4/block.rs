@@ -386,7 +386,7 @@ impl<'a> Blocks<'a> {
                     launch!(
                         self,
                         output,
-                        64, // 2,048 outputs × four accumulation lanes / 128 threads
+                        512, // Four warps per block, one per output.
                         rows,
                         128,
                         bank,
