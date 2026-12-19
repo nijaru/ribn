@@ -737,6 +737,52 @@ tile still computes a padded 64-row block even for one token. Check
 mixed replay cost and longer or different histories before integrating
 any new format; serving and the public cache contract are unchanged.
 
+### Fixed residual projection cost on mixed plans (2026-12-19)
+
+Apply the [mixed-step roofline](#mixed-step-roofline-screen-2026-12-19)
+to the high + residual tile, counting both BF16 products. On 359 mixed
+steps the owners process 94,749 useful rows and the sharing layers and
+head process 4,941. Rounding each step up to 64 rows gives 106,048 and
+22,976 respectively. Weighting by projection size, the two products
+and padding together require 2.59× the multiply-adds of one unpadded
+product. This is an operation count, not a latency prediction.
+
+For W weights and N rows, average `max(2W / bandwidth, 4W × ceil(N/64)
+× 64 / BF16 rate)` over plans. At the nominal rates above, owners cost
+16.55 ms and sharing plus vocabulary 4.62 ms per mixed step in this
+idealized model. Even eliminating all padding only lowers those estimates
+to 14.79 and 4.62 ms: the narrow group remains bandwidth-limited in the
+model. Do not attribute measured stalls to padding from this count alone.
+
+At `96be678` on the RTX 4090, run fresh processes in A B C C B A order
+against the same prefix prime and 417 recorded plans. Time runner execution
+only; read back, check finiteness and hash full logits outside timing. Each
+pair repeated its hashes exactly. A also matched the archived control.
+
+| Variant | Mixed seconds, first / second | Relative to A | Changed phase IDs / 5,089 |
+| --- | ---: | ---: | ---: |
+| A: production BF16 KV | 9.936 / 9.914 | 1.000× | 0 |
+| B: FP16 KV only | 9.973 / 9.958 | 1.004× | 1 |
+| C: FP16 KV, fixed high + residual, unsplit attention | 34.621 / 34.578 | 3.486× | 1 |
+
+C includes the single-partition attention control, so the B-to-C difference
+is not a projection-only timing. C took 3.70× A on the 208 mixed plans
+with at most 256 owner rows and 3.27× on the other 151. Reject this
+implementation before live testing; neither B nor C met the 3% saving
+screen. The 32-term partial variant was not timed.
+
+**Keep step 3047 as a separate stop check.** Both B and C changed the
+same decision on request 1552, from end-of-turn (106) to 13581. Rebuild
+the exact 211-token history from the prime's shared first 16 tokens,
+189 prompt tokens at step 3041 and six forced tokens through 3047. In a
+single CPU prefill with scalar-order projections, the logit margin
+`106 − 13581` was +0.04512 with BF16 KV, −0.03777 with FP16 KV and
+−0.03731 with FP32 KV. Those two IDs were the top two in each case.
+KL from BF16 KV CPU to FP16 and FP32 KV CPU was only 0.000859 and
+0.000849. Cache format alone can therefore flip this stop while meeting
+the KL bound. The seven-history screen did not cover it. Keep the winner
+check independent of KL; this forced replay does not score free generation.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
