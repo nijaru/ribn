@@ -923,6 +923,45 @@ the 3% screen. The difference from the cutoff is smaller than the control
 spread; this is not evidence of a meaningful separation from 3%. Neither
 advances to CPU parity, live quality or recovery testing.
 
+### Producer-side BF16 staging (2026-12-19)
+
+At `f4d18e5`, extend the residual chain above in a disposable E4B build.
+When the next projection already casts GeGLU output for a single BF16
+cuBLAS tile, write the activation directly to the existing staging buffer
+with the same round-to-nearest-even conversion. This covers both 10,240-wide
+FFN and 256-wide PLE gates. Keep FP32 output for small-batch GEMV. The
+probe relies on single-consumer activations and ordered scratch reuse;
+adjacency alone is not a sufficient contract for a general rewrite.
+
+Across 359 mixed steps, production took 9.951 and 9.923 s versus 9.563
+and 9.542 s for the combined path in ABBA order. The **3.87%** saving is
+for the entire change, not staging alone. All four runs matched all 5,089
+phase IDs and full FP32 output hashes on all 418 plans including the prime.
+
+Repeat the ascending arrival sweep on four fresh servers in the same ABBA
+order, with 128 warmup offers each. Each cell lists the two runs per build.
+Gap is the median request mean decode gap in ms. Passes use all 480 offers.
+
+| Offers/s | Control passes | Combined passes | Control gap | Combined gap |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 479 / 479 | 479 / 479 | 13.35 / 13.42 | 12.97 / 12.98 |
+| 32 | 477 / 476 | 477 / 477 | 17.74 / 17.84 | 16.65 / 16.71 |
+| 48 | 462 / 462 | 465 / 465 | 23.16 / 22.96 | 21.50 / 21.61 |
+| 64 | 446 / 449 | 454 / 453 | 28.46 / 28.47 | 26.15 / 26.20 |
+
+All offers completed through 48/s. The only EM or F1 disagreement across
+these rates also occurred **between production controls**. At 48/s on
+`56e1011ecd28a01900c6740b`, the final control stopped at “On 7 January
+1900” (EM 1, F1 1). The first control, both candidates, the earlier
+production refresh and archived vLLM continued “, Tesla left Colorado
+Springs.” (EM 0, F1 2/3). This fails the scheduled comparison against the
+final control but does not isolate a candidate-specific arithmetic change.
+At 64/s completions rose from 469 / 471 to 474 / 473; the two adjacent
+control/candidate comparisons agreed on all 466 / 467 paired scores but
+neither had full coverage. Do not promote under the current serving rule.
+CPU parity, longer arrivals, cancellation and recovery remain untested for
+this combination.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
