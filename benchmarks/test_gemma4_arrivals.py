@@ -66,6 +66,21 @@ class GemmaArrivals(unittest.TestCase):
         self.assertTrue(compare(answers, answers, 1)["quality_sample_pass"])
         self.assertEqual(compare(answers, {"q": (True, 0, 3)}, 1)["losses"], ["q"])
 
+    def test_missing_scores_bound_the_offered_cohort(self):
+        yes, partial = (True, 1, 3), (False, 0.5, 2)
+        result = compare({"a": yes, "b": partial}, {"a": partial, "c": yes}, 4)
+        self.assertEqual(result["baseline_only"], ["b"])
+        self.assertEqual(result["candidate_only"], ["c"])
+        self.assertEqual(result["neither"], 1)
+        self.assertEqual(result["em_delta"]["paired_mean"], -1)
+        self.assertEqual(result["f1_delta"]["paired_mean"], -0.5)
+        self.assertEqual(result["f1_delta"]["offered_bounds"], [-0.5, 0.5])
+        empty = compare({}, {"c": yes}, 1)
+        self.assertIsNone(empty["em_delta"]["paired_mean"])
+        self.assertEqual(empty["em_delta"]["offered_bounds"], [0, 1])
+        with self.assertRaisesRegex(ValueError, "offer count"):
+            compare({"a": yes}, {"b": yes}, 1)
+
     def test_joint_limits_include_dispatch_and_require_defined_itl(self):
         for data in (
             ledger(dispatch_ns=100_000_001),

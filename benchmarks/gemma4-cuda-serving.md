@@ -938,6 +938,50 @@ Do not promote: replay those two stop decisions at fixed histories and
 batch shapes before revisiting the speedup. No separate CPU parity,
 longer arrivals or cancellation/recovery qualification for this trial.
 
+### Deciding a serving change (2026-12-19)
+
+Use three distinct checks before promoting a kernel:
+
+1. **Numerics.** Freeze plans, KV histories and sampled inputs. For a
+   change intended to preserve arithmetic, compare IDs and full checked
+   rows exactly. Retain the separate CPU winner and KL < 0.001 checks;
+   agreement with production alone cannot establish accuracy.
+2. **Live quality.** Freeze the labeled offers, offsets, warmup and rates
+   before testing. Interleave fresh control and candidate runs, including
+   control repeats. At each rate require complete pairing and no question
+   losing EM or F1 in any scheduled comparison. Report failures and gains
+   separately; never retry until a run passes. Rejection under this rule
+   is not proof of population-level harm. Keep external comparisons separate.
+3. **Repeatability.** Repeat identical plans separately from arrival
+   replays. Greedy sampling does not guarantee the same batch shapes or
+   identical text across live runs. A fixed-plan match does not establish
+   that stronger guarantee.
+
+`gemma4_arrivals.py --baseline` reports candidate minus baseline on paired
+answers and bounds on the entire offered cohort. For each score, subtract
+observed baseline total from observed candidate total. Subtract the number
+of missing baseline answers for the lower bound or add the number of
+missing candidate answers for the upper bound, then divide by offers.
+These are worst-case missing-score bounds in [−1, 1], not confidence
+intervals. They make no random-refusal assumption. Repeated runs of one
+cohort measure scheduling variation, not additional independent questions.
+A population non-inferiority claim would need an independently justified
+loss budget and fresh cohorts with enough independent runs to estimate
+run-to-run variation. Neither is available here.
+
+Reaudit the refreshed baseline and the full-block sweep against the same
+labels, scheduled IDs, offsets and prompts. The two production sweeps
+agreed on EM and F1 for all 480 pairs per rate through 48/s and 470 pairs
+at 64/s. The separate 48/s interleaved runs also agreed with their
+respective sweeps. Against **either** production sweep, full-block attention
+lost F1 on the same Edinburgh and Doctor Who questions. Against the sweep
+control, mean F1 changed by −0.020 percentage points at 16/s and zero at
+32 and 48/s. At 64/s the paired change was −0.068 points, but 2 control-only,
+7 candidate-only and 2 jointly missing answers leave the offered change
+between −1.561 and +1.148 points. Even control versus control spans −1.722
+to +2.028 points there. Do not promote: the complete 16/s loss alone fails
+the screen. No additional pressure or recovery run can repair that failure.
+
 ### Stop decisions at fixed widths (2026-12-18)
 
 At `66d094b`, both production and the full-block trial reproduced both
