@@ -15,7 +15,9 @@ fn decoder_budget() {
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
     assert_eq!(Decoder::device_bytes(64).unwrap(), 177_688_448);
     assert_eq!(Decoder::pinned_bytes(64).unwrap(), 532_480);
-    assert!(Decoder::device_bytes(65).is_err());
+    assert_eq!(Decoder::device_bytes(256).unwrap(), 218_447_360);
+    assert_eq!(Decoder::pinned_bytes(256).unwrap(), 2_105_344);
+    assert!(Decoder::device_bytes(257).is_err());
 }
 
 fn finite(x: u16) -> [u8; 2] {
@@ -447,10 +449,39 @@ fn wide_decoder() {
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
     let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
     let mut logits = stream.alloc_zeros(VOCAB).unwrap();
-    let mut engine = prepare(&weights, 64);
-    let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
-    for n in [64, 1, 1, 1] {
-        state = step(&mut engine, state, &root, n, &mut logits);
+    for capacity in [64, 256] {
+        let mut engine = prepare(&weights, capacity);
+        let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
+        for n in [64, 1, 1, 1] {
+            state = step(&mut engine, state, &root, n, &mut logits);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires verified GGUF pair and idle CUDA device"]
+fn wide_capacity_independence() {
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
+    let mut full = prepare(&weights, 256);
+    let mut logits = stream.alloc_zeros(VOCAB).unwrap();
+    // Exercise odd rate grids, scan tails and reuse after a longer request.
+    for n in [256, 65, 225, 141, 63] {
+        let mut branches = stream.alloc_zeros(n * 8192).unwrap();
+        let ids: Vec<_> = (0..n).map(|i| 100 + (197 * i % 30000) as u32).collect();
+        let mut run = |engine: &mut Decoder<'_>| {
+            let state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
+            let next = engine
+                .enqueue(state, &ids, &mut branches, &mut logits)
+                .unwrap();
+            let scores = stream.clone_dtoh(&logits).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(next.position(), n);
+            assert!(scores.iter().all(|v| v.is_finite()));
+            scores
+        };
+        let expected = run(&mut prepare(&weights, n));
+        assert!(run(&mut full) == expected, "capacity changed logits at {n}");
     }
 }
 

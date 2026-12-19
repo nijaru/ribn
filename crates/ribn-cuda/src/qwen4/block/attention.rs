@@ -284,12 +284,12 @@ impl Blocks<'_> {
         // of 12288 elements per row. Eighteen CTAs write 16 queries and 2 KV heads; the
         // checked suffix ends within both fixed 512-byte-per-token arrays.
         unsafe {
-            if rows == 64 {
-                let wide = self.moe.wide.as_mut().expect("64-row binding");
+            if rows >= 64 {
+                let wide = self.moe.wide.as_mut().expect("wide binding");
                 wide.project(
                     crate::qwen4::wide::Projection::Attention,
                     &[&w.query, &w.key, &w.value],
-                    &self.mixed.slice(..64 * 2048),
+                    &self.mixed.slice(..rows * 2048),
                     &mut self.qkv,
                     &mut self.moe.workspace,
                 )?;

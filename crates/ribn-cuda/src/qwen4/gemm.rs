@@ -97,8 +97,13 @@ impl<T: Output> Gemm<T> {
 }
 
 impl Gemm<u16, u8> {
-    pub(super) fn fp8(stream: &Arc<CudaStream>, cols: usize, inner: usize) -> Result<Self> {
-        Self::prepare(stream, 64..=64, cols, inner)
+    pub(super) fn fp8(
+        stream: &Arc<CudaStream>,
+        capacity: usize,
+        cols: usize,
+        inner: usize,
+    ) -> Result<Self> {
+        Self::prepare(stream, 64..=capacity, cols, inner)
     }
 }
 

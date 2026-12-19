@@ -338,6 +338,45 @@ execution, workspace bounds and two-lane pauses and cancellation before
 selecting a wider schedule. In particular a single 224-row pass removes
 six scheduling opportunities relative to seven 32-row passes.
 
+### Exact active widths through 256
+
+The decoder now prepares exact active FP8 shapes from 64 rows through
+capacity, without padding. At capacity 256 the dense decoder requests
+218,447,360 device and 2,105,344 pinned bytes, excluding model weights
+and request state. These are payload bounds, not measured VRAM peaks.
+On the RTX 4090 run the native `wide_decoder` and
+`wide_capacity_independence` tests with the same shards and captures as
+the [64-row control](qwen4-qualification.md#native-64-row-dense-fp8).
+Both 64- and 256-capacity bindings matched the independent 64-row capture
+and three continuation steps. At 256, 65, 225, 141 and 63 active rows,
+all finite logits on a reused 256-capacity workspace matched a fresh
+exact-capacity binding at the same active width. This checks reuse, not
+quality against a different arithmetic schedule.
+
+In a disposable build change only `CHUNK` to 256. Cycle equipment,
+workshop and delivery six times in one fresh process with a 32-token
+limit. All complete texts were `Green`, `garden` and `Friday`; after
+one warmup cycle median TTFT was 58.18, 79.32 and 114.13 ms respectively.
+
+Repeat the [pressure waves](qwen4-qualification.md#wide-http-pressure-recovery)
+with the raw 192-token delivery IDs instead of the synthetic long offer.
+Require ` Friday` including the initial space in both the client and
+replay audit. Run 32 then 256 at one lane, then at two lanes, then
+reverse the process and interval orders. All 24 waves passed overlap,
+disconnect ordering, survivor, replacement and logical page recovery.
+Both widths completed all 24 train offers at 100 and 80 ms. At 60 ms:
+
+| Lanes | Completed at either width | Long completed, 32 / 256 |
+| ---: | ---: | ---: |
+| 1 | 20 | 2 / 3 |
+| 2 | 22 | 5 / 5 |
+
+Both repetitions agreed and all completions met both deadlines. The
+largest two-lane peer gaps ranged from 99.9–100.7 ms at 32 and
+99.8–100.6 ms at 256 (rounded). Matching this pause is not a low-latency
+guarantee. Serving remains at 32 pending broader fixed-history quality
+and longer mixed-load checks.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

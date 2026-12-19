@@ -18,7 +18,7 @@ struct Layer<'a> {
     down: CudaView<'a, u8>,
 }
 
-/// Packed prefill chunks up to capacity (2–64), or independent decode rows.
+/// Packed prefill chunks up to capacity (2–256), or independent decode rows.
 /// All operations use the packed model's stream and reuse the routed scratch.
 pub struct Moe<'a> {
     pub(in crate::qwen4) wide: Option<Wide>,
@@ -43,16 +43,16 @@ impl<'a> Moe<'a> {
     /// Additional device payload beyond packed weights. Includes BF16 router
     /// copies, Lt workspace and routed storage; excludes caller inputs/state.
     pub fn device_bytes(rows: usize) -> Result<usize> {
-        if !(2..=64).contains(&rows) {
+        if !(2..=256).contains(&rows) {
             return Err(RibnError::InvalidArgument(
-                "expected 2..=64 packed MoE rows".into(),
+                "expected 2..=256 packed MoE rows".into(),
             ));
         }
         Ok(RoutedExperts::workspace_bytes(rows)?
             + rows * EXTRA_ROW
             + 40 * MATRIX * 2
             + gemm::WORKSPACE
-            + if rows == 64 { Wide::BYTES } else { 0 })
+            + if rows >= 64 { Wide::bytes(rows) } else { 0 })
     }
 
     pub fn new(weights: &'a PackedWeights, rows: usize, allowance: usize) -> Result<Self> {
@@ -105,8 +105,8 @@ impl<'a> Moe<'a> {
         }
         stream.synchronize().map_err(error)?;
         Ok(Self {
-            wide: (rows == 64)
-                .then(|| Wide::new(stream, &routed.module))
+            wide: (rows >= 64)
+                .then(|| Wide::new(stream, &routed.module, rows))
                 .transpose()?,
             layers,
             matrices,
@@ -209,8 +209,8 @@ impl<'a> Moe<'a> {
         let gate_lanes = if split != 0 { 32 } else { 16 };
         let bank = &self.layers[layer];
         let r = &mut self.routed;
-        if rows == 64 && phase == RoutedPhase::Prefill {
-            let wide = self.wide.as_mut().expect("64-row binding");
+        if rows >= 64 && phase == RoutedPhase::Prefill {
+            let wide = self.wide.as_mut().expect("wide binding");
             wide.project(
                 crate::qwen4::wide::Projection::GateUp,
                 &[&bank.gate],
@@ -225,19 +225,19 @@ impl<'a> Moe<'a> {
                 &mut self.shared,
                 &mut self.workspace,
             )?;
-            // SAFETY: both projections contain 64 rows of 512 BF16 values.
+            // SAFETY: both projections contain rows of 512 BF16 values.
             unsafe {
                 stream
                     .launch_builder(&wide.gate)
                     .arg(&mut r.act)
                     .arg(&self.shared)
-                    .launch(config(128, 1, 256))
+                    .launch(config(rows * INNER / 256, 1, 256))
                     .map_err(error)?;
             }
             wide.project(
                 crate::qwen4::wide::Projection::Down,
                 &[&bank.down],
-                &r.act.slice(..64 * INNER),
+                &r.act.slice(..rows * INNER),
                 &mut self.shared,
                 &mut self.workspace,
             )?;

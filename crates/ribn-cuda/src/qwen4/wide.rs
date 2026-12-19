@@ -1,4 +1,4 @@
-//! Exactly 64 prefill rows. Convert one packed matrix at a time; no FP8 cache.
+//! 64–256 prefill rows. Convert one packed matrix at a time; no FP8 cache.
 use super::{gemm::Gemm, upload_error as error};
 use cudarc::driver::{
     CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, DeviceSlice, LaunchConfig,
@@ -7,7 +7,6 @@ use cudarc::driver::{
 use ribn_core::{Result, RibnError};
 use std::sync::Arc;
 
-const ROWS: usize = 64;
 const MAX_N: usize = 12288;
 const MAX_K: usize = 4096;
 const WEIGHTS: usize = MAX_N * 2048;
@@ -60,16 +59,22 @@ pub(super) struct Wide {
 }
 
 impl Wide {
-    pub(super) const BYTES: usize = WEIGHTS + ROWS * MAX_K + (MAX_N + ROWS) * 4;
+    pub(super) fn bytes(rows: usize) -> usize {
+        WEIGHTS + rows * MAX_K + (MAX_N + rows) * 4
+    }
 
-    pub(super) fn new(stream: &Arc<CudaStream>, module: &Arc<CudaModule>) -> Result<Self> {
+    pub(super) fn new(
+        stream: &Arc<CudaStream>,
+        module: &Arc<CudaModule>,
+        capacity: usize,
+    ) -> Result<Self> {
         let function = |name| module.load_function(name).map_err(error);
         Ok(Self {
             gemms: Projection::ALL
                 .into_iter()
                 .map(|projection| {
                     let (banks, k) = projection.shape();
-                    Gemm::fp8(stream, banks.iter().sum(), k)
+                    Gemm::fp8(stream, capacity, banks.iter().sum(), k)
                 })
                 .collect::<Result<_>>()?,
             input: function("q4_fp8_input")?,
@@ -81,8 +86,8 @@ impl Wide {
             inject: function("q4_fp8_inject")?,
             codes: stream.alloc_zeros(WEIGHTS).map_err(error)?,
             cols: stream.alloc_zeros(MAX_N).map_err(error)?,
-            acts: stream.alloc_zeros(ROWS * MAX_K).map_err(error)?,
-            rows: stream.alloc_zeros(ROWS).map_err(error)?,
+            acts: stream.alloc_zeros(capacity * MAX_K).map_err(error)?,
+            rows: stream.alloc_zeros(capacity).map_err(error)?,
         })
     }
 
@@ -100,8 +105,10 @@ impl Wide {
         let n: usize = sizes.iter().sum();
         let tiled = matches!(projection, Projection::Gdn);
         let stride = if tiled { 1536 } else { k / 32 * 34 };
-        if x.len() != ROWS * k
-            || out.len() < n * ROWS
+        let rows = x.len() / k;
+        if !(64..=self.rows.len()).contains(&rows)
+            || x.len() != rows * k
+            || out.len() < n * rows
             || !Arc::ptr_eq(x.stream(), &stream)
             || !Arc::ptr_eq(out.stream(), &stream)
             || banks.len() != sizes.len()
@@ -110,13 +117,13 @@ impl Wide {
             })
         {
             return Err(RibnError::InvalidArgument(
-                "invalid 64-row dense projection".into(),
+                "invalid wide dense projection".into(),
             ));
         }
         let ki = i32::try_from(k).unwrap();
-        let grid = |rows| LaunchConfig {
-            grid_dim: (rows, 1, 1),
-            block_dim: (256, 1, 1),
+        let grid = |blocks: usize, threads: usize| LaunchConfig {
+            grid_dim: (blocks as u32, 1, 1),
+            block_dim: (threads as u32, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: the fixed shapes bound both work buffers. Each source has exactly
@@ -131,7 +138,7 @@ impl Wide {
                     .arg(&mut self.codes.slice_mut(start * k..))
                     .arg(&mut self.cols.slice_mut(start..))
                     .arg(&ki)
-                    .launch(grid(u32::try_from(count).unwrap()))
+                    .launch(grid(count, 256))
                     .map_err(error)?;
                 start += count;
             }
@@ -141,17 +148,19 @@ impl Wide {
                 .arg(&mut self.acts)
                 .arg(&mut self.rows)
                 .arg(&ki)
-                .launch(grid(64))
+                .launch(grid(rows, 256))
                 .map_err(error)?;
         }
         self.gemms[projection as usize].project(
             &self.codes.slice(..n * k),
-            &self.acts.slice(..ROWS * k),
+            &self.acts.slice(..rows * k),
             out,
             workspace,
         )?;
-        // SAFETY: n is divisible by four, so the grid covers exactly 64*n
-        // elements. Round to BF16 before and again after row/column scaling.
+        // SAFETY: rates have only 64 channels. All other widths divide
+        // into full 256-thread blocks even for an odd number of rows.
+        let threads = n.min(256);
+        let scale = grid(n * rows / threads, threads);
         unsafe {
             stream
                 .launch_builder(&self.scale)
@@ -159,7 +168,7 @@ impl Wide {
                 .arg(&self.cols)
                 .arg(&self.rows)
                 .arg(&i32::try_from(n).unwrap())
-                .launch(grid(u32::try_from(n / 4).unwrap()))
+                .launch(scale)
                 .map_err(error)?;
         }
         Ok(())

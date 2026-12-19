@@ -340,12 +340,12 @@ impl<'a> Blocks<'a> {
         // SAFETY: both mixers produce 4096 head channels per row and
         // bind a 4096 x 2048 Q8 output bank. Four branches per token.
         unsafe {
-            if rows == 64 {
-                let wide = self.moe.wide.as_mut().expect("64-row binding");
+            if rows >= 64 {
+                let wide = self.moe.wide.as_mut().expect("wide binding");
                 wide.project(
                     crate::qwen4::wide::Projection::Output,
                     &[bank],
-                    &self.heads.slice(..64 * 4096),
+                    &self.heads.slice(..rows * 4096),
                     &mut self.projection,
                     &mut self.moe.workspace,
                 )?;
@@ -354,7 +354,7 @@ impl<'a> Blocks<'a> {
                     .arg(&self.projection)
                     .arg(&self.inject)
                     .arg(&mut *state)
-                    .launch(grid(8, 64, 256))
+                    .launch(grid(8, rows, 256))
                     .map_err(error)?;
             } else {
                 launch!(
@@ -565,9 +565,9 @@ impl<'a> Blocks<'a> {
         // SAFETY: the binding validates all input banks and reserves one
         // 12,288-channel output and 32 rate pairs per token.
         unsafe {
-            if rows == 64 {
-                let wide = self.moe.wide.as_mut().expect("64-row binding");
-                let x = self.mixed.slice(..64 * 2048);
+            if rows >= 64 {
+                let wide = self.moe.wide.as_mut().expect("wide binding");
+                let x = self.mixed.slice(..rows * 2048);
                 wide.project(
                     crate::qwen4::wide::Projection::Gdn,
                     &[&w.qkv],
@@ -590,7 +590,7 @@ impl<'a> Blocks<'a> {
                     .arg(&w.rate)
                     .arg(&mut self.g)
                     .arg(&mut self.beta)
-                    .launch(grid(64, 1, 32))
+                    .launch(grid(rows, 1, 32))
                     .map_err(error)?;
             } else {
                 launch!(

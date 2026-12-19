@@ -9,7 +9,7 @@ fn packed_shapes_and_budget() {
     assert_eq!(Moe::device_bytes(4).unwrap(), 75_880_616);
     assert!(Moe::device_bytes(33).is_ok());
     assert!(Moe::device_bytes(64).is_ok());
-    for rows in [0, 1, 65, usize::MAX] {
+    for rows in [0, 1, 257, usize::MAX] {
         assert!(Moe::device_bytes(rows).is_err());
     }
 }

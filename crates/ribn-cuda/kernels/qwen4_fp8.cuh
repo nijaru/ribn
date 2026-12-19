@@ -73,7 +73,7 @@ extern "C" __global__ void q4_fp8_gdn(const Byte *w, Byte *dst, float *scales, i
     encode_row<2048, Source::GdnTile>(w, dst, scales);
 }
 extern "C" __global__ void q4_fp8_scale(BF *out, const float *cols, const float *rows, int n) {
-    int j = blockIdx.x * 256 + threadIdx.x;
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
     out[j] = __float2bfloat16_rn(__bfloat162float(out[j]) * (cols[j % n] * rows[j / n]));
 }
 extern "C" __global__ void q4_fp8_rates(const BF *ba, const float *bias, const float *rate,

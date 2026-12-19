@@ -101,7 +101,7 @@ The [Qwen4 routed branch](../crates/ribn-cuda/src/qwen4/routed.rs) borrows
 those weights and reserves 49,664 bytes per row of workspace capacity:
 4,608 for reusable Q8 groups, 8,192 for BF16 activations, 32,768 for rank
 slots and 4,096 for output. Input rows, router IDs and coefficients are
-caller-owned views on the same stream. For 32-row prefill only, the
+caller-owned views on the same stream. For prefill of 32 or 64–256 rows, the
 output allocation holds the expert grouping plan until gate/up and down
 have scattered to their original rank slots. The final weighted reduction
 overwrites the plan on the same stream. The output borrows the workspace;
@@ -114,14 +114,15 @@ includes that workspace, not a second copy. Its additional payload is
 5,162 bytes per row for scores, IDs, coefficients, shared gate and output.
 The shared expert reuses the routed activation and Q8 buffers after rank
 reduction. Preparation binds exact GEMM shapes from two rows through the
-configured maximum (at most 64) and accepts decode batches up to capacity.
-Only a 64-row binding reserves the [wide projection buffers](../crates/ribn-cuda/src/qwen4/wide.rs):
-25,165,824 weight bytes, 262,144 activation bytes and 49,408 scale bytes.
-A full 64-row prefill reuses them for GDN, attention and shared experts,
+configured maximum (at most 256) and accepts decode batches up to capacity.
+At capacity `C >= 64`, reserve [wide projection buffers](../crates/ribn-cuda/src/qwen4/wide.rs):
+25,165,824 weight bytes, `4096*C` activation bytes and `49152 + 4*C`
+scale bytes. Prepare exact FP8 shapes from 64 through `C` before use.
+Prefills of at least 64 rows reuse them for GDN, attention and shared experts,
 one projection at a time on the same stream. QKV banks share one output
 layout. FP8 descriptors share the existing Lt workspace. The GDN rate
 projection borrows the idle output buffer; shared gate/up borrow routed
-activations and shared output before down. Shorter calls use packed
+activations and shared output before down. Calls below 64 rows use packed
 arithmetic even on that binding. Serving still prepares 32 rows.
 
 The caller supplies mixed rows,
