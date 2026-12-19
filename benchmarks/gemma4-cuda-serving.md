@@ -832,8 +832,8 @@ both queries when its odd neighbor belongs to the same sequence, follows
 immediately and ends in the same 128-key chunk. The odd block returns.
 Require aligned BF16, head width 256 or 512, one split and no sliding
 window truncation. Otherwise keep the original path. Of 90,287 mixed
-prefill rows, 44,647 pairs met the sequence, position and chunk conditions
-before dispatch checks. This is not a measured kernel invocation count.
+prefill rows, 44,177 pairs met the sequence, position and chunk conditions
+after moving emitters to the front as in `StepDescriptors`, before dispatch checks. This is not a measured kernel invocation count.
 
 Share each K and V load across the two queries, maintaining separate FP32
 dot products, causal masks, reductions and online accumulators. Keep the
@@ -853,6 +853,42 @@ logit rows across 11 plans. The best saving was 0.44 ms per mixed step,
 below the 0.83 ms screen. Reject both. No live, CPU parity or recovery
 tests for these variants. This screen did not change the single-query
 value path that contributed to the earlier full-block result.
+
+### CUDA graph reuse under mixed load (2026-12-19)
+
+At `6993d5d`, test whether submission overhead justifies capturing mixed
+steps containing cuBLAS. Production bypasses graph capture for these steps.
+In a disposable build on the RTX 4090, repeat each mixed plan in order:
+direct, capture and execute, two verified cache hits, direct. Destroy the
+previous graph outside timing before each capture. Repeat the same KV writes
+to the same logical positions. Time the entire runner through greedy ID
+readback; download the logits outside timing. Run non-mixed plans once.
+Both experiments matched the 5,089 recorded phase decisions and all 4,941
+mixed output rows bit for bit against the first direct execution of each
+plan. This does not test reuse across different histories or addresses.
+
+| Captured region | Direct before / after (s) | Capture + run (s) | Hit 1 / 2 (s) | Warm saving |
+| --- | ---: | ---: | ---: | ---: |
+| All queued launches | 9.947 / 9.936 | 10.360 | 9.619 / 9.619 | 3.25% |
+| From first sharing-layer projection through sampling | 9.919 / 9.910 | 9.812 | 9.798 / 9.801 | 1.16% |
+
+Whole-step hits saved 0.90 ms on average but first use cost 1.16 ms
+extra. All 359 plans were faster on the mean of two hits than the mean
+of the bracketing direct runs. Yet 326 of 341 distinct (total rows,
+emitters) shapes occurred once, 12 twice and only three three times.
+Charging the measured first-use time per shape and mean hit time for
+repeats gives 10.325 s versus 9.942 s direct. This optimistic cache model
+ignores eviction, destruction and further key distinctions. It is not a
+measurement of a live cache. Do not round up rows to force reuse: that
+can change the output of vendor projections.
+
+For the second experiment, submit the prefix directly on the same stream,
+then capture or replay from projection 218 of 344 onward. Prefix work can
+overlap host capture. The 18 distinct emitter counts still produced 356
+distinct suffix launch signatures (including arguments and addresses).
+Even perfect warm reuse missed the 3% screen. Neither variant warrants
+production cache changes or endpoint testing. Capture succeeded for these
+plans only; no general cuBLAS capture or resource-lifetime qualification.
 
 ### Batched GEMV shuffle screen (2026-12-13)
 
