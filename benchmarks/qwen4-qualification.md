@@ -3344,6 +3344,35 @@ Job counts do not measure latency: the current planner compares every
 slot with every other slot, doubling comparisons versus two half plans.
 Check rank outputs and wide logits before timing uninstrumented runs.
 
+#### Native wide expert routes
+
+At `a030f31` on the RTX 4090, repeat the same prompts in a disposable
+one-lane packed build with `CHUNK = 64`. Capture the BF16 MoE inputs,
+eight selected IDs and FP32 mixing weights per token after router
+selection, before direct dispatch. Check finite inputs, distinct IDs per
+token and finite nonnegative weights in descending order summing to one
+within 1e-5. Against a first run without route capture, all 72 emitted
+rows of 248,320 FP32 logits matched byte for byte. This checks instrumentation,
+not grouped execution. Exclude the three emitting layer-39 records from
+1,173 captures for alignment with the paired narrow study.
+
+Apply both job counts above to the **same native wide IDs**. The last
+column instead compares the unordered top-eight set for each token and
+layer against the archived pair of 32-row calls.
+
+| Prompt group | Layer records | Grouped, halves → whole | Jobs, halves → whole | Sets differing from narrow |
+| --- | ---: | ---: | ---: | ---: |
+| Raw | 156 | 80.39% → 88.28% | 174.23 → 132.54 | 44.15% |
+| Chat | 234 | 76.40% → 85.57% | 193.13 → 147.48 | 51.98% |
+| Synthetic | 624 | 83.74% → 90.03% | 152.43 → 119.93 | 57.91% |
+| Repeated token | 156 | 94.34% → 96.52% | 98.57 → 85.17 | 73.63% |
+
+Whole grouping removes 23.93% of planned jobs on raw prompts and 23.64%
+on chat versus grouping halves. The narrow estimates predicted aggregate
+reuse well but cannot substitute for wide inputs in a correctness test.
+Compare direct, split and whole execution on the captured inputs, keeping
+rank order through reduction. No latency claim or serving-width change.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.
