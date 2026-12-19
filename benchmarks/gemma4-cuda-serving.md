@@ -581,6 +581,33 @@ mixed policy or infer batch invariance from lower local error. A device
 study would still need a weight representation, activation range checks,
 width comparisons and a measured cost. No CUDA execution in this study.
 
+### FP16 staging across CUDA batch widths (2026-12-19)
+
+On the RTX 4090 at `f49e586`, repeat the seven teacher-forced histories
+with 1, 16 and 18 emitters, graphs disabled. All 21 production logit rows
+matched the earlier drift capture byte for byte. In a disposable build,
+round FP32 activations and BF16 weights to FP16 in scratch before each
+cuBLAS GemmEx, with FP32 accumulation and output. Multiply weights by
+2¹⁵ and use alpha 2⁻¹⁵, a single scale covering the measured maximum
+1.1796875, **not** the per-matrix scales above. No input exceeded FP16
+range. This allows rounding of small weights; original embeddings and
+GEMV weights stay unchanged. Repacking per call is diagnostic only.
+
+| Projection dispatch | CPU winners / 21 | KL < 0.001 / 21 | Bit-identical across widths / 7 |
+| --- | ---: | ---: | ---: |
+| Production | 19 | 11 | 0 |
+| FP16 above 16 rows, existing GEMV otherwise | 18 | 15 | 0 |
+| FP16 GEMM at all widths | 18 | 15 | 0 |
+| Same, single attention partition | 18 | 15 | 0 |
+
+All three FP16 variants made the same greedy decisions across widths,
+but consistently chose 221656 instead of CPU token 236775 on `56f88690`.
+Production got that case right solo. Both `56f88690` and `5729789b`
+missed KL at every width under FP16. A common input format and single
+attention partition do not fix the reduction order across GEMM shapes.
+Reject this path before timing or live trials: it trades a width-dependent
+wrong answer for a consistent wrong answer on this sample.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
