@@ -3514,6 +3514,41 @@ prompt heads and 0.00003765 on 214 continuation heads. This small screen
 shows real score drift even when the facts agree. It does not establish
 quality equivalence or justify changing serving width.
 
+#### Wide HTTP pressure recovery
+
+At `bc14bc8` repeat the [overlap comparison](#split-grouping-under-overlap)
+with the same server order, isolated warmups, width-specific answer checks
+and three request slots. In a disposable client set `qwen4_mixed.TRANSITIONS[:]`
+to peer, long, cancel, survivor and replacement at 0, 50, 600, 630 and
+685 ms. For each `replay_schedule` run `matched_replay.http` and `report`
+with the actual lane count and `request_spec` list. Keep the 24-offer train
+starting at 3,200 ms with long indices 2, 7, 12, 17 and 22 (zero-based).
+Use 100, 80, 60 ms spacing per process, reversing on the second pass.
+
+All 24 waves overlapped peer and long. The survivor was sent before the
+five-piece disconnect and the replacement after it but before survivor
+completion. Both completed. Every wave recorded one cancellation and
+returned all 1,330 logical pages per lane with no pending frees or active
+or waiting requests. This checks logical recovery, not device memory usage.
+
+Cells give **completed / long completed** per train (24 / 5 offered).
+Both passes agreed except where shown. Every completion met the 1,000 ms
+planned-arrival deadline and 250 ms gap limit. Missing offers were HTTP
+503 request-slot rejections.
+
+| Rows / lanes | 100 ms | 80 ms | 60 ms |
+| --- | ---: | ---: | ---: |
+| 32 / 1 | 24 / 5 | 22 / 4 | 17 / 2 |
+| 64 / 1 | 24 / 5 | 23 / 5 | 17 / 1 then 17 / 2 |
+| 32 / 2 | 24 / 5 | 24 / 5 | 20 / 5 |
+| 64 / 2 | 24 / 5 | 24 / 5 | 20 / 3 |
+
+At 60 ms both wide two-lane runs rejected indices 7, 12, 16 and 23.
+Both narrow runs rejected only short requests. Equal completion totals
+hide the change in admitted work. This periodic train does not establish
+systematic bias, and the synthetic long answers differ by width. Keep
+32 rows and one lane by default; no admission policy change.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

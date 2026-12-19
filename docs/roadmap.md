@@ -132,10 +132,12 @@ show chunk sensitivity even without FP8. Do not tune precision to one
 synthetic winner. [Longer natural answers](../benchmarks/qwen4-qualification.md#natural-answers-across-widths)
 retained the requested facts, but three of six changed wording and five
 of 220 fixed histories changed winners. Keep width fixed across load;
-wider serving still needs representative quality and peer-latency gates.
-Require longer natural continuations and pressure recovery before a
-serving decision; 100 ms spacing now lands near peer completion.
-Keep the divergent synthetic prompt as a diagnostic.
+[HTTP pressure recovery](../benchmarks/qwen4-qualification.md#wide-http-pressure-recovery)
+passed at both widths, but equal two-lane totals at 60 ms hid different
+admitted mixes (five long completions at 32 rows, three at 64). Retain
+32 rows and one lane. Reopen wider serving only with representative
+quality and peer-latency evidence. Keep the divergent synthetic prompt
+as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.
