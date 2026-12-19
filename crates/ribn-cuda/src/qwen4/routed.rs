@@ -219,7 +219,7 @@ impl<'a> RoutedExperts<'a> {
             (
                 &self.decode,
                 config(INNER, ids.len(), 32),
-                config(HIDDEN, ids.len(), 16),
+                config(HIDDEN / 8, ids.len(), 128), // eight half-warps, one output each
             )
         } else {
             (
