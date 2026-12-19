@@ -890,6 +890,39 @@ Even perfect warm reuse missed the 3% screen. Neither variant warrants
 production cache changes or endpoint testing. Capture succeeded for these
 plans only; no general cuBLAS capture or resource-lifetime qualification.
 
+### Residual stream traffic (2026-12-19)
+
+At `38c4c38`, screen two disposable E4B execution changes against the
+same mixed plans. Unlike the earlier pre-FFN-only experiment, fuse each
+2,560-wide post-attention, post-FFN and post-PLE RMS normalization with
+its residual addition. Cache each thread's input values across the block
+reduction, explicitly round the normalized product before addition and
+apply the checkpoint scalar at the PLE residual store. This removes 126
+separate adds and 84 scalar/copy launches per step. Keep the original
+FP32 reduction order and write the updated hidden state.
+
+The second variant also normalizes that updated state for the next
+consumer in the same block. Move the independent PLE input combination
+after layer input normalization to expose the cross-layer pairs. Require
+equal row counts: an initial assertion caught the 187-to-1 contraction
+at the owner/sharing boundary on the prefix prime. Keep separate launches
+there. These probes depend on E4B's known scratch lifetimes, not a generic
+rewrite rule for adjacent operations.
+
+| Variant | Control seconds | Candidate seconds | Mixed saving |
+| --- | --- | --- | ---: |
+| Post-norm, add and scale | 9.9463 / 9.9349 | 9.7295 / 9.7243 | 2.15% |
+| Also chain the next norm | 9.9517 / 9.9425 | 9.6525 / 9.6504 | 2.97% |
+
+Each row is a separate control/candidate/candidate/control run on the
+RTX 4090. Sum 359 mixed steps through greedy readback. Download every
+logit row outside timing. All eight completed passes matched the 5,089
+recorded phase IDs and had identical FP32 output hashes on all 418 plans
+including the prime. The chain saved 0.824 ms per mixed step, just below
+the 3% screen. The difference from the cutoff is smaller than the control
+spread; this is not evidence of a meaningful separation from 3%. Neither
+advances to CPU parity, live quality or recovery testing.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
