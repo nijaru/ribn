@@ -3475,6 +3475,45 @@ at 63+1. Disabling FP8 restores the top token for one schedule, not the
 narrow distribution. Do not select projection precision by fitting this
 fixture or attribute all chunk sensitivity to FP8.
 
+#### Natural answers across widths
+
+At `c22d375`, compare one-lane RTX 4090 release servers at 32 and 64 rows
+on the same packed shards. Use [`chat`](qwen4_chat.py) with reasoning off,
+temperature zero and a 96-token cap. Split each [fixture](qwen4_natural.json)
+at `\n\nQuestion: `, dropping the `\nAnswer:` suffix and everything after it.
+Send `{passage}\n\nQuestion: {question}\nAnswer in one complete sentence using only the passage.`
+Use the original question and a second question per passage:
+
+- Equipment: Explain what each of the three tag colors means.
+- Workshop: Where will each workshop meet and what should participants bring?
+- Delivery: When will the books arrive, why was the delivery moved, and where should volunteers avoid putting boxes?
+
+Capture every sampled ID including stop and the full FP32 score row before
+sampling in [`Runner::execute_step`](../crates/ribn-cuda/src/qwen4/runner.rs). In two further disposable runs substitute
+the opposite width's saved IDs after sampling, without changing the logits.
+Require the forced IDs, text, usage and finish reason to match the source.
+Count each (question, preceding generated IDs) once across both histories;
+repeated rows matched exactly within each width. Compare lowest-ID argmax
+and FP64 KL(32 ‖ 64) over all 248,320 logits. Neither width is ground truth.
+
+| Question | Prompt | Output tokens 32 / 64 | Distinct histories | Winner changes (zero-based positions) |
+| --- | ---: | ---: | ---: | --- |
+| Equipment | 87 | 12 / 12 | 12 | None |
+| Equipment, all tags | 86 | 31 / 31 | 31 | None |
+| Workshop | 131 | 19 / 14 | 32 | 0 |
+| Workshop, all rooms | 131 | 37 / 37 | 37 | None |
+| Delivery | 217 | 32 / 32 | 62 | 1, 9, 21 |
+| Delivery, multi-part | 227 | 35 / 35 | 46 | 23 |
+
+All 12 free answers stopped and included the requested facts on manual
+review. Three pairs differed in wording. The largest KL (2.36091 nats)
+was the workshop opening: only the narrow answer began “Based on the
+passage,” and both named the garden. All five winner changes excluded
+the other winner from the maximizing set. Median KL was 0.01877 on six
+prompt heads and 0.00003765 on 214 continuation heads. This small screen
+shows real score drift even when the facts agree. It does not establish
+quality equivalence or justify changing serving width.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

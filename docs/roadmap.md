@@ -129,8 +129,10 @@ faster. At [matched arrivals](../benchmarks/qwen4-qualification.md#split-groupin
 the wide two-lane peer finished earlier but its median worst gap rose from
 41.84 to 50.61 ms. [Fixed-history controls](../benchmarks/qwen4-qualification.md#fixed-history-width-sensitivity)
 show chunk sensitivity even without FP8. Do not tune precision to one
-synthetic winner. Before reconsidering width, compare longer natural
-answers and fixed-history scores at both widths.
+synthetic winner. [Longer natural answers](../benchmarks/qwen4-qualification.md#natural-answers-across-widths)
+retained the requested facts, but three of six changed wording and five
+of 220 fixed histories changed winners. Keep width fixed across load;
+wider serving still needs representative quality and peer-latency gates.
 Require longer natural continuations and pressure recovery before a
 serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.
