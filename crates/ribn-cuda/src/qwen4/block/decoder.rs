@@ -238,7 +238,7 @@ impl Blocks<'_> {
     ) -> Result<()> {
         // SAFETY: exactly one validated four-branch row on the weight stream.
         // Launch only 256 blocks so the head never accesses injection entries.
-        // The vocabulary uses four lanes per score with no partial CTA.
+        // The vocabulary uses one warp per score with no partial CTA.
         unsafe {
             launch!(
                 self,
@@ -285,7 +285,7 @@ impl Blocks<'_> {
                 &mut self.mixed
             );
             launch!(self, quantize, 64, 1, 32, &self.mixed, &mut self.q, &0i32);
-            launch!(self, vocab, VOCAB / 32, 1, 128, &w.vocab, &self.q, logits);
+            launch!(self, vocab, VOCAB / 4, 1, 128, &w.vocab, &self.q, logits);
         }
         Ok(())
     }
