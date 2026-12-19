@@ -972,6 +972,43 @@ threshold would miss both examples. Investigate shape-dependent owner
 projections before changing stop policy. The live quality gate remains
 failed; matching fixed shapes does not guarantee matching served answers.
 
+### Which projections flip the stops? (2026-12-18)
+
+At `b794d35`, the KV-owner **feed-forward projections alone** reproduced
+both [narrow-width logit rows](#stop-decisions-at-fixed-widths-2026-12-18)
+inside the wider plans. Keep the wider plan and run its usual GEMMs. For
+selected calls on the changed step, immediately repeat `cublasGemmEx`
+with 136 instead of 137 rows or 220 instead of 224, overwriting only the
+leading output rows. The target is first; the excluded rows belong to
+independent peers. Keep the staged BF16 inputs, weights, output address,
+stream and subsequent operations unchanged. Verify the 217 projection
+shapes and compare all 262,144 target logits after teacher forcing.
+
+| Calls repeated at narrow width across 24 owners | Edinburgh margin | Doctor Who margin |
+| --- | ---: | ---: |
+| None (wide control) | +0.07584 | +0.04782 |
+| Attention Q/K/V and output | +0.07584 | +0.04782 |
+| Packed and per-layer embedding projections | +0.07584 | +0.04782 |
+| Gate only | −0.00150 | +0.04782 |
+| Up only | +0.06955 | +0.04782 |
+| Down only | +0.07584 | −0.09357 |
+| Gate, up and down | −0.06359 | −0.09357 |
+| All (also matches narrow control) | −0.06359 | −0.09357 |
+
+Every margin matching a control here also matched its full row byte for
+byte. Edinburgh's gate alone changed the winner but did not recover the
+narrow row. Doctor Who required no change beyond down. These interventions
+measure final outputs, not whether intermediate tensors were identical.
+
+Separately apply the [fixed cuBLASLt selector](#fixed-cublaslt-algorithms-2026-12-12)
+only to the two FFN shapes (2,560 ↔ 10,240) on the changed step. Use the
+actual row count, not padding or a second GEMM. All nine reference widths
+(64, 128, 136, 137, 192, 220, 224, 256, 512) made each narrow/wide pair
+byte-identical. But 128 consistently continued both answers, while 64
+consistently stopped both. The two cases were selected for observed losses;
+do not choose a production algorithm by these answers. No CPU KL, live
+quality, recovery or performance qualification for this selective policy.
+
 ### Owner projection casts and cuBLAS (2026-12-13)
 
 At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
