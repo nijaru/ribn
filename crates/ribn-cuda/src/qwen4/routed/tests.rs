@@ -45,9 +45,9 @@ fn grouped_routes() {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
     let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
-    let bytes = RoutedExperts::workspace_bytes(33).unwrap();
-    let mut experts = RoutedExperts::new(&packed, 33, bytes).unwrap();
-    let x: Vec<_> = (0..33 * HIDDEN)
+    let bytes = RoutedExperts::workspace_bytes(64).unwrap();
+    let mut experts = RoutedExperts::new(&packed, 64, bytes).unwrap();
+    let x: Vec<_> = (0..64 * HIDDEN)
         .map(|i| {
             let magnitude = 0x3d00 + u16::try_from(i * 197 % 640).unwrap();
             if i % 3 == 0 {
@@ -58,36 +58,54 @@ fn grouped_routes() {
         })
         .collect();
     let input = stream.clone_htod(&x).unwrap();
-    let weights = stream.clone_htod(&[0.125_f32; 33 * TOP]).unwrap();
-    // Cover all singles, the maximum 85 tiles, mixed tails, and full tiles.
+    let weights = stream.clone_htod(&[0.125_f32; 64 * TOP]).unwrap();
+    // Cover all singles, the maximum 85 tiles per half, mixed tails, and full tiles.
     for count in [256, 128, 86, 85, 32, 28, 9, 8] {
-        let ids: Vec<_> = (0..33 * TOP)
+        let ids: Vec<_> = (0..64 * TOP)
             .map(|i| u8::try_from(i % count).unwrap())
             .collect();
         let ids = stream.clone_htod(&ids).unwrap();
-        // Appending one row selects direct execution without changing the
-        // first 32 inputs. Compare rank slots, not just the weighted sum.
-        let mut run = |rows: usize| {
+        // Direct 33-row windows overlap by two rows and cover both ends.
+        let mut run = |start: usize, rows: usize, offset: usize| {
             let output = experts
                 .project(
                     0,
                     RoutedPhase::Prefill,
-                    &input.slice(..rows * HIDDEN),
-                    &ids.slice(..rows * TOP),
-                    &weights.slice(..rows * TOP),
+                    &input.slice(start * HIDDEN..(start + rows) * HIDDEN),
+                    &ids.slice(start * TOP..(start + rows) * TOP),
+                    &weights.slice(start * TOP..(start + rows) * TOP),
                 )
                 .unwrap();
-            let y = stream.clone_dtoh(&output.slice(..32 * HIDDEN)).unwrap();
+            let y = stream
+                .clone_dtoh(&output.slice(offset * HIDDEN..(offset + 32) * HIDDEN))
+                .unwrap();
             let act = stream
-                .clone_dtoh(&experts.act.slice(..32 * TOP * INNER))
+                .clone_dtoh(
+                    &experts
+                        .act
+                        .slice(offset * TOP * INNER..(offset + 32) * TOP * INNER),
+                )
                 .unwrap();
             let down = stream
-                .clone_dtoh(&experts.slots.slice(..32 * TOP * HIDDEN))
+                .clone_dtoh(
+                    &experts
+                        .slots
+                        .slice(offset * TOP * HIDDEN..(offset + 32) * TOP * HIDDEN),
+                )
                 .unwrap();
             stream.synchronize().unwrap();
             (act, down, y)
         };
-        assert!(run(32) == run(33), "{count} distinct experts");
+        let first = run(0, 33, 0);
+        assert!(run(0, 32, 0) == first, "32 rows, {count} experts");
+        assert!(
+            run(0, 64, 0) == first,
+            "64 rows, first half, {count} experts"
+        );
+        assert!(
+            run(0, 64, 32) == run(31, 33, 1),
+            "64 rows, second half, {count} experts"
+        );
     }
 }
 

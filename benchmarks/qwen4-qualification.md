@@ -3370,8 +3370,44 @@ layer against the archived pair of 32-row calls.
 Whole grouping removes 23.93% of planned jobs on raw prompts and 23.64%
 on chat versus grouping halves. The narrow estimates predicted aggregate
 reuse well but cannot substitute for wide inputs in a correctness test.
-Compare direct, split and whole execution on the captured inputs, keeping
-rank order through reduction. No latency claim or serving-width change.
+
+#### Wide grouped dispatch
+
+On the same RTX 4090, use `4ff0a41` with experimental `CHUNK = 64`.
+Compare direct execution with two variants of `q4_route_plan`: one
+512-thread block comparing each slot against either its own 256-slot
+half (split) or all 512 slots (whole). Both share job counters across
+halves and write to the original rank destinations. Leave other widths
+and decode unchanged.
+
+Repeat the native route fixtures. Across all 1,173 layer records, the
+concatenated layer indices, IDs, BF16 inputs, FP32 weights, BF16 rank
+activations and down outputs had the same SHA-256 in all three builds.
+All 72 full logit rows matched the earlier direct control. The native
+`grouped_routes` test also passed for 32 rows and both halves of 64 rows
+against overlapping direct 33-row windows, including all singles and
+85 tiles per half.
+
+Remove capture hooks. Run fresh one-lane servers in direct, split, whole,
+whole, split, direct order. Use `qwen4_endpoint.trial` on the two raw
+prompts below and `qwen4_chat_compare.trial` on the three chat prompts,
+in table order. Discard one warmup round per process. Each cell gives
+the two process medians of five one-token TTFTs in ms.
+
+| Prompt | Direct | Split | Whole |
+| --- | ---: | ---: | ---: |
+| Raw 108 | 103.12 / 102.69 | 92.70 / 92.22 | 92.80 / 92.85 |
+| Raw 192 | 155.46 / 154.97 | 124.76 / 123.92 | 124.95 / 124.82 |
+| Chat 92 | 86.92 / 86.70 | 78.78 / 78.51 | 79.98 / 79.96 |
+| Chat 141 | 125.02 / 124.59 | 107.72 / 106.90 | 109.55 / 109.49 |
+| Chat 225 | 196.21 / 195.79 | 168.80 / 167.81 | 170.01 / 169.66 |
+
+In a separate pass in the same order, the 42-token count prompt with
+64 outputs gave 104.75–105.34 decode tokens/s across process medians
+(one warmup, three measured). This short control does not exercise wide
+prefill. Choose split for 64-row expert calls: whole scheduled fewer jobs
+but did not improve TTFT. This does not isolate planner cost or qualify
+64-row serving, mixed traffic or a change to the 32-row default.
 
 #### Fixed arrivals
 
