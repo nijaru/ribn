@@ -816,7 +816,7 @@ the measured 5.38 ms. That no-reuse model cannot describe actual DRAM
 traffic. Neither figure prices softmax, reductions or paging. No counters
 establish the limiting resource.
 
-**Next screen:** test reuse across adjacent prefill queries of one KV
+**Selected screen:** test reuse across adjacent prefill queries of one KV
 head in the owner attention kernel, keeping the mixed launch and each
 query's reduction and mask order. Unlike the earlier block remap this
 would explicitly share loads. It targets the 4.30 ms owner region with
@@ -824,6 +824,35 @@ observed headroom without changing projection arithmetic. Require at least
 0.83 ms per mixed step (3% of 27.69 ms) in uninstrumented replay before
 live testing. A double-digit runner gain would require about 2.77 ms;
 there is no evidence yet that one change can deliver it.
+
+### Adjacent prefill query reuse (2026-12-19)
+
+At `0f2a3b9`, keep the launch grid and let the even token block handle
+both queries when its odd neighbor belongs to the same sequence, follows
+immediately and ends in the same 128-key chunk. The odd block returns.
+Require aligned BF16, head width 256 or 512, one split and no sliding
+window truncation. Otherwise keep the original path. Of 90,287 mixed
+prefill rows, 44,647 pairs met the sequence, position and chunk conditions
+before dispatch checks. This is not a measured kernel invocation count.
+
+Share each K and V load across the two queries, maintaining separate FP32
+dot products, causal masks, reductions and online accumulators. Keep the
+original single-query kernel for decode. Compare eight adjacent value
+channels per active thread with two or four channels across all 128
+threads **only for pairs**. Use fresh processes in table order and reverse,
+without event instrumentation, on the same RTX 4090 plans.
+
+| Path | Forward / reverse mixed seconds | Mean reduction |
+| --- | ---: | ---: |
+| Production | 9.888 / 9.907 | — |
+| Paired, eight channels | 9.760 / 9.745 | 1.47% |
+| Paired, full block | 9.741 / 9.741 | 1.59% |
+
+All six passes matched all 5,089 sampled IDs and the 125 checked FP32
+logit rows across 11 plans. The best saving was 0.44 ms per mixed step,
+below the 0.83 ms screen. Reject both. No live, CPU parity or recovery
+tests for these variants. This screen did not change the single-query
+value path that contributed to the earlier full-block result.
 
 ### Batched GEMV shuffle screen (2026-12-13)
 
