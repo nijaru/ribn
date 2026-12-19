@@ -281,6 +281,63 @@ completed. At 60 ms two lanes completed all 24 twice; one lane completed
 met both deadlines. The one-lane total hides a different admitted mix
 from the preceding runs; this is not evidence of improved fairness.
 
+## Full-span dense FP8 and expert grouping
+
+At `f12f4c2` compare disposable one-lane RTX 4090 builds on the same
+packed checkpoint. Set `CHUNK` to 32, 64 or 224. For 224, extend the
+routed and MoE allocation limits and specialize the existing 64-row
+transient FP8 path at 224 instead: change the prepared Lt row count,
+activation and scale storage, projection views and row grids together.
+Keep the 32-row recurrent tiles. The 225-token delivery prompt now takes
+one full pass and a single-token tail, like the 32-row control. This
+is not a native FP8 checkpoint or a general variable-width dispatch.
+
+Run `qwen4_chat_compare.trial` with a 32-token limit and check the
+complete stopped answer instead of enforcing a one-token length stop.
+Use six serial requests per fresh process, discard the first and report
+median time to first nonempty content, including whitespace. Reverse
+process order on the second pass. All 36 responses were exactly `Friday`.
+
+| Rows | Expert plan | TTFT, ms |
+| ---: | --- | ---: |
+| 32 | production | 227.24 / 227.04 |
+| 64 | two groups in one CTA | 165.36 / 165.58 |
+| 224 | seven independent 32-row CTAs | 130.71 / 130.70 |
+
+For the split plan, give each CTA a separate plan in output scratch.
+Store absolute slots; map each consumer's grid Y to a group and local
+job (256 singles or 85 tiles per group). Then compare against one
+histogram over all 1,792 routes. Each of 256 threads atomically ranks
+seven slots by expert in shared memory. Prefix the 256 counts, scatter
+original slots by rank and issue tiles of eight, leaving tails of one
+or two to direct kernels. Reserve 1,792 singles and 597 tiles. Keep
+rank-indexed output and the original ordered reduction. Partial chunks
+use direct experts in this histogram build.
+
+In split, histogram, histogram, split order, **117.24 / 116.91 ms**
+for the histogram beat 130.04 / 130.31 ms split. A trailing production
+control took 226.39 ms. Unlike the earlier 64-row grouping comparison,
+this changes the planner as well as group size. Do not attribute the
+win to job count alone.
+
+- After each timed series replace Friday with each other weekday once.
+  All 30 substitutions stayed at 225 tokens and answered correctly after
+  trimming whitespace. Leading spaces differed across widths.
+- Separately generate 12 two-field retrieval questions with Python
+  `Random(918)`. Each round shuffle a fresh list `Ada Ben Cam Dan Eve Fay
+  Gus Hal Ivy Jay Kim Leo May Ned Oli Pam`, assigning each name an old and
+  new locker via two `randrange(100,1000)` draws. Ask for positions `i`
+  and `15-i` in that order, old on even zero-based rounds and new on odd
+  rounds. Both builds returned 12/12 ordered comma-separated pairs after
+  removing spaces. Median TTFT across all 12 requests (341 tokens each,
+  one process per build, control first) was 373.65 versus 226.06 ms.
+
+This is a latency and extraction screen, not a serving promotion. Check
+fixed-history scores, broader answers, expert scatter against direct
+execution, workspace bounds and two-lane pauses and cancellation before
+selecting a wider schedule. In particular a single 224-row pass removes
+six scheduling opportunities relative to seven 32-row passes.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
