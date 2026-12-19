@@ -1356,6 +1356,37 @@ sweep. **Do not promote.** Matching fixed plans does not guarantee live
 quality. CPU parity, sustained load, cancellation and recovery were not
 run for the combination.
 
+### Does the CPU winner favor the higher-scoring live answer? (2026-12-19)
+
+Only on two of four questions. At `7bb8bc1`, take **all** questions with
+score differences across the four combined-path runs above, including
+the improvement at 48/s. On each, the shorter response was a strict token
+prefix of the longer one and scored higher F1. Re-encode the prompt and
+answer separately without added special tokens. Check prompt usage, one
+nonempty streamed text fragment per decoded answer token, and completion
+usage equal to that count plus one stop. These are reconstructions from
+text, not sampled-ID traces.
+
+Teacher-force the prompt and shorter answer as one CPU prefill. Keep
+scalar FP32 dot order and change only KV storage. The entries are raw
+logit margins `stop (106) − first continuation ID`; positive favors the
+shorter answer. Those two IDs ranked first and second in every run.
+
+| Question | Prompt + answer tokens | Continuation | BF16 KV | FP16 KV | FP32 KV |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Edinburgh `572fdc34` | 145 + 14 | 236764 | −0.05977 | −0.01001 | −0.01798 |
+| Problem instance `56e181d9` | 145 + 3 | 563 | +0.08041 | +0.12826 | +0.14333 |
+| Doctor Who `57283673` | 196 + 7 | 614 | −1.05044 | −0.99660 | −0.96860 |
+| Millionaire `57273c19` | 238 + 7 | 236764 | +0.28063 | +0.21218 | +0.22144 |
+
+Millionaire reproduced the archived BF16 CPU history and logits byte for
+byte. All three formats favor stopping there, contrary to both live
+candidate runs. But all three favor continuing on Edinburgh and Doctor
+Who, where stopping scored better. Matching the CPU at the branch would
+therefore not resolve every observed F1 loss. This tests one decision,
+not the rest of a free-running response. Keep CPU parity and paired live
+quality separate; do not change stopping policy to fit these questions.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
