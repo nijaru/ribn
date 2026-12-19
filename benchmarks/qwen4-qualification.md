@@ -3168,8 +3168,15 @@ cargo test --locked --release -p ribn-cuda --features cuda --lib \
   qwen4::routed::tests::grouped_routes -- --ignored --exact
 ```
 
-It compares every activation, down slot and reduced output against
-the first 32 rows of a direct 33-row call. Independent dense and sparse
+The current test compares every activation, down slot and reduced output
+against direct windows of at most 31 rows. On the RTX 4090 all eight
+expert distributions matched exactly at 32, 64, 65, 95, 128, 224, 255
+and 256 rows. The standalone routed workspace uses the [histogram
+plan](qwen4-execution.md#full-span-dense-fp8-and-expert-grouping) above
+64 rows, reusing output scratch through 2,048 slots. This does not raise
+the packed decoder capacity or the serving chunk size.
+
+In the original 32-row qualification, independent dense and sparse
 continuations, the 18-prompt logit hash, CUDA module contract and seven
 Gemma parity tests passed. The 32-row runner median fell from 41.74 to
 35.06 ms. All 16 pressure waves recovered all pages and met both limits

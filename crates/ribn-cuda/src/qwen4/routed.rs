@@ -57,9 +57,9 @@ pub struct RoutedExperts<'a> {
 impl<'a> RoutedExperts<'a> {
     /// Workspace payload including output, excluding caller inputs and module overhead.
     pub fn workspace_bytes(rows: usize) -> Result<usize> {
-        if !(1..=64).contains(&rows) {
+        if !(1..=256).contains(&rows) {
             return Err(RibnError::InvalidArgument(
-                "expected 1..=64 routed rows".into(),
+                "expected 1..=256 routed rows".into(),
             ));
         }
         Ok(rows * ROW_BYTES)
@@ -115,7 +115,7 @@ impl<'a> RoutedExperts<'a> {
         })
     }
 
-    // SAFETY: project validated 32 or 64 rows, eight slots per row and the stream. The
+    // SAFETY: project validated 32 or 64–256 rows, eight slots per row and the stream. The
     // resulting plan stays live in output until grouped_down completes.
     unsafe fn grouped_gate(
         &mut self,
@@ -125,7 +125,7 @@ impl<'a> RoutedExperts<'a> {
     ) -> Result<()> {
         let stream = self.weights.data.stream();
         let bank = &self.banks[layer];
-        // SAFETY: the caller supplies one full chunk. Two warps cover 32 channels.
+        // SAFETY: 64 rows use two 256-slot groups. Wider plans use one thread per expert.
         unsafe {
             // The output buffer is idle until the final rank reduction.
             // Its aligned base fits RoutePlan (checked in the CUDA module).
@@ -133,7 +133,8 @@ impl<'a> RoutedExperts<'a> {
                 .launch_builder(&self.route_plan)
                 .arg(ids)
                 .arg(&mut self.output)
-                .launch(config(1, 1, ids.len() as u32))
+                .arg(&(ids.len() as i32))
+                .launch(config(1, 1, if ids.len() == 512 { 512 } else { 256 }))
                 .map_err(error)?;
             // Each tile consumes at least three slots.
             for (kernel, grid) in [
@@ -213,7 +214,7 @@ impl<'a> RoutedExperts<'a> {
         if layer >= self.banks.len() {
             return Err(RibnError::InvalidArgument("invalid routed layer".into()));
         }
-        let grouped = phase == RoutedPhase::Prefill && matches!(rows, 32 | 64);
+        let grouped = phase == RoutedPhase::Prefill && matches!(rows, 32 | 64..=256);
         let decode = i32::from(phase == RoutedPhase::Decode);
         let (kernels, gate, down) = if phase == RoutedPhase::Decode {
             (

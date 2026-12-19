@@ -35,8 +35,8 @@ fn by_expert(ids: &[u8], act: &[u16], mut expected: Vec<u16>) -> (Vec<[u16; INNE
 #[test]
 fn workspace_bound() {
     assert!(RoutedExperts::workspace_bytes(0).is_err());
-    assert_eq!(RoutedExperts::workspace_bytes(64).unwrap(), 64 * 49_664);
-    assert!(RoutedExperts::workspace_bytes(65).is_err());
+    assert_eq!(RoutedExperts::workspace_bytes(256).unwrap(), 256 * 49_664);
+    assert!(RoutedExperts::workspace_bytes(257).is_err());
 }
 
 #[test]
@@ -45,9 +45,9 @@ fn grouped_routes() {
     let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
     let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
     let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
-    let bytes = RoutedExperts::workspace_bytes(64).unwrap();
-    let mut experts = RoutedExperts::new(&packed, 64, bytes).unwrap();
-    let x: Vec<_> = (0..64 * HIDDEN)
+    let bytes = RoutedExperts::workspace_bytes(256).unwrap();
+    let mut experts = RoutedExperts::new(&packed, 256, bytes).unwrap();
+    let x: Vec<_> = (0..256 * HIDDEN)
         .map(|i| {
             let magnitude = 0x3d00 + u16::try_from(i * 197 % 640).unwrap();
             if i % 3 == 0 {
@@ -58,15 +58,14 @@ fn grouped_routes() {
         })
         .collect();
     let input = stream.clone_htod(&x).unwrap();
-    let weights = stream.clone_htod(&[0.125_f32; 64 * TOP]).unwrap();
+    let weights = stream.clone_htod(&[0.125_f32; 256 * TOP]).unwrap();
     // Cover all singles, the maximum 85 tiles per half, mixed tails, and full tiles.
     for count in [256, 128, 86, 85, 32, 28, 9, 8] {
-        let ids: Vec<_> = (0..64 * TOP)
+        let ids: Vec<_> = (0..256 * TOP)
             .map(|i| u8::try_from(i % count).unwrap())
             .collect();
         let ids = stream.clone_htod(&ids).unwrap();
-        // Direct 33-row windows overlap by two rows and cover both ends.
-        let mut run = |start: usize, rows: usize, offset: usize| {
+        let mut run = |start: usize, rows: usize| {
             let output = experts
                 .project(
                     0,
@@ -76,36 +75,40 @@ fn grouped_routes() {
                     &weights.slice(start * TOP..(start + rows) * TOP),
                 )
                 .unwrap();
-            let y = stream
-                .clone_dtoh(&output.slice(offset * HIDDEN..(offset + 32) * HIDDEN))
-                .unwrap();
+            let y = stream.clone_dtoh(&output.slice(..rows * HIDDEN)).unwrap();
             let act = stream
-                .clone_dtoh(
-                    &experts
-                        .act
-                        .slice(offset * TOP * INNER..(offset + 32) * TOP * INNER),
-                )
+                .clone_dtoh(&experts.act.slice(..rows * TOP * INNER))
                 .unwrap();
             let down = stream
-                .clone_dtoh(
-                    &experts
-                        .slots
-                        .slice(offset * TOP * HIDDEN..(offset + 32) * TOP * HIDDEN),
-                )
+                .clone_dtoh(&experts.slots.slice(..rows * TOP * HIDDEN))
                 .unwrap();
             stream.synchronize().unwrap();
             (act, down, y)
         };
-        let first = run(0, 33, 0);
-        assert!(run(0, 32, 0) == first, "32 rows, {count} experts");
-        assert!(
-            run(0, 64, 0) == first,
-            "64 rows, first half, {count} experts"
-        );
-        assert!(
-            run(0, 64, 32) == run(31, 33, 1),
-            "64 rows, second half, {count} experts"
-        );
+        for rows in [32, 64, 65, 95, 128, 224, 255, 256] {
+            let (act, down, y) = run(0, rows);
+            // Direct windows never reach the first grouped width.
+            for start in (0..rows).step_by(31) {
+                let end = (start + 31).min(rows);
+                let (a, d, out) = run(start, end - start);
+                let context = || format!("{rows} rows, {count} experts, {start}..{end}");
+                assert!(
+                    act[start * TOP * INNER..end * TOP * INNER] == a,
+                    "gate: {}",
+                    context()
+                );
+                assert!(
+                    down[start * TOP * HIDDEN..end * TOP * HIDDEN] == d,
+                    "down: {}",
+                    context()
+                );
+                assert!(
+                    y[start * HIDDEN..end * HIDDEN] == out,
+                    "output: {}",
+                    context()
+                );
+            }
+        }
     }
 }
 

@@ -165,16 +165,50 @@ __device__ float prefill_project(const Byte *row, const Q8 *q) {
     return rounded(acc);
 }
 
-// Plan one or two independent 32-token groups in one block. A slot is token * 8 + rank.
-// Sorting changes work assignment, never the destination or the reduction.
+// A slot is token * 8 + rank. Sorting changes work assignment, never
+// the destination or the reduction. Each tile consumes at least three slots.
+constexpr int MaxRouteSlots = 256 * 8;
 struct RoutePlan {
-    int slots[512], singles[512];
+    int slots[MaxRouteSlots], singles[MaxRouteSlots];
     int single_count, tile_count;
-    struct Tile { int start, count; } tiles[512 / 3];
+    struct Tile { int start, count; } tiles[MaxRouteSlots / 3];
 };
 static_assert(sizeof(RoutePlan) <= 32 * Hidden * sizeof(BF));
 
-extern "C" __global__ void q4_route_plan(const Byte *ids, RoutePlan *plan) {
+// One thread per expert. Atomic ranks can vary, but each route computes
+// independently and scatters back to its original slot before reduction.
+__device__ void histogram_plan(const Byte *ids, RoutePlan *plan, int n) {
+    __shared__ int count[256], start[256], singles, tiles;
+    int e = threadIdx.x;
+    count[e] = 0;
+    if (!e) singles = tiles = 0;
+    __syncthreads();
+    int rank[MaxRouteSlots / 256];
+    for (int slot = e; slot < n; slot += 256)
+        rank[slot / 256] = atomicAdd(&count[ids[slot]], 1);
+    __syncthreads();
+    int first = 0;
+    for (int i = 0; i < e; ++i) first += count[i];
+    start[e] = first;
+    for (int i = 0; i + 3 <= count[e]; i += 8)
+        plan->tiles[atomicAdd(&tiles, 1)] = {first + i, min(8, count[e] - i)};
+    __syncthreads();
+    for (int slot = e; slot < n; slot += 256) {
+        int id = ids[slot], r = rank[slot / 256];
+        plan->slots[start[id] + r] = slot;
+        if (count[id] - r / 8 * 8 < 3)
+            plan->singles[atomicAdd(&singles, 1)] = slot;
+    }
+    __syncthreads();
+    if (!e) {
+        plan->single_count = singles;
+        plan->tile_count = tiles;
+    }
+}
+
+extern "C" __global__ void q4_route_plan(const Byte *ids, RoutePlan *plan, int n) {
+    if (n > 512) return histogram_plan(ids, plan, n);
+    // Preserve independent 32-token groups for the two narrow schedules.
     int slot = threadIdx.x;
     __shared__ int keys[512], tiles, singles;
     keys[slot] = ids[slot];
