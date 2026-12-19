@@ -2,22 +2,25 @@
 
 This audit compares Ribn `74ebdd8` with the paths available to the
 [plain chat comparison](qwen4-qualification.md#seppia-chat-comparison)
-on the RTX 4090. The [latest Ribn runs](qwen4-qualification.md#grouped-expert-prefill)
-used the same client, not a simultaneous rerun of the other engines.
+on the RTX 4090. The [original Ribn runs](qwen4-qualification.md#grouped-expert-prefill)
+and [updated measurements](#combined-decode-result) used the same client,
+not a simultaneous rerun of the other engines.
 Use the 225-token prompt for prefill and the 42-token counting prompt
 for decode. The short matching answers are latency controls, not proof
 of identical prompt IDs or equivalent model quality.
 
 | Warm process medians | First text, 225 tokens | Time per subsequent token |
 | --- | ---: | ---: |
-| Ribn, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
+| Ribn `74ebdd8`, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
+| Ribn after decode changes, 32-row chunks | 237.15–237.49 ms | 7.06–7.10 ms |
 | Seppia, 32-row chunks, graphs off | 137.00–137.23 ms | 4.48–4.52 ms |
 | Seppia, default chunks, graphs off | 31.58–31.77 ms | 4.51–4.54 ms |
 | Seppia, default chunks, graphs on | 31.59–31.74 ms | 3.88 ms |
 
 Time per token is 1,000 divided by the reported tokens/s, not the mean
-spacing of SSE events. Two gaps remain even at fixed width with graphs
-off: about **114 ms before first text** and **5.8 ms per decode token**.
+spacing of SSE events. Against the historical fixed-width, graphs-off
+control, the updated gaps are about **100 ms before first text** and
+**2.6 ms per decode token**.
 Separately, changing Seppia's chunk cap saved about 105 ms; enabling
 graphs saved about 0.64 ms/token. Neither saving transfers directly to
 Ribn. In particular, graphs alone do not explain the decode difference.
@@ -211,6 +214,34 @@ replacement and drain checks. At 100 and 80 ms every train completed all
 Every train completed all five long offers and every completion met both
 deadlines. Peer gaps remained larger with two lanes (38.8–41.4 vs 7.1–7.5
 ms). Keep the one-lane default.
+
+### Combined decode result
+
+At `11697ee` the Q4_K expert down projection launched a 16-thread block
+per output. Group eight independent outputs in one 128-thread block, with
+a full participation mask and shuffle width 16. Keep scalar BF16 products
+and sums. In the forward/reverse count screen, medians rose from 137–138
+to 142 tokens/s. Explicit BF16 pairs reached 129–131 at 16 threads and
+138 at 128 threads. Increasing gate/up block size too gave no clear
+additional benefit. Compare layer tags and all eight rank outputs before
+reduction for 63 count decode steps × 40 layers: all 82,577,880 bytes
+matched the 16-thread control.
+
+Repeat the four-chat protocol against `e6b6e2f` **before all four changes**.
+Decode rose from 105.40 / 104.86 to 141.69 / 140.82 tokens/s (about 34%).
+Delivery TTFT moved from 239.50 / 239.76 to 237.15 / 237.49 ms. The
+18-prompt hash, greedy, dense continuation, sparse prefill, wide decoder,
+CUDA contract and seven parity checks passed. All four `qwen4_engine`
+tests passed. Five [direct pressure cycles](qwen4-qualification.md#pressure-recovery)
+sampled 19,466 MiB each and returned all 2,700 pages, with peer p95 gaps
+41.78–41.81 ms versus 9.80 ms alone.
+
+All 12 HTTP waves again passed overlap, cancellation and drain checks.
+At 100 and 80 ms all 24 train offers completed. At 60 ms two lanes
+completed 24 twice; one lane completed 21 twice but only three then four
+of the five long offers. Every completion met both deadlines. The two-lane
+peer still paused for 38.5–41.0 ms versus 6.9–7.1 ms with one lane. These
+periodic arrivals do not establish a general capacity or fairness ranking.
 
 ## Experiments in order
 

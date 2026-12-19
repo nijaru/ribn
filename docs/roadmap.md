@@ -114,7 +114,7 @@ cut 225-token TTFT to 314 ms and raised chat decode to 97 tokens/s.
 and [history-only prompt chunks](../benchmarks/qwen4-qualification.md#history-only-prompt-chunks)
 reduced that latency to 273 ms. [Grouped experts](../benchmarks/qwen4-qualification.md#grouped-expert-prefill)
 brought it to 251 ms with chat decode near 97 tokens/s. The
-[execution audit](../benchmarks/qwen4-execution.md) still finds a 114 ms
+[execution audit](../benchmarks/qwen4-execution.md) initially found a 114 ms
 prefill gap at equal chunk width and about 5.8 ms/token against eager
 decode. [Stream timing](../benchmarks/qwen4-execution.md#decode-attribution)
 puts about 9 ms before the head and only 0.10 ms in the drained download.
@@ -122,7 +122,9 @@ puts about 9 ms before the head and only 0.10 ms in the drained download.
 reached 105 chat tokens/s and 240 ms at 225 tokens. [Parallel branch reduction](../benchmarks/qwen4-execution.md#parallel-branch-reduction)
 raised decode to 114–115 tokens/s and [warp-wide short output](../benchmarks/qwen4-execution.md#warp-per-short-output-projection)
 to about 125 tokens/s. [Warp-wide vocabulary scoring](../benchmarks/qwen4-execution.md#warp-per-vocabulary-score)
-reached 136–138 tokens/s with unchanged full-logit controls.
+reached 136–138 tokens/s. [Grouping independent expert outputs](../benchmarks/qwen4-execution.md#combined-decode-result)
+brought decode to 141–142 tokens/s with unchanged full-logit controls.
+The historical equal-width eager gaps are now about 100 ms and 2.6 ms/token.
 [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
@@ -148,9 +150,10 @@ control before changing policy.
 
 [Mixed progress](../benchmarks/qwen4-qualification.md#mixed-progress)
 preserves full chunks alongside decode. [Direct pressure recovery](../benchmarks/qwen4-qualification.md#pressure-recovery)
-passed five cycles with stable sampled device memory and full grant
-return, but decoder p95 gaps rose from 47 to 441 ms. Keep one lane as
-the default. The [earlier fixed arrivals](../benchmarks/qwen4-qualification.md#fixed-arrivals)
+originally saw decoder p95 gaps rise from 47 to 441 ms. The [latest five
+cycles](../benchmarks/qwen4-execution.md#combined-decode-result) held sampled
+device memory flat and returned every grant, with p95 rising from 9.8 to
+41.8 ms. Keep one lane as the default. The [earlier fixed arrivals](../benchmarks/qwen4-qualification.md#fixed-arrivals)
 used a different step budget and cannot settle the current trade-off.
 Retain the [width-one control](../benchmarks/qwen4-qualification.md#width-one-projection-qualification)
 and Gemma as the independent physical-batching control.

@@ -112,7 +112,8 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
     bank += (ids ? ids[slot] : 0) * Hidden * 288;
     act += slot * Inner;
     result += slot * Hidden;
-    int row = blockIdx.x, lane = threadIdx.x;
+    // Each half-warp owns one output row; both halves participate.
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 16, lane = threadIdx.x % 16;
     int block = lane / 8, pair = (lane / 2) % 4, start = (lane % 2) * 16;
     const Byte *b = bank + row * 288 + block * 144;
     float acc = 0;
@@ -140,7 +141,7 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
                     -offset * (float(sum[0]) + float(sum[1])));
     }
     for (int d = 8; d; d >>= 1)
-        acc += __shfl_down_sync(0xffff, acc, d, 16);
+        acc += __shfl_down_sync(0xffffffff, acc, d, 16);
     if (!lane)
         result[row] = __float2bfloat16_rn(acc);
 }
