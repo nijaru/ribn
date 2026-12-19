@@ -122,9 +122,10 @@ puts about 9 ms before the head and only 0.10 ms in the drained download.
 reached 105 chat tokens/s and 240 ms at 225 tokens. [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
-changes the synthetic winner. Keep serving at 32. [Fixed-route analysis](../benchmarks/qwen4-qualification.md#expert-reuse-across-64-rows)
-suggests fewer jobs with one wide plan. Capture native wide natural routes,
-then compare direct, split and whole grouping at identical arithmetic.
+changes the synthetic winner. Keep serving at 32. [Native wide routes](../benchmarks/qwen4-qualification.md#native-wide-expert-routes)
+show about 24% fewer planned jobs with whole grouping than with two halves
+on natural prompts. Compare direct, split and whole grouping on those
+same inputs. Verify rank outputs and full logits before timing.
 Require longer natural continuations and pressure recovery before a
 serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.
