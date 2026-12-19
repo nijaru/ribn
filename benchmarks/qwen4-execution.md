@@ -145,6 +145,38 @@ selects the graph by head and history mode, gates replay on PLE placement
 and retains device argmax for the dense fallback. Its [fused expert check](https://github.com/sfumato-ai/seppia/blob/348968139be8211ce9c1a151b4c6069526f70e2e/src/kernels/moe/s8tc_down.cu#L462-L477)
 still excludes width one. These are source observations, not v0.8.0 timings.
 
+## Decode after Q5 preparation
+
+At `e6b6e2f` repeat the RTX 4090 one-lane count chat four times per
+release process in clean, instrumented, instrumented, clean order. Drop
+the first request. Place timing events around `launch!` calls and direct
+routed and shared expert launches, sum elapsed times by label per step,
+then take medians over 378 single-row decode steps. The largest labeled
+intervals were the shared GDN/attention output projection (1.294 ms),
+branch and head down projection (1.291 ms) and vocabulary (1.241 ms).
+Unattributed intervals totaled a median 1.732 ms. Instrumentation reduced
+105 tokens/s to 76–77, so these are screening measurements, not additive
+estimates of uninstrumented savings. Confirm with clean endpoint runs.
+
+### Parallel branch reduction
+
+For the short Q8 branch down projection, keep 16 splits per output and
+four ordered FMA chains per split. Assign one block per output instead
+of one half-warp. Test one, two and four lanes per integer dot, preserving
+both FP32 reduction trees. The head has 256 outputs; each block mixer
+has 260. In forward then reverse order, clean count decode rose from
+105 tokens/s to 113–114, 114–115 and about 115 respectively. Use four
+lanes to share the unsplit path's integer dot; the two fastest results
+are too close to rank confidently.
+
+Repeat all four [chat controls](qwen4_chat_compare.py) six times per fresh
+server, baseline, final, final, baseline. Drop the first round and report
+process medians. Count decode rose from 104.92 / 105.46 to 113.92 / 114.80
+tokens/s. Delivery TTFT was 239.57 / 239.33 vs 239.08 / 238.53 ms. The
+18-prompt full-logit hash, greedy, dense continuation including paired
+decode, sparse prefill and wide decoder checks passed. No new persistent
+buffers or change to serving policy.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
