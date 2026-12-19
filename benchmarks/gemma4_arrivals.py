@@ -4,6 +4,8 @@ import argparse
 import gzip
 import hashlib
 import json
+from dataclasses import dataclass
+from fractions import Fraction
 from math import ceil
 from pathlib import Path
 
@@ -17,6 +19,14 @@ PHASES = [("warm", 48, 128)] + [(str(hz), hz, 480) for hz in (16, 32, 48, 64)]
 LIMITS_MS = {"first_content": 500, "last_content": 1000}
 ITL_NS = 50 * NS_PER_MS
 POLICY = {"model": {"id": "gemma"}, "workload": {"output_tokens_mean": 64}}
+
+
+@dataclass(frozen=True)
+class Answer:
+    em: bool
+    f1: Fraction
+    tokens: int
+    text: str
 
 
 def corpus(dataset, tokenizer):
@@ -85,7 +95,7 @@ def audit(ledger, offsets, cases):
         usage = signature["usage"]
         require(usage["prompt_tokens"] == n, f"prompt count mismatch: {key}")
         em, f1 = answer_score(signature["text"], aliases)
-        answers[key] = (em, f1, usage["completion_tokens"])
+        answers[key] = Answer(em, f1, usage["completion_tokens"], signature["text"])
         return reply["clock_ns"]
 
     report = verify(ledger, offsets, parse, LIMITS_MS)
@@ -94,7 +104,7 @@ def audit(ledger, offsets, cases):
     rows = report.pop("rows")
     completed = [row for row in rows if row["outcome"] == "complete"]
     for row in completed:
-        tokens = answers[row["id"]][2]
+        tokens = answers[row["id"]].tokens
         span = row["last_content_ns"] - row["first_content_ns"]
         if tokens > 1:
             itls.append(span / (tokens - 1))
@@ -114,7 +124,7 @@ def audit(ledger, offsets, cases):
             for r in completed
         ),
         itl_misses=sum(itl > ITL_NS for itl in itls),
-        completion_tokens=sum(answer[2] for answer in answers.values()),
+        completion_tokens=sum(answer.tokens for answer in answers.values()),
         p95_itl_ms=p95_ms(itls),
         undefined_itl=len(answers) - len(itls),
     )
@@ -126,14 +136,18 @@ def compare(baseline, candidate, offered):
     seen = len(baseline.keys() | candidate.keys())
     require(0 < offered and seen <= offered, "inconsistent offer count")
 
-    def delta(i):
+    def delta(metric):
         # Bound the finite cohort without assuming missing answers are random.
-        observed = sum(row[i] for row in candidate.values()) - sum(
-            row[i] for row in baseline.values()
+        observed = sum(getattr(row, metric) for row in candidate.values()) - sum(
+            getattr(row, metric) for row in baseline.values()
         )
         return {
             "paired_mean": float(
-                sum(candidate[k][i] - baseline[k][i] for k in common) / len(common)
+                sum(
+                    getattr(candidate[k], metric) - getattr(baseline[k], metric)
+                    for k in common
+                )
+                / len(common)
             )
             if common
             else None,
@@ -143,19 +157,21 @@ def compare(baseline, candidate, offered):
             ],
         }
 
-    losses = sorted(
-        k for k in common if any(candidate[k][i] < baseline[k][i] for i in (0, 1))
-    )
-    gains = sorted(
-        k for k in common if any(candidate[k][i] > baseline[k][i] for i in (0, 1))
-    )
+    def worse(a, b):
+        return a.em < b.em or a.f1 < b.f1
+
+    losses = sorted(k for k in common if worse(candidate[k], baseline[k]))
+    gains = sorted(k for k in common if worse(baseline[k], candidate[k]))
     return {
         "paired": len(common),
         "baseline_only": sorted(baseline.keys() - common),
         "candidate_only": sorted(candidate.keys() - common),
         "neither": offered - seen,
-        "em_delta": delta(0),
-        "f1_delta": delta(1),
+        "em_delta": delta("em"),
+        "f1_delta": delta("f1"),
+        "text_changes": sorted(
+            k for k in common if baseline[k].text != candidate[k].text
+        ),
         "complete": len(common) == offered,
         "losses": losses,
         "gains": gains,
@@ -173,13 +189,22 @@ def compare_repeats(pairs, offsets):
     comparisons = [compare(a, b, len(offsets)) for a, b in pairs]
     missing = []
     differences = {}
+    text_differences = {}
     for key in offsets:
         if any(key not in run for pair in pairs for run in pair):
             missing.append(key)
             continue
-        for i, metric in enumerate(("em", "f1")):
-            control = [a[key][i] for a, _ in pairs]
-            candidate = [b[key][i] for _, b in pairs]
+        controls = {a[key].text for a, _ in pairs}
+        candidates = {b[key].text for _, b in pairs}
+        if len(controls | candidates) > 1:
+            text_differences[key] = {
+                "control_varies": len(controls) > 1,
+                "candidate_varies": len(candidates) > 1,
+                "disjoint": controls.isdisjoint(candidates),
+            }
+        for metric in ("em", "f1"):
+            control = [getattr(a[key], metric) for a, _ in pairs]
+            candidate = [getattr(b[key], metric) for _, b in pairs]
             if len(set(control + candidate)) == 1:
                 continue
             differences.setdefault(key, {})[metric] = {
@@ -195,6 +220,7 @@ def compare_repeats(pairs, offsets):
         "complete_across_runs": len(offsets) - len(missing),
         "missing_in_any_run": missing,
         "score_differences": differences,
+        "text_differences": text_differences,
         "quality_sample_pass": all(c["quality_sample_pass"] for c in comparisons),
     }
 
