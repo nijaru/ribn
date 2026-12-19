@@ -1168,6 +1168,47 @@ between −1.561 and +1.148 points. Even control versus control spans −1.722
 to +2.028 points there. Do not promote: the complete 16/s loss alone fails
 the screen. No additional pressure or recovery run can repair that failure.
 
+### Separating run variability from a candidate effect (2026-12-19)
+
+For fresh servers run in A1, B1, B2, A2 order, compare A1 with B1 and
+A2 with B2. Supply complete sweep directories, not individual rate files:
+
+```sh
+python benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" \
+  "$OUT/B1" --baseline "$OUT/A1" --repeat "$OUT/A2" "$OUT/B2"
+```
+
+Add another `--repeat CONTROL CANDIDATE` for each additional scheduled
+pair. Timing fields describe the first pair. `pairs` retains each pair's
+losses, gains and coverage bounds, even if another run missed that question.
+`score_differences` lists EM and F1 separately for questions completed in
+all runs. `below_all_controls` means the best candidate score was below
+the worst control score, **not** statistical significance. Overlap does not
+establish equivalence. `quality_sample_pass` still requires every scheduled
+pair to pass; the diagnostic does not remove unstable questions.
+
+Recheck [producer-side staging](#producer-side-bf16-staging-2026-12-19)
+against two additional production sweeps: the baseline refresh and the
+control from the full-block attention sweep. These are historical checks,
+not randomized contemporaneous comparisons.
+
+- At 16 and 32/s, all six runs agreed on all 480 scores per rate. The
+  earlier full-block candidate lost Edinburgh F1 against **all four**
+  production sweeps at 16/s. Only one full-block sweep covered this rate.
+- At 48/s, three of four production runs and both staging runs returned
+  the longer Tesla answer. The staging comparison fails against the fourth
+  control but passes against both historical controls. Do not pick controls
+  after seeing the scores.
+- At 64/s, 460 questions completed across all four staging experiment runs;
+  none differed in score. Comparing the two historical controls with the
+  two newer **production** runs instead gives 463 common completions and
+  a Doctor Who F1 drop from 1/2 to 2/11 in both pairs. This reproduces the
+  earlier full-block loss without the full-block kernel. Even disjoint score
+  ranges across two runs per group can reflect a change between sweeps.
+
+Use contemporaneous controls for decisions. Historical disagreement is a
+reason to investigate, not a reason to waive coverage or infer a kernel bug.
+
 ### Stop decisions at fixed widths (2026-12-18)
 
 At `66d094b`, both production and the full-block trial reproduced both
