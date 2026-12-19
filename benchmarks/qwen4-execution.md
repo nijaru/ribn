@@ -3,7 +3,7 @@
 This audit compares Ribn `74ebdd8` with the paths available to the
 [plain chat comparison](qwen4-qualification.md#seppia-chat-comparison)
 on the RTX 4090. The [original Ribn runs](qwen4-qualification.md#grouped-expert-prefill)
-and [updated measurements](#combined-decode-result) used the same client,
+and [updated measurements](#shared-expert-prefill-at-32-rows) used the same client,
 not a simultaneous rerun of the other engines.
 Use the 225-token prompt for prefill and the 42-token counting prompt
 for decode. The short matching answers are latency controls, not proof
@@ -12,15 +12,15 @@ of identical prompt IDs or equivalent model quality.
 | Warm process medians | First text, 225 tokens | Time per subsequent token |
 | --- | ---: | ---: |
 | Ribn `74ebdd8`, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
-| Ribn after decode changes, 32-row chunks | 237.15–237.49 ms | 7.06–7.10 ms |
+| Ribn after shared expert changes, 32-row chunks | 226.25–226.45 ms | 6.97–6.99 ms |
 | Seppia, 32-row chunks, graphs off | 137.00–137.23 ms | 4.48–4.52 ms |
 | Seppia, default chunks, graphs off | 31.58–31.77 ms | 4.51–4.54 ms |
 | Seppia, default chunks, graphs on | 31.59–31.74 ms | 3.88 ms |
 
 Time per token is 1,000 divided by the reported tokens/s, not the mean
 spacing of SSE events. Against the historical fixed-width, graphs-off
-control, the updated gaps are about **100 ms before first text** and
-**2.6 ms per decode token**.
+control, the updated gaps are about **89 ms before first text** and
+**2.5 ms per decode token**.
 Separately, changing Seppia's chunk cap saved about 105 ms; enabling
 graphs saved about 0.64 ms/token. Neither saving transfers directly to
 Ribn. In particular, graphs alone do not explain the decode difference.
@@ -242,6 +242,44 @@ completed 24 twice; one lane completed 21 twice but only three then four
 of the five long offers. Every completion met both deadlines. The two-lane
 peer still paused for 38.5–41.0 ms versus 6.9–7.1 ms with one lane. These
 periodic arrivals do not establish a general capacity or fairness ranking.
+
+## Shared expert prefill at 32 rows
+
+At `b2391db` profile the 225-token delivery chat with the same launch
+events as the decode screen, labeling grouped gate and down kernels
+separately. Run six requests per process and discard the first. Across
+70 non-emitting 32-row steps, median stream time was 35.60 ms. Grouped
+gate tiles took 4.19 ms, unsplit branch down 3.38, GDN input 3.07,
+output 2.86, shared gate/up 2.84 and single-route gate/up 2.82.
+Instrumentation raised TTFT from 237 to 269 ms; use clean comparisons
+to select changes.
+
+Reusing the attention Q8 integer MMA tile for unsplit shared expert
+gate/up and down gave 234.20 / 233.34 ms. Instead reuse the branch
+projection's four-lane integer dot per ordered FP32 chain. In forward
+then reverse order the control took 236.79 / 236.80 ms, changing only
+unsplit gate/up gave 227.44 / 227.87, down alone 236.15 / 235.79 and
+both 226.30 / 226.82. Keep both. Short split gate/up remains unchanged;
+shared down also uses the new schedule on decode.
+
+Repeat the four-chat baseline, candidate, candidate, baseline protocol.
+Process medians after one warmup round and five measured rounds:
+
+| Metric | Baseline | Shared integer dots |
+| --- | ---: | ---: |
+| Count 42 TTFT, ms | 52.92 / 53.03 | 50.61 / 50.70 |
+| Equipment 92 TTFT, ms | 101.10 / 101.28 | 96.74 / 96.80 |
+| Workshop 141 TTFT, ms | 153.44 / 153.47 | 146.64 / 146.76 |
+| Delivery 225 TTFT, ms | 236.84 / 236.83 | 226.45 / 226.25 |
+| Count decode, tokens/s | 142.39 / 142.29 | 143.14 / 143.57 |
+
+The 18-prompt full-logit hash, four decoder checks, CUDA contract and
+seven parity tests passed. All 12 HTTP pressure waves passed overlap,
+cancellation and drain checks. At 100 and 80 ms all 24 train offers
+completed. At 60 ms two lanes completed all 24 twice; one lane completed
+21 twice, including only two of five long offers each time. All completions
+met both deadlines. The one-lane total hides a different admitted mix
+from the preceding runs; this is not evidence of improved fairness.
 
 ## Experiments in order
 

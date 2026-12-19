@@ -206,7 +206,7 @@ impl<'a> Moe<'a> {
         let split = i32::from(
             phase == RoutedPhase::Decode || matches!(DenseBatch::for_rows(rows), DenseBatch::Short),
         );
-        let gate_lanes = if split != 0 { 32 } else { 4 };
+        let gate_lanes = if split != 0 { 32 } else { 16 };
         let bank = &self.layers[layer];
         let r = &mut self.routed;
         if rows == 64 && phase == RoutedPhase::Prefill {
@@ -274,7 +274,7 @@ impl<'a> Moe<'a> {
                     .arg(&bank.down)
                     .arg(&r.q)
                     .arg(&mut self.shared)
-                    .launch(config(HIDDEN * 4 / 128, rows, 128))
+                    .launch(config(HIDDEN * 16 / 128, rows, 128))
                     .map_err(error)?;
             }
         }

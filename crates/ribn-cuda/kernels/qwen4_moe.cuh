@@ -128,6 +128,38 @@ __device__ float packed_q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     return fmaf(fp16(b) * q.scale, float(dot), acc);
 }
 
+__device__ int quartet_q8_dot(const Byte *b, const Q8 &q) {
+    int dot = 0;
+#pragma unroll
+    for (int j = 4 * (threadIdx.x % 4); j < 32; j += 16) {
+        int w, x;
+        memcpy(&w, b + 2 + j, 4);
+        memcpy(&x, q.values + j, 4);
+        dot = __dp4a(w, x, dot);
+    }
+    dot += __shfl_xor_sync(0xffffffff, dot, 2, 4);
+    return dot + __shfl_xor_sync(0xffffffff, dot, 1, 4);
+}
+
+// One half-warp per output. Each quartet shares an integer dot;
+// the four ordered FP32 chains are added left to right by lane zero.
+template<int Groups>
+__device__ float unsplit_q8_dot(const Byte *bank, const Q8 *q) {
+    int lane = threadIdx.x % 16;
+    float acc = 0;
+#pragma unroll 4
+    for (int t = lane / 4; t < Groups; t += 4) {
+        const Byte *b = bank + t * 34;
+        int dot = quartet_q8_dot(b, q[t]);
+        acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+    }
+    float sum = acc;
+#pragma unroll
+    for (int j = 1; j < 4; ++j)
+        sum += __shfl_sync(0xffffffff, acc, j * 4, 16);
+    return rounded(sum);
+}
+
 // Each quartet owns the four interleaved FMA chains of one output.
 // Only the shared gate uses eight ordered, pairwise-folded splits.
 template<int Groups, bool SplitGate = false>
@@ -155,21 +187,21 @@ __device__ float quartet_dot(const Byte *bank, const Q8 *q) {
 
 extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, const Q8 *q,
                                           int split, BF *act) {
-    int width = split ? 32 : 4, row = blockIdx.y;
+    int width = split ? 32 : 16, row = blockIdx.y;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / width;
     gate += i * 64 * 34;
     up += i * 64 * 34;
     q += row * 64;
-    float g = split ? quartet_dot<64, true>(gate, q) : quartet_dot<64>(gate, q);
-    float u = split ? quartet_dot<64, true>(up, q) : quartet_dot<64>(up, q);
+    float g = split ? quartet_dot<64, true>(gate, q) : unsplit_q8_dot<64>(gate, q);
+    float u = split ? quartet_dot<64, true>(up, q) : unsplit_q8_dot<64>(up, q);
     if (threadIdx.x % width != 0) return;
     act[row * Inner + i] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
 }
 
 extern "C" __global__ void q4_shared_down(const Byte *down, const Q8 *q, BF *shared) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 4, row = blockIdx.y;
-    float dot = quartet_dot<16>(down + i * 16 * 34, q + row * 16);
-    if (threadIdx.x % 4 == 0) shared[row * Hidden + i] = __float2bfloat16_rn(dot);
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 16, row = blockIdx.y;
+    float dot = unsplit_q8_dot<16>(down + i * 16 * 34, q + row * 16);
+    if (threadIdx.x % 16 == 0) shared[row * Hidden + i] = __float2bfloat16_rn(dot);
 }
 
 extern "C" __global__ void q4_moe_inject(const BF *routed, const BF *shared, const BF *logits,

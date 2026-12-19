@@ -124,7 +124,9 @@ raised decode to 114–115 tokens/s and [warp-wide short output](../benchmarks/q
 to about 125 tokens/s. [Warp-wide vocabulary scoring](../benchmarks/qwen4-execution.md#warp-per-vocabulary-score)
 reached 136–138 tokens/s. [Grouping independent expert outputs](../benchmarks/qwen4-execution.md#combined-decode-result)
 brought decode to 141–142 tokens/s with unchanged full-logit controls.
-The historical equal-width eager gaps are now about 100 ms and 2.6 ms/token.
+[Shared expert Q8 dots](../benchmarks/qwen4-execution.md#shared-expert-prefill-at-32-rows)
+cut 225-token TTFT to 226 ms at 143–144 tokens/s. The historical
+equal-width eager gaps are now about 89 ms and 2.5 ms/token.
 [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
