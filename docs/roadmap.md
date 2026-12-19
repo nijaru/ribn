@@ -204,9 +204,11 @@ These checks remain open. They do not block Qwen4 integration.
   was less accurate than CUDA against FP64.
 - **Mixed decode.** At 48 offers/s, all 19 deadline misses matched vLLM's
   answer text. With tokens and TTFT fixed, the [paired misses](../benchmarks/gemma4-cuda-serving.md#paired-deadline-budget-at-48-offers-per-second-2026-12-14)
-  need a median 14.2% shorter decode span. Prioritize Gemma tuning only for
-  a credible double-digit mixed-step reduction. Recheck answer quality and
-  repeat longer arrival runs before inferring sustained capacity.
+  need a median 14.2% shorter decode span. [Combined attention and staging](../benchmarks/gemma4-cuda-serving.md#full-block-attention-with-fused-staging-2026-12-19)
+  cut mixed replay time 10.29% and reached 471/480 passes at 48/s, but
+  failed live quality at 16 and 64/s. Resolve batch-dependent answer drift
+  before further kernel tuning. Repeat longer arrival runs before inferring
+  sustained capacity.
 - **Device coverage.** Keep [cold starts and parity](../benchmarks/runtime-contract.md#current-workspace)
   green. Extend common histories to longer and mixed batches, verify served
   IDs, and test cancellation and memory recovery under load.
