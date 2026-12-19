@@ -962,6 +962,50 @@ neither had full coverage. Do not promote under the current serving rule.
 CPU parity, longer arrivals, cancellation and recovery remain untested for
 this combination.
 
+### Full-block attention with fused staging (2026-12-19)
+
+At `00c151d`, combine [full-block attention](#full-block-bf16-value-accumulation-2026-12-18)
+with the [residual chain and producer-side staging](#producer-side-bf16-staging-2026-12-19)
+in one disposable CUDA build. On the RTX 4090 the 359 mixed steps took
+9.922 and 9.907 s for production versus 8.886 and 8.903 s combined (ABBA).
+That saves **10.29%**, or 2.84 ms per step. All 5,089 phase IDs matched;
+full FP32 logit hashes agreed across all 418 plans including the prime.
+
+Cross-check both builds on two additional endpoint histories captured
+for the earlier stop investigation, one from each server variant. Replay
+from startup in order with original page assignments, positions, tokens
+and emission flags. Both builds reproduced all recorded greedy decisions
+(11,345 across 2,238 plans and 11,418 across 2,435 plans). SHA-256 hashes
+of all emitted FP32 rows matched between builds within each history.
+These were not the schedules of the live comparison below.
+
+Repeat the ascending sweep with fresh processes in ABBA order and 128
+warmups each. Each cell gives the two runs per build, control → combined.
+Pass counts include all 480 offers per rate. Gap is the median per-request
+mean decode gap, not a kernel time.
+
+| Offers/s | Passes | Median TTFT (ms) | Median gap (ms) |
+| ---: | --- | --- | --- |
+| 16 | 479 / 479 → 480 / 480 | 29.09 / 29.23 → 26.02 / 26.11 | 13.40 / 13.42 → 11.87 / 11.88 |
+| 32 | 477 / 477 → 478 / 478 | 33.07 / 33.52 → 28.89 / 29.00 | 17.68 / 17.75 → 14.58 / 14.72 |
+| 48 | 461 / 462 → 471 / 471 | 43.23 / 43.34 → 37.05 / 36.47 | 22.97 / 22.96 → 18.57 / 18.73 |
+| 64 | 449 / 448 → 463 / 463 | 53.85 / 53.88 → 43.87 / 43.63 | 28.38 / 28.26 → 23.47 / 23.33 |
+
+All four servers completed all questions through 48/s. At 16/s the first
+candidate lost Edinburgh F1; the second matched both controls. At 32/s
+all scores agreed. At 48/s both candidates answered “a problem instance”
+exactly on `56e181d9e3433e1400422fa0`; one control continued (F1 1/2).
+No other paired scores changed through 48/s.
+
+At 64/s completions rose from 471 / 470 to 478 / 478. Only 468 questions
+completed across all four runs. Doctor Who varied between controls again.
+On `57273c195951b619008f8721`, both controls stopped at “In August 1999”
+(F1 4/5); both candidates continued with ABC's premiere announcement
+(F1 4/15). This loss is distinct from control variability observed in this
+sweep. **Do not promote.** Matching fixed plans does not guarantee live
+quality. CPU parity, sustained load, cancellation and recovery were not
+run for the combination.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
