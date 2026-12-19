@@ -703,6 +703,40 @@ change follows the cache contents, not the precision used to read the
 same cache. This does not identify a single causal layer, establish CUDA
 cache equivalence or change the scalar acceptance gate.
 
+### Native FP32 and FP16 KV controls (2026-12-19)
+
+At `0da551c`, repeat the [fixed-tile experiment](#fixed-tensor-core-reduction-order-2026-12-19)
+on the RTX 4090 with two other cache formats. Use native FP32 pages
+(28 × 64 KiB per 16-token block), then in a disposable build use FP16
+pages (14, the same as BF16). For FP16, round K/V at scatter and decode
+half pairs in paged attention, not in the projections. Reject non-finite
+or out-of-range writes; none occurred. This does not bound other inputs.
+Keep BF16 checkpoint weights. Disable graphs. For each cache format,
+compute seven scalar-order CPU references with that format, then score
+all 84 CUDA rows against both those references and the original BF16 KV
+CPU rows. CPU uses the complete teacher-forced prefix; CUDA replays the
+prompt and forced decode steps with 1, 16 and 18 emitters.
+
+Both residual variants gave byte-identical full logits across the three
+widths for all seven histories. All seven winners and all seven strict
+KL checks passed against **both** references for each combination.
+
+| KV | Fixed BF16 projection | Worst KL, matching KV CPU | Worst KL, original BF16 KV CPU |
+| --- | --- | ---: | ---: |
+| FP32 | High + residual | 6.09 × 10⁻⁷ | 0.000466 |
+| FP32 | Same, 32-term partials | 5.11 × 10⁻⁸ | 0.000444 |
+| FP16 | High + residual | 0.000113 | 0.000627 |
+| FP16 | Same, 32-term partials | 0.000085 | 0.000803 |
+
+Changing KV alone did not stabilize any of the seven rows with normal
+projection dispatch. The fixed high-only tile was stable but matched only
+six winners with either cache format. FP16 KV with residual projections
+therefore merits a cost check without increasing page count. This is
+not a BF16 KV pass, an independent holdout or a speed result. The fixed
+tile still computes a padded 64-row block even for one token. Check
+mixed replay cost and longer or different histories before integrating
+any new format; serving and the public cache contract are unchanged.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
