@@ -641,6 +641,42 @@ they do not establish invariance to arbitrary histories or peer layouts.
 No variant passed the numerical screen. Do not optimize or time these
 tiles for serving on this evidence.
 
+### Sensitivity of the fixed-tile miss to KV rounding (2026-12-19)
+
+The high + residual tile missed the scalar CPU KL limit only on
+`56f88690`. At `2b5addf`, rerun that 185-token cold prefill and the
+171-token control `571cc881` on CPU. Neither needs a decode step.
+Use Apple Accelerate DGEMM for all 344 projections, then also widen RMS
+normalization, then attention (QK dot, softmax and weighted V sum) to
+FP64. Round each operator output to FP32. Keep BF16 KV, FP32 residuals,
+RoPE and nonlinearities. This is a reduction sensitivity test, not a
+full FP64 oracle. Compare with the saved [fixed-tile rows](#fixed-tensor-core-reduction-order-2026-12-19)
+without rerunning CUDA. All variants below kept both CPU winners.
+
+| CPU reference R | KL(R ‖ high + residual), `56f88690` | `571cc881` |
+| --- | ---: | ---: |
+| Scalar production reference | 0.004026 | 0.000853 |
+| FP64 projections | 0.001144 | 0.000037 |
+| Also FP64 RMS | 0.003767 | 0.000018 |
+| Also FP64 attention | 0.000141 | 0.000961 |
+
+To isolate the effect of KV storage, repeat the last two CPU runs with
+only the BF16 rounding at KV writes removed. Compare the two attention
+implementations **within** each cache format, FP64 attention first:
+
+| KV storage | KL(FP64 attention ‖ FP32 attention), `56f88690` | `571cc881` |
+| --- | ---: | ---: |
+| BF16 | 0.005332 | 0.000715 |
+| FP32 | 4.02 × 10⁻⁹ | 5.34 × 10⁻¹⁰ |
+
+On these prompts, rounding K/V at each layer amplifies small differences
+in attention arithmetic. The scalar CPU and widened CPU can disagree by
+more than the acceptance limit even with the same cache format. This
+does not establish which result is correct, or qualify a cache change.
+Keep the scalar gate failed. For further attribution, hold the actual
+cached values fixed before comparing attention reductions; using the
+same cache dtype alone does not do that.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
