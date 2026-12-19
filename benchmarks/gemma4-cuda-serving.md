@@ -776,6 +776,55 @@ timing adds overhead. At 16 emitters, tail and vocabulary GEMV together
 averaged 9.96 ms across 50 mixed steps. Do not infer the benefit of
 switching to GEMM from different batches at 17 emitters.
 
+### Mixed-step roofline screen (2026-12-19)
+
+Use the 359 mixed plans above, not a synthetic mean batch. Owners process
+67–631 rows (mean 263.92); sharing layers and vocabulary process 2–20
+emitters (mean 13.76). Model a stock RTX 4090 at nominal boost: 1,008 GB/s
+(384 bits × 21 Gb/s), 165.2 dense BF16 tensor TFLOP/s and 82.6 FP32
+TFLOP/s. These are ideal rates, not measured clocks or sustained throughput.
+For each plan and projection group with W weight elements and N rows,
+take `max(2W / bandwidth, 2WN / FLOP rate)` then average across plans.
+Use FP32 for GEMV through 16 rows and BF16 tensor throughput for GEMM.
+Assume one cold BF16 weight read, perfect reuse across rows, free casts,
+activations, output stores and launches. Cache residency can reduce traffic;
+reloading weights can increase it. Do not interpret the gap as achievable.
+
+| Projection group | W | Event ms | Ideal ms | Gap ms |
+| --- | ---: | ---: | ---: | ---: |
+| 24 KV owners plus packed embedding projection | 2,313,420,800 | 11.67 | 7.53 | 4.14 |
+| ↳ Owner FFN only (separate cast study, not additive) | 1,887,436,800 | 8.49 | 6.15 | 2.34 |
+| 18 sharing layers | 1,659,371,520 | 5.82 | 3.29 | 2.53 |
+| Vocabulary | 671,088,640 | 2.05 | 1.33 | 0.72 |
+
+To reproduce W, count three 2,560 × 10,240 FFN matrices and two
+2,560 × 256 embedding matrices per layer. Count Q and output at width
+2,048 (4,096 every sixth layer), K and V at a quarter of Q width only
+on owners, all with hidden width 2,560. Add 2,560 × 10,752 once to owners.
+The vocabulary has 262,144 rows. The nominal crossover is 164 rows for
+BF16 GEMM; the sharing and vocabulary groups stay below it throughout.
+Only the combined owner projection gap exceeds 10% of 29.05 ms. Even
+eliminating the entire modeled FFN gap would save only 8% of event time.
+
+Attention needs a different traffic model. Sum visible keys per query
+(position + 1, capped at 512 on sliding layers) times Q width. Count all
+owner queries and only emitting queries on sharing layers. The mean is
+2.046 billion channel-key pairs per mixed step. QK and weighted V alone
+cost four FLOPs per pair (0.10 ms at FP32 peak). Fetching both BF16 K
+and V independently from DRAM per pair would cost 8.12 ms, **more** than
+the measured 5.38 ms. That no-reuse model cannot describe actual DRAM
+traffic. Neither figure prices softmax, reductions or paging. No counters
+establish the limiting resource.
+
+**Next screen:** test reuse across adjacent prefill queries of one KV
+head in the owner attention kernel, keeping the mixed launch and each
+query's reduction and mask order. Unlike the earlier block remap this
+would explicitly share loads. It targets the 4.30 ms owner region with
+observed headroom without changing projection arithmetic. Require at least
+0.83 ms per mixed step (3% of 27.69 ms) in uninstrumented replay before
+live testing. A double-digit runner gain would require about 2.77 ms;
+there is no evidence yet that one change can deliver it.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
