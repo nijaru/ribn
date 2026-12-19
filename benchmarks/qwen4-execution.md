@@ -177,6 +177,20 @@ tokens/s. Delivery TTFT was 239.57 / 239.33 vs 239.08 / 238.53 ms. The
 decode, sparse prefill and wide decoder checks passed. No new persistent
 buffers or change to serving policy.
 
+### Warp per short output projection
+
+At `6c1fb44` the output projection shared by attention and GDN still
+assigned four threads to each output. Use one warp instead, one half-warp
+per 64-group half. Each quartet computes the same integer dot as the
+branch reduction, preserving each chain's 16 ordered FMAs and the pairwise
+sum before BF16 rounding. The MMA prefill path is unchanged.
+
+Repeat the preceding release checks and chat order. Count decode rose
+from 114.63 / 114.28 to 124.79 / 125.60 tokens/s, with 225-token TTFT
+238.44 / 238.72 vs 237.96 / 237.48 ms. The full-logit hash and all four
+decoder checks passed. These are endpoint measurements, not isolated
+kernel timings or a fresh external comparison.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
