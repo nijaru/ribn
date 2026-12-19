@@ -608,6 +608,39 @@ attention partition do not fix the reduction order across GEMM shapes.
 Reject this path before timing or live trials: it trades a width-dependent
 wrong answer for a consistent wrong answer on this sample.
 
+### Fixed tensor-core reduction order (2026-12-19)
+
+At `b243abb` on the RTX 4090, replay the same seven histories at 1, 16
+and 18 emitters. All 21 production rows again matched the archived
+control byte for byte. In disposable builds, use one attention partition
+and the same 64 × 64 output tile for every projection, including solo
+decode and the vocabulary head. Adapt `linear_gemm` to load the original
+BF16 weights, advancing K by 32 and issuing 16-wide WMMA operations in
+ascending order. Zero-pad edges and disable graphs. Compare three ways
+of accumulating into FP32:
+
+1. Round each FP32 activation to BF16 (`hi`).
+2. Also round `x − hi` to BF16 (`lo`). For each 16-wide slice, accumulate
+   `hi × W` then `lo × W` into the same fragment, loading W once.
+3. As in 2, but start a fresh fragment every 32 terms and add its result
+   to the running sum with ordinary FP32 addition.
+
+| Fixed tile | Identical full rows across widths / 7 | CPU winners / 7 | KL < 0.001 / 7 | Worst KL |
+| --- | ---: | ---: | ---: | ---: |
+| High only | 7 | 6 | 1 | 0.016297 |
+| High + residual | 7 | 7 | 6 | 0.004026 |
+| High + residual, 32-term partials | 7 | 7 | 4 | 0.002617 |
+
+Production had zero identical rows across widths. Each fixed variant
+produced one distinct row per history, so count it only once. High only
+continued `56bebbbf` with a comma instead of stopping. The residual
+restored that stop, but `56f88690` still exceeded the KL limit. Shorter
+partials reduced the worst KL but introduced two more failures. These
+results separate width stability from agreement with the scalar CPU;
+they do not establish invariance to arbitrary histories or peer layouts.
+No variant passed the numerical screen. Do not optimize or time these
+tiles for serving on this evidence.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
