@@ -3409,6 +3409,35 @@ prefill. Choose split for 64-row expert calls: whole scheduled fewer jobs
 but did not improve TTFT. This does not isolate planner cost or qualify
 64-row serving, mixed traffic or a change to the 32-row default.
 
+#### Split grouping under overlap
+
+At `112066e`, repeat the RTX 4090 release HTTP diagnostic with the default
+32-row runner (N) and a disposable build changing only `CHUNK` to 64 (W).
+Start fresh processes in lane order N1 W1 W2 N2 N2 W2 W1 N1. Warm each
+with isolated `peer` and `long`, then run five `matched_replay.http`
+pairs per process: `(0, "peer")`, `(50, "long")` in ms. Audit after each
+pair, expecting space instead of apostrophe for `long` only in both wide
+client checks (`qwen4_mixed` and `matched_replay`). All 40 pairs completed
+and drained. The 64-token offer went out 50.07–50.18 ms after origin,
+between the first and last pieces of the ten-token peer in every pair.
+
+Times in ms over ten pairs per configuration. Report the median of each
+peer's largest inter-piece gap with its range, median time from origin to
+last peer piece and median long TTFT from actual send.
+
+| Rows / lanes | Max peer gap (range) | Last peer piece | Long TTFT |
+| --- | ---: | ---: | ---: |
+| 32 / 1 | 9.32 (9.28–9.68) | 103.37 | 118.06 |
+| 64 / 1 | 9.37 (9.28–9.49) | 103.44 | 95.42 |
+| 32 / 2 | 41.84 (41.77–42.10) | 167.35 | 89.45 |
+| 64 / 2 | 50.61 (50.35–53.64) | 144.84 | 57.54 |
+
+With two lanes the wide peer finished 22.51 ms earlier but its longest
+pause grew by 8.77 ms comparing medians. The shorter total time does not
+establish smoother streaming. The long prompt still changes its winner
+across widths, so this is not an equivalent-output speedup. Keep the
+32-row default. This pair does not test cancellation or pressure recovery.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

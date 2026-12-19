@@ -125,8 +125,10 @@ but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
 changes the synthetic winner. Keep serving at 32. [Split expert grouping](../benchmarks/qwen4-qualification.md#wide-grouped-dispatch)
 matched direct wide rank outputs and logits and cut experimental 225-token
 chat TTFT to 168–169 ms. Whole grouping scheduled fewer jobs but was no
-faster. Recheck two-lane peer gaps at matched arrivals before considering
-wider serving; the width-dependent numerical gate remains separate.
+faster. At [matched arrivals](../benchmarks/qwen4-qualification.md#split-grouping-under-overlap)
+the wide two-lane peer finished earlier but its median worst gap rose from
+41.84 to 50.61 ms. Before reconsidering width, isolate the synthetic
+winner change against a fixed-history numerical reference.
 Require longer natural continuations and pressure recovery before a
 serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.
