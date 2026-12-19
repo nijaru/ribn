@@ -938,6 +938,40 @@ Do not promote: replay those two stop decisions at fixed histories and
 batch shapes before revisiting the speedup. No separate CPU parity,
 longer arrivals or cancellation/recovery qualification for this trial.
 
+### Stop decisions at fixed widths (2026-12-18)
+
+At `66d094b`, both production and the full-block trial reproduced both
+outcomes of each loss above on the RTX 4090. **Changing only the number
+of non-emitting filler rows was sufficient.** At each matched shape the
+two kernels produced byte-identical target logits (262,144 FP32 values)
+across 398 comparisons, including repeated controls. These are synthetic
+counterfactuals, not reconstructed schedules from the timed runs.
+
+Encode the saved prompt without adding special tokens, prime its first
+16 tokens separately, then run the remainder first in the batch. Teacher
+force the shorter answer one token per step. Give each peer private KV
+pages, position zero and token ID 107. Use one non-emitting filler sequence
+and, where needed, single-token emitting peers. Measure the raw continuation
+logit minus end-of-turn (106) at the decision after the last answer token.
+
+| Prompt / forced tokens | Changed step | Total rows | Emitters | Margin | Winner |
+| --- | --- | ---: | ---: | ---: | --- |
+| Edinburgh / 14 | Prefill | 136 → 137 | 1 | −0.06359 → +0.07584 | Stop → comma (236764) |
+| Doctor Who / 7 | Final decode | 220 → 224 | 16 | −0.09357 → +0.04782 | Stop → ` an` (614) |
+
+For Edinburgh use 129 remaining prompt tokens and decode alone. For
+Doctor Who use 180 remaining prompt tokens padded to 336 rows with one
+emitter. The first six decode steps use (rows, emitters) of (364, 17),
+(324, 18), (318, 19), (192, 18), (248, 17), (212, 17), taken from a fresh
+instrumented production run. Replaying the final step alone after an
+unpadded prefill and solo prior decodes did not elicit the Doctor Who stop
+in 72 tested shapes. The earlier KV history matters.
+
+Neither pair crosses the 16-emitter threshold. A fix limited to that
+threshold would miss both examples. Investigate shape-dependent owner
+projections before changing stop policy. The live quality gate remains
+failed; matching fixed shapes does not guarantee matching served answers.
+
 ### Owner projection casts and cuBLAS (2026-12-13)
 
 At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
