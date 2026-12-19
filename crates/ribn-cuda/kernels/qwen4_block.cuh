@@ -137,20 +137,19 @@ __device__ int q6_codes(const Byte *b, int g, int j) {
     return __vsub4(lo | (hi << 4), 0x20202020u);
 }
 
-// One Q6_K block per gate. Each half of a Q8 group gets its own
-// binary16-rounded scale before the two integer dots are combined.
+// Eight lanes per Q8 group. Reduce each 16-value half separately before
+// applying its binary16-rounded scale in the original FP32 order.
 __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
-    int dots[2] = {};
-#pragma unroll
-    for (int j = 0; j < 32; j += 4) {
-        int values;
-        memcpy(&values, q[g].values + j, 4);
-        int codes = q6_codes(b, g, j);
-        dots[j / 16] = __dp4a(codes, values, dots[j / 16]);
-    }
+    int j = 4 * (threadIdx.x % 8), values;
+    memcpy(&values, q[g].values + j, 4);
+    int dot = __dp4a(q6_codes(b, g, j), values, 0);
+    dot += __shfl_xor_sync(0xffffffff, dot, 2);
+    dot += __shfl_xor_sync(0xffffffff, dot, 1);
+    int lo = __shfl_sync(0xffffffff, dot, 0, 8);
+    int hi = __shfl_sync(0xffffffff, dot, 4, 8);
     float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
     float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
-    return fmaf(q[g].scale, fmaf(a, float(dots[0]), c * dots[1]), acc);
+    return fmaf(q[g].scale, fmaf(a, float(lo), c * hi), acc);
 }
 
 // A warp multiplies 16 tokens by the four branches of two channels.
@@ -530,16 +529,17 @@ extern "C" __global__ void q4_head_mix(const Byte *up, const Q8 *q, const BF *no
 // Four interleaved partials per vocabulary row. Add in lane order before
 // rounding to BF16 and widening to the public FP32 score representation.
 extern "C" __global__ void q4_vocab(const Byte *weights, const Q8 *q, float *out) {
-    int tid = blockIdx.x * blockDim.x + threadIdx.x, row = tid / 4, lane = tid % 4;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int lane = threadIdx.x % 32, chain = lane / 8;
     float acc = 0;
     for (int k = 0; k < 8; ++k) {
         const Byte *w = weights + (row * 8 + k) * 210;
-        acc = q6_accumulate(w, q + 8*k, lane, acc);
-        acc = q6_accumulate(w, q + 8*k, lane+4, acc);
+        acc = q6_accumulate(w, q + 8*k, chain, acc);
+        acc = q6_accumulate(w, q + 8*k, chain + 4, acc);
     }
     float total = acc;
     for (int i = 1; i < 4; ++i)
-        total += __shfl_sync(0xffffffff, acc, i, 4);
+        total += __shfl_sync(0xffffffff, acc, i * 8);
     if (!lane) out[row] = rounded(total);
 }
 } // namespace qwen4

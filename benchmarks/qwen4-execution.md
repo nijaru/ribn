@@ -191,6 +191,27 @@ from 114.63 / 114.28 to 124.79 / 125.60 tokens/s, with 225-token TTFT
 decoder checks passed. These are endpoint measurements, not isolated
 kernel timings or a fresh external comparison.
 
+### Warp per vocabulary score
+
+At `edf7987` each vocabulary score used four threads. Keep the four
+interleaved accumulation chains and final lane order, but test two, four
+and eight threads per chain. In the same forward/reverse count screen,
+decode rose from about 125 to 128, 133 and 136 tokens/s respectively.
+With eight, each lane handles four Q6_K codes. Reduce two independent
+16-element integer dots before applying their binary16-rounded scales.
+No change to the full FP32 score download or host selection.
+
+In the four-chat repeat, count decode rose from 124.99 / 124.67 to
+136.44 / 137.89 tokens/s. Delivery TTFT was 237.95 / 238.10 vs 237.42 /
+236.91 ms. The 18-prompt logit hash, four decoder checks, CUDA contract
+and seven synthetic parity tests passed. Repeat the [pressure protocol](qwen4-qualification.md#wide-http-pressure-recovery)
+at 32 rows in lane order 1, 2, 2, 1. All 12 waves passed overlap, disconnect,
+replacement and drain checks. At 100 and 80 ms every train completed all
+24 offers. At 60 ms one lane completed 21 twice, two lanes 23 then 24.
+Every train completed all five long offers and every completion met both
+deadlines. Peer gaps remained larger with two lanes (38.8–41.4 vs 7.1–7.5
+ms). Keep the one-lane default.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
