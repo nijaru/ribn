@@ -145,9 +145,10 @@ passed at both widths, but equal two-lane totals at 60 ms hid different
 admitted mixes (five long completions at 32 rows, three at 64).
 [Exact active widths](../benchmarks/qwen4-execution.md#exact-active-widths-through-256)
 and histogram routing brought delivery TTFT to 114 ms. Serving now uses
-256-token chunks and one lane by default. Expand fixed-history quality
-coverage and longer mixed-load comparisons; keep the divergent synthetic
-prompt as a diagnostic.
+256-token chunks and one lane by default. [Paired extraction](../benchmarks/qwen4-qualification.md#paired-squad-extraction)
+retained 118/144 exact matches in aggregate, with two gains and two losses.
+Compare longer mixed loads and tasks beyond extraction; keep the divergent
+synthetic prompt as a diagnostic.
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

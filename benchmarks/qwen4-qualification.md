@@ -34,6 +34,44 @@ then offer the long request at 50 ms and the cancellation, survivor and
 replacement at 600, 630 and 685 ms. The two-lane wave passed all overlap
 and recovery checks; all 24 train offers at 300 ms met both deadlines.
 
+### Paired SQuAD extraction
+
+Compare `ec88498` (32-token chunks) with `c44ea5a` (256) on the same
+RTX 4090 and packed pair. Start a fresh one-lane server on port 18080
+for each build, current first, then run against a local SQuAD v1.1 dev
+file. Keep the JSONL to compare question IDs, lengths and individual scores.
+
+```sh
+python3 -B benchmarks/qwen4_qa.py /path/dev-v1.1.json > answers.jsonl
+```
+
+The [client](qwen4_qa.py) verifies the dataset digest, takes the lowest
+hash question per paragraph and the three lowest of those per article.
+Use greedy chat with reasoning off and a 48-token cap. Include truncated
+answers in normalized exact match and token F1, taking the best alias
+per metric. All 144 IDs and prompt lengths matched (98–798 tokens;
+32 exceeded 256). Neither the prompts nor the questions were selected
+by output. This is a development screen, not an unseen test set.
+
+| Chunk | Exact | Mean F1 | Length stops |
+| ---: | ---: | ---: | ---: |
+| 32 | 118/144 | 0.911630 | 1 |
+| 256 | 118/144 | 0.911754 | 1 |
+
+Fifteen answers changed. Four F1 scores improved, two declined and 138
+were unchanged. Two exact matches were gained and two lost. For example,
+the new answer gave a life span instead of just the requested birth year.
+The same pharmacy question hit the length cap in both runs.
+
+For a separate diagnostic in these builds, arm a one-shot capture before
+each serial request. Save the first emitting runner score row before
+`sample_host`, not intermediate chunk outputs. Compare all 248,320 finite
+logits on each identical prompt with FP64 log normalization. Twelve
+first-token winners changed. KL(32 ‖ 256) was 0.02069 nats at the median,
+0.64125 at p95 and 1.34036 at maximum. Do not interpret the near-equal
+aggregate extraction scores as distributional or general quality parity.
+The instrumented requests are not latency measurements.
+
 ## Reference engines
 
 Use Seppia to check arithmetic on the pinned UD-IQ4_XS artifact, not as
