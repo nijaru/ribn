@@ -163,6 +163,42 @@ def compare(baseline, candidate, offered):
     }
 
 
+def compare_repeats(pairs, offsets):
+    """Compare scheduled runs without treating repeated questions as new samples."""
+    require(len(pairs) >= 2, "need at least two control/candidate pairs")
+    require(
+        all(run.keys() <= offsets.keys() for pair in pairs for run in pair),
+        "unexpected question in repeat",
+    )
+    comparisons = [compare(a, b, len(offsets)) for a, b in pairs]
+    missing = []
+    differences = {}
+    for key in offsets:
+        if any(key not in run for pair in pairs for run in pair):
+            missing.append(key)
+            continue
+        for i, metric in enumerate(("em", "f1")):
+            control = [a[key][i] for a, _ in pairs]
+            candidate = [b[key][i] for _, b in pairs]
+            if len(set(control + candidate)) == 1:
+                continue
+            differences.setdefault(key, {})[metric] = {
+                "control": list(map(float, control)),
+                "candidate": list(map(float, candidate)),
+                "control_varies": min(control) != max(control),
+                "candidate_varies": min(candidate) != max(candidate),
+                "below_all_controls": max(candidate) < min(control),
+                "above_all_controls": min(candidate) > max(control),
+            }
+    return {
+        "pairs": comparisons,
+        "complete_across_runs": len(offsets) - len(missing),
+        "missing_in_any_run": missing,
+        "score_differences": differences,
+        "quality_sample_pass": all(c["quality_sample_pass"] for c in comparisons),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
@@ -171,7 +207,23 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--capture-port", type=int)
     mode.add_argument("--baseline", type=Path)
+    parser.add_argument(
+        "--repeat",
+        type=Path,
+        nargs=2,
+        action="append",
+        metavar=("CONTROL", "CANDIDATE"),
+        help="additional scheduled pair of full sweeps, in comparison order",
+    )
     args = parser.parse_args()
+    if args.repeat:
+        if not args.baseline:
+            parser.error("--repeat requires --baseline")
+        paths = [args.baseline, args.directory] + [
+            p for pair in args.repeat for p in pair
+        ]
+        if len({p.resolve() for p in paths}) != len(paths):
+            parser.error("each repeat needs distinct run directories")
     cases = corpus(args.dataset, args.tokenizer)
     keys = iter(cases)
     if args.capture_port is not None:
@@ -194,7 +246,17 @@ def main():
             with gzip.open(args.baseline / path.name) as source:
                 baseline_report, baseline = audit(json.load(source), offsets, cases)
             report["baseline"] = baseline_report
-            report.update(compare(baseline, answers, size))
+            if args.repeat:
+                pairs = [(baseline, answers)]
+                for control, candidate in args.repeat:
+                    with gzip.open(control / path.name) as source:
+                        _, a = audit(json.load(source), offsets, cases)
+                    with gzip.open(candidate / path.name) as source:
+                        _, b = audit(json.load(source), offsets, cases)
+                    pairs.append((a, b))
+                report.update(compare_repeats(pairs, offsets))
+            else:
+                report.update(compare(baseline, answers, size))
         print(json.dumps({"phase": name, **report}), flush=True)
 
 

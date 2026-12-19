@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from gemma4_arrivals import audit, compare, payload
+from gemma4_arrivals import audit, compare, compare_repeats, payload
 
 
 def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0):
@@ -80,6 +80,38 @@ class GemmaArrivals(unittest.TestCase):
         self.assertEqual(empty["em_delta"]["offered_bounds"], [0, 1])
         with self.assertRaisesRegex(ValueError, "offer count"):
             compare({"a": yes}, {"b": yes}, 1)
+
+    def test_control_variation_does_not_excuse_a_scheduled_loss(self):
+        yes, partial = (True, 1, 3), (False, 0.5, 2)
+        first = {"q": partial, "r": yes}
+        second = {"q": yes, "r": yes}
+        candidate = {"q": partial, "r": partial}
+        result = compare_repeats(
+            [(first, candidate), (second, candidate)], {"q": 0, "r": 1}
+        )
+        self.assertFalse(result["quality_sample_pass"])
+        self.assertEqual(result["complete_across_runs"], 2)
+        self.assertEqual(result["pairs"][0]["losses"], ["r"])
+        self.assertEqual(result["pairs"][1]["losses"], ["q", "r"])
+        changes = result["score_differences"]
+        self.assertTrue(changes["q"]["em"]["control_varies"])
+        self.assertFalse(changes["q"]["em"]["below_all_controls"])
+        self.assertTrue(changes["r"]["f1"]["below_all_controls"])
+
+    def test_repeat_keeps_partial_losses_and_counts_questions_once(self):
+        yes = {"q": (True, 1, 3)}
+        no = {"q": (False, 0, 2)}
+        result = compare_repeats([(yes, no), ({}, no)], {"q": 0})
+        self.assertEqual(result["pairs"][0]["losses"], ["q"])
+        self.assertEqual(result["missing_in_any_run"], ["q"])
+        self.assertEqual(result["score_differences"], {})
+        self.assertFalse(result["quality_sample_pass"])
+        result = compare_repeats([(no, yes), (no, yes)], {"q": 0})
+        self.assertTrue(result["quality_sample_pass"])
+        self.assertEqual(result["complete_across_runs"], 1)
+        self.assertTrue(result["score_differences"]["q"]["em"]["above_all_controls"])
+        with self.assertRaisesRegex(ValueError, "unexpected question"):
+            compare_repeats([(no, yes), (no, yes)], {"r": 0})
 
     def test_joint_limits_include_dispatch_and_require_defined_itl(self):
         for data in (
