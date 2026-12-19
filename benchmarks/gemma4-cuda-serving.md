@@ -641,6 +641,32 @@ count minus one. A one-token reply has no ITL and cannot pass. The window
 runs from the first planned arrival through final retirement, including
 failed requests and drain. This differs from the backlog clocks below.
 
+### BF16 baseline refresh (2026-12-18)
+
+At `59cd840` the full E4B CUDA/CPU greedy parity test passed on the RTX
+4090 (driver 620.85.02). With a fresh BF16 server at concurrency 32 and
+context 1024, replay the [same sweep](#reproduce-the-sweep) after a
+four-token Paris smoke request. This run recovered the exact payloads
+and planned offsets from the archived ledgers, using the other engines'
+requests for IDs refused by the vLLM client. Keep all 480 offers per
+phase in the denominator. The vLLM 0.34.0 results are **historical**,
+not a fresh head-to-head comparison.
+
+| Offers/s | Completed | Passed | Good/s | Median TTFT (ms) | Median per-request mean gap (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 480 | 479 | 15.93 | 29.25 | 13.42 |
+| 32 | 480 | 477 | 30.98 | 33.09 | 17.80 |
+| 48 | 480 | 462 | 42.57 | 43.41 | 22.94 |
+| 64 | 471 | 449 | 53.22 | 53.79 | 28.44 |
+
+At 48/s all 18 misses met the first-content deadline, missed the
+last-content deadline and matched the archived vLLM answer text. The
+median gap for multi-token replies was 22.94 ms versus 14.53 ms in
+that archive. This confirms the mixed decode problem persists. Only
+471/480 texts matched overall; this is not a labeled quality rerun,
+a sustained-capacity test or evidence that the one-pass difference
+from 461 to 462 is an improvement.
+
 ### Paired deadline budget at 48 offers per second (2026-12-14)
 
 Audit the archived 48/s Ribn and vLLM ledgers from the [planned arrivals](#planned-arrivals-2026-12-12)
