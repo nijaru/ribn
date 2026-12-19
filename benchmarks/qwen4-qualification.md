@@ -3438,6 +3438,43 @@ establish smoother streaming. The long prompt still changes its winner
 across widths, so this is not an equivalent-output speedup. Keep the
 32-row default. This pair does not test cancellation or pressure recovery.
 
+#### Fixed-history width sensitivity
+
+At `8d32922` on the RTX 4090, feed `qwen4_mixed.LONG` to a fresh dense
+`DecoderState` per schedule. Use `enqueue_prefix` except on the last
+chunk, then `enqueue` and copy all 248,320 FP32 logits at position 63.
+No generated token enters any history. With 64-row workspace, the 32+32
+schedule reproduced the 32-row workspace logits byte for byte. The full
+wide path matched the independent `63-prefill-logits` capture exactly.
+These are two arithmetic controls, not a quality oracle.
+
+For one-shot 64, independently switch the `rows == 64` projection branches
+in `block.rs` (output and GDN input including rates), `block/attention.rs`
+(attention input) and `routed/moe.rs` (shared expert) to their existing
+packed fallbacks. Keep routing and reduction code unchanged. Report all
+maximizers and KL(32+32 ‖ candidate) in nats using FP64 normalization and
+summation over the full vocabulary.
+
+| Schedule | Transient FP8 | Top IDs | KL |
+| --- | --- | --- | ---: |
+| 64 single steps | None | 504 | 0.035822 |
+| 4 × 16 | None | 62, 220 | 0.044423 |
+| 32+32 | None | 6 | 0 |
+| 63+1 | None | 220 | 0.051473 |
+| 64 | None | 6 | 0.041991 |
+| 64 | Output only | 13, 62 | 0.073984 |
+| 64 | GDN input only | 6, 13, 220 | 0.085063 |
+| 64 | Attention input only | 220 | 0.050238 |
+| 64 | Shared expert only | 504 | 0.048414 |
+| 64 | All four | 220 | 0.072478 |
+
+Across all 16 one-shot combinations, only all-packed gave ID 6 a unique
+lead. Its lead over 220 was just 0.0625. Attention input alone sufficed
+to flip that result, but the same winner also appeared without any FP8
+at 63+1. Disabling FP8 restores the top token for one schedule, not the
+narrow distribution. Do not select projection precision by fitting this
+fixture or attribute all chunk sensitivity to FP8.
+
 #### Fixed arrivals
 
 The following measurements used the earlier 32-token aggregate budget.

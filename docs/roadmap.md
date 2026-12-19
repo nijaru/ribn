@@ -127,8 +127,10 @@ matched direct wide rank outputs and logits and cut experimental 225-token
 chat TTFT to 168–169 ms. Whole grouping scheduled fewer jobs but was no
 faster. At [matched arrivals](../benchmarks/qwen4-qualification.md#split-grouping-under-overlap)
 the wide two-lane peer finished earlier but its median worst gap rose from
-41.84 to 50.61 ms. Before reconsidering width, isolate the synthetic
-winner change against a fixed-history numerical reference.
+41.84 to 50.61 ms. [Fixed-history controls](../benchmarks/qwen4-qualification.md#fixed-history-width-sensitivity)
+show chunk sensitivity even without FP8. Do not tune precision to one
+synthetic winner. Before reconsidering width, compare longer natural
+answers and fixed-history scores at both widths.
 Require longer natural continuations and pressure recovery before a
 serving decision; 100 ms spacing now lands near peer completion.
 Keep the divergent synthetic prompt as a diagnostic.
