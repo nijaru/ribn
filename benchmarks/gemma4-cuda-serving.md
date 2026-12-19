@@ -536,6 +536,51 @@ scorer both passed 147 rows with no decision changes (largest absolute
 KL difference 1.49 × 10⁻⁷ or less). This is a host arithmetic check, not
 a device rerun. It does not explain the batch-dependent disagreements.
 
+### FP16 staging feasibility, host only (2026-12-19)
+
+At `b041f72`, test whether FP16's three extra fraction bits could reduce
+activation error without a second projection. Scan all 344 matrices used
+by the E4B text projections, counting the tied vocabulary head once and
+excluding unused sharing-layer K/V weights and the PLE lookup table.
+Direct BF16 → FP16 conversion changed 942,263 of 4,643,880,960 values,
+including 5,587 rounded to zero. Every matrix changed.
+
+For each matrix with maximum absolute value M, multiply by the largest
+power of two no greater than `65504 / M`, round to FP16 and compare after
+undoing the scale. This preserves 333 matrices exactly, including 210 of
+217 owner projections (93.0% of owner weight elements). The remaining 11
+matrices each lose one value. Even per-output-row scaling leaves four
+exceptions. The exact matrices rely on preserving FP16 subnormals.
+
+Reuse the 434 [captured projection inputs](#projection-rounding-versus-accumulation-2026-12-13)
+from `56f88690` and `571cc881`. Recompute FP64 products with the original
+weights and check against the archived unrounded-input reference (relative
+L2 below 1e-7). With weights unchanged, rounding activations to FP16 rather
+than BF16 reduced local error on every row, by about 8× at the median.
+Absolute inputs peaked at 657.56; 129 nonzero inputs rounded to zero.
+This sample does not establish safe range on unseen requests.
+
+For an end-to-end sensitivity check, run the seven teacher-forced histories
+as individual cold prefills through the Rust CPU model with BF16 KV and
+Apple Accelerate SGEMM replacing scalar projections. Round only the 217
+owner inputs, not the one-row tail. Keep the original weights expanded to
+FP32 in every run: this models activation rounding, **not** scaled hardware
+GEMM. Score against the archived scalar CPU rows, not against SGEMM.
+
+| Owner input rounding | CPU winners / 7 | KL < 0.001 / 7 | Worst KL |
+| --- | ---: | ---: | ---: |
+| None | 7 | 5 | 0.005357 |
+| BF16 | 6 | 4 | 0.026341 |
+| FP16 where weights scale exactly, otherwise BF16 | 6 | 4 | 0.005954 |
+| FP16 everywhere, ideal unchanged weights | 7 | 6 | 0.001051 |
+
+The mixed policy changed `5729789b` from 1183 to stop. Even the idealized
+FP16 path missed KL there. The unrounded control itself missed twice, so
+do not rank precision by these seven winners alone. Do not promote the
+mixed policy or infer batch invariance from lower local error. A device
+study would still need a weight representation, activation range checks,
+width comparisons and a measured cost. No CUDA execution in this study.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
