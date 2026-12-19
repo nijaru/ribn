@@ -40,18 +40,14 @@ __device__ void hc_store(int i, float dot, BF *lo, float *inject) {
     else inject[i - 256] = 2.f / denom;
 }
 
-// A half-warp owns 16 splits. Fold their totals into four partial
-// sums in the original order, then combine those partials pairwise.
-template<int Groups>
-__device__ float split16_dot(const Byte *bank, const Q8 *q) {
-    static_assert(Groups == 64 || Groups == 256);
-    constexpr int span = Groups / 16;
+// GDN rates: one half-warp per output, four groups per split.
+__device__ float rate_split_dot(const Byte *bank, const Q8 *q) {
     int split = threadIdx.x % 16;
-    float lanes[4] = {};
-#pragma unroll 4
-    for (int j = 0; j < span; ++j) {
-        int t = split * span + j;
-        lanes[j % 4] = packed_q8_accumulate(bank + t * 34, q[t], lanes[j % 4]);
+    float lanes[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int t = split * 4 + j;
+        lanes[j] = packed_q8_accumulate(bank + t * 34, q[t], 0.f);
     }
     float sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
     float partial = 0;
@@ -65,10 +61,45 @@ __device__ float split16_dot(const Byte *bank, const Q8 *q) {
     return rounded((p[0] + p[1]) + (p[2] + p[3]));
 }
 
+__device__ int hc_dot(const Byte *b, const Q8 &q) {
+    int dot = 0;
+#pragma unroll
+    for (int j = 4 * (threadIdx.x % 4); j < 32; j += 16) {
+        int w, x;
+        memcpy(&w, b + 2 + j, 4);
+        memcpy(&x, q.values + j, 4);
+        dot = __dp4a(w, x, dot);
+    }
+    dot += __shfl_xor_sync(0xffffffff, dot, 2, 4);
+    return dot + __shfl_xor_sync(0xffffffff, dot, 1, 4);
+}
+
+// One block per output. The 16 splits each have four ordered FMA
+// chains. Parallelize the integer dot within a chain, not its FP32 sum.
 extern "C" __global__ void q4_hc_down_split(const Byte *bank, const Q8 *q, BF *lo, float *inject) {
-    int i = blockIdx.x * 2 + threadIdx.x / 16, row = blockIdx.y;
-    float dot = split16_dot<256>(bank + i * 256 * 34, q + row * 256);
-    if (threadIdx.x % 16 == 0) hc_store(i, dot, lo + row * 256, inject + row * 4);
+    int i = blockIdx.x, row = blockIdx.y;
+    bank += i * 256 * 34;
+    q += row * 256;
+    int split = threadIdx.x / 16;
+    float acc = 0;
+#pragma unroll
+    for (int j = 0; j < 16; j += 4) {
+        int t = split * 16 + (threadIdx.x / 4) % 4 + j;
+        const Byte *b = bank + t * 34;
+        int dot = hc_dot(b, q[t]);
+        acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+    }
+    acc += __shfl_xor_sync(0xffffffff, acc, 4);
+    acc += __shfl_xor_sync(0xffffffff, acc, 8);
+    __shared__ float parts[16];
+    if (!(threadIdx.x % 16)) parts[split] = acc;
+    __syncthreads();
+    if (!threadIdx.x) {
+        float p[4] = {};
+#pragma unroll
+        for (int j = 0; j < 16; ++j) p[j % 4] += parts[j];
+        hc_store(i, rounded((p[0] + p[1]) + (p[2] + p[3])), lo + row * 256, inject + row * 4);
+    }
 }
 
 // Unsplit rows use four ordered FP32 chains per output. Each quartet
@@ -83,16 +114,7 @@ extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, flo
 #pragma unroll 4
     for (int t = lane / 4; t < 256; t += 4) {
         const Byte *b = bank + t * 34;
-        int dot = 0;
-#pragma unroll
-        for (int j = 4 * (lane % 4); j < 32; j += 16) {
-            int w, x;
-            memcpy(&w, b + 2 + j, 4);
-            memcpy(&x, q[t].values + j, 4);
-            dot = __dp4a(w, x, dot);
-        }
-        dot += __shfl_xor_sync(0xffffffff, dot, 2, 4);
-        dot += __shfl_xor_sync(0xffffffff, dot, 1, 4);
+        int dot = hc_dot(b, q[t]);
         acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
     }
     float sum = acc;
@@ -338,7 +360,7 @@ extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const flo
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / width;
     bank += i * 64 * 34;
     q += row * 64;
-    float dot = split ? split16_dot<64>(bank, q) : quartet_dot<64>(bank, q);
+    float dot = split ? rate_split_dot(bank, q) : quartet_dot<64>(bank, q);
     if (threadIdx.x % width != 0) return;
     if (i < 32) {
         beta[row * 32 + i] = 1.f / (1.f + expf(-dot));

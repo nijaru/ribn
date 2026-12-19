@@ -119,7 +119,9 @@ prefill gap at equal chunk width and about 5.8 ms/token against eager
 decode. [Stream timing](../benchmarks/qwen4-execution.md#decode-attribution)
 puts about 9 ms before the head and only 0.10 ms in the drained download.
 [Preparing Q5_K at load](../benchmarks/qwen4-qualification.md#prepared-gdn-inputs)
-reached 105 chat tokens/s and 240 ms at 225 tokens. [Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
+reached 105 chat tokens/s and 240 ms at 225 tokens. [Parallel branch reduction](../benchmarks/qwen4-execution.md#parallel-branch-reduction)
+raised decode to 114–115 tokens/s with unchanged full-logit controls.
+[Native 64-row FP8](../benchmarks/qwen4-qualification.md#native-64-row-dense-fp8)
 matched the one-shot oracle and reached 196 ms in an experimental server,
 but two-lane peer gaps rose from 42 to 62–66 ms at 50 ms spacing. It also
 changes the synthetic winner. Keep serving at 32. [Split expert grouping](../benchmarks/qwen4-qualification.md#wide-grouped-dispatch)
