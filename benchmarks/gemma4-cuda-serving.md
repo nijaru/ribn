@@ -888,6 +888,56 @@ the timer on every step. All rows matched the event control exactly.
 Neither change advanced to endpoint, CPU parity or recovery qualification.
 Keep the joint grid and original dispatch.
 
+### Full-block BF16 value accumulation (2026-12-18)
+
+At `4dfd282` on the RTX 4090, distribute each value row over all 128
+threads rather than assigning eight channels each to 32 or 64 threads.
+For aligned BF16 KV, specialize the head dimension to 256 or 512 and
+accumulate two or four adjacent channels per thread in FP32. Unroll the
+position loop by eight, skipping zero weights. Preserve position order,
+128-position chunks, QK arithmetic, rescaling, split count and merge.
+Keep the original kernel body as the fallback for other inputs.
+
+Repeat the [mixed replay](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+in fresh processes. Each pair below averages summed time over 359 mixed
+steps. All 5,089 sampled IDs and 125 full logit rows from 11 checked
+steps matched. In the first series run production, specialization alone,
+full block, then reverse; use ABBA for each subsequent comparison.
+
+| Variant | Production / trial (s) | Reduction |
+| --- | ---: | ---: |
+| Fixed head dimensions alone, no fallback | 9.906 / 10.055 | −1.5% |
+| Full block, fixed dimensions, no fallback | 9.906 / 9.477 | 4.3% |
+| Dynamic dimensions, second pair offset by 128 threads | 9.885 / 10.067 | −1.8% |
+| Full block, fixed dimensions with fallback | 9.899 / 9.254 | 6.5% |
+
+These are different compiled kernels, not evidence that executing a
+fallback saves time. Only the last variant advanced. Repeat the saved
+arrivals with fresh servers, concurrency 32, context 1,024, 128 warmups
+and 480 offers at 48/s in ABBA order. Deadline passes were 462, 469,
+468, 461; median per-request mean gaps were 22.95, 20.23, 20.26, 23.08 ms.
+All four runs had identical per-question EM and token F1, including the
+same six losses and two gains against archived vLLM.
+
+Then run the full ascending sweep once per server (production → trial).
+Score only paired completions against the pinned SQuAD labels.
+
+| Offers/s | Deadline passes / 480 | Median TTFT (ms) | Median mean gap (ms) | Paired | F1 losses / gains |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 479 → 479 | 28.54 → 27.16 | 13.43 → 12.28 | 480 | 1 / 0 |
+| 32 | 476 → 478 | 33.33 → 30.56 | 17.68 → 15.61 | 480 | 0 / 0 |
+| 48 | 462 → 469 | 43.16 → 39.85 | 23.00 → 20.32 | 480 | 0 / 0 |
+| 64 | 449 → 458 | 53.25 → 48.25 | 28.34 → 25.19 | 469 | 1 / 0 |
+
+At 16/s `572fdc34a23a5019007fca93` continued after “Edinburgh Pentlands”
+(F1 1/5 → 2/19); at 64/s `572836732ca10214002da0dc` continued after
+“beginning in 1991” (1/2 → 2/11). Neither changed EM. At 64/s 471 → 476
+completed, so coverage was also incomplete. The live histories do not
+isolate attention arithmetic from scheduling-dependent projection shapes.
+Do not promote: replay those two stop decisions at fixed histories and
+batch shapes before revisiting the speedup. No separate CPU parity,
+longer arrivals or cancellation/recovery qualification for this trial.
+
 ### Owner projection casts and cuBLAS (2026-12-13)
 
 At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
