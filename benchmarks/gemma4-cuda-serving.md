@@ -1387,6 +1387,14 @@ therefore not resolve every observed F1 loss. This tests one decision,
 not the rest of a free-running response. Keep CPU parity and paired live
 quality separate; do not change stopping policy to fit these questions.
 
+Re-auditing exact answer text found two additional changes with identical
+EM and F1. At 48/s both controls said “Ogedei's grandson” and both
+candidates added “Kaidu” (`572867d7`). The re-encoded prompt and shorter
+answer match all 211 IDs of [request 1552](#fixed-residual-projection-cost-on-mixed-plans-2026-12-19);
+the next token in the longer answer is 13581. This connects a live text
+change to a known sensitive history, not to a particular kernel. At 64/s
+only the second control added a final period on `57273d8b`.
+
 ### Batched GEMV shuffle screen (2026-12-13)
 
 In a disposable build, replace the shared-memory reduction in
@@ -1630,6 +1638,13 @@ not randomized contemporaneous comparisons.
   a Doctor Who F1 drop from 1/2 to 2/11 in both pairs. This reproduces the
   earlier full-block loss without the full-block kernel. Even disjoint score
   ranges across two runs per group can reflect a change between sweeps.
+
+`text_changes` lists paired question IDs whose decoded response text
+changed, before answer normalization. Across repeats, `text_differences`
+covers only questions completed in every run. It reports variation within
+each group and whether the two sets of answers are `disjoint`. This can
+catch changes even when every paired score agrees. It is not a token-ID
+comparison and does not change `quality_sample_pass`.
 
 Use contemporaneous controls for decisions. Historical disagreement is a
 reason to investigate, not a reason to waive coverage or infer a kernel bug.

@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from gemma4_arrivals import audit, compare, compare_repeats, payload
+from gemma4_arrivals import Answer, audit, compare, compare_repeats, payload
 
 
 def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0):
@@ -58,16 +58,18 @@ class GemmaArrivals(unittest.TestCase):
 
     def test_partial_pair_is_not_quality_acceptance(self):
         result, answers = self.score(ledger())
-        self.assertEqual(answers["q"], (True, 1, 3))
+        self.assertEqual(answers["q"], Answer(True, 1, 3, "yes"))
         self.assertEqual(result["client_refused"], 1)
         self.assertEqual(result["passes"], 1)
         self.assertAlmostEqual(result["goodput_hz"], 1 / 1.1)
         self.assertFalse(compare(answers, answers, 2)["quality_sample_pass"])
         self.assertTrue(compare(answers, answers, 1)["quality_sample_pass"])
-        self.assertEqual(compare(answers, {"q": (True, 0, 3)}, 1)["losses"], ["q"])
+        self.assertEqual(
+            compare(answers, {"q": Answer(True, 0, 3, "yes")}, 1)["losses"], ["q"]
+        )
 
     def test_missing_scores_bound_the_offered_cohort(self):
-        yes, partial = (True, 1, 3), (False, 0.5, 2)
+        yes, partial = Answer(True, 1, 3, "yes"), Answer(False, 0.5, 2, "partial")
         result = compare({"a": yes, "b": partial}, {"a": partial, "c": yes}, 4)
         self.assertEqual(result["baseline_only"], ["b"])
         self.assertEqual(result["candidate_only"], ["c"])
@@ -82,7 +84,7 @@ class GemmaArrivals(unittest.TestCase):
             compare({"a": yes}, {"b": yes}, 1)
 
     def test_control_variation_does_not_excuse_a_scheduled_loss(self):
-        yes, partial = (True, 1, 3), (False, 0.5, 2)
+        yes, partial = Answer(True, 1, 3, "yes"), Answer(False, 0.5, 2, "partial")
         first = {"q": partial, "r": yes}
         second = {"q": yes, "r": yes}
         candidate = {"q": partial, "r": partial}
@@ -99,11 +101,14 @@ class GemmaArrivals(unittest.TestCase):
         self.assertTrue(changes["r"]["f1"]["below_all_controls"])
 
     def test_repeat_keeps_partial_losses_and_counts_questions_once(self):
-        yes = {"q": (True, 1, 3)}
-        no = {"q": (False, 0, 2)}
+        yes = {"q": Answer(True, 1, 3, "yes")}
+        no = {"q": Answer(False, 0, 2, "no")}
         result = compare_repeats([(yes, no), ({}, no)], {"q": 0})
         self.assertEqual(result["pairs"][0]["losses"], ["q"])
         self.assertEqual(result["missing_in_any_run"], ["q"])
+        self.assertEqual(result["text_differences"], {})
+        self.assertEqual(result["pairs"][0]["text_changes"], ["q"])
+        self.assertEqual(result["pairs"][1]["text_changes"], [])
         self.assertEqual(result["score_differences"], {})
         self.assertFalse(result["quality_sample_pass"])
         result = compare_repeats([(no, yes), (no, yes)], {"q": 0})
@@ -112,6 +117,34 @@ class GemmaArrivals(unittest.TestCase):
         self.assertTrue(result["score_differences"]["q"]["em"]["above_all_controls"])
         with self.assertRaisesRegex(ValueError, "unexpected question"):
             compare_repeats([(no, yes), (no, yes)], {"r": 0})
+
+    def test_text_drift_is_independent_of_quality_and_usage(self):
+        original = {"q": Answer(True, 1, 3, "yes")}
+        changed = {"q": Answer(True, 1, 3, "Yes!")}
+        same = {"q": Answer(True, 1, 2, "yes")}
+        result = compare_repeats([(original, changed), (same, changed)], {"q": 0})
+        self.assertTrue(result["quality_sample_pass"])
+        self.assertEqual(result["score_differences"], {})
+        self.assertEqual(result["pairs"][0]["text_changes"], ["q"])
+        self.assertEqual(
+            result["text_differences"]["q"],
+            {
+                "control_varies": False,
+                "candidate_varies": False,
+                "disjoint": True,
+            },
+        )
+        result = compare_repeats([(original, same), (changed, changed)], {"q": 0})
+        self.assertEqual(result["pairs"][0]["text_changes"], [])
+        self.assertEqual(result["pairs"][1]["text_changes"], [])
+        self.assertEqual(
+            result["text_differences"]["q"],
+            {
+                "control_varies": True,
+                "candidate_varies": True,
+                "disjoint": False,
+            },
+        )
 
     def test_joint_limits_include_dispatch_and_require_defined_itl(self):
         for data in (
