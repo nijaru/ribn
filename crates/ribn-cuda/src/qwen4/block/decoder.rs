@@ -305,24 +305,15 @@ impl Blocks<'_> {
         unsafe {
             launch!(
                 self,
-                norm,
+                hc_prepare,
                 4,
                 1,
                 256,
                 last,
                 &w.norm,
                 &1i32,
-                &mut self.normalized
-            );
-            launch!(
-                self,
-                quantize,
-                256,
-                1,
-                32,
-                &self.normalized,
-                &mut self.q,
-                &0i32
+                &mut self.normalized,
+                &mut self.q
             );
             launch!(
                 self,

@@ -93,8 +93,10 @@ impl<'a> Gdn<'a> {
 struct Kernels {
     quantize: CudaFunction,
     norm: CudaFunction,
+    hc_prepare: CudaFunction,
     down: CudaFunction,
     down_split: CudaFunction,
+    mix_one: CudaFunction,
     mix: CudaFunction,
     input: CudaFunction,
     input_single: CudaFunction,
@@ -124,8 +126,10 @@ impl Kernels {
         Ok(Self {
             quantize: get("q4_quantize")?,
             norm: get("q4_hc_norm")?,
+            hc_prepare: get("q4_hc_prepare")?,
             down: get("q4_hc_down")?,
             down_split: get("q4_hc_down_split")?,
+            mix_one: get("q4_mix_one")?,
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
             input_single: get("q4_gdn_input_single")?,
@@ -434,28 +438,20 @@ impl<'a> Blocks<'a> {
         };
         // SAFETY: four 2048-channel branches per row, validated packed banks.
         // Each quantization writes at most 256 groups per row. Only 260
-        // threads write down results: 256 BF16 channels and four FP32 logits.
+        // outputs are written: 256 BF16 channels and four FP32 logits.
+        // Single-row mix covers 2048 channels with four warps per CTA.
         unsafe {
             launch!(
                 self,
-                norm,
+                hc_prepare,
                 rows * 4,
                 1,
                 256,
                 state,
                 &w.norm,
                 &i32::from(ffn || layer > 1),
-                &mut self.normalized
-            );
-            launch!(
-                self,
-                quantize,
-                rows * 256,
-                1,
-                32,
-                &self.normalized,
-                &mut self.q,
-                &0i32
+                &mut self.normalized,
+                &mut self.q
             );
             if split != 0 {
                 // One block per output: 256 branch values and four injection weights.
@@ -493,6 +489,20 @@ impl<'a> Blocks<'a> {
                 &mut self.q,
                 &0i32
             );
+            if rows == 1 {
+                launch!(
+                    self,
+                    mix_one,
+                    512,
+                    1,
+                    128,
+                    &w.up,
+                    &self.q,
+                    &self.normalized,
+                    &mut self.mixed
+                );
+                return Ok(());
+            }
             launch!(
                 self,
                 mix,

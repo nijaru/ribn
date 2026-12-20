@@ -558,6 +558,31 @@ sparse prefill, replay boundary, wide decoder and four engine tests
 passed. This closes most of the measured length penalty, not the
 short-context gap.
 
+### Branch preparation and single-row mixing
+
+At `1385ac7`, each of 80 layer mixers and the final head launched
+normalization followed by Q8 quantization. Keep the BF16 write for the
+later gate, but let each quartet quantize its 32 rounded values directly.
+The PLE calls still need only BF16 and keep a separate kernel entry.
+For a single row, give one warp to each channel, eight lanes per Q6_K
+branch. Reuse the vocabulary integer dot helper and retain the ordered
+FP32 accumulation and pairwise branch sum. Multiple rows still use MMA.
+Neither change needs additional storage.
+
+Using the [count protocol](#integrated-single-lane-replay), run baseline,
+fused normalization, single-row mixer and both, then reverse. Warm process
+medians in tokens/s were 164.17 / 163.40, 166.91 / 166.32, 167.99 / 167.94
+and 171.01 / 170.55 respectively. An initial scratch build changed the
+normalization ABI without updating PLE and crashed. Discard that run and
+a failed rebuild that reused binaries; the four builds above had distinct
+executable hashes.
+
+Repeat baseline and integrated builds in forward/reverse order. Decode
+rose from 164.83 / 164.22 to 170.21 / 170.65 tokens/s; completion fell
+from 429.56 / 431.20 to 417.17 / 416.42 ms. First text was 47.28 / 47.51
+versus 47.05 / 46.97 ms. The separate 232-row score hash, five decoder
+checks from the parallel split gate and all four engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

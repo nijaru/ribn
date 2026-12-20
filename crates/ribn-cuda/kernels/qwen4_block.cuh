@@ -4,7 +4,7 @@
 namespace qwen4 {
 // One CTA per branch. The standalone embedding normalization and fused
 // residual normalization have different cross-warp reduction orders.
-extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int fused, BF *out) {
+__device__ __forceinline__ void hc_norm(const BF *state, const float *weight, int fused, BF *out, Q8 *q) {
     __shared__ float sums[8];
     int tid = threadIdx.x, index = blockIdx.x * Hidden + tid * 8;
     float x[8], sum = 0;
@@ -29,8 +29,33 @@ extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int 
     }
     __syncthreads();
 #pragma unroll
-    for (int j = 0; j < 8; ++j)
-        out[index+j] = __float2bfloat16_rn(x[j] * sums[0] * weight[index % 8192 + j]);
+    for (int j = 0; j < 8; ++j) {
+        BF y = __float2bfloat16_rn(x[j] * sums[0] * weight[index % 8192 + j]);
+        out[index+j] = y;
+        x[j] = float(y);
+    }
+    // PLE needs only BF16. For branch projections, each quartet
+    // quantizes its 32 rounded values before they leave registers.
+    if (!q) return;
+    float m = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) m = fmaxf(m, fabsf(x[j]));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+    if (!(tid % 4)) q[index / 32].scale = m * (1.f / 127.f);
+    float inv = m == 0 ? 0 : 127.f / m;
+    int8_t bytes[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) bytes[j] = quantized_byte(x[j], m, inv);
+    memcpy(q[index / 32].values + index % 32, bytes, 8);
+}
+
+extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int fused, BF *out) {
+    hc_norm(state, weight, fused, out, nullptr);
+}
+
+extern "C" __global__ void q4_hc_prepare(const BF *state, const float *weight, int fused, BF *out, Q8 *q) {
+    hc_norm(state, weight, fused, out, q);
 }
 
 __device__ void hc_store(int i, float dot, BF *lo, float *inject) {
@@ -127,6 +152,21 @@ __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
     float a = half_round(fp16(b + 208) * int8_t(b[192 + 2*g]));
     float c = half_round(fp16(b + 208) * int8_t(b[193 + 2*g]));
     return fmaf(q[g].scale, fmaf(a, float(lo), c * hi), acc);
+}
+
+// One warp per channel, eight lanes per branch. Keep the same
+// (0 + 1) + (2 + 3) order as the multi-row MMA path.
+extern "C" __global__ void q4_mix_one(const Byte *up, const Q8 *q, const BF *norm, BF *out) {
+    int channel = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    int index = (threadIdx.x % 32 / 8) * Hidden + channel;
+    float acc = 0;
+#pragma unroll
+    for (int g = 0; g < 8; ++g) acc = q6_accumulate(up + index * 210, q, g, acc);
+    float gate = 1.f / (1.f + expf(-rounded(acc)));
+    float v = __fmul_rn(float(norm[index]), gate);
+    v += __shfl_xor_sync(0xffffffff, v, 8);
+    v += __shfl_xor_sync(0xffffffff, v, 16);
+    if (!(threadIdx.x % 32)) out[channel] = __float2bfloat16_rn(v * 0.25f);
 }
 
 // A warp multiplies 16 tokens by the four branches of two channels.

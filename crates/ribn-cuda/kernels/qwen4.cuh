@@ -56,6 +56,11 @@ __device__ float rounded(float x) { return __bfloat162float(__float2bfloat16_rn(
 
 static_assert(sizeof(Q8) == 36);
 
+__device__ int8_t quantized_byte(float x, float m, float inv) {
+    float v = isfinite(inv) ? x * inv : (x / m) * 127.f;
+    return max(-127, min(127, __float2int_rn(v)));
+}
+
 extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
     int lane = threadIdx.x, group = blockIdx.x;
     float x = __bfloat162float(input[group * 32 + lane]);
@@ -65,8 +70,7 @@ extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
     if (!lane)
         q[group].scale = m * (1.f / 127.f);
     float inv = m == 0 ? 0 : (decode ? 127.f * __frcp_rn(m) : 127.f / m);
-    float v = isfinite(inv) ? x * inv : (x / m) * 127.f;
-    q[group].values[lane] = max(-127, min(127, __float2int_rn(v)));
+    q[group].values[lane] = quantized_byte(x, m, inv);
 }
 
 // One warp per output row. Each block uses four accumulators, split by
