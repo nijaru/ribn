@@ -787,6 +787,33 @@ Keep one lane by default. Two lanes saved the long request 206 ms but
 delayed count by 748 ms. This paired probe does not measure sustained
 goodput, cancellation recovery or answer quality.
 
+### Delivery prefill attribution
+
+At `925944a` on the same 4090, run only delivery nine times per fresh
+server, stock / instrumented / stock. All 27 returned `Friday` (225 in,
+one out). Discard request one. Median first text was 111.00 / 117.05 /
+111.28 ms. Use the probe to rank work, not as a stock latency breakdown.
+
+Read `%globaltimer` in thread zero of block zero at entry to each named
+`q4_*` kernel. Charge until the next marker, ending at vocabulary entry.
+Print the previous bins on the next request, so warm requests 2–8 have
+complete intervals. Their median span was 113.33 ms. Intervals include
+launch gaps and any intervening unmarked work, notably vendor GEMMs after
+`q4_fp8_input`. They do not isolate kernel execution or explain stalls.
+
+| Marker | Calls/request | Median accumulated ms |
+| --- | ---: | ---: |
+| Expert gate tiles / singles | 40 / 40 | 23.11 / 5.04 |
+| Expert down tiles / singles | 40 / 40 | 9.70 / 4.46 |
+| Scan prepare / apply | 240 / 240 | 19.28 / 12.41 |
+| HC down / mix | 80 / 80 | 19.57 / 5.08 |
+| FP8 input through projection | 230 | 3.90 |
+
+The largest group is routed expert work. HC down is a separate candidate:
+its 225 rows read the same Q8 bank independently. Test row reuse without
+changing the 16-lane dot order, then compare uninstrumented delivery and
+full logits before promotion.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
