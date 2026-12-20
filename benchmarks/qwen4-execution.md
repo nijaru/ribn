@@ -378,6 +378,78 @@ guarantee. The [current serving schedule](qwen4-qualification.md#current-serving
 uses 256; broader fixed-history quality and longer mixed-load checks
 remain open.
 
+## Decode replay on the RTX 4090
+
+At `30fd4cd` separate host submission from completed work before changing
+execution ownership. These are disposable release builds, not enabled paths.
+
+### Fixed-position control
+
+Prepare two dense histories from IDs `100 + (197*i + i/19) % 30000`
+(integer division), using 256-row chunks. Stage token 760 once. Capture
+from the embedding fan-out after upload through the vocabulary head.
+Before each repeat restore the GDN matrices and convolution histories,
+PLE history and suffix, and position from the untouched history. The KV
+prefix stays immutable and the next append overwrites the same slot.
+Clear logits and synchronize before starting the host clock. Record
+submission, then synchronize for completion. Outside timing, compare
+every FP32 score bitwise with a normal eager step at that position.
+
+Capturing the entire call failed with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED`.
+Starting after host staging with cudarc event tracking still on failed
+with `CUDA_ERROR_STREAM_CAPTURE_ISOLATION`. In the single-stream probe
+only, disable tracking before allocation. Instantiate and upload once
+per position, then run eager, replay, replay, eager 11 times. Discard the
+first quartet. Run tracked eager separately for 44 calls, dropping four.
+All compared rows matched. Median submission / completion in ms:
+
+| Prior tokens | Tracked eager | Untracked eager | Untracked replay |
+| ---: | ---: | ---: | ---: |
+| 42 | 2.044 / 6.499 | 0.913 / 6.343 | 0.003 / 5.616 |
+| 225 | 2.043 / 7.162 | 0.917 / 6.983 | 0.003 / 6.267 |
+| 512 | 2.030 / 6.776 | 0.918 / 6.610 | 0.003 / 5.884 |
+| 1,536 | 2.029 / 7.530 | 0.939 / 7.364 | 0.004 / 6.638 |
+
+Capture through synchronized upload cost 1.23–2.85 ms. Replay saved
+0.72–0.73 ms over untracked eager, not the full host submission time.
+Fixed positions do not establish correct execution across steps.
+
+### Changing positions over HTTP
+
+For a single dense lane leave the first four layers eager. In the first
+attention preparation write the current KV position to one device scalar.
+Later rotary and short attention kernels read that position and its
+inclusive key count. Capture the remaining 36 layers and head on the
+first emitting single-token step through 256 visible keys. Keep the
+graph with that request's history; launch it on the same stream with
+fixed branch and logit addresses. Run longer attention eagerly. Keep
+full score download, finite checks, host sampling and synchronization.
+
+Run the count case in `qwen4_chat_compare.py` six times per fresh server,
+discard the first and check the complete 64-token text. Include graph setup in request
+time. Run untracked, replay, unchanged, then reverse. Process medians:
+
+| Single lane | TTFT, ms | Decode, tokens/s | Completion, ms |
+| --- | ---: | ---: | ---: |
+| Unchanged | 47.23 / 47.22 | 142.81 / 143.59 | 488.39 / 485.90 |
+| Untracked eager | 47.00 / 46.92 | 146.45 / 147.16 | 477.19 / 475.00 |
+| Untracked replay | 47.39 / 47.59 | 164.26 / 164.35 | 430.94 / 430.79 |
+
+A separate instrumented comparison used the same synthetic ID formula
+with (prompt, output cap) pairs (1,10), (42,64), (225,48), (255,8),
+(256,9), (257,7), (512,12), (1536,10), (42,64). A scratch baseline
+process crashed before emitting scores after restoring an archive over
+a prior kernel build. Rebuild both the CUDA module and host bindings
+before comparing; do not reuse artifacts across kernel ABI changes.
+The rebuilt runs matched all 232 emitted vocabulary rows byte for byte
+(SHA-256 `98d716781f2bd6ac8b5b8dd3b140ee248f2c239cd05747375b290e53f1e1f3f1`).
+
+This justifies a replay implementation, not a global change to event
+tracking. Bind replay to an exclusive stream and stable buffers. Account
+for graph memory, handle failed capture and retirement, and test cancellation,
+slot replacement and independent histories before enabling it. This probe
+neither replays paired or indexed decode nor reaches 200 tokens/s.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
