@@ -168,8 +168,10 @@ reduced delivery to 108 ms. [Parallel scan preparation](../benchmarks/qwen4-exec
 reduced it to 96 ms without changing carry order. The [updated profile](../benchmarks/qwen4-execution.md#delivery-after-parallel-scan)
 puts routed projections first in aggregate and HC down first individually.
 [Aligned Q8 reads](../benchmarks/qwen4-execution.md#packed-q8-quartet-loads)
-brought delivery to 87 ms and count to 204 tokens/s. Target remaining
-routed projection costs without changing chunk policy.
+brought delivery to 87 ms and count to 204 tokens/s.
+[Routed Q4_K down](../benchmarks/qwen4-execution.md#routed-q4_k-down-projection)
+reduced delivery to 82 ms. Recheck long overlap and peer gaps against
+the fixed arrival schedule before reconsidering lane policy.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

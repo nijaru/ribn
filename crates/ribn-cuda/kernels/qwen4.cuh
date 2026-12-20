@@ -357,6 +357,8 @@ extern "C" __global__ void q4_gate_tiles(const Byte *gate, const Byte *up, const
 // Adjacent Q4_K groups share the low and high nibbles of 32 bytes.
 // A quartet reduces their integer dots and sums, then lane zero stores
 // the result of the original ordered scale/minimum FMAs.
+// Direct and tiled loads start at word-aligned bank and Q8 bases.
+// The 144-byte block, 16-byte header and 36-byte Q8 stride preserve it.
 __device__ void direct_down(const Byte *bank, const Byte *ids,
                             const Q8 *q, BF *result, int slot) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
@@ -369,11 +371,11 @@ __device__ void direct_down(const Byte *bank, const Byte *ids,
 #pragma unroll
         for (int i = (threadIdx.x % 4) * 4; i < 32; i += 16) {
             unsigned packed;
-            memcpy(&packed, b + 16 + 32 * ((t % 8) / 2) + i, 4);
+            memcpy(&packed, __builtin_assume_aligned(b + 16 + 32 * ((t % 8) / 2) + i, 4), 4);
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 int values;
-                memcpy(&values, q[t + j].values + i, 4);
+                memcpy(&values, __builtin_assume_aligned(q[t + j].values + i, 4), 4);
                 int codes = (packed >> (4 * j)) & 0x0f0f0f0f;
                 sums[j] = __dp4a(0x01010101, values, sums[j]);
                 dots[j] = __dp4a(codes, values, dots[j]);
@@ -419,7 +421,8 @@ extern "C" __global__ void q4_down_tiles(const Byte *bank, const Byte *ids, cons
     // Unlike gate/up, each rank has its own quantized activation row.
     q += slots[min(group, tile.count - 1)] * 16;
     float acc[4] = {};
-#pragma unroll 2
+    // Unroll the eight groups sharing one Q4_K header.
+#pragma unroll 8
     for (int t = 0; t < 16; ++t) {
         int g = t % 8, a[4], b[2], dot[4], sum[4];
         float scale[2], offset[2];
@@ -433,10 +436,11 @@ extern "C" __global__ void q4_down_tiles(const Byte *bank, const Byte *ids, cons
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 unsigned packed;
-                memcpy(&packed, w + 16 + 32 * (g / 2) + 16 * h + p * 4, 4);
+                const Byte *codes = w + 16 + 32 * (g / 2) + 16 * h + p * 4;
+                memcpy(&packed, __builtin_assume_aligned(codes, 4), 4);
                 a[i + 2 * h] = (packed >> (4 * (g % 2))) & 0x0f0f0f0f;
             }
-            memcpy(&b[i], q[t].values + 16 * i + p * 4, 4);
+            memcpy(&b[i], __builtin_assume_aligned(q[t].values + 16 * i + p * 4, 4), 4);
         }
         constexpr int ones[4] = {0x01010101, 0x01010101, 0x01010101, 0x01010101};
         mma_s8_16x8x32(dot, a, b);

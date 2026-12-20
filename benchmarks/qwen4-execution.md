@@ -924,6 +924,30 @@ full-logit hash and host greedy selections matched. Joint ranks, grouped
 routes, five decoder tests and four engine tests passed. The end-to-end
 gain cannot be attributed to HC down alone.
 
+### Routed Q4_K down projection
+
+At `0b9afdd` align packed and activation reads in direct and tiled
+prefill down projections. Tensor starts are word-aligned, as are the
+144-byte Q4_K stride, 16-byte payload offset, 36-byte Q8 stride and
+all lane offsets. Unroll the eight groups of one Q4_K block in the
+tiled kernel without changing the order of scale and minimum FMAs.
+
+Screen delivery in stock, aligned, aligned plus unroll, then reverse
+order. Warm first-text medians were 87.12 / 86.94, 86.74 / 86.80 and
+81.45 / 81.25 ms. Separately bracket the combined variant (82.16 /
+81.54 ms) with unrolling alone (82.42 / 83.13 ms). Keep both changes.
+Repeat the [four-case protocol](#routed-gate-tile-loads) after rebuilding:
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 48.03 / 48.11 | 62.75 / 62.74 | 87.25 / 87.48 | 204.66 / 204.06 |
+| Aligned, unroll eight | 46.15 / 46.11 | 59.26 / 59.43 | 81.74 / 81.69 | 204.65 / 204.04 |
+
+Count first text fell from 39.51 / 39.39 to 36.60 / 36.58 ms.
+All 96 responses matched by case in pieces, usage and finish. The
+232-row full-logit hash and host greedy IDs matched. Joint ranks,
+grouped routes, five decoder tests and four engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
