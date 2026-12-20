@@ -1009,6 +1009,35 @@ no pending frees and all 1,330 or 2,660 pages returned. A final short
 request succeeded after each probe. This tests recovery after drain,
 not cancellation during overload.
 
+### Irregular arrivals and overload cancellation
+
+Repeat [sustained arrivals](#sustained-mixed-arrivals) at `3cb3131`.
+For each first lane-count run use Python `Random(17)`, then seed 29
+for the reverse pass. Draw 59 exponential gaps of rate one per seed.
+Scale cumulative times from zero to 59 times the target mean spacing,
+round to 0.001 ms and reuse across lane counts. Keep prompt order fixed.
+Dispatch lag stayed below 1 ms. Cells show completed requests out of
+60 (long completions out of 12 in parentheses).
+
+| Mean spacing | One lane, seed 17 / 29 | Two lanes, seed 17 / 29 |
+| --- | --- | --- |
+| 200 ms | 51 (11) / 51 (11) | 48 (11) / 51 (11) |
+| 140 ms | 43 (9) / 44 (10) | 40 (10) / 44 (9) |
+| 100 ms | 40 (8) / 39 (7) | 37 (8) / 37 (7) |
+
+All 525 completions met the same thresholds; 195 offers hit slot
+exhaustion. Even 200 ms average spacing no longer admitted every request.
+Short-request p95 worst gaps ranged from 5.3 to 6.6 ms with one lane
+and 17.8 to 86.0 ms with two. Keep one lane. Two traces do not
+establish a capacity limit.
+
+Separately after each wave, start the same disconnect probe, offer two
+short survivors at 5 and 10 ms and a short replacement every 10 ms from
+15 through 215 ms. All 12 bursts saw a rejection before disconnect and
+a successful replacement submitted after disconnect but before either
+survivor finished. Both survivors completed, counters reconciled, every
+page returned and a fresh short request succeeded after drain.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
