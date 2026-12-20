@@ -6,7 +6,7 @@ use super::{
     error,
     sparse::Sparse,
 };
-use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaGraph, CudaSlice, CudaView, LaunchConfig, PushKernelArg, sys};
 use ribn_core::{HostTable, Result, RibnError};
 use ribn_models::arch::qwen4::shard::Shard;
 use std::sync::Arc;
@@ -199,11 +199,68 @@ impl<'a> Decoder<'a> {
                 "wrong Qwen4 logits shape or stream".into(),
             ));
         }
-        let per_sequence = tokens.len() / N;
         // This validates the entire suffix, branch storage and state stream
         // before any layer writes. No per-layer position can drift.
         self.first
             .enqueue_rows(prior.each_mut().map(|h| &mut h.first), tokens, branches)?;
+        self.tail(&mut prior, tokens.len() / N, branches, logits)?;
+        Ok(prior)
+    }
+
+    /// Replay groups 1–9 and the head. The eager first group updates PLE,
+    /// advances the host position and publishes the device position.
+    ///
+    /// # Safety
+    /// Only the single dense runner may call this. A cached graph must have
+    /// been captured with this decoder, history, branch row and logits on
+    /// its exclusive stream. All allocations must outlive the launch.
+    pub(in crate::qwen4) unsafe fn enqueue_replay(
+        &mut self,
+        mut prior: DecoderState,
+        token: u32,
+        branches: &mut CudaSlice<u16>,
+        logits: &mut CudaSlice<f32>,
+        replay: &mut Option<CudaGraph>,
+    ) -> Result<DecoderState> {
+        let stream = self.first.blocks().stream.clone();
+        debug_assert!(prior.position() < super::SHORT_KEYS && self.first.blocks().sparse.is_none());
+        debug_assert_eq!(logits.len(), VOCAB);
+        debug_assert!(Arc::ptr_eq(logits.stream(), &stream));
+        let cached = replay.take();
+        self.first
+            .enqueue_rows([&mut prior.first], &[token], branches)?;
+        let graph = if let Some(graph) = cached {
+            graph
+        } else {
+            stream
+                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(error)?;
+            // Always end capture, including after a failed kernel enqueue.
+            // No eager retry: the first group already mutated this history.
+            let recorded = self.tail(
+                std::array::from_mut(&mut prior),
+                1,
+                branches,
+                Some([logits]),
+            );
+            let graph = stream.end_capture(sys::CUgraphInstantiate_flags(0));
+            recorded?;
+            graph
+                .map_err(error)?
+                .ok_or_else(|| RibnError::Execution("empty Qwen4 decode graph".into()))?
+        };
+        graph.launch().map_err(error)?;
+        *replay = Some(graph);
+        Ok(prior)
+    }
+
+    fn tail<const N: usize>(
+        &mut self,
+        prior: &mut [DecoderState; N],
+        per_sequence: usize,
+        branches: &mut CudaSlice<u16>,
+        logits: Option<[&mut CudaSlice<f32>; N]>,
+    ) -> Result<()> {
         let blocks = self.first.blocks_mut();
         for group in 1..GROUPS {
             for j in 0..3 {
@@ -225,7 +282,7 @@ impl<'a> Decoder<'a> {
             let end = (lane + 1) * (branches.len() / N);
             blocks.head(&self.head, &branches.slice(end - 8192..end), out)?;
         }
-        Ok(prior)
+        Ok(())
     }
 }
 

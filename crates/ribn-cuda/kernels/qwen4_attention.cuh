@@ -64,8 +64,12 @@ __device__ BF prepare_head(float x, const float *weight, int pos) {
 }
 
 extern "C" __global__ void q4_attention_prepare(const BF *raw, const float *qw, const float *kw,
-                                                int start, BF *queries, __nv_fp8_e4m3 *keys,
+                                                int start, int *position, BF *queries, __nv_fp8_e4m3 *keys,
                                                 __nv_fp8_e4m3 *values) {
+    // A negative start consumes the position published by the eager group.
+    // Paired steps publish each lane immediately before its own attention.
+    if (start < 0) start = *position;
+    else if (gridDim.y == 1 && !blockIdx.x && !threadIdx.x) *position = start;
     int h = blockIdx.x, r = blockIdx.y, j = threadIdx.x, pos = start + r;
     raw += r * 9216;
     bool key = h >= 16;
@@ -243,7 +247,8 @@ extern "C" __global__ void q4_attention_sparse(const BF *queries, const BF *raw,
 // Four independent online softmax accumulators, merged in warp order.
 extern "C" __global__ void q4_attention_decode(const BF *queries, const BF *raw,
                                                const __nv_fp8_e4m3 *keys,
-                                               const __nv_fp8_e4m3 *values, int count, BF *out) {
+                                               const __nv_fp8_e4m3 *values, const int *position, BF *out) {
+    int count = *position + 1;
     __shared__ float partial[4][256], peaks[4], masses[4];
     int h = blockIdx.x, tid = threadIdx.x, lane = tid % 32, w = tid / 32;
     float peak = -INFINITY, mass = 0, sums[8] = {}, q[8];

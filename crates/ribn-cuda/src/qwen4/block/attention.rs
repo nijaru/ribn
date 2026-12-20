@@ -181,10 +181,11 @@ impl Blocks<'_> {
         lane: usize,
     ) -> Result<()> {
         let count = start + 1;
+        let short = count as usize <= super::SHORT_KEYS;
         let (kernel, threads, selected) = if start as usize >= LIMIT {
             let index = self.sparse.as_ref().unwrap();
             (&index.attend, 256, Some(&index.indices[group].selected))
-        } else if count <= 256 {
+        } else if short {
             (&self.k.decode, 128, None)
         } else {
             (&self.k.split_decode, 256, None)
@@ -195,8 +196,12 @@ impl Blocks<'_> {
         args.arg(&q)
             .arg(&raw)
             .arg(&history.keys)
-            .arg(&history.values)
-            .arg(&count);
+            .arg(&history.values);
+        if short {
+            args.arg(&self.decode_position);
+        } else {
+            args.arg(&count);
+        }
         if let Some(ids) = selected {
             args.arg(ids);
         }
@@ -258,31 +263,11 @@ impl Blocks<'_> {
         Ok(())
     }
 
-    pub(super) fn attend<const N: usize>(
-        &mut self,
-        group: usize,
-        histories: [(&mut Kv, usize); N],
-        state: &mut CudaSlice<u16>,
-        output: AttentionOutput,
-    ) -> Result<()> {
-        let rows = state.len() / 8192;
-        let layer = group * 4 + 3;
-        let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
-        self.mix(layer, state, rows, split, false)?;
-        if let Some(index) = &mut self.sparse {
-            index.project::<N>(
-                group,
-                &self.mixed.slice(..rows * 2048),
-                &mut self.moe.workspace,
-                histories.iter().any(|(_, pos)| *pos + rows / N > LIMIT),
-            )?;
-        }
+    fn project_attention(&mut self, group: usize, rows: usize, split: i32) -> Result<()> {
         let w = &self.banks[group].dense;
-        let n = i32::try_from(rows / N).unwrap();
         // SAFETY: prefix validated the row count and stream of the inseparable
         // history and branches. 9216 projected elements fit the GDN workspace
-        // of 12288 elements per row. Eighteen CTAs write 16 queries and 2 KV heads; the
-        // checked suffix ends within both fixed 512-byte-per-token arrays.
+        // of 12288 elements per row.
         unsafe {
             if rows >= 64 {
                 let wide = self.moe.wide.as_mut().expect("wide binding");
@@ -334,8 +319,43 @@ impl Blocks<'_> {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn attend<const N: usize>(
+        &mut self,
+        group: usize,
+        histories: [(&mut Kv, usize); N],
+        state: &mut CudaSlice<u16>,
+        output: AttentionOutput,
+    ) -> Result<()> {
+        let rows = state.len() / 8192;
+        let layer = group * 4 + 3;
+        let split = i32::from(DenseBatch::for_rows(rows) == DenseBatch::Short);
+        self.mix(layer, state, rows, split, false)?;
+        if let Some(index) = &mut self.sparse {
+            index.project::<N>(
+                group,
+                &self.mixed.slice(..rows * 2048),
+                &mut self.moe.workspace,
+                histories.iter().any(|(_, pos)| *pos + rows / N > LIMIT),
+            )?;
+        }
+        self.project_attention(group, rows, split)?;
+        let n = i32::try_from(rows / N).unwrap();
+        // SAFETY: eighteen CTAs write 16 queries and two KV heads. The
+        // checked suffix fits both fixed 512-byte-per-token arrays.
+        unsafe {
             for (lane, (history, position)) in histories.into_iter().enumerate() {
                 let start = i32::try_from(position).unwrap();
+                // Only the single-lane decode tail has a stable position source
+                // across groups. Paired lanes interleave on the same scratch.
+                let rotary_start = if N == 1 && n == 1 && group != 0 {
+                    -1
+                } else {
+                    start
+                };
                 // Attention packs 9216 BF16 QKV and 4096 BF16 queries per row.
                 // Query scratch is allocated in f32 units for GDN.
                 let raw = self.qkv.slice(lane * 9216..);
@@ -348,7 +368,8 @@ impl Blocks<'_> {
                     &raw,
                     &self.banks[group].dense.q_norm,
                     &self.banks[group].dense.k_norm,
-                    &start,
+                    &rotary_start,
+                    &mut self.decode_position,
                     &mut self.qk.slice_mut(lane * 2048..),
                     &mut history.keys,
                     &mut history.values

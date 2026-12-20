@@ -71,7 +71,10 @@ History, tools, media, stop strings, response formats, chat logprobs and
 `chat_template_kwargs` are unsupported. Responses, Messages and Messages
 token counting return 404. Discovery and health routes remain available.
 
-The default is one lane. Add `--max-concurrency 2` to share decode work
+The default is one lane. Dense single-token decode through 256 visible
+keys uses [CUDA graph replay](../benchmarks/qwen4-execution.md#integrated-single-lane-replay).
+Longer contexts, indexed execution and two-lane bindings use eager execution.
+Add `--max-concurrency 2` to share decode work
 between two requests. A single lane takes up to 256 tokens per step. Two
 lanes can take 257 in total, so a decode token and a full 256-token prompt
 chunk can both advance. The runner executes those two operations serially:

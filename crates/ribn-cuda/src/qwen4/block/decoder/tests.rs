@@ -11,11 +11,11 @@ fn decoder_budget() {
         Decoder::sparse_device_bytes(32).unwrap() - Decoder::device_bytes(32).unwrap(),
         40_412_160
     );
-    assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_306);
+    assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_310);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
-    assert_eq!(Decoder::device_bytes(64).unwrap(), 177_688_448);
+    assert_eq!(Decoder::device_bytes(64).unwrap(), 177_688_452);
     assert_eq!(Decoder::pinned_bytes(64).unwrap(), 532_480);
-    assert_eq!(Decoder::device_bytes(256).unwrap(), 218_447_360);
+    assert_eq!(Decoder::device_bytes(256).unwrap(), 218_447_364);
     assert_eq!(Decoder::pinned_bytes(256).unwrap(), 2_105_344);
     assert!(Decoder::device_bytes(257).is_err());
 }
@@ -440,6 +440,50 @@ fn greedy() {
     eprintln!("greedy: {ids:?}");
     assert_eq!(ids, [11751, 13, 561, 6511, 314, 9564, 369, 19241, 13, 561]);
     assert_eq!(state.position(), prompt.len() + ids.len() - 1);
+}
+
+#[test]
+#[ignore = "requires verified GGUF pair and idle CUDA device"]
+fn replay_matches_eager_at_attention_boundary() {
+    let context = CudaContext::new(0).unwrap();
+    let stream = context.new_stream().unwrap();
+    // SAFETY: this test uses one private stream and synchronizes every step.
+    unsafe { context.disable_event_tracking() };
+    let weights = PackedWeights::load(&stream, &mut shard(), PackedWeights::LOAD_BYTES).unwrap();
+    let mut engine = prepare(&weights, 256);
+    let mut logits = stream.alloc_zeros(VOCAB).unwrap();
+    let mut row = stream.alloc_zeros(8192).unwrap();
+    let prompt: Vec<_> = (0..253).map(|i| 100 + i * 197).collect();
+    let mut prefill = stream.alloc_zeros(prompt.len() * 8192).unwrap();
+    let mut run = |capture: bool| {
+        let mut state = engine.reset(DecoderState::DEVICE_BYTES).unwrap();
+        state = engine
+            .enqueue(state, &prompt, &mut prefill, &mut logits)
+            .unwrap();
+        stream.synchronize().unwrap();
+        let mut graph = None;
+        let mut result = Vec::new();
+        for id in [760, 6511, 314, 9338, 369] {
+            if capture && state.position() < 256 {
+                // SAFETY: one history and fixed decoder, branch and score buffers.
+                state =
+                    unsafe { engine.enqueue_replay(state, id, &mut row, &mut logits, &mut graph) }
+                        .unwrap();
+                assert!(graph.is_some());
+            } else {
+                graph = None;
+                state = engine.enqueue(state, &[id], &mut row, &mut logits).unwrap();
+            }
+            let scores = stream.clone_dtoh(&logits).unwrap();
+            stream.synchronize().unwrap();
+            assert!(scores.iter().all(|v| v.is_finite()));
+            result.extend(scores.into_iter().map(f32::to_bits));
+        }
+        result
+    };
+    let eager = run(false);
+    let replay = run(true);
+    assert_eq!(eager.iter().zip(&replay).position(|(a, b)| a != b), None);
 }
 
 #[test]

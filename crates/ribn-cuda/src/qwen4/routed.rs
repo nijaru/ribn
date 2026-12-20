@@ -133,7 +133,7 @@ impl<'a> RoutedExperts<'a> {
                 .launch_builder(&self.route_plan)
                 .arg(ids)
                 .arg(&mut self.output)
-                .arg(&(ids.len() as i32))
+                .arg(&i32::try_from(ids.len()).unwrap())
                 .launch(config(1, 1, if ids.len() == 512 { 512 } else { 256 }))
                 .map_err(error)?;
             // Each tile consumes at least three slots.

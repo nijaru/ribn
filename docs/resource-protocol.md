@@ -194,7 +194,17 @@ remainder. The aggregate step budget is 256 for one lane, 257 for two.
 One decode therefore leaves room for a full chunk. Two prefills must
 still fit together or defer without splitting the next chunk, reserving
 a new slot or bypassing the waiter. A single 257-token row is invalid.
-Mixed steps run serially with separate logits. For a non-emitting prompt
+Mixed steps run serially with separate logits. A single dense lane owns
+one private stream and may retain one CUDA graph for the current grant.
+The first hybrid group stays eager and publishes the decode position in
+one four-byte workspace scalar. Only emitting single-token steps through
+256 visible keys may replay the remaining groups and head. The graph
+borrows the same model, scratch, branch row, history and logits until
+retirement. Drop it before replacing the grant or releasing those buffers.
+Driver graph storage is bounded by one fixed topology, not included in
+tensor payload bytes. A capture or launch failure faults the worker;
+never retry a partially advanced step. Score download, completion and
+publication are unchanged. For a non-emitting prompt
 chunk, the packed runner may stop after the last layer appends KV and
 updates any sparse index. The branch buffer is then scratch, not an
 output. Neither logits nor a sampled token are consumed for that chunk.

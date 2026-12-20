@@ -342,7 +342,7 @@ six scheduling opportunities relative to seven 32-row passes.
 
 The decoder now prepares exact active FP8 shapes from 64 rows through
 capacity, without padding. At capacity 256 the dense decoder requests
-218,447,360 device and 2,105,344 pinned bytes, excluding model weights
+218,447,364 device (including the later replay position) and 2,105,344 pinned bytes, excluding model weights
 and request state. These are payload bounds, not measured VRAM peaks.
 On the RTX 4090 run the native `wide_decoder` and
 `wide_capacity_independence` tests with the same shards and captures as
@@ -449,6 +449,42 @@ tracking. Bind replay to an exclusive stream and stable buffers. Account
 for graph memory, handle failed capture and retirement, and test cancellation,
 slot replacement and independent histories before enabling it. This probe
 neither replays paired or indexed decode nor reaches 200 tokens/s.
+
+### Integrated single-lane replay
+
+The [runner](../crates/ribn-cuda/src/qwen4/runner.rs) now uses one
+request-local graph for single-lane dense decode through 256 visible
+keys. Only this binding disables cudarc dependency tracking, before
+allocation on its private stream. Position zero retires the old graph
+before resetting history, even when the new prompt is a single token.
+The first ineligible step drops the graph. Paired and indexed bindings
+stay eager. Driver storage is separate from the four-byte position
+charged to the decoder workspace.
+
+Repeat the count protocol above against `fe34b5e` in eager, replay,
+replay, eager order. Six requests per process, discard one. Medians:
+
+| Metric | Eager | Replay |
+| --- | ---: | ---: |
+| Decode, tokens/s | 142.67 / 143.60 | 164.10 / 164.59 |
+| TTFT, ms | 47.48 / 47.19 | 47.79 / 47.39 |
+| Completion, ms | 489.02 / 485.90 | 431.79 / 430.23 |
+
+Sample process GPU memory with `nvidia-smi` at readiness, after the six
+count requests and after another 16 one-token prompts (IDs 760–775,
+eight outputs each). Both builds started at 19,306 MiB. Eager reported
+19,402 MiB at both later samples, replay 19,410 MiB. The 8 MiB difference
+is a process observation, not a graph allocation limit or peak.
+
+The instrumented build matched the 232-row hash above. The native
+`replay_matches_eager_at_attention_boundary` test compares every score
+bit for five decode steps after 253 prompt tokens, including the switch
+to split attention. The independent wide capture, four engine tests,
+CUDA contract and seven parity checks passed. The single-lane engine
+test drops a stream after four tokens and checks a fresh one-token
+prompt against a subsequent restart. It drained all 1,330 pages. The
+one-lane mixed HTTP wave passed overlap and cancellation ordering and
+all 24 train offers at 300 ms met both deadlines.
 
 ## Experiments in order
 

@@ -1,7 +1,7 @@
 //! Synchronous one- or two-lane lowering for the pinned Qwen4 base decoder.
 //! Scheduler pages reserve one whole non-cacheable continuation, including KV.
 use super::{Decoder, DecoderState, PackedWeights, upload_error};
-use cudarc::driver::{CudaContext, CudaSlice};
+use cudarc::driver::{CudaContext, CudaGraph, CudaSlice};
 use ribn_core::{
     FenceId, GrammarMaskRegistry, HostTable, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
     PageId, Result, RibnError, SchedulerConfig, SeqStep, StateLayout, StateSlotSpec, StepOutput,
@@ -148,6 +148,14 @@ impl ServingPlan {
             ));
         }
         let stream = context.new_stream().map_err(upload_error)?;
+        if self.count() == 1 && self.history == History::Dense {
+            // SAFETY: this private cudarc context wrapper creates only this
+            // stream. No device allocation escapes ServingWeights or its
+            // runner. Copies, kernels and frees are ordered on that stream;
+            // the worker synchronizes before handing results to the host.
+            // Cross-stream dependency events would invalidate capture.
+            unsafe { context.disable_event_tracking() };
+        }
         let weights = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES)?;
         Ok(ServingWeights {
             plan: self,
@@ -185,6 +193,7 @@ impl ServingWeights {
             history.context(),
         )?;
         let runner = Runner {
+            replay: None,
             history,
             layout,
             decoder,
@@ -205,6 +214,8 @@ impl ServingWeights {
 }
 
 struct Runner<'a> {
+    // Drop the executable before any allocation whose address it retains.
+    replay: Option<CudaGraph>,
     history: History,
     layout: StateLayout,
     decoder: Decoder<'a>,
@@ -266,6 +277,53 @@ impl History {
     }
 }
 
+impl Runner<'_> {
+    fn enqueue_single(
+        &mut self,
+        prior: DecoderState,
+        seq: &SeqStep,
+        i: usize,
+    ) -> Result<DecoderState> {
+        if self.logits.len() == 1
+            && self.history == History::Dense
+            && seq.emit_token
+            && prior.position() < super::block::SHORT_KEYS
+            && let [token] = seq.token_ids.as_slice()
+        {
+            // SAFETY: one lane, one permanent row and logit buffer.
+            // Validation binds nonzero positions to the live history;
+            // position zero dropped the graph before resetting it.
+            return unsafe {
+                self.decoder.enqueue_replay(
+                    prior,
+                    *token,
+                    &mut self.row,
+                    &mut self.logits[0],
+                    &mut self.replay,
+                )
+            };
+        }
+        self.replay = None;
+        let mut batch;
+        let branches = if seq.token_ids.len() == 1 {
+            &mut self.row
+        } else {
+            batch = self
+                .row
+                .stream()
+                .alloc_zeros(seq.token_ids.len() * BRANCHES)
+                .map_err(upload_error)?;
+            &mut batch
+        };
+        if seq.emit_token {
+            self.decoder
+                .enqueue(prior, &seq.token_ids, branches, &mut self.logits[i])
+        } else {
+            self.decoder.enqueue_prefix(prior, &seq.token_ids, branches)
+        }
+    }
+}
+
 impl ModelRunner for Runner<'_> {
     fn validate_binding(
         &self,
@@ -310,6 +368,7 @@ impl ModelRunner for Runner<'_> {
             let slot = &mut self.active[slots[i]];
             if plan.seqs[i].position_offset == 0 {
                 // A retired grant can retain storage, but never its old suffix.
+                self.replay = None;
                 *slot = None;
                 self.decoder.reset(self.history.bytes())
             } else {
@@ -339,22 +398,7 @@ impl ModelRunner for Runner<'_> {
             // serialize scratch use on the same stream. Scores stay distinct.
             for (i, prior) in std::iter::once(first).chain(second).enumerate() {
                 let seq = &plan.seqs[i];
-                let mut batch;
-                let branches = if seq.token_ids.len() == 1 {
-                    &mut self.row
-                } else {
-                    batch = stream
-                        .alloc_zeros(seq.token_ids.len() * BRANCHES)
-                        .map_err(upload_error)?;
-                    &mut batch
-                };
-                let next = if seq.emit_token {
-                    self.decoder
-                        .enqueue(prior, &seq.token_ids, branches, &mut self.logits[i])?
-                } else {
-                    self.decoder
-                        .enqueue_prefix(prior, &seq.token_ids, branches)?
-                };
+                let next = self.enqueue_single(prior, seq, i)?;
                 self.active[slots[i]] = Some((seq.req_id, next));
             }
         }

@@ -1481,7 +1481,7 @@ for bit at the block 2 output:
 | 4 | 97,776,872 B | 40,960 B | 5,153,488,896 B |
 | 33 | 145,757,306 B | 278,528 B | 5,117,837,312 B |
 
-Payload excludes the packed model, caller branches and 6,881,280 device
+These measurements predate the four-byte replay position. Payload excludes the packed model, caller branches and 6,881,280 device
 bytes per sequence. Free memory was sampled with two histories allocated;
 it is not a peak or a whole-model admission budget.
 
@@ -3338,7 +3338,7 @@ outputs. [cuBLASLt](../crates/ribn-cuda/src/qwen4/gemm.rs) uses FP32 compute,
 fast accumulation off and BF16 output before and after rescaling. The six
 [prepared shapes](../crates/ribn-cuda/src/qwen4/wide.rs) cover GDN input,
 rates, attention input, both output projections and shared gate/up and down.
-Routed experts stay packed. A 64-row dense decoder needs 177,688,448 device
+Routed experts stay packed. A 64-row dense decoder now needs 177,688,452 device
 and 532,480 pinned workspace bytes, including 25,477,376 device bytes for
 transient FP8 data. No second weight bank survives a projection.
 

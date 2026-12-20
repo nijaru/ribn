@@ -235,14 +235,17 @@ fn single_lane() {
                 .is_err()
         );
         let mut abandoned = engine.generate(raw, 128).await.unwrap();
-        assert!(matches!(
-            abandoned.recv().await,
-            Some(StreamEvent::Token {
-                token_id: Some(11751),
-                ..
-            })
-        ));
+        // Drop after both capture and replay, not just the eager prompt.
+        for expected in [11751, 13, 561, 6511] {
+            assert!(matches!(
+                abandoned.recv().await,
+                Some(StreamEvent::Token { token_id: Some(id), .. }) if id == expected
+            ));
+        }
         drop(abandoned);
+        // A fresh one-token prompt is itself replay-eligible. It must never
+        // launch the previous occupant's graph, even on a recycled grant.
+        let fresh = complete(&engine, request(vec![760], 4), 1).await;
         let (tokens, text) = complete(&engine, text_request(raw, 10), prompt.len()).await;
         assert_eq!(
             tokens,
@@ -272,11 +275,12 @@ fn single_lane() {
         let (ids, text) = complete(&engine, request(dense, 3), 2045).await;
         assert_eq!(ids, [6, 197, 197]);
         assert_eq!(text, "'\t\t");
+        assert_eq!(complete(&engine, request(vec![760], 4), 1).await, fresh);
         check_chat(&engine).await;
         let report = engine.drain().await.unwrap();
         assert_eq!(
             (report.completed_requests, report.cancelled_requests),
-            (8, 2)
+            (10, 2)
         );
         assert_eq!(report.arena.free_pages, report.arena.total_pages);
         assert_eq!(report.arena.pending_free_pages, 0);

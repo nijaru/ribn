@@ -8,6 +8,7 @@ use ribn_core::{Result, RibnError};
 use ribn_models::arch::qwen4::projections::DenseBatch;
 use std::sync::Arc;
 
+pub(super) const SHORT_KEYS: usize = 256;
 const HISTORY: usize = 3 * 8192;
 const MATRIX: usize = 32 * 128 * 128;
 const SCAN: usize = 32 * (2 * 32 * 32 + 2 * 32);
@@ -200,6 +201,7 @@ struct Blocks<'a> {
     beta: CudaSlice<f32>,
     conv: CudaSlice<u16>,
     qk: CudaSlice<f32>,
+    decode_position: CudaSlice<i32>,
     scan: CudaSlice<f32>,
     core: CudaSlice<u16>,
     heads: CudaSlice<u16>,
@@ -242,7 +244,7 @@ impl<'a> Blocks<'a> {
     /// Additional payload including the prepared `MoE`, excluding the caller's
     /// branch rows, immutable packed weights and per-sequence carry.
     pub fn device_bytes(rows: usize) -> Result<usize> {
-        Ok(Moe::device_bytes(rows)? + SCAN * 4 + rows * ROW_BYTES)
+        Ok(Moe::device_bytes(rows)? + size_of::<i32>() + SCAN * 4 + rows * ROW_BYTES)
     }
 
     pub fn new(weights: &'a PackedWeights, rows: usize, allowance: usize) -> Result<Self> {
@@ -276,6 +278,7 @@ impl<'a> Blocks<'a> {
             beta: stream.alloc_zeros(rows * 32).map_err(error)?,
             conv: stream.alloc_zeros(rows * 8192).map_err(error)?,
             qk: stream.alloc_zeros(rows * 4096).map_err(error)?,
+            decode_position: stream.alloc_zeros(1).map_err(error)?,
             scan: stream.alloc_zeros(SCAN).map_err(error)?,
             core: stream.alloc_zeros(rows * 4096).map_err(error)?,
             heads: stream.alloc_zeros(rows * 4096).map_err(error)?,

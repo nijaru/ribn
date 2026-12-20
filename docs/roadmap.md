@@ -8,9 +8,9 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 ## Current execution order
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
-Qualify [request-local CUDA replay](../benchmarks/qwen4-execution.md#changing-positions-over-http)
-for packed Qwen4 decode. The one-lane probe reached 164 tokens/s versus
-143 eager; stream ownership, graph memory and cancellation/reuse remain open. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
+[Single-lane CUDA replay](../benchmarks/qwen4-execution.md#integrated-single-lane-replay)
+reached 164 tokens/s versus 143 eager. Measure the remaining decode cost
+on short and growing histories; compare against current reference engines. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
 
 ### Focused sprints
