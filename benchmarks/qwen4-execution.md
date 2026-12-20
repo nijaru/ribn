@@ -683,6 +683,40 @@ reduction in layer order: all 1,310,720 bytes matched across builds.
 The 232-row full-logit hash, five decoder tests and four engine tests
 also passed. Keep both changes.
 
+### Single-row launch fusion
+
+Compare with `c9882fa` on the RTX 4090 and pinned UD-IQ4_XS pair. In the
+[count protocol](#integrated-single-lane-replay) screen, run each cumulative
+variant, then reverse. Warm process medians in tokens/s:
+
+| Variant | Forward | Reverse |
+| --- | ---: | ---: |
+| Baseline | 185.41 | 185.32 |
+| Quantize both expert inputs alongside rank selection | 187.46 | 186.69 |
+| Also reduce routed slots during residual injection | 187.67 | 187.77 |
+| Also quantize rounded GDN heads in the gate | 189.14 | 189.03 |
+
+Keep the selection and gate changes. Leave reduction separate: the small
+increment did not justify coupling injection to the routed slot layout.
+The final build also combines single-row rate projection, convolution and
+Q/K normalization. Each convolution warp owns one head and normalizes its
+rounded Q/K values without rereading them from global memory. The gate
+emits Q8 for fewer than 64 rows; wider projections still consume BF16.
+These changes remove 130 launches per single-token step: one per MoE
+layer and three per recurrent layer.
+
+Rebuild and repeat with the baseline first and last:
+
+| Schedule | Decode tokens/s | First text ms | Completion ms |
+| --- | ---: | ---: | ---: |
+| Baseline | 185.68 / 184.53 | 44.34 / 44.49 | 383.64 / 385.79 |
+| Fused | 191.25 / 190.56 | 44.13 / 44.17 | 373.63 / 374.83 |
+
+All 24 responses matched in pieces and usage. Ready memory stayed at
+19,306 MiB. All 1,310,720 routed slot bytes and the 232-row full-logit
+hash matched. Five decoder and four engine tests passed. The final run
+measures the combination, not an isolated gain from rate projection.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

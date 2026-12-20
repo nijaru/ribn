@@ -49,7 +49,16 @@ extern "C" __global__ void q4_router_dot(const BF *matrix, const BF *input, floa
 
 // A warp owns a row. Normalize before top-k only on prefill: rounding
 // probabilities can turn distinct scores into a tie. Lower IDs win ties.
-extern "C" __global__ void q4_select(const float *scores, int prefill, Byte *ids, float *weights) {
+extern "C" __global__ void q4_select(const float *scores, int prefill, Byte *ids, float *weights,
+                                     const BF *input, Q8 *q, int joint) {
+    // One-row decode: block zero selects ranks while independent warps
+    // quantize the input for routed and shared projections. Direct division
+    // and rounded reciprocal can produce different Q8 codes.
+    if (joint && blockIdx.x != 0) {
+        int group = blockIdx.x - 1;
+        quantize(input, q + (group / 64) * 64, group < 64, group % 64);
+        return;
+    }
     int lane = threadIdx.x, row = blockIdx.x;
     float v[8], best = -INFINITY;
     bool valid = true;
@@ -215,10 +224,6 @@ extern "C" __global__ void q4_shared_down(const Byte *down, const Q8 *q, BF *sha
 
 // Single-token decode appends the shared expert as grid plane eight.
 // The two Q8 encodings differ at rounding boundaries, even for BF16 input.
-extern "C" __global__ void q4_joint_quantize(const BF *input, Q8 *q) {
-    quantize(input, q + blockIdx.y * 64, blockIdx.y == 0);
-}
-
 extern "C" __global__ void q4_joint_gate(const Byte *gate, const Byte *up, const Byte *ids,
                                          const Q8 *q, BF *act, const Byte *shared_gate_bank,
                                          const Byte *shared_up, BF *shared) {

@@ -31,7 +31,6 @@ pub struct Moe<'a> {
     select: CudaFunction,
     gate: CudaFunction,
     down: CudaFunction,
-    joint_quantize: CudaFunction,
     joint_gate: CudaFunction,
     joint_down: CudaFunction,
     inject: CudaFunction,
@@ -119,7 +118,6 @@ impl<'a> Moe<'a> {
             select: function("q4_select")?,
             gate: function("q4_shared_gate")?,
             down: function("q4_shared_down")?,
-            joint_quantize: function("q4_joint_quantize")?,
             joint_gate: function("q4_joint_gate")?,
             joint_down: function("q4_joint_down")?,
             inject: function("q4_moe_inject")?,
@@ -163,6 +161,7 @@ impl<'a> Moe<'a> {
                 "invalid Qwen4 MoE layer, rows or stream".into(),
             ));
         }
+        let joint = rows == 1 && phase == RoutedPhase::Decode;
         let matrix = self.matrices.slice(layer * MATRIX..(layer + 1) * MATRIX);
         let prefill = i32::from(phase == RoutedPhase::Prefill);
         if prefill != 0 {
@@ -171,6 +170,8 @@ impl<'a> Moe<'a> {
         }
         // SAFETY: validated input rows and 257 matrix rows. Launch one warp
         // per score (only the shared logit for prefill), then one per token.
+        // Joint decode appends 128 warps writing disjoint Q8 groups into
+        // one row of routed scratch. No expert selection result is needed.
         unsafe {
             stream
                 .launch_builder(&self.dot)
@@ -186,11 +187,18 @@ impl<'a> Moe<'a> {
                 .arg(&prefill)
                 .arg(&mut self.ids)
                 .arg(&mut self.weights)
-                .launch(config(rows, 1, 32))
+                .arg(input)
+                .arg(&mut self.routed.q)
+                .arg(&i32::from(joint))
+                .launch(config(
+                    if joint { 1 + 2 * HIDDEN / 32 } else { rows },
+                    1,
+                    32,
+                ))
                 .map_err(error)?;
         }
-        if rows == 1 && phase == RoutedPhase::Decode {
-            self.decode_one(layer, input)?;
+        if joint {
+            self.decode_one(layer)?;
         } else {
             self.routed.project(
                 layer,
@@ -218,7 +226,7 @@ impl<'a> Moe<'a> {
         Ok(())
     }
 
-    fn decode_one(&mut self, layer: usize, input: &CudaView<'_, u16>) -> Result<()> {
+    fn decode_one(&mut self, layer: usize) -> Result<()> {
         let stream = self.matrices.stream();
         let r = &mut self.routed;
         let bank = &self.layers[layer];
@@ -229,12 +237,6 @@ impl<'a> Moe<'a> {
         // shared down needs Q8; routed down reads BF16 directly. The ninth
         // plane never indexes the eight routed IDs, activations or slots.
         unsafe {
-            stream
-                .launch_builder(&self.joint_quantize)
-                .arg(input)
-                .arg(&mut r.q)
-                .launch(config(64, 2, 32))
-                .map_err(error)?;
             stream
                 .launch_builder(&self.joint_gate)
                 .arg(&ex.gate)

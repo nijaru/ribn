@@ -100,6 +100,7 @@ struct Kernels {
     mix: CudaFunction,
     input: CudaFunction,
     input_single: CudaFunction,
+    gdn_prepare: CudaFunction,
     rates: CudaFunction,
     conv: CudaFunction,
     qk: CudaFunction,
@@ -133,6 +134,7 @@ impl Kernels {
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
             input_single: get("q4_gdn_input_single")?,
+            gdn_prepare: get("q4_gdn_prepare")?,
             rates: get("q4_gdn_rates")?,
             conv: get("q4_conv")?,
             qk: get("q4_gdn_qk")?,
@@ -366,16 +368,19 @@ impl<'a> Blocks<'a> {
                     .launch(grid(8, rows, 256))
                     .map_err(error)?;
             } else {
-                launch!(
-                    self,
-                    quantize,
-                    rows * 128,
-                    1,
-                    32,
-                    &self.heads,
-                    &mut self.q,
-                    &0i32
-                );
+                // The recurrent gate already quantized its rounded heads.
+                if layer % 4 == 3 {
+                    launch!(
+                        self,
+                        quantize,
+                        rows * 128,
+                        1,
+                        32,
+                        &self.heads,
+                        &mut self.q,
+                        &0i32
+                    );
+                }
                 if split == 0 {
                     // One warp per 16 channels × 8 tokens; tail stores are masked.
                     launch!(
@@ -630,20 +635,20 @@ impl<'a> Blocks<'a> {
                         &self.q,
                         &mut self.qkv
                     );
-                } else {
-                    // Two warps cover 16 of 12,288 channels. Tail stores are masked.
-                    launch!(
-                        self,
-                        input,
-                        768,
-                        rows.div_ceil(16),
-                        64,
-                        &w.qkv,
-                        &self.q,
-                        &mut self.qkv,
-                        &i32::try_from(rows).unwrap()
-                    );
+                    return Ok(());
                 }
+                // Two warps cover 16 of 12,288 channels. Tail stores are masked.
+                launch!(
+                    self,
+                    input,
+                    768,
+                    rows.div_ceil(16),
+                    64,
+                    &w.qkv,
+                    &self.q,
+                    &mut self.qkv,
+                    &i32::try_from(rows).unwrap()
+                );
                 launch!(
                     self,
                     rates,
@@ -670,34 +675,59 @@ impl<'a> Blocks<'a> {
         rows: usize,
         split: i32,
     ) -> Result<()> {
+        // With one token the Q8 input remains live for rate projection
+        // alongside convolution. Larger batches project rates up front.
         self.gdn_inputs(layer, rows, split)?;
         let w = &self.banks[layer / 4].gdn[layer % 4];
         // SAFETY: validated bank sizes and rows, all operands on one stream.
         // Each channel owns three history entries. Carry rows are partitioned
         // by value channel; each 32-token tile completes before the next one.
         unsafe {
-            let per_sequence = rows / N;
-            for (i, carry) in carries.iter_mut().enumerate() {
-                let offset = i * per_sequence;
+            if rows == 1 {
+                // 32 rate warps, then 64 heads of 128 channels each.
                 launch!(
                     self,
-                    conv,
-                    64,
+                    gdn_prepare,
+                    96,
                     1,
-                    128,
-                    &self.qkv.slice(offset * 12288..),
+                    32,
+                    &w.ba,
+                    &self.q,
+                    &w.bias,
+                    &w.rate,
+                    &mut self.g,
+                    &mut self.beta,
+                    &self.qkv,
                     &w.filter,
-                    &i32::try_from(per_sequence).unwrap(),
-                    &mut carry.history,
-                    &mut self.conv.slice_mut(offset * 8192..)
+                    &mut carries[0].history,
+                    &mut self.conv,
+                    &mut self.qk
                 );
+            } else {
+                let per_sequence = rows / N;
+                for (i, carry) in carries.iter_mut().enumerate() {
+                    let offset = i * per_sequence;
+                    launch!(
+                        self,
+                        conv,
+                        64,
+                        1,
+                        128,
+                        &self.qkv.slice(offset * 12288..),
+                        &w.filter,
+                        &i32::try_from(per_sequence).unwrap(),
+                        &mut carry.history,
+                        &mut self.conv.slice_mut(offset * 8192..)
+                    );
+                }
+                launch!(self, qk, 32, rows, 32, &self.conv, &mut self.qk);
             }
-            launch!(self, qk, 32, rows, 32, &self.conv, &mut self.qk);
         }
         for (i, carry) in carries.into_iter().enumerate() {
             self.advance(carry, rows / N, i)?;
         }
-        // SAFETY: 32 heads per row and four branches, all sized at construction.
+        // SAFETY: 32 heads per row. Below 64 rows the gate also writes
+        // 128 Q8 groups per row into the 256-group branch workspace.
         unsafe {
             launch!(
                 self,
@@ -708,7 +738,8 @@ impl<'a> Blocks<'a> {
                 &self.core,
                 &self.qkv,
                 &self.banks[layer / 4].gdn[layer % 4].norm,
-                &mut self.heads
+                &mut self.heads,
+                &mut self.q
             );
         }
         Ok(())

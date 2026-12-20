@@ -2,6 +2,24 @@
 #include "qwen4_moe.cuh"
 
 namespace qwen4 {
+// A warp splits into groups of 32 / Width lanes, one per Q8 block.
+template<int Width>
+__device__ void quantize_group(float (&x)[Width], int index, Q8 *q) {
+    static_assert(Width == 4 || Width == 8);
+    float m = 0;
+#pragma unroll
+    for (int j = 0; j < Width; ++j) m = fmaxf(m, fabsf(x[j]));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+    if constexpr (Width == 4) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 4));
+    if (!(index % 32)) q[index / 32].scale = m * (1.f / 127.f);
+    float inv = m == 0 ? 0 : 127.f / m;
+    int8_t bytes[Width];
+#pragma unroll
+    for (int j = 0; j < Width; ++j) bytes[j] = quantized_byte(x[j], m, inv);
+    memcpy(q[index / 32].values + index % 32, bytes, Width);
+}
+
 // One CTA per branch. The standalone embedding normalization and fused
 // residual normalization have different cross-warp reduction orders.
 __device__ __forceinline__ void hc_norm(const BF *state, const float *weight, int fused, BF *out, Q8 *q) {
@@ -37,17 +55,7 @@ __device__ __forceinline__ void hc_norm(const BF *state, const float *weight, in
     // PLE needs only BF16. For branch projections, each quartet
     // quantizes its 32 rounded values before they leave registers.
     if (!q) return;
-    float m = 0;
-#pragma unroll
-    for (int j = 0; j < 8; ++j) m = fmaxf(m, fabsf(x[j]));
-    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
-    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
-    if (!(tid % 4)) q[index / 32].scale = m * (1.f / 127.f);
-    float inv = m == 0 ? 0 : 127.f / m;
-    int8_t bytes[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) bytes[j] = quantized_byte(x[j], m, inv);
-    memcpy(q[index / 32].values + index % 32, bytes, 8);
+    quantize_group(x, index, q);
 }
 
 extern "C" __global__ void q4_hc_norm(const BF *state, const float *weight, int fused, BF *out) {
@@ -369,7 +377,7 @@ extern "C" __global__ void q4_gdn_input(const Q5Tile *weights, const Q8 *q, BF *
     }
 }
 
-extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,
+__device__ void gdn_rates(const Byte *bank, const Q8 *q, const float *bias,
                                         const float *rate, int split, float *g, float *beta) {
     // A half-warp per split projection, a quartet otherwise.
     int width = split ? 16 : 4, row = blockIdx.y;
@@ -387,6 +395,18 @@ extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const flo
     g[row * 32 + h] = rate[h] * (a > 20.f ? a : log1pf(expf(a)));
 }
 
+extern "C" __global__ void q4_gdn_rates(const Byte *bank, const Q8 *q, const float *bias,
+                                        const float *rate, int split, float *g, float *beta) {
+    gdn_rates(bank, q, bias, rate, split, g, beta);
+}
+
+__device__ BF convolve(const float *filter, float a, float b, float c, float x) {
+    float y = fmaf(filter[1], b, filter[0] * a);
+    y = fmaf(filter[2], c, y);
+    y = fmaf(filter[3], x, y);
+    return __float2bfloat16_rn(y / (1.f + expf(-y)));
+}
+
 // Each thread owns the complete causal history of one raw QKV channel.
 extern "C" __global__ void q4_conv(const BF *input, const float *filter, int rows,
                                    float *history, BF *conv) {
@@ -395,10 +415,7 @@ extern "C" __global__ void q4_conv(const BF *input, const float *filter, int row
     filter += 4 * i;
     for (int t = 0; t < rows; ++t) {
         float x = __bfloat162float(input[t * 12288 + i]);
-        float y = fmaf(filter[1], b, filter[0] * a);
-        y = fmaf(filter[2], c, y);
-        y = fmaf(filter[3], x, y);
-        conv[t * 8192 + i] = __float2bfloat16_rn(y / (1.f + expf(-y)));
+        conv[t * 8192 + i] = convolve(filter, a, b, c, x);
         a = b; b = c; c = x;
     }
     history[i] = a; history[8192+i] = b; history[16384+i] = c;
@@ -411,12 +428,41 @@ __device__ float dot128(const float *x, const float *y) {
     return __shfl_sync(0xffffffff, warp_sum(v), 0);
 }
 
+__device__ void normalize_qk(float (&x)[4], int head, float *qk) {
+    float scale = rsqrtf(dot128(x,x) + 1e-6f) * (head < 16 ? 0.088388346f : 1.f);
+    for (int j = 0; j < 4; ++j) qk[j] = x[j] * scale;
+}
+
+// One-row decode has no time loop. The first 32 warps project rates;
+// each remaining warp convolves one head and normalizes Q/K in registers.
+extern "C" __global__ void q4_gdn_prepare(const Byte *bank, const Q8 *q, const float *bias,
+                                          const float *rate, float *g, float *beta,
+                                          const BF *input, const float *filter, float *history,
+                                          BF *conv, float *qk) {
+    if (blockIdx.x < 32) {
+        gdn_rates(bank, q, bias, rate, 1, g, beta);
+        return;
+    }
+    int head = blockIdx.x - 32, base = head * 128 + threadIdx.x * 4;
+    float x[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int i = base + j;
+        float a = history[i], b = history[8192+i], c = history[16384+i];
+        float v = float(input[i]);
+        BF y = convolve(filter + 4*i, a, b, c, v);
+        conv[i] = y;
+        x[j] = float(y);
+        history[i] = b; history[8192+i] = c; history[16384+i] = v;
+    }
+    if (head < 32) normalize_qk(x, head, qk + base);
+}
+
 extern "C" __global__ void q4_gdn_qk(const BF *conv, float *qk) {
     int head = blockIdx.x, base = blockIdx.y * 8192 + head * 128 + threadIdx.x * 4;
     float x[4];
     for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(conv[base + j]);
-    float scale = rsqrtf(dot128(x,x) + 1e-6f) * (head < 16 ? 0.088388346f : 1.f);
-    for (int j = 0; j < 4; ++j) qk[blockIdx.y * 4096 + head * 128 + threadIdx.x * 4 + j] = x[j] * scale;
+    normalize_qk(x, head, qk + blockIdx.y * 4096 + head * 128 + threadIdx.x * 4);
 }
 
 // One warp per value channel owns a full row of the FP32 [value,key] carry.
@@ -433,7 +479,7 @@ extern "C" __global__ void q4_gdn_step(const float *qk, const BF *conv, const fl
     if (!threadIdx.x) core[blockIdx.x] = __float2bfloat16_rn(y);
 }
 
-extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const float *norm, BF *heads) {
+extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const float *norm, BF *heads, Q8 *q) {
     int i = blockIdx.x * 128 + threadIdx.x * 4, index = blockIdx.y * 4096 + i;
     float x[4];
     for (int j = 0; j < 4; ++j) x[j] = __bfloat162float(core[index + j]);
@@ -442,7 +488,9 @@ extern "C" __global__ void q4_gdn_gate(const BF *core, const BF *input, const fl
         float z = __bfloat162float(input[blockIdx.y * 12288 + 8192 + i + j]);
         float gate = 1.f / (1.f + expf(-z));
         heads[index+j] = __float2bfloat16_rn(x[j] * inv * norm[i % 128 + j] * gate);
+        x[j] = float(heads[index+j]);
     }
+    if (gridDim.y < 64) quantize_group(x, index, q);
 }
 
 // One warp computes 16 output channels by eight tokens. Each signed

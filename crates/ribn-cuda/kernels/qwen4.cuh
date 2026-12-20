@@ -64,8 +64,8 @@ __device__ int8_t quantized_byte(float x, float m, float inv) {
     return max(-127, min(127, __float2int_rn(v)));
 }
 
-__device__ __forceinline__ void quantize(const BF *input, Q8 *q, int decode) {
-    int lane = threadIdx.x, group = blockIdx.x;
+__device__ __forceinline__ void quantize(const BF *input, Q8 *q, int decode, int group) {
+    int lane = threadIdx.x;
     float x = __bfloat162float(input[group * 32 + lane]);
     float m = fabsf(x);
     for (int d = 16; d; d >>= 1)
@@ -77,7 +77,7 @@ __device__ __forceinline__ void quantize(const BF *input, Q8 *q, int decode) {
 }
 
 extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
-    quantize(input, q, decode);
+    quantize(input, q, decode, blockIdx.x);
 }
 
 // One warp per output row. Each block uses four accumulators, split by
