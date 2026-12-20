@@ -828,6 +828,30 @@ regressed from 111.41 / 111.25 to 113.24 / 113.05 ms. All 36 returned
 `Friday`. Reject this variant before full-logit qualification. This does
 not rule out a different packed layout or matrix kernel.
 
+### Routed gate tile loads
+
+At `5790f3e` repeat the delivery screen with stock, word alignment,
+alignment plus eight-group unrolling, then reverse. Warm medians were
+111.75 / 111.67, 109.45 / 109.77 and 107.31 / 107.44 ms respectively.
+The gate and up banks start word-aligned. IQ4_XS block and Q8 strides
+are 136 and 36 bytes, the payloads start at offsets eight and four,
+and each lane selects a four-byte word. Unroll one IQ4_XS block instead
+of two groups. Keep the 64 ordered scale FMAs and route plan unchanged.
+
+Rebuild and repeat the four [chat cases](qwen4_chat_compare.py) six times
+per fresh process, stock first and last, discarding the first round.
+RTX 4090, pinned pair, one lane. Warm process medians:
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 56.66 / 57.06 | 77.38 / 77.59 | 111.21 / 111.71 | 201.76 / 201.12 |
+| Aligned, unroll eight | 55.06 / 55.06 | 74.93 / 75.03 | 107.59 / 107.81 | 201.35 / 201.24 |
+
+All 96 responses matched by case in pieces, usage and finish. The 232
+full-logit rows matched the reference hash and device greedy IDs matched
+host selection. Grouped routes, five decoder tests and four engine tests
+passed. This is a prefill gain, not a measured decode improvement.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

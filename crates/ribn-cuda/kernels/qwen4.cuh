@@ -302,7 +302,9 @@ __device__ void mma_s8_16x8x32(int (&dot)[4], const int (&a)[4], const int (&b)[
 __device__ void grouped_project(const Byte *bank, const Q8 *q, float (&out)[4]) {
     int group = threadIdx.x % 32 / 4, p = threadIdx.x % 4;
     float acc[4] = {};
-#pragma unroll 2
+    // Eight groups share one IQ4_XS header. Both 136-byte blocks and
+    // 36-byte Q8 groups preserve word alignment at every lane offset.
+#pragma unroll 8
     for (int t = 0; t < 64; ++t) {
         int g = t % 8, a[4], b[2], dot[4];
         float scales[2];
@@ -313,10 +315,10 @@ __device__ void grouped_project(const Byte *bank, const Q8 *q, float (&out)[4]) 
             int hi = (w[2 + g / 4] >> (2 * (g % 4))) & 3;
             scales[i] = fp16(w) * ((lo | (hi << 4)) - 32);
             unsigned bytes;
-            memcpy(&bytes, w + 8 + g * 16 + p * 4, 4);
+            memcpy(&bytes, __builtin_assume_aligned(w + 8 + g * 16 + p * 4, 4), 4);
             a[i] = iq4_values(bytes);
             a[i + 2] = iq4_values(bytes >> 4);
-            memcpy(&b[i], q[t].values + 16 * i + p * 4, 4);
+            memcpy(&b[i], __builtin_assume_aligned(q[t].values + 16 * i + p * 4, 4), 4);
         }
         mma_s8_16x8x32(dot, a, b);
 #pragma unroll

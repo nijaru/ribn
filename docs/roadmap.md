@@ -163,7 +163,8 @@ peer raised the median worst count gap from 5 to 123 ms with two lanes.
 Keep one lane. [Delivery profiling](../benchmarks/qwen4-execution.md#delivery-prefill-attribution)
 points to routed experts, recurrent scan and HC down.
 [Four-row HC reuse](../benchmarks/qwen4-execution.md#four-row-hc-down-screen)
-regressed delivery. Prioritize the routed gate tiles without changing chunk policy.
+regressed delivery. [Aligned routed gate tiles](../benchmarks/qwen4-execution.md#routed-gate-tile-loads)
+reduced delivery to 108 ms. Keep chunk policy fixed.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
