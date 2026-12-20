@@ -531,6 +531,19 @@ mod tests {
     }
 
     #[test]
+    fn routed_and_shared_decode_need_distinct_q8_codes() {
+        // The same BF16 row feeds both experts. Dividing by the maximum
+        // and multiplying by its rounded reciprocal straddle the 63.5 tie.
+        let mut row = [0; 32];
+        row[..3].copy_from_slice(&[152., 76., -76.].map(bits));
+        let shared = quantize(&row).unwrap();
+        let routed = quantize_with(&row, true).unwrap();
+        assert_eq!(shared[0].scale.to_bits(), routed[0].scale.to_bits());
+        assert_eq!(shared[0].values[..3], [127, 63, -63]);
+        assert_eq!(routed[0].values[..3], [127, 64, -64]);
+    }
+
+    #[test]
     fn packed_dot_products() {
         let x: Vec<_> = (0..256)
             .map(|i| {

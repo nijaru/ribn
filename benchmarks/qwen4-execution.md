@@ -583,6 +583,46 @@ from 429.56 / 431.20 to 417.17 / 416.42 ms. First text was 47.28 / 47.51
 versus 47.05 / 46.97 ms. The separate 232-row score hash, five decoder
 checks from the parallel split gate and all four engine tests passed.
 
+### Single-token weight budget
+
+At `f2a3ce8`, count each **active projection matrix** once per dense
+single-token step. Use the resident layout, eight distinct routed experts
+per layer and the full vocabulary. This is a logical payload, not measured
+DRAM traffic. It omits embedding/PLE, elementwise weights, convolution,
+state and activations. Caching, repeated loads and transaction granularity
+can all change physical traffic.
+
+| Projection | Bytes per token, by resident shape | MB |
+| --- | --- | ---: |
+| [GDN input and rates](../crates/ribn-cuda/src/qwen4/block.rs) | 30 × (12288 × 8 × 192 + 64 × 64 × 34) | 570.41 |
+| [Attention QKV](../crates/ribn-cuda/src/qwen4/block/attention.rs) | 10 × 9216 × 64 × 34 | 200.54 |
+| GDN and attention output | 40 × 2048 × 128 × 34 | 356.52 |
+| Branch down and up | 80 × (260 × 256 × 34 + 8192 × 210) | 318.67 |
+| [Routed gate/up](../crates/ribn-cuda/src/qwen4/routed.rs) | 40 × 8 × 2 × 512 × 1088 | 356.52 |
+| Routed down | 40 × 8 × 2048 × 288 | 188.74 |
+| [Shared expert and BF16 router](../crates/ribn-cuda/src/qwen4/routed/moe.rs) | 40 × (3 × 512 × 64 × 34 + 257 × 2048 × 2) | 175.80 |
+| [Head mixer and vocabulary](../crates/ribn-cuda/src/qwen4/block/decoder.rs) | 256 × 256 × 34 + 8192 × 8 × 34 + 248320 × 8 × 210 | 421.63 |
+
+Total: 2,588,827,648 bytes, or 441 GB/s of logical weights at 170.4
+outputs/s. The FP32 recurrent matrices alone add another 125,829,120
+bytes of logical reads and writes (30 × 4096 × 128 × 4 × 2).
+
+The [instrumented intervals](#parallel-dense-attention-splits) for GDN
+input and routed gate/up were close despite 566 versus 357 MB of weights.
+Test the expert path first. Expanding the GDN codes to bytes would add
+283 MB per step even retaining the current coefficient pairs. For experts,
+test scheduling shared and routed work together, keeping the two numerical
+paths distinct. In a BF16 group with maximum 152, input 76 quantizes to
+63 with direct division but 64 with the rounded reciprocal. A single Q8
+buffer cannot stand in for both; see the [regression](../crates/ribn-models/src/arch/qwen4/packed.rs).
+
+The newer Seppia [ordinary S8TC predicate](https://github.com/sfumato-ai/seppia/blob/0b4d348fcf89b02a20c17bfd5d24c70996f830f1/src/kernels/common/format_predicates.h#L47-L55)
+still excludes one row, but its [combined shared-expert path](https://github.com/sfumato-ai/seppia/blob/0b4d348fcf89b02a20c17bfd5d24c70996f830f1/src/kernels/moe/s8tc_down.cu#L730-L756)
+can accept one with tiled routed weights and split Q8 shared banks.
+[Dispatch](https://github.com/sfumato-ai/seppia/blob/0b4d348fcf89b02a20c17bfd5d24c70996f830f1/src/models/qwen4/forward.cpp#L2419-L2425)
+also requires the piggyback gate and inactive expert cache. This is source
+evidence, not confirmation of the path taken in any timed run.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
