@@ -810,9 +810,23 @@ launch gaps and any intervening unmarked work, notably vendor GEMMs after
 | FP8 input through projection | 230 | 3.90 |
 
 The largest group is routed expert work. HC down is a separate candidate:
-its 225 rows read the same Q8 bank independently. Test row reuse without
-changing the 16-lane dot order, then compare uninstrumented delivery and
-full logits before promotion.
+its 225 rows read the same Q8 bank independently.
+
+### Four-row HC down screen
+
+[Seppia's HC dispatch](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L652-L754)
+has a prepared linear fallback, and [llama.cpp MMQ](https://github.com/ggml-org/llama.cpp/blob/80d05b1e6341d6b2c40833417e9b9ce9ea82d3b7/ggml/src/ggml-cuda/mmq.cuh#L68-L100)
+tiles multiple outputs per warp. Neither establishes which kernel ran
+in the matched benchmark. Test a narrower change at `0062d33`: accumulate
+four prompt rows per half-warp in unsplit HC down, sharing the bank
+address while retaining the four ordered FMA chains per row. Unroll the
+group loop twice instead of four times and guard partial row tiles.
+
+Repeat delivery nine times per fresh server in stock, candidate, candidate,
+stock order. Discard the first request per process. Warm median first text
+regressed from 111.41 / 111.25 to 113.24 / 113.05 ms. All 36 returned
+`Friday`. Reject this variant before full-logit qualification. This does
+not rule out a different packed layout or matrix kernel.
 
 ## Experiments in order
 
