@@ -9,8 +9,9 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
 [Single-lane CUDA replay](../benchmarks/qwen4-execution.md#integrated-single-lane-replay)
-reached 164 tokens/s versus 143 eager. Measure the remaining decode cost
-on short and growing histories; compare against current reference engines. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
+reached 164 tokens/s versus 143 eager. [Split replay](../benchmarks/qwen4-execution.md#replay-across-growing-histories)
+also saves about 0.5 ms at longer histories. The short stream interval
+alone exceeds 5 ms. Target device work and compare current references. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
 
 ### Focused sprints

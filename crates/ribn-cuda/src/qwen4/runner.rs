@@ -287,7 +287,6 @@ impl Runner<'_> {
         if self.logits.len() == 1
             && self.history == History::Dense
             && seq.emit_token
-            && prior.position() < super::block::SHORT_KEYS
             && let [token] = seq.token_ids.as_slice()
         {
             // SAFETY: one lane, one permanent row and logit buffer.

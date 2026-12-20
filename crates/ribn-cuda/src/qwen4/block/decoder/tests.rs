@@ -463,8 +463,8 @@ fn replay_matches_eager_at_attention_boundary() {
         stream.synchronize().unwrap();
         let mut graph = None;
         let mut result = Vec::new();
-        for id in [760, 6511, 314, 9338, 369] {
-            if capture && state.position() < 256 {
+        for id in [760, 6511, 314, 9338, 369, 42] {
+            if capture {
                 // SAFETY: one history and fixed decoder, branch and score buffers.
                 state =
                     unsafe { engine.enqueue_replay(state, id, &mut row, &mut logits, &mut graph) }

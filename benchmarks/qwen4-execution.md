@@ -452,7 +452,7 @@ neither replays paired or indexed decode nor reaches 200 tokens/s.
 
 ### Integrated single-lane replay
 
-The [runner](../crates/ribn-cuda/src/qwen4/runner.rs) now uses one
+At `d464807` the [runner](../crates/ribn-cuda/src/qwen4/runner.rs) used one
 request-local graph for single-lane dense decode through 256 visible
 keys. Only this binding disables cudarc dependency tracking, before
 allocation on its private stream. Position zero retires the old graph
@@ -485,6 +485,41 @@ test drops a stream after four tokens and checks a fresh one-token
 prompt against a subsequent restart. It drained all 1,330 pages. The
 one-lane mixed HTTP wave passed overlap and cancellation ordering and
 all 24 train offers at 300 ms met both deadlines.
+
+### Replay across growing histories
+
+On `d464807`, bracket decoder enqueue with CUDA events and time the
+runner through synchronization, finite checking and greedy sampling
+with the host clock. Use the HTTP protocol below. Across two instrumented
+processes, median stream intervals were 5.73–5.74 ms at prior positions
+43–104, 6.76–6.77 ms at 512–574 and 7.55–7.56 ms at 1536–1598.
+Submission rose from 0.18–0.19 ms to 1.01–1.02 ms after the switch to
+eager split attention. It overlaps the stream interval; don't add them.
+Synchronization completed about 0.10 ms beyond the stream interval;
+finite checking and greedy selection together cost about 0.24 ms.
+Even eliminating all three would not reach 5 ms per short token.
+
+Split attention already derives its work from the visible key count
+within a fixed grid. Read the same device position as short attention
+and replace the graph once at key 257 rather than reverting to eager
+submission. Compare uninstrumented builds in old/new/new/old order.
+Stream greedy raw completions of 64 tokens, with prompt ID at zero-based
+index `i` equal to `100 + (197*i + i//19) % 30000`. Warm at 42, then
+run lengths 42, 225, 512, 1536 and the reverse. Each cell is the range
+of four request means in ms (first text to final event, 63 intervals).
+
+| Prompt | Short-only replay | Both reductions |
+| ---: | ---: | ---: |
+| 42 | 6.066–6.117 | 6.067–6.094 |
+| 225 | 6.607–6.779 | 6.315–6.347 |
+| 512 | 7.043–7.095 | 6.478–6.492 |
+| 1536 | 7.841–8.028 | 7.336–7.355 |
+
+All texts matched. All four processes reported 19,306 MiB at readiness
+and 19,410 MiB after the sequence, not a peak measurement. The separate
+232-row score hash still matched. The boundary test now checks six steps
+against eager execution, including split capture and two split replays.
+The wide capture and all four engine tests passed.
 
 ## Experiments in order
 

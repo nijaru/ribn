@@ -234,8 +234,8 @@ __device__ void split_attention(const BF *queries, const BF *raw, const __nv_fp8
 
 extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
                                               const __nv_fp8_e4m3 *keys,
-                                              const __nv_fp8_e4m3 *values, int count, BF *out) {
-    split_attention<false>(queries, raw, keys, values, count, nullptr, out);
+                                              const __nv_fp8_e4m3 *values, const int *position, BF *out) {
+    split_attention<false>(queries, raw, keys, values, *position + 1, nullptr, out);
 }
 
 extern "C" __global__ void q4_attention_sparse(const BF *queries, const BF *raw,

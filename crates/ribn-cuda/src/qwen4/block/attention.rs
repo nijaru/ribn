@@ -197,13 +197,10 @@ impl Blocks<'_> {
             .arg(&raw)
             .arg(&history.keys)
             .arg(&history.values);
-        if short {
-            args.arg(&self.decode_position);
-        } else {
-            args.arg(&count);
-        }
         if let Some(ids) = selected {
-            args.arg(ids);
+            args.arg(&count).arg(ids);
+        } else {
+            args.arg(&self.decode_position);
         }
         // SAFETY: one CTA per head. The checked suffix includes this row.
         // Only sparse decode consumes IDs, ranked from complete blocks of

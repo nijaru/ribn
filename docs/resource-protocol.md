@@ -197,11 +197,13 @@ a new slot or bypassing the waiter. A single 257-token row is invalid.
 Mixed steps run serially with separate logits. A single dense lane owns
 one private stream and may retain one CUDA graph for the current grant.
 The first hybrid group stays eager and publishes the decode position in
-one four-byte workspace scalar. Only emitting single-token steps through
-256 visible keys may replay the remaining groups and head. The graph
+one four-byte workspace scalar. Only emitting single-token steps may
+replay the remaining groups and head. At 257 visible keys, retire the
+short graph before capturing split attention. Both dense kernels read
+the current position from the same scalar. The graph
 borrows the same model, scratch, branch row, history and logits until
 retirement. Drop it before replacing the grant or releasing those buffers.
-Driver graph storage is bounded by one fixed topology, not included in
+Only one topology is retained at a time. Driver storage is not included in
 tensor payload bytes. A capture or launch failure faults the worker;
 never retry a partially advanced step. Score download, completion and
 publication are unchanged. For a non-emitting prompt

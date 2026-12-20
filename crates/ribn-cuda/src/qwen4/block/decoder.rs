@@ -213,7 +213,8 @@ impl<'a> Decoder<'a> {
     /// # Safety
     /// Only the single dense runner may call this. A cached graph must have
     /// been captured with this decoder, history, branch row and logits on
-    /// its exclusive stream. All allocations must outlive the launch.
+    /// its exclusive stream on the immediately preceding step. All allocations
+    /// must outlive the launch.
     pub(in crate::qwen4) unsafe fn enqueue_replay(
         &mut self,
         mut prior: DecoderState,
@@ -223,9 +224,14 @@ impl<'a> Decoder<'a> {
         replay: &mut Option<CudaGraph>,
     ) -> Result<DecoderState> {
         let stream = self.first.blocks().stream.clone();
-        debug_assert!(prior.position() < super::SHORT_KEYS && self.first.blocks().sparse.is_none());
+        debug_assert!(self.first.blocks().sparse.is_none());
         debug_assert_eq!(logits.len(), VOCAB);
         debug_assert!(Arc::ptr_eq(logits.stream(), &stream));
+        // Consecutive positions cross this boundary at most once. Retire
+        // the short graph before recording the split-attention kernels.
+        if prior.position() == super::SHORT_KEYS {
+            *replay = None;
+        }
         let cached = replay.take();
         self.first
             .enqueue_rows([&mut prior.first], &[token], branches)?;
