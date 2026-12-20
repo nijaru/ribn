@@ -84,6 +84,21 @@ compare vLLM, SGLang or TensorRT-LLM only on matched checkpoints, precision,
 hardware and workloads. Apply the [benchmark methodology](README.md) to
 each comparison.
 
+[Loopy](https://github.com/itsthecsguy/loopy/tree/3aa4200226577c631d4b8bba872f059c1732b044)
+is a Rust/CUDA/Metal execution reference, not yet a matched CUDA baseline.
+Its [Qwen4 expert binding](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/crates/loopy-engine/src/cuda/qwen4_weights.rs#L232-L270)
+accepts Q4_K, Q6_K, Q8_0 and Q4_0, not the IQ4_XS gate/up banks in
+Ribn's GGUF. The [CUDA type mapping](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/crates/loopy-cuda/src/kernels.rs#L31-L60)
+also lacks Q5_K. GGUF parsing alone does not establish device support.
+
+Loopy's [published RTX 5090 results](https://github.com/itsthecsguy/loopy/blob/3aa4200226577c631d4b8bba872f059c1732b044/BENCHMARKS.md#qwen4-35b-a3b-q4_k_m-on-one-rtx-5090)
+report 14,720 tokens/s at pp2048 and 315 at tg128 on Q4_K_M. In a
+separate single-prompt test, plain decode reached 304 tokens/s and
+DFlash2 averaged 713 across three 3,000-token runs, matching Loopy's own
+greedy tokens. Neither test measures Ribn's RTX 4090 chat workload.
+Compare plain decode first; report draft acceptance, verified tokens per
+step and target-only parity separately for speculative execution.
+
 At `3f4c934b9534bc311f8cc3ed8259e6c58455ac91`, llama.cpp recognizes the
 shard's [`qwen4exp` architecture](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/src/models/qwen4exp.cpp)
 and parses PLE metadata. Its [CUDA quantized matrix-vector path](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmvq.cu#L790-L826)
