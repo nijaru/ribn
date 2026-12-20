@@ -209,9 +209,16 @@ borrows the same model, scratch, branch row, history and logits until
 retirement. Drop it before replacing the grant or releasing those buffers.
 Only one topology is retained at a time. Driver storage is not included in
 tensor payload bytes. A capture or launch failure faults the worker;
-never retry a partially advanced step. Score download, completion and
-publication are unchanged. For a non-emitting prompt
-chunk, the packed runner may stop after the last layer appends KV and
+never retry a partially advanced step.
+
+Reserve a full FP32 score row and one four-byte device result per lane.
+After eager execution or replay, plain greedy rows without masks or
+logprob requests select on the same stream and copy only the token ID.
+Lowest ID wins ties. Any nonfinite score produces an out-of-range sentinel
+and faults the step, even if that score could not win. Other emitting rows
+copy the full row for host validation and sampling. Synchronize before
+consuming either result; publish nothing until all rows succeed.
+For a non-emitting prompt chunk, the packed runner may stop after the last layer appends KV and
 updates any sparse index. The branch buffer is then scratch, not an
 output. Neither logits nor a sampled token are consumed for that chunk.
 The worker waits for stream completion and returns one receipt

@@ -94,9 +94,10 @@ is distinct from vocabulary pruning. The logs do not identify which head ran.
 also conditions raw score transfer on sampler needs. Its [packed matrix path](https://github.com/ggml-org/llama.cpp/blob/3f4c934b9534bc311f8cc3ed8259e6c58455ac91/ggml/src/ggml-cuda/mmq.cu#L406-L461)
 is a useful alternative to FP8, not proof of dispatch in the raw HTTP run.
 
-[Ribn](../crates/ribn-cuda/src/qwen4/runner.rs) copies 993,280 bytes per
-emitting row, synchronizes, rejects nonfinite values and samples on the
-host. A desktop release probe at `74ebdd8` timed just the finite check
+The [packed runner](../crates/ribn-cuda/src/qwen4/runner.rs) originally
+copied 993,280 bytes per emitting row, synchronized, rejected nonfinite
+values and sampled on the host. [Device greedy selection](#device-greedy-selection)
+now transfers only four bytes for eligible rows. A desktop release probe at `74ebdd8` timed just the finite check
 and `SeqStep::sample_host` with default greedy settings and no mask.
 Reuse one 248,320-element FP32 vector generated from seed 1 by wrapping
 `u32` multiply-add `(1664525, 1013904223)` per element, cast each state
@@ -717,14 +718,51 @@ All 24 responses matched in pieces and usage. Ready memory stayed at
 hash matched. Five decoder and four engine tests passed. The final run
 measures the combination, not an isolated gain from rate projection.
 
+### Device greedy selection
+
+At `bb13cc8`, instrument one [count run](#integrated-single-lane-replay).
+Record CUDA `%globaltimer` in block zero of the vocabulary kernel and a
+one-block marker immediately after it on the same stream. Record stream
+events around the decoder and host timestamps after synchronization,
+finite validation and `sample_host`. Discard the first request and all
+prefills. Across 315 decode steps, the median vocabulary interval was
+525 µs. The host reached synchronization completion 106 µs beyond the
+stream interval, then spent 80 µs checking the row and 207 µs sampling.
+The first interval includes marker overhead and the second includes more
+than the copy. Neither is a standalone bandwidth measurement.
+
+Keep the full vocabulary projection. Outside replay, one block scans the
+row for plain greedy requests, returns the lowest ID on a tie and rejects
+any nonfinite score. Masked, stochastic and logprob rows still use host
+sampling. Compare the device result against host selection on the same
+logits in a separate build, not in the timed processes. All 232 IDs matched
+host selection, and the full-logit hash matched. `greedy_readback` covered
+lowest-ID ties, signed zero, the last token and nonfinite scores. Five
+decoder and four engine tests passed, including paired greedy and logprob
+rows against serial host selection.
+
+Repeat the count protocol with `bb13cc8` first and last on the RTX 4090,
+pinned UD-IQ4_XS pair and one lane. Warm process medians:
+
+| Selection | Decode tokens/s | First text ms | Completion ms |
+| --- | ---: | ---: | ---: |
+| Host | 191.45 / 191.34 | 44.08 / 44.14 | 373.24 / 373.52 |
+| Device | 201.04 / 201.20 | 44.06 / 44.03 | 357.40 / 357.00 |
+
+All ten warm device requests exceeded 200 tokens/s (200.69–201.30)
+without speculation. All 24 responses matched in pieces and usage
+(42 prompt, 64 completion). Ready memory remained 19,306 MiB at the
+reported resolution; the plan reserves four more device bytes per lane.
+This result does not measure masked or stochastic sampling, longer prompts
+or goodput under load.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
    improved both endpoints without duplicating the original bank.
    Require identical output bits and include preparation time and peak bytes.
-2. **Keep selection and replay separable.** Compare device top-1 against full logits with
-   lowest-ID ties, a nonfinite flag and host fallback for masks, reports
-   and sampling. Keep the step completion boundary. For replay, follow
+2. **Keep selection and replay separable.** [Device greedy selection](#device-greedy-selection)
+   runs outside graph replay. Keep the step completion boundary. For replay, follow
    [vLLM's address checks](https://github.com/vllm-project/vllm/blob/2bb0055ea8eb580baa5d77daab5cf565b9c191c7/vllm/compilation/cuda_graph.py#L350-L370):
    stable lane buffers, updated device positions, separate history and
    output modes. Replay across cancellation and slot reuse must not read

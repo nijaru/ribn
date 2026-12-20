@@ -1,7 +1,9 @@
 //! Synchronous one- or two-lane lowering for the pinned Qwen4 base decoder.
 //! Scheduler pages reserve one whole non-cacheable continuation, including KV.
 use super::{Decoder, DecoderState, PackedWeights, upload_error};
-use cudarc::driver::{CudaContext, CudaGraph, CudaSlice};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaGraph, CudaSlice, LaunchConfig, PushKernelArg,
+};
 use ribn_core::{
     FenceId, GrammarMaskRegistry, HostTable, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
     PageId, Result, RibnError, SchedulerConfig, SeqStep, StateLayout, StateSlotSpec, StepOutput,
@@ -122,7 +124,7 @@ impl ServingPlan {
     pub fn device_bytes(self) -> Result<usize> {
         Ok(PackedWeights::RESIDENT_BYTES
             + self.history.workspace()?
-            + self.count() * (self.history.bytes() + Decoder::VOCAB_SIZE * 4)
+            + self.count() * (self.history.bytes() + Decoder::VOCAB_SIZE * 4 + 4)
             + (CHUNK + 1) * BRANCHES * 2)
     }
     pub fn pinned_bytes(self) -> Result<usize> {
@@ -196,6 +198,10 @@ impl ServingWeights {
             replay: None,
             history,
             layout,
+            greedy: decoder.greedy_kernel()?,
+            tokens: stream
+                .alloc_zeros(self.plan.count())
+                .map_err(upload_error)?,
             decoder,
             active: [None, None],
             masks: None,
@@ -213,12 +219,50 @@ impl ServingWeights {
     }
 }
 
+enum Readback {
+    Skip,
+    Greedy(u32),
+    Scores(Vec<f32>),
+}
+
+fn read_greedy(
+    kernel: &CudaFunction,
+    logits: &CudaSlice<f32>,
+    tokens: &mut CudaSlice<u32>,
+    lane: usize,
+    id: &mut u32,
+) -> Result<()> {
+    let stream = logits.stream();
+    let mut token = tokens.slice_mut(lane..=lane);
+    // SAFETY: one block scans exactly this row on the decoder stream
+    // and writes one ID or the row length as a nonfinite sentinel.
+    let n = u32::try_from(logits.len()).expect("vocabulary fits u32");
+    unsafe {
+        stream
+            .launch_builder(kernel)
+            .arg(logits)
+            .arg(&n)
+            .arg(&mut token)
+            .launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (1024, 1, 1),
+                shared_mem_bytes: 0,
+            })
+            .map_err(upload_error)?;
+    }
+    stream
+        .memcpy_dtoh(&token, std::slice::from_mut(id))
+        .map_err(upload_error)
+}
+
 struct Runner<'a> {
     // Drop the executable before any allocation whose address it retains.
     replay: Option<CudaGraph>,
     history: History,
     layout: StateLayout,
     decoder: Decoder<'a>,
+    greedy: CudaFunction,
+    tokens: CudaSlice<u32>,
     active: [Option<(u64, DecoderState)>; 2],
     row: CudaSlice<u16>,
     logits: Vec<CudaSlice<f32>>,
@@ -401,10 +445,22 @@ impl ModelRunner for Runner<'_> {
                 self.active[slots[i]] = Some((seq.req_id, next));
             }
         }
-        let mut scores = [None, None];
+        // Sampling is outside replay: a lane can change sampling policy
+        // without changing graph topology or the lifetime of its logits.
+        let mut rows = [Readback::Skip, Readback::Skip];
         for (i, seq) in plan.seqs.iter().enumerate() {
-            if seq.emit_token {
-                scores[i] = Some(stream.clone_dtoh(&self.logits[i]).map_err(upload_error)?);
+            if !seq.emit_token {
+                continue;
+            }
+            if seq.grammar_mask.is_some() || seq.sampling.needs_host_sampling() {
+                rows[i] =
+                    Readback::Scores(stream.clone_dtoh(&self.logits[i]).map_err(upload_error)?);
+            } else {
+                rows[i] = Readback::Greedy(u32::MAX);
+                let Readback::Greedy(id) = &mut rows[i] else {
+                    unreachable!()
+                };
+                read_greedy(&self.greedy, &self.logits[i], &mut self.tokens, i, id)?;
             }
         }
         stream.synchronize().map_err(upload_error)?;
@@ -414,12 +470,15 @@ impl ModelRunner for Runner<'_> {
             sampled_tokens: vec![],
             top_logprobs: None,
         };
-        for (seq, row) in plan.seqs.iter().zip(scores) {
-            let Some(scores) = row else { continue };
-            if !scores.iter().all(|v| v.is_finite()) {
-                return Err(RibnError::Execution("nonfinite Qwen4 logits".into()));
-            }
-            let (token, report) = seq.sample_host(&scores, None, self.masks.as_deref())?;
+        for (seq, row) in plan.seqs.iter().zip(rows) {
+            let (token, report) = match row {
+                Readback::Skip => continue,
+                Readback::Greedy(id) if (id as usize) < Decoder::VOCAB_SIZE => (id, None),
+                Readback::Scores(scores) if scores.iter().all(|v| v.is_finite()) => {
+                    seq.sample_host(&scores, None, self.masks.as_deref())?
+                }
+                _ => return Err(RibnError::Execution("nonfinite Qwen4 logits".into())),
+            };
             output.sampled_tokens.push((seq.req_id, vec![token]));
             if let Some(report) = report {
                 output
@@ -435,6 +494,38 @@ impl ModelRunner for Runner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an idle CUDA device"]
+    fn greedy_readback() {
+        let ctx = CudaContext::new(0).unwrap();
+        let stream = ctx.new_stream().unwrap();
+        let kernel = ctx
+            .load_module(crate::kernels().unwrap())
+            .unwrap()
+            .load_function("q4_greedy")
+            .unwrap();
+        let mut tokens = stream.alloc_zeros::<u32>(2).unwrap();
+        let mut check = |scores: &[f32], expected| {
+            let logits = stream.clone_htod(scores).unwrap();
+            let mut id = u32::MAX;
+            read_greedy(&kernel, &logits, &mut tokens, 1, &mut id).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(id, expected);
+        };
+        let mut scores = vec![f32::MIN; Decoder::VOCAB_SIZE];
+        let last = scores.len() - 1;
+        check(&scores, 0);
+        scores[last] = 0.;
+        check(&scores, last as u32);
+        scores[1023] = -0.;
+        scores[1024] = 0.;
+        check(&scores, 1023);
+        for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+            scores[last - 1] = bad;
+            check(&scores, scores.len() as u32);
+        }
+    }
+
     #[test]
     fn indexed_plan_charges_workspace_once_and_history_per_lane() {
         for lanes in [ServingLanes::One, ServingLanes::Two] {

@@ -71,6 +71,15 @@ pub struct Decoder<'a> {
 impl<'a> Decoder<'a> {
     pub const VOCAB_SIZE: usize = VOCAB;
 
+    pub(in crate::qwen4) fn greedy_kernel(&self) -> Result<cudarc::driver::CudaFunction> {
+        self.first
+            .blocks()
+            .moe
+            .module()
+            .load_function("q4_greedy")
+            .map_err(error)
+    }
+
     /// Excludes packed weights, caller branches and logits, and per-sequence state.
     pub fn device_bytes(rows: usize) -> Result<usize> {
         GdnPrefix::device_bytes(rows)

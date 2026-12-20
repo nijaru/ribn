@@ -607,4 +607,40 @@ extern "C" __global__ void q4_vocab(const Byte *weights, const Q8 *q, float *out
         total += __shfl_sync(0xffffffff, acc, i * 8);
     if (!lane) out[row] = rounded(total);
 }
+// One block per emitting lane. Reject the whole row on any nonfinite
+// score, even one that could not win. Ascending scans keep the first tie.
+extern "C" __global__ void __launch_bounds__(1024)
+q4_greedy(const float *scores, unsigned n, unsigned *out) {
+    __shared__ float maxima[1024];
+    __shared__ unsigned ids[1024];
+    unsigned lane = threadIdx.x;
+    float best = -INFINITY;
+    unsigned id = n;
+    bool invalid = false;
+#pragma unroll 4
+    for (unsigned i = lane; i < n; i += blockDim.x) {
+        float v = scores[i];
+        invalid |= !isfinite(v);
+        if (v > best) { best = v; id = i; }
+    }
+    if (__syncthreads_or(invalid)) {
+        if (!lane) *out = n;
+        return;
+    }
+    maxima[lane] = best;
+    ids[lane] = id;
+    __syncthreads();
+    for (unsigned d = blockDim.x / 2; d; d >>= 1) {
+        if (lane < d) {
+            float v = maxima[lane + d];
+            unsigned other = ids[lane + d];
+            if (v > best || (v == best && other < id)) {
+                maxima[lane] = best = v;
+                ids[lane] = id = other;
+            }
+        }
+        __syncthreads();
+    }
+    if (!lane) *out = id;
+}
 } // namespace qwen4

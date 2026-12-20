@@ -154,6 +154,12 @@ and histogram routing brought delivery TTFT to 114 ms. Serving now uses
 retained 118/144 exact matches in aggregate, with two gains and two losses.
 Compare longer mixed loads and tasks beyond extraction; keep the divergent
 synthetic prompt as a diagnostic.
+
+[Device greedy selection](../benchmarks/qwen4-execution.md#device-greedy-selection)
+reached 201 tokens/s without speculation on the one-lane 42-token count
+case. This is not a repeat of the 225-token Seppia comparison or a
+measurement under peer load.
+
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
 control before changing policy.

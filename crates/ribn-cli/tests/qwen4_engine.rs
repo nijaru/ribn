@@ -437,7 +437,8 @@ fn enqueue_mixed_prompts(scheduler: &mut ribn_core::Scheduler) {
                     .collect(),
                 sampling: SamplingParams {
                     max_tokens: if id == 3 { 12 } else { 8 },
-                    top_logprobs: Some(2),
+                    // Request 2 moves from the second lane to the first.
+                    top_logprobs: (id != 2).then_some(2),
                     ..Default::default()
                 },
                 eos_token_ids: vec![],
@@ -530,14 +531,19 @@ fn two_lanes() {
         let mut tokens = Vec::new();
         let mut reports = Vec::new();
         for seq in &plan.seqs {
+            // Force host selection as an independent greedy control.
+            let mut control = seq.clone();
+            control.sampling.top_logprobs = Some(2);
             let single = runner
                 .execute_step(&StepPlan {
                     step_id: plan.step_id,
-                    seqs: vec![seq.clone()],
+                    seqs: vec![control],
                 })
                 .unwrap();
             tokens.extend(single.sampled_tokens);
-            reports.extend(single.top_logprobs.unwrap_or_default());
+            if seq.sampling.top_logprobs.is_some() {
+                reports.extend(single.top_logprobs.unwrap_or_default());
+            }
         }
         assert_eq!(tokens, expected.sampled_tokens);
         assert_eq!(reports, expected.top_logprobs.unwrap_or_default());
