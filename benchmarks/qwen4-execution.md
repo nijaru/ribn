@@ -948,6 +948,26 @@ All 96 responses matched by case in pieces, usage and finish. The
 232-row full-logit hash and host greedy IDs matched. Joint ranks,
 grouped routes, five decoder tests and four engine tests passed.
 
+### Long overlap after routed down
+
+At `fb1d57a` repeat the [paired overlap protocol](#matched-chat-and-long-overlap)
+in fresh server order one, two, two, one lanes. Use the same 100 ms
+offset, 1,536-token prompt, 256-row chunks and six warm pairs per server.
+All 24 long submissions landed during count streaming. Count pieces and
+long output text matched the earlier run. Every pair returned the arena
+to idle. Medians per process, measured from each request's own start:
+
+| Lanes | Worst count gap, ms | Count completion, ms | Long completion, ms |
+| --- | ---: | ---: | ---: |
+| 1 | 5.24 / 5.14 | 345.51 / 345.69 | 768.67 / 769.55 |
+| 2 | 85.99 / 85.92 | 869.79 / 869.19 | 573.12 / 572.75 |
+
+The two-lane median worst gap fell from 123.47 ms in the earlier run
+to about 86 ms. Two lanes still delay count by 524 ms to save the long
+request 196 ms. Keep one lane as default. This comparison spans several
+optimizations and does not isolate any one kernel or establish sustained
+goodput.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

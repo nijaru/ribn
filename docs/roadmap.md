@@ -170,8 +170,9 @@ puts routed projections first in aggregate and HC down first individually.
 [Aligned Q8 reads](../benchmarks/qwen4-execution.md#packed-q8-quartet-loads)
 brought delivery to 87 ms and count to 204 tokens/s.
 [Routed Q4_K down](../benchmarks/qwen4-execution.md#routed-q4_k-down-projection)
-reduced delivery to 82 ms. Recheck long overlap and peer gaps against
-the fixed arrival schedule before reconsidering lane policy.
+reduced delivery to 82 ms. [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
+reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
+Keep one lane by default. Measure sustained mixed arrivals separately.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
