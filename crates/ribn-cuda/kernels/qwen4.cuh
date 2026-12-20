@@ -35,6 +35,9 @@ __device__ int iq4_values(unsigned codes) {
     return (low & ~mask) | (high & mask);
 }
 
+// Packed banks and Q8 groups start on word boundaries. IQ4_XS has
+// an eight-byte header and 16-byte code groups; both callers slice
+// codes and activations at multiples of eight bytes.
 template<int Count>
 __device__ int iq4_dot(const Byte *codes, const int8_t *values) {
     int dot = 0;
@@ -42,9 +45,9 @@ __device__ int iq4_dot(const Byte *codes, const int8_t *values) {
     for (int j = 0; j < Count; j += 4) {
         unsigned packed;
         int lo, hi;
-        memcpy(&packed, codes + j, 4);
-        memcpy(&lo, values + j, 4);
-        memcpy(&hi, values + 16 + j, 4);
+        memcpy(&packed, __builtin_assume_aligned(codes + j, 4), 4);
+        memcpy(&lo, __builtin_assume_aligned(values + j, 4), 4);
+        memcpy(&hi, __builtin_assume_aligned(values + 16 + j, 4), 4);
         dot = __dp4a(iq4_values(packed), lo, dot);
         dot = __dp4a(iq4_values(packed >> 4), hi, dot);
     }
@@ -134,24 +137,34 @@ __device__ __forceinline__ void decode_down(const Byte *bank, const Byte *ids,
         int g = pair * 2 + k;
         int sc = g < 4 ? b[4 + g] & 63 : (b[8 + g] & 15) | ((b[g] >> 6) << 4);
         int mn = g < 4 ? b[8 + g] & 63 : (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4);
-        BF dot[2] = {BF(0.f), BF(0.f)}, sum[2] = {BF(0.f), BF(0.f)};
+        using Pair = __nv_bfloat162;
+        Pair dot = __float2bfloat162_rn(0.f), sum = dot;
         const BF *x = act + block * 256 + g * 32 + start;
         const Byte *codes = b + 16 + pair * 32 + start;
 #pragma unroll
         for (int j = 0; j < 16; j += 4) {
-#pragma unroll
-            for (int l = 0; l < 2; ++l) {
-                int i = j + l;
-                // A tiny carry can break a BF16 midpoint tie. Accumulating
-                // in float first can erase it before the final rounding.
-                sum[l] = __hadd(sum[l], __hadd(x[i], x[i + 2]));
-                dot[l] = __hfma(BF(float((codes[i] >> (4 * k)) & 15)), x[i], dot[l]);
-                dot[l] = __hfma(BF(float((codes[i + 2] >> (4 * k)) & 15)), x[i + 2], dot[l]);
-            }
+            Pair a, c;
+            memcpy(&a, __builtin_assume_aligned(x + j, 4), 4);
+            memcpy(&c, __builtin_assume_aligned(x + j + 2, 4), 4);
+            // Preserve both independent BF16 chains, including midpoint ties.
+            sum = __hadd2(sum, __hadd2(a, c));
+            unsigned packed;
+            memcpy(&packed, __builtin_assume_aligned(codes + j, 4), 4);
+            unsigned v = (packed >> (4 * k)) & 0x0f0f0f0f;
+            // BF16 has unit spacing at 128. Insert each code as the
+            // mantissa, then subtract the bias exactly in both lanes.
+            Pair bias = __float2bfloat162_rn(128.f);
+            unsigned lo = __byte_perm(v, 0x43, 0x4140);
+            unsigned hi = __byte_perm(v, 0x43, 0x4342);
+            Pair p, q;
+            memcpy(&p, &lo, 4);
+            memcpy(&q, &hi, 4);
+            dot = __hfma2(__hsub2(p, bias), a, dot);
+            dot = __hfma2(__hsub2(q, bias), c, dot);
         }
         float offset = fp16(b + 2) * mn;
-        acc += fmaf(fp16(b) * sc, float(dot[0]) + float(dot[1]),
-                    -offset * (float(sum[0]) + float(sum[1])));
+        acc += fmaf(fp16(b) * sc, float(dot.x) + float(dot.y),
+                    -offset * (float(sum.x) + float(sum.y)));
     }
     for (int d = 8; d; d >>= 1)
         acc += __shfl_down_sync(0xffffffff, acc, d, 16);

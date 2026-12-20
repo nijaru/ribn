@@ -648,6 +648,41 @@ output against serial execution on a deterministic input per layer across
 all 40 layers. The 232-row full-logit hash matched, and five decoder and
 four engine tests passed. These results qualify this packed path only.
 
+### Aligned IQ4_XS loads and paired Q4_K down
+
+At `17694b5`, repeat the [device timing probe](#parallel-dense-attention-splits)
+with the joint kernels included. Across 16 sampled decode steps from the
+second and last 42-token requests in one process, median start-to-next-start
+totals were 697 µs for joint gate/up, 655 for GDN input, 551 for GDN and
+attention output, and 512 for joint down. These instrumented intervals
+rank candidates; they are not isolated kernel durations.
+
+[Packed expert projections](../crates/ribn-cuda/kernels/qwen4.cuh) can load
+four bytes at a time. Check tensor start alignment at upload. IQ4_XS code
+and Q8 activation slices preserve word alignment. On the [count protocol](#integrated-single-lane-replay),
+explicit alignment alone moved warm process medians from 178.05 / 177.10
+to 179.94 / 179.34 tokens/s and first text from 47.11 / 47.18 to
+44.52 / 44.54 ms. Interleaving the activation bytes or using a separate
+permutation for the sign mask gave 179.50 / 179.34 and 179.90 / 179.90
+respectively. Keep the original unpacking.
+
+For Q4_K down, pair the two independent BF16 chains. Form each code by
+inserting the nibble into the mantissa of BF16 128 and subtracting 128
+exactly. Keep the original BF16 additions and fused multiply-adds in each
+lane before the FP32 reduction. Compare both changes together against
+`17694b5` on the same RTX 4090 and UD-IQ4_XS pair, baseline first and last:
+
+| Schedule | Decode tokens/s | First text ms | Completion ms |
+| --- | ---: | ---: | ---: |
+| Joint baseline | 177.31 / 177.05 | 46.93 / 47.14 | 402.50 / 402.68 |
+| Aligned and paired | 185.23 / 184.72 | 44.49 / 44.45 | 384.58 / 385.62 |
+
+All 24 responses matched in pieces and usage. Ready memory stayed at
+19,306 MiB. In separate test builds, dump `joint_ranks` slots before
+reduction in layer order: all 1,310,720 bytes matched across builds.
+The 232-row full-logit hash, five decoder tests and four engine tests
+also passed. Keep both changes.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

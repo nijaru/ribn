@@ -73,7 +73,10 @@ impl PackedWeights {
             let start = cursor;
             let gdn = name.ends_with(".attn_qkv_gate.weight");
             let end = start + if gdn { Self::GDN_BYTES } else { len };
-            if end > data.len() || (gdn && (len != Self::GDN_SOURCE || start % 16 != 0)) {
+            if end > data.len()
+                || !start.is_multiple_of(4)
+                || (gdn && (len != Self::GDN_SOURCE || start % 16 != 0))
+            {
                 return Err(RibnError::TensorFormat(format!(
                     "invalid packed range: {name}"
                 )));
