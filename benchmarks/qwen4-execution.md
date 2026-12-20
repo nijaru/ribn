@@ -756,6 +756,37 @@ reported resolution; the plan reserves four more device bytes per lane.
 This result does not measure masked or stochastic sampling, longer prompts
 or goodput under load.
 
+### Matched chat and long overlap
+
+Run [chat comparison](qwen4_chat_compare.py) on the RTX 4090 with the
+pinned UD-IQ4_XS pair, no speculation, in fresh process order Ribn
+`f6a3210` (one lane), Seppia v0.7.0 twice (default chunks, graphs on,
+FP8 KV, no prompt cache), Ribn. Discard round one of six per process.
+All 96 responses agreed on joined text, prompt and completion counts and
+finish reason. Count streamed in 64 pieces on Ribn and 46 on Seppia;
+compare token usage, not event counts.
+
+| Warm medians | Delivery 225 first text, ms | Count 42 decode, tokens/s |
+| --- | ---: | ---: |
+| Ribn | 111.64 / 111.52 | 200.7 / 201.0 |
+| Seppia | 31.54 / 31.60 | 257.7 / 257.8 |
+
+Separately warm both requests on Ribn, then start count and submit
+1,536 raw IDs (`100 + (197*i + i//19) % 30000`, zero-based) 100 ms later
+for ten greedy tokens. Repeat six times per lane setting with three request
+slots, waiting for [idle](qwen4_mixed.py) after each pair. All submissions
+fell between first and last count text. Outputs matched across settings
+and every pair returned all pages. Medians from each request's own start:
+
+| Lanes | Worst count gap, ms | Count completion, ms | Long completion, ms |
+| --- | ---: | ---: | ---: |
+| 1 | 5.13 | 357.1 | 1005.5 |
+| 2 | 123.47 | 1105.3 | 799.3 |
+
+Keep one lane by default. Two lanes saved the long request 206 ms but
+delayed count by 748 ms. This paired probe does not measure sustained
+goodput, cancellation recovery or answer quality.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

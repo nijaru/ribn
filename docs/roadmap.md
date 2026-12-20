@@ -157,8 +157,10 @@ synthetic prompt as a diagnostic.
 
 [Device greedy selection](../benchmarks/qwen4-execution.md#device-greedy-selection)
 reached 201 tokens/s without speculation on the one-lane 42-token count
-case. This is not a repeat of the 225-token Seppia comparison or a
-measurement under peer load.
+case. The [matched refresh](../benchmarks/qwen4-execution.md#matched-chat-and-long-overlap)
+measured 112 ms vs Seppia's 32 ms for 225-token delivery. A 1,536-token
+peer raised the median worst count gap from 5 to 123 ms with two lanes.
+Keep one lane and profile current prefill before changing chunk policy.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
