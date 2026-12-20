@@ -165,8 +165,9 @@ points to routed experts, recurrent scan and HC down.
 [Four-row HC reuse](../benchmarks/qwen4-execution.md#four-row-hc-down-screen)
 regressed delivery. [Aligned routed gate tiles](../benchmarks/qwen4-execution.md#routed-gate-tile-loads)
 reduced delivery to 108 ms. [Parallel scan preparation](../benchmarks/qwen4-execution.md#parallel-scan-preparation)
-reduced it to 96 ms without changing carry order. Refresh the profile
-before ranking remaining costs. Keep chunk policy fixed.
+reduced it to 96 ms without changing carry order. The [updated profile](../benchmarks/qwen4-execution.md#delivery-after-parallel-scan)
+puts routed projections first in aggregate and HC down first individually.
+Test HC packed reads without changing the dot order or chunk policy.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

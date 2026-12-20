@@ -875,6 +875,29 @@ logit hash and host greedy selections matched, and grouped routes, five
 decoder tests and four engine tests passed. The earlier scan timing
 profile predates this change; remeasure before ranking the remaining work.
 
+### Delivery after parallel scan
+
+Repeat [delivery attribution](#delivery-prefill-attribution) at `5fc1959`.
+All 27 requests returned `Friday` with 225 prompt tokens and one completion
+token. Stock / probe / stock warm first-text medians were 95.91 / 93.99 /
+95.83 ms. The probe ran faster than stock this time. Its 90.08 ms median
+marked span ranks work; do not subtract probe intervals to predict stock
+savings or attribute the difference to a specific hardware effect.
+
+| Marker | Calls/request | Median accumulated ms |
+| --- | ---: | ---: |
+| HC down / mix | 80 / 80 | 19.62 / 5.09 |
+| Expert gate tiles / singles | 40 / 40 | 16.27 / 5.05 |
+| Expert down tiles / singles | 40 / 40 | 9.71 / 4.45 |
+| Scan prepare / apply | 30 / 240 | 2.83 / 12.36 |
+| FP8 input through projection | 230 | 3.92 |
+
+Routed projections remain the largest group (35.47 ms). HC down is the
+largest individual interval. Its Q8 blocks are 34 bytes apart, so the
+four-byte alignment assumption used for IQ4_XS cannot simply transfer.
+Test packed reads against the existing ordered dot, not the rejected
+[four-row variant](#four-row-hc-down-screen).
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
