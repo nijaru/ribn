@@ -137,10 +137,11 @@ extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, flo
 __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }
 
 __device__ int q6_codes(const Byte *b, int g, int j) {
-    // Q6_K blocks are 210 bytes apart: packed reads may be unaligned.
+    // Q6_K blocks have a 210-byte stride, so even word offsets only
+    // guarantee halfword alignment. Q8 activations retain word alignment.
     unsigned low, high;
-    memcpy(&low, b + g / 4 * 64 + g % 2 * 32 + j, 4);
-    memcpy(&high, b + 128 + g / 4 * 32 + j, 4);
+    memcpy(&low, __builtin_assume_aligned(b + g / 4 * 64 + g % 2 * 32 + j, 2), 4);
+    memcpy(&high, __builtin_assume_aligned(b + 128 + g / 4 * 32 + j, 2), 4);
     unsigned lo = (low >> (g / 2 % 2 * 4)) & 0x0f0f0f0fu;
     unsigned hi = (high >> (g % 4 * 2)) & 0x03030303u;
     // Subtract the bias per byte, without borrowing across codes.
@@ -151,7 +152,7 @@ __device__ int q6_codes(const Byte *b, int g, int j) {
 // applying its binary16-rounded scale in the original FP32 order.
 __device__ float q6_accumulate(const Byte *b, const Q8 *q, int g, float acc) {
     int j = 4 * (threadIdx.x % 8), values;
-    memcpy(&values, q[g].values + j, 4);
+    memcpy(&values, __builtin_assume_aligned(q[g].values + j, 4), 4);
     int dot = __dp4a(q6_codes(b, g, j), values, 0);
     dot += __shfl_xor_sync(0xffffffff, dot, 2);
     dot += __shfl_xor_sync(0xffffffff, dot, 1);
@@ -189,7 +190,7 @@ extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm
     // branches (0,1) and (2,3) of the same channel after MMA.
     const Byte *b = up + ((group % 4) * Hidden + first + group / 4) * 210;
     float acc[4] = {};
-#pragma unroll 2
+#pragma unroll 8
     for (int g = 0; g < 8; ++g) {
         int dots[2][4];
         float sc[2], xs[2];
@@ -199,7 +200,7 @@ extern "C" __global__ void q4_hc_mix(const Byte *up, const Q8 *q, const BF *norm
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const Q8 &x = q[min(base + group + 8 * i, rows - 1) * 8 + g];
-                memcpy(&a[i], x.values + h * 16 + p * 4, 4);
+                memcpy(&a[i], __builtin_assume_aligned(x.values + h * 16 + p * 4, 4), 4);
                 xs[i] = x.scale;
             }
             int codes = q6_codes(b, g, h * 16 + p * 4);

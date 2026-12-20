@@ -1038,6 +1038,30 @@ a successful replacement submitted after disconnect but before either
 survivor finished. Both survivors completed, counters reconciled, every
 page returned and a fresh short request succeeded after drain.
 
+### Q6 branch mixing and vocabulary reads
+
+At `370460d` use halfword alignment for both Q6_K code planes and word
+alignment for Q8 activations. Q6_K blocks start 210 bytes apart, so
+word offsets cannot guarantee word alignment across blocks. Keep the
+two rounded scales per group and all dot and accumulation orders.
+
+Run the [four-case protocol](#routed-gate-tile-loads) with stock, aligned
+loads, aligned loads plus full eight-group unrolling in the multi-row
+mixer, then reverse. Delivery medians were 81.58 / 81.78, 80.57 / 80.63
+and 79.39 / 79.43 ms. Both candidates reached 207–209 count tokens/s.
+Keep the combined variant. Repeat with stock first and last:
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 46.17 / 46.23 | 59.41 / 59.37 | 81.45 / 81.61 | 203.71 / 203.67 |
+| Aligned, unroll eight | 45.33 / 45.45 | 58.15 / 58.06 | 79.38 / 79.35 | 207.98 / 208.00 |
+
+All 96 qualification responses matched by case in pieces, finish and
+usage. The full 232-row logit hash and host greedy selections matched.
+Joint ranks, grouped routes, five decoder tests and four engine tests
+passed. The shared helper affects both mixing and vocabulary scoring;
+these timings do not isolate either one.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
