@@ -8,6 +8,8 @@ use ribn_models::arch::qwen4::projections::DenseBatch;
 const LIMIT: usize = super::super::DENSE_CONTEXT;
 // q4_attention_split stores four 16-key tiles for each of 32 splits.
 const _: () = assert!(LIMIT <= 32 * 4 * 16);
+// Each split writes 256 values, one peak and one mass per head.
+const _: () = assert!(super::super::gemm::WORKSPACE >= 16 * 32 * 258 * size_of::<f32>());
 const KV: usize = LIMIT * 512;
 
 pub(super) struct Attention<'a> {
@@ -181,34 +183,66 @@ impl Blocks<'_> {
         lane: usize,
     ) -> Result<()> {
         let count = start + 1;
-        let short = count as usize <= super::SHORT_KEYS;
-        let (kernel, threads, selected) = if start as usize >= LIMIT {
-            let index = self.sparse.as_ref().unwrap();
-            (&index.attend, 256, Some(&index.indices[group].selected))
-        } else if short {
-            (&self.k.decode, 128, None)
-        } else {
-            (&self.k.split_decode, 256, None)
-        };
         let q = self.qk.slice(lane * 2048..);
         let raw = self.qkv.slice(lane * 9216..);
-        let mut args = self.stream.launch_builder(kernel);
-        args.arg(&q)
-            .arg(&raw)
-            .arg(&history.keys)
-            .arg(&history.values);
-        if let Some(ids) = selected {
-            args.arg(&count).arg(ids);
-        } else {
-            args.arg(&self.decode_position);
-        }
-        // SAFETY: one CTA per head. The checked suffix includes this row.
-        // Only sparse decode consumes IDs, ranked from complete blocks of
-        // this history on the same stream immediately before this call.
+        let mut out = self.heads.slice_mut(lane * 4096..);
+        // SAFETY: one output CTA per head. The checked suffix includes
+        // this row. Sparse IDs were ranked on this stream. Dense split
+        // borrows the idle GEMM workspace for 32 disjoint partials per
+        // head; merge completes before the next lane or projection.
         unsafe {
-            args.arg(&mut self.heads.slice_mut(lane * 4096..))
-                .launch(super::grid(16, 1, threads))
-                .map_err(error)?;
+            if start as usize >= LIMIT {
+                let index = self.sparse.as_ref().unwrap();
+                self.stream
+                    .launch_builder(&index.attend)
+                    .arg(&q)
+                    .arg(&raw)
+                    .arg(&history.keys)
+                    .arg(&history.values)
+                    .arg(&count)
+                    .arg(&index.indices[group].selected)
+                    .arg(&mut out)
+                    .launch(super::grid(16, 1, 256))
+                    .map_err(error)?;
+            } else if count as usize <= super::SHORT_KEYS {
+                launch!(
+                    self,
+                    decode,
+                    16,
+                    1,
+                    128,
+                    &q,
+                    &raw,
+                    &history.keys,
+                    &history.values,
+                    &self.decode_position,
+                    &mut out
+                );
+            } else {
+                launch!(
+                    self,
+                    split_decode,
+                    16,
+                    8,
+                    128,
+                    &q,
+                    &history.keys,
+                    &history.values,
+                    &self.decode_position,
+                    &mut self.moe.workspace
+                );
+                launch!(
+                    self,
+                    merge_decode,
+                    16,
+                    1,
+                    256,
+                    &self.moe.workspace,
+                    &raw,
+                    &self.decode_position,
+                    &mut out
+                );
+            }
         }
         Ok(())
     }

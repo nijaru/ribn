@@ -521,6 +521,43 @@ and 19,410 MiB after the sequence, not a peak measurement. The separate
 against eager execution, including split capture and two split replays.
 The wide capture and all four engine tests passed.
 
+### Parallel dense attention splits
+
+At `6f3475d`, instrument the first thread of block zero in Qwen4 kernels
+with CUDA `%globaltimer`. Accumulate start-to-next-start intervals by
+kernel within each step, exclude the vocabulary-to-next-step gap and
+print every eighth sample. Repeat the raw protocol above without 225.
+Instrumentation raised the warm 42-token mean gap from about 6.09 to
+6.48 ms. Use these intervals to rank candidates, **not** as exact kernel
+durations or occupancy measurements. They include dispatch gaps, and
+block zero need not start first. The terminal vocabulary isn't ranked.
+
+At 42, median per-step totals included 654 µs for GDN input, 617 µs
+for routed gate/up, 550 µs for GDN/attention output and 544 µs across
+quantization calls. These changed little with length. Attention rose
+from 167 µs (short) to 587 µs at 512 and 1,400 µs at 1,536 (split).
+
+The old dense split CTA assigned up to four splits to each warp.
+Instead issue eight four-warp CTAs per head, then merge on the same
+stream in the original order. Reuse idle GEMM scratch. Sparse attention
+still uses shared memory and a single CTA per head. Repeat the full
+[unmodified HTTP protocol](#replay-across-growing-histories) without
+instrumentation. Range of four request means, ms per token:
+
+| Prompt | One CTA per head | Parallel splits |
+| ---: | ---: | ---: |
+| 42 | 6.085–6.235 | 6.075–6.132 |
+| 225 | 6.368–6.550 | 6.248–6.289 |
+| 512 | 6.498–6.738 | 6.145–6.179 |
+| 1536 | 7.360–7.602 | 6.337–6.350 |
+
+All texts and the separate 232-row score hash matched. All processes
+reported 19,306 MiB at readiness and 19,410 MiB after the sequence.
+Native dense continuation (including unequal paired histories), greedy,
+sparse prefill, replay boundary, wide decoder and four engine tests
+passed. This closes most of the measured length penalty, not the
+short-context gap.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

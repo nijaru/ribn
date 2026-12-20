@@ -154,7 +154,11 @@ owns the prefix state, a position and two fixed E4M3 arrays of 2,048 × 512
 bytes each. Reject a call crossing 2,048 tokens before lookup or device work.
 Decode selects the short reduction through 256 visible keys and the dense
 split reduction above that, independently per lane. The upper bound covers
-four 16-key tiles per split. All visible keys participate.
+four 16-key tiles per split. All visible keys participate. Dense split
+attention borrows 528,384 bytes of the idle GEMM workspace for 16 heads
+× 32 splits × 258 FP32 values. Eight CTAs per head produce disjoint
+partials. A second kernel merges them in split order before another
+lane or projection can reuse that storage on the same stream.
 Only the new suffix is written. The position advances with the candidate
 state, never independently of the GDN and PLE histories. No sparse index
 is retained, so the state cannot continue into sparse execution.

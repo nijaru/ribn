@@ -130,24 +130,30 @@ __device__ void merge_attention(const float partial[][256], const float *peaks, 
     out[h * 256 + tid] = attn_gate(sum, mass, raw[h * 512 + 256 + tid]);
 }
 
+struct AttentionPartials {
+    float values[32][256], peaks[32], masses[32];
+};
+
+__device__ int split_span(int count) { return ((count + 511) / 512) * 16; }
+
 // Sparse reads the raw suffix after 512 ranked blocks, adding up to
 // three keys and requiring at most five tiles per split.
 template <bool Sparse>
-__device__ void split_attention(const BF *queries, const BF *raw, const __nv_fp8_e4m3 *keys,
-                                const __nv_fp8_e4m3 *values, int visible, const int *blocks,
-                                BF *out) {
+__device__ int split_attention(const BF *queries, const __nv_fp8_e4m3 *keys,
+                               const __nv_fp8_e4m3 *values, int visible, const int *blocks,
+                               AttentionPartials &partial) {
     int count = Sparse ? 2048 + visible % 4 : visible;
     auto offset = [&](int t) {
         if constexpr (Sparse) return t < 2048 ? 4 * blocks[t / 4] + t % 4 : visible - count + t;
         return t;
     };
-    __shared__ float partial[32][256], peaks[32], masses[32];
     int h = blockIdx.x, tid = threadIdx.x, lane = tid % 32;
     int row = lane / 4, k = (lane % 4) * 2;
-    int span = ((count + 511) / 512) * 16;
+    int span = split_span(count);
     int splits = (count + span - 1) / span;
     const BF *q = queries + h * 256;
-    for (int s = tid / 32; s < splits; s += 8) {
+    int warp = (blockIdx.y * blockDim.x + tid) / 32;
+    for (int s = warp; s < splits; s += gridDim.y * blockDim.x / 32) {
         constexpr int capacity = Sparse ? 5 : 4;
         float tile_peak[capacity], tile_mass[capacity], peak = -INFINITY;
         unsigned px[capacity], py[capacity];
@@ -219,29 +225,40 @@ __device__ void split_attention(const BF *queries, const BF *raw, const __nv_fp8
             }
         }
         if (!lane) {
-            peaks[s] = peak;
-            masses[s] = mass;
+            partial.peaks[s] = peak;
+            partial.masses[s] = mass;
         }
         if (!k) {
             for (int i = 0; i < 16; ++i) {
-                partial[s][16 * i + row] = acc[i].x;
-                partial[s][16 * i + row + 8] = acc[i].y;
+                partial.values[s][16 * i + row] = acc[i].x;
+                partial.values[s][16 * i + row + 8] = acc[i].y;
             }
         }
     }
-    merge_attention(partial, peaks, masses, splits, raw, out);
+    return splits;
 }
 
-extern "C" __global__ void q4_attention_split(const BF *queries, const BF *raw,
-                                              const __nv_fp8_e4m3 *keys,
-                                              const __nv_fp8_e4m3 *values, const int *position, BF *out) {
-    split_attention<false>(queries, raw, keys, values, *position + 1, nullptr, out);
+// Dense: distribute the same 32 ordered splits across eight CTAs per head.
+// The following launch is the grid-wide barrier before the ordered merge.
+extern "C" __global__ void q4_attention_split(const BF *queries, const __nv_fp8_e4m3 *keys,
+                                              const __nv_fp8_e4m3 *values, const int *position,
+                                              AttentionPartials *scratch) {
+    split_attention<false>(queries, keys, values, *position + 1, nullptr, scratch[blockIdx.x]);
+}
+
+extern "C" __global__ void q4_attention_merge(const AttentionPartials *scratch, const BF *raw,
+                                              const int *position, BF *out) {
+    int count = *position + 1, span = split_span(count);
+    const auto &p = scratch[blockIdx.x];
+    merge_attention(p.values, p.peaks, p.masses, (count + span - 1) / span, raw, out);
 }
 
 extern "C" __global__ void q4_attention_sparse(const BF *queries, const BF *raw,
                                               const __nv_fp8_e4m3 *keys,
                                               const __nv_fp8_e4m3 *values, int count, const int *blocks, BF *out) {
-    split_attention<true>(queries, raw, keys, values, count, blocks, out);
+    __shared__ AttentionPartials p;
+    int splits = split_attention<true>(queries, keys, values, count, blocks, p);
+    merge_attention(p.values, p.peaks, p.masses, splits, raw, out);
 }
 
 // Four independent online softmax accumulators, merged in warp order.
