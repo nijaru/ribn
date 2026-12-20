@@ -11,11 +11,11 @@ fn decoder_budget() {
         Decoder::sparse_device_bytes(32).unwrap() - Decoder::device_bytes(32).unwrap(),
         40_412_160
     );
-    assert_eq!(Decoder::device_bytes(33).unwrap(), 145_757_310);
+    assert_eq!(Decoder::device_bytes(33).unwrap(), 146_027_646);
     assert_eq!(Decoder::pinned_bytes(33).unwrap(), 278_528);
-    assert_eq!(Decoder::device_bytes(64).unwrap(), 177_688_452);
+    assert_eq!(Decoder::device_bytes(64).unwrap(), 177_958_788);
     assert_eq!(Decoder::pinned_bytes(64).unwrap(), 532_480);
-    assert_eq!(Decoder::device_bytes(256).unwrap(), 218_447_364);
+    assert_eq!(Decoder::device_bytes(256).unwrap(), 220_339_716);
     assert_eq!(Decoder::pinned_bytes(256).unwrap(), 2_105_344);
     assert!(Decoder::device_bytes(257).is_err());
 }

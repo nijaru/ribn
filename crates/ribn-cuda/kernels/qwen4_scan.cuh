@@ -48,11 +48,13 @@ static_assert(sizeof(Scan) == 2112 * sizeof(float));
 // One warp per head. The normalized Q/K have already been scaled for
 // decode; powers of two change only their exponent before FP16 splitting.
 extern "C" __global__ void q4_scan_prepare(const float *qk, const float *g, const float *beta,
-                                           int start, int n, Scan *scratch) {
+                                           int rows, Scan *scratch) {
+    int start = blockIdx.y * 32;
+    int n = min(32, rows - start);
     __shared__ Product p;
     __shared__ float prefix[32], factors[1024];
     int h = blockIdx.x, lane = threadIdx.x;
-    Scan &s = scratch[h];
+    Scan &s = scratch[blockIdx.y * 32 + h];
     qk += start * 4096 + (h % 16) * 128;
     float sum = lane < n ? g[(start + lane) * 32 + h] : 0.f;
     for (int d = 1; d < 32; d *= 2) {

@@ -11,7 +11,12 @@ use std::sync::Arc;
 pub(super) const SHORT_KEYS: usize = 256;
 const HISTORY: usize = 3 * 8192;
 const MATRIX: usize = 32 * 128 * 128;
-const SCAN: usize = 32 * (2 * 32 * 32 + 2 * 32);
+const SCAN_TILE: usize = 32 * (2 * 32 * 32 + 2 * 32);
+
+const fn scan_elements(rows: usize) -> usize {
+    rows.div_ceil(32) * SCAN_TILE
+}
+
 // Peak groups are the four normalized branches, quantized in blocks of 32.
 const Q_BYTES: usize = 256 * 36;
 const ROW_BYTES: usize = Q_BYTES
@@ -252,7 +257,12 @@ impl<'a> Blocks<'a> {
     /// Additional payload including the prepared `MoE`, excluding the caller's
     /// branch rows, immutable packed weights and per-sequence carry.
     pub fn device_bytes(rows: usize) -> Result<usize> {
-        Ok(Moe::device_bytes(rows)? + size_of::<i32>() + SCAN * 4 + rows * ROW_BYTES)
+        Ok(
+            Moe::device_bytes(rows)?
+                + size_of::<i32>()
+                + scan_elements(rows) * 4
+                + rows * ROW_BYTES,
+        )
     }
 
     pub fn new(weights: &'a PackedWeights, rows: usize, allowance: usize) -> Result<Self> {
@@ -287,7 +297,7 @@ impl<'a> Blocks<'a> {
             conv: stream.alloc_zeros(rows * 8192).map_err(error)?,
             qk: stream.alloc_zeros(rows * 4096).map_err(error)?,
             decode_position: stream.alloc_zeros(1).map_err(error)?,
-            scan: stream.alloc_zeros(SCAN).map_err(error)?,
+            scan: stream.alloc_zeros(scan_elements(rows)).map_err(error)?,
             core: stream.alloc_zeros(rows * 4096).map_err(error)?,
             heads: stream.alloc_zeros(rows * 4096).map_err(error)?,
             projection: stream.alloc_zeros(rows * 2048).map_err(error)?,
@@ -543,29 +553,30 @@ impl<'a> Blocks<'a> {
                     &mut self.core.slice_mut(lane * 4096..)
                 );
             } else {
-                for start in (0..rows).step_by(32) {
+                // Preparation depends only on this tile's inputs. Only apply
+                // consumes the previous tile's carry, in stream order.
+                launch!(
+                    self,
+                    prepare,
+                    32,
+                    rows.div_ceil(32),
+                    32,
+                    &self.qk,
+                    &self.g,
+                    &self.beta,
+                    &i32::try_from(rows).unwrap(),
+                    &mut self.scan
+                );
+                for (tile, start) in (0..rows).step_by(32).enumerate() {
                     let n = i32::try_from((rows - start).min(32)).unwrap();
                     let offset = i32::try_from(start).unwrap();
-                    launch!(
-                        self,
-                        prepare,
-                        32,
-                        1,
-                        32,
-                        &self.qk,
-                        &self.g,
-                        &self.beta,
-                        &offset,
-                        &n,
-                        &mut self.scan
-                    );
                     launch!(
                         self,
                         apply,
                         256,
                         1,
                         32,
-                        &self.scan,
+                        &self.scan.slice(tile * SCAN_TILE..(tile + 1) * SCAN_TILE),
                         &self.qk,
                         &self.conv,
                         &self.beta,

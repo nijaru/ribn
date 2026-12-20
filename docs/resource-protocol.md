@@ -132,7 +132,12 @@ enqueue or completion invalidates the candidate, not the last committed
 state.
 
 The [Qwen4 GDN prefix](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
-reuses one projection, scan and MoE workspace across blocks 0–2. Its
+reuses one projection, scan and MoE workspace across blocks 0–2.
+Reserve 270,336 device bytes per 32-row scan tile, rounding prepared
+capacity up to whole tiles. Each active tile prepares its own matrices
+from layer inputs in parallel. Apply tiles in token order on the same
+stream: only application reads and advances the recurrent carry. The
+workspace belongs to the prepared decoder, not to each history.
 PLE and router GEMMs share the same 32 MiB scratch in stream order. Reserve
 pinned staging separately: one 8,192-byte lookup pair for decode and one
 per prepared prefill row. Each buffer waits for its previous transfer

@@ -852,6 +852,29 @@ full-logit rows matched the reference hash and device greedy IDs matched
 host selection. Grouped routes, five decoder tests and four engine tests
 passed. This is a prefill gain, not a measured decode improvement.
 
+### Parallel scan preparation
+
+At `a66ed05` moving the triangular solve into shared memory left delivery
+near 107 ms. Updating later rows after each pivot saved less than 1 ms.
+Keep the original solve. Instead prepare all active 32-row tiles of a
+layer in one grid. At 225 rows this replaces eight launches with one
+per recurrent layer. The eight carry updates remain ordered. Reserve
+[separate tile matrices](../docs/resource-protocol.md#current-boundary):
+1,892,352 additional device bytes at capacity 256, shared across layers
+and lanes. No change to prefill chunking or single-token execution.
+
+Repeat the [routed gate protocol](#routed-gate-tile-loads). Warm medians:
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Serial preparation | 54.95 / 55.12 | 74.71 / 74.64 | 107.32 / 107.62 | 201.69 / 201.85 |
+| Parallel preparation | 51.75 / 51.41 | 68.30 / 68.21 | 95.99 / 95.69 | 201.84 / 202.01 |
+
+All 96 responses matched in pieces, usage and finish. The full 232-row
+logit hash and host greedy selections matched, and grouped routes, five
+decoder tests and four engine tests passed. The earlier scan timing
+profile predates this change; remeasure before ranking the remaining work.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

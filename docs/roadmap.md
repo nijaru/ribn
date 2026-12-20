@@ -164,7 +164,9 @@ Keep one lane. [Delivery profiling](../benchmarks/qwen4-execution.md#delivery-pr
 points to routed experts, recurrent scan and HC down.
 [Four-row HC reuse](../benchmarks/qwen4-execution.md#four-row-hc-down-screen)
 regressed delivery. [Aligned routed gate tiles](../benchmarks/qwen4-execution.md#routed-gate-tile-loads)
-reduced delivery to 108 ms. Keep chunk policy fixed.
+reduced delivery to 108 ms. [Parallel scan preparation](../benchmarks/qwen4-execution.md#parallel-scan-preparation)
+reduced it to 96 ms without changing carry order. Refresh the profile
+before ranking remaining costs. Keep chunk policy fixed.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent
