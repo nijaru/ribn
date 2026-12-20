@@ -61,7 +61,7 @@ __device__ int8_t quantized_byte(float x, float m, float inv) {
     return max(-127, min(127, __float2int_rn(v)));
 }
 
-extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
+__device__ __forceinline__ void quantize(const BF *input, Q8 *q, int decode) {
     int lane = threadIdx.x, group = blockIdx.x;
     float x = __bfloat162float(input[group * 32 + lane]);
     float m = fabsf(x);
@@ -71,6 +71,10 @@ extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
         q[group].scale = m * (1.f / 127.f);
     float inv = m == 0 ? 0 : (decode ? 127.f * __frcp_rn(m) : 127.f / m);
     q[group].values[lane] = quantized_byte(x, m, inv);
+}
+
+extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
+    quantize(input, q, decode);
 }
 
 // One warp per output row. Each block uses four accumulators, split by
@@ -95,7 +99,7 @@ __device__ float project(const Byte *row, const Q8 *q, int lane) {
 
 // The y coordinate is token * 8 + router rank. The byte ID selects
 // one of 256 matrices, never the destination slot.
-extern "C" __global__ void q4_decode_gate(const Byte *gate_bank, const Byte *up_bank,
+__device__ __forceinline__ void decode_gate(const Byte *gate_bank, const Byte *up_bank,
                                           const Byte *ids, const Q8 *q, BF *act) {
     int i = blockIdx.x, lane = threadIdx.x, slot = blockIdx.y;
     int offset = (ids ? ids[slot] : 0) * Matrix + i * 1088;
@@ -108,9 +112,14 @@ extern "C" __global__ void q4_decode_gate(const Byte *gate_bank, const Byte *up_
     }
 }
 
+extern "C" __global__ void q4_decode_gate(const Byte *gate_bank, const Byte *up_bank,
+                                          const Byte *ids, const Q8 *q, BF *act) {
+    decode_gate(gate_bank, up_bank, ids, q, act);
+}
+
 // Q4_K down consumes BF16 directly. The partial sums and products round
 // after each BF16 operation, then the scales and reduction use FP32.
-extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
+__device__ __forceinline__ void decode_down(const Byte *bank, const Byte *ids,
                                           const BF *act, BF *result) {
     int slot = blockIdx.y;
     bank += (ids ? ids[slot] : 0) * Hidden * 288;
@@ -148,6 +157,11 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
         acc += __shfl_down_sync(0xffffffff, acc, d, 16);
     if (!lane)
         result[row] = __float2bfloat16_rn(acc);
+}
+
+extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
+                                          const BF *act, BF *result) {
+    decode_down(bank, ids, act, result);
 }
 
 // Eight lanes unpack one IQ4_XS block together. Broadcast the integer

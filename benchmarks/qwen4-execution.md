@@ -611,8 +611,8 @@ The [instrumented intervals](#parallel-dense-attention-splits) for GDN
 input and routed gate/up were close despite 566 versus 357 MB of weights.
 Test the expert path first. Expanding the GDN codes to bytes would add
 283 MB per step even retaining the current coefficient pairs. For experts,
-test scheduling shared and routed work together, keeping the two numerical
-paths distinct. In a BF16 group with maximum 152, input 76 quantizes to
+[joint scheduling](#joint-expert-decode) keeps the two numerical paths
+distinct. In a BF16 group with maximum 152, input 76 quantizes to
 63 with direct division but 64 with the rounded reciprocal. A single Q8
 buffer cannot stand in for both; see the [regression](../crates/ribn-models/src/arch/qwen4/packed.rs).
 
@@ -622,6 +622,31 @@ can accept one with tiled routed weights and split Q8 shared banks.
 [Dispatch](https://github.com/sfumato-ai/seppia/blob/0b4d348fcf89b02a20c17bfd5d24c70996f830f1/src/models/qwen4/forward.cpp#L2419-L2425)
 also requires the piggyback gate and inactive expert cache. This is source
 evidence, not confirmation of the path taken in any timed run.
+
+### Joint expert decode
+
+On the RTX 4090 with the pinned UD-IQ4_XS pair, compare `2d8fc7b` and
+[one-row joint decode](../crates/ribn-cuda/src/qwen4/routed/moe.rs) in
+baseline, joint, joint, baseline order. Use the [count protocol](#integrated-single-lane-replay):
+six requests per fresh process, discard the first. All 24 returned the
+same pieces and usage (42 prompt, 64 completion). Warm process medians:
+
+| Schedule | Decode tokens/s | First text ms | Completion ms |
+| --- | ---: | ---: | ---: |
+| Serial | 170.66 / 169.88 | 46.96 / 47.14 | 416.11 / 417.98 |
+| Joint | 177.54 / 178.00 | 46.92 / 46.98 | 402.01 / 400.93 |
+
+Keep joint decode. It removes three launches per layer without increasing
+scratch or ready process memory (19,306 MiB in all four runs). A single
+launch writes both Q8 encodings. Gate/up and down each use a ninth grid
+plane for shared work. The shared gate writes into its own output buffer;
+after quantization that buffer is free for down. Routed down still consumes
+BF16. Multi-row decode and prefill retain separate launches.
+
+`joint_ranks` compared every routed slot before reduction and the shared
+output against serial execution on a deterministic input per layer across
+all 40 layers. The 232-row full-logit hash matched, and five decoder and
+four engine tests passed. These results qualify this packed path only.
 
 ## Experiments in order
 

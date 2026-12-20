@@ -31,6 +31,9 @@ pub struct Moe<'a> {
     select: CudaFunction,
     gate: CudaFunction,
     down: CudaFunction,
+    joint_quantize: CudaFunction,
+    joint_gate: CudaFunction,
+    joint_down: CudaFunction,
     inject: CudaFunction,
     scores: CudaSlice<f32>,
     ids: CudaSlice<u8>,
@@ -116,6 +119,9 @@ impl<'a> Moe<'a> {
             select: function("q4_select")?,
             gate: function("q4_shared_gate")?,
             down: function("q4_shared_down")?,
+            joint_quantize: function("q4_joint_quantize")?,
+            joint_gate: function("q4_joint_gate")?,
+            joint_down: function("q4_joint_down")?,
             inject: function("q4_moe_inject")?,
             routed,
             scores: stream.alloc_zeros(rows * 256).map_err(error)?,
@@ -183,23 +189,100 @@ impl<'a> Moe<'a> {
                 .launch(config(rows, 1, 32))
                 .map_err(error)?;
         }
-        self.routed.project(
-            layer,
-            phase,
-            input,
-            &self.ids.slice(..rows * TOP),
-            &self.weights.slice(..rows * TOP),
-        )?;
-        self.add_shared(layer, phase, input, inject, state)
+        if rows == 1 && phase == RoutedPhase::Decode {
+            self.decode_one(layer, input)?;
+        } else {
+            self.routed.project(
+                layer,
+                phase,
+                input,
+                &self.ids.slice(..rows * TOP),
+                &self.weights.slice(..rows * TOP),
+            )?;
+            self.project_shared(layer, phase, input)?;
+        }
+        let stream = self.matrices.stream();
+        let r = &self.routed;
+        // SAFETY: both schedules produced rows × HIDDEN elements per expert path.
+        unsafe {
+            stream
+                .launch_builder(&self.inject)
+                .arg(&r.output)
+                .arg(&self.shared)
+                .arg(&self.logits)
+                .arg(inject)
+                .arg(state)
+                .launch(config(HIDDEN / 128, rows, 128))
+                .map_err(error)?;
+        }
+        Ok(())
     }
 
-    fn add_shared(
+    fn decode_one(&mut self, layer: usize, input: &CudaView<'_, u16>) -> Result<()> {
+        let stream = self.matrices.stream();
+        let r = &mut self.routed;
+        let bank = &self.layers[layer];
+        let ex = &r.banks[layer];
+        // SAFETY: enqueue checked layer, stream and input. One routed scratch
+        // row holds 128 Q8 groups: 64 per encoding. Gate writes 512 shared
+        // activations into the 2048-element shared output. After gate, only
+        // shared down needs Q8; routed down reads BF16 directly. The ninth
+        // plane never indexes the eight routed IDs, activations or slots.
+        unsafe {
+            stream
+                .launch_builder(&self.joint_quantize)
+                .arg(input)
+                .arg(&mut r.q)
+                .launch(config(64, 2, 32))
+                .map_err(error)?;
+            stream
+                .launch_builder(&self.joint_gate)
+                .arg(&ex.gate)
+                .arg(&ex.up)
+                .arg(&self.ids)
+                .arg(&r.q)
+                .arg(&mut r.act)
+                .arg(&bank.gate)
+                .arg(&bank.up)
+                .arg(&mut self.shared)
+                .launch(config(INNER, TOP + 1, 32))
+                .map_err(error)?;
+            stream
+                .launch_builder(&r.quantize)
+                .arg(&self.shared)
+                .arg(&mut r.q)
+                .arg(&0i32)
+                .launch(config(16, 1, 32))
+                .map_err(error)?;
+            stream
+                .launch_builder(&self.joint_down)
+                .arg(&ex.down)
+                .arg(&self.ids)
+                .arg(&r.act)
+                .arg(&mut r.slots)
+                .arg(&bank.down)
+                .arg(&r.q)
+                .arg(&mut self.shared)
+                .launch(config(HIDDEN / 8, TOP + 1, 128))
+                .map_err(error)?;
+            stream
+                .launch_builder(&r.reduce)
+                .arg(&r.slots)
+                .arg(&self.weights)
+                .arg(&1i32)
+                .arg(&mut r.output)
+                .launch(config(HIDDEN / 128, 1, 128))
+                .map_err(error)?;
+        }
+
+        Ok(())
+    }
+
+    fn project_shared(
         &mut self,
         layer: usize,
         phase: RoutedPhase,
         input: &CudaView<'_, u16>,
-        inject: &CudaView<'_, f32>,
-        state: &mut CudaViewMut<'_, u16>,
     ) -> Result<()> {
         let stream = self.matrices.stream();
         let rows = input.len() / HIDDEN;
@@ -277,18 +360,6 @@ impl<'a> Moe<'a> {
                     .launch(config(HIDDEN * 16 / 128, rows, 128))
                     .map_err(error)?;
             }
-        }
-        // SAFETY: both shared paths produced rows × HIDDEN elements.
-        unsafe {
-            stream
-                .launch_builder(&self.inject)
-                .arg(&r.output)
-                .arg(&self.shared)
-                .arg(&self.logits)
-                .arg(inject)
-                .arg(state)
-                .launch(config(HIDDEN / 128, rows, 128))
-                .map_err(error)?;
         }
         Ok(())
     }

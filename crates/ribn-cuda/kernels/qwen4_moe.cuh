@@ -185,9 +185,9 @@ __device__ float quartet_dot(const Byte *bank, const Q8 *q) {
     return rounded(total);
 }
 
-extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, const Q8 *q,
-                                          int split, BF *act) {
-    int width = split ? 32 : 16, row = blockIdx.y;
+__device__ __forceinline__ void shared_gate(const Byte *gate, const Byte *up, const Q8 *q,
+                                          int split, BF *act, int row) {
+    int width = split ? 32 : 16;
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / width;
     gate += i * 64 * 34;
     up += i * 64 * 34;
@@ -198,10 +198,42 @@ extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, cons
     act[row * Inner + i] = __float2bfloat16_rn((g / (1.f + expf(-g))) * u);
 }
 
-extern "C" __global__ void q4_shared_down(const Byte *down, const Q8 *q, BF *shared) {
-    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 16, row = blockIdx.y;
+extern "C" __global__ void q4_shared_gate(const Byte *gate, const Byte *up, const Q8 *q,
+                                          int split, BF *act) {
+    shared_gate(gate, up, q, split, act, blockIdx.y);
+}
+
+__device__ __forceinline__ void shared_down(const Byte *down, const Q8 *q, BF *shared, int row) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / 16;
     float dot = unsplit_q8_dot<16>(down + i * 16 * 34, q + row * 16);
     if (threadIdx.x % 16 == 0) shared[row * Hidden + i] = __float2bfloat16_rn(dot);
+}
+
+extern "C" __global__ void q4_shared_down(const Byte *down, const Q8 *q, BF *shared) {
+    shared_down(down, q, shared, blockIdx.y);
+}
+
+// Single-token decode appends the shared expert as grid plane eight.
+// The two Q8 encodings differ at rounding boundaries, even for BF16 input.
+extern "C" __global__ void q4_joint_quantize(const BF *input, Q8 *q) {
+    quantize(input, q + blockIdx.y * 64, blockIdx.y == 0);
+}
+
+extern "C" __global__ void q4_joint_gate(const Byte *gate, const Byte *up, const Byte *ids,
+                                         const Q8 *q, BF *act, const Byte *shared_gate_bank,
+                                         const Byte *shared_up, BF *shared) {
+    if (blockIdx.y == 8)
+        shared_gate(shared_gate_bank, shared_up, q + 64, 1, shared, 0);
+    else
+        decode_gate(gate, up, ids, q, act);
+}
+
+extern "C" __global__ void q4_joint_down(const Byte *bank, const Byte *ids, const BF *act,
+                                         BF *slots, const Byte *down, const Q8 *q, BF *shared) {
+    if (blockIdx.y == 8)
+        shared_down(down, q, shared, 0);
+    else
+        decode_down(bank, ids, act, slots);
 }
 
 extern "C" __global__ void q4_moe_inject(const BF *routed, const BF *shared, const BF *logits,

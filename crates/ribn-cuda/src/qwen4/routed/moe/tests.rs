@@ -166,3 +166,43 @@ fn resident_moe() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires pinned GGUF and idle CUDA device"]
+fn joint_ranks() {
+    let mut shard = Shard::open(std::env::var_os("RIBN_QWEN4_SHARD").unwrap()).unwrap();
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let packed = PackedWeights::load(&stream, &mut shard, PackedWeights::LOAD_BYTES).unwrap();
+    let mut moe = Moe::new(&packed, 2, Moe::device_bytes(2).unwrap()).unwrap();
+    let injection = stream.clone_htod(&[1f32; 4]).unwrap();
+    for layer in 0..40 {
+        let x: Vec<_> = (0..HIDDEN)
+            .map(|i| ((((i * 197 + layer * 47) % 305) as f32 - 152.).to_bits() >> 16) as u16)
+            .collect();
+        let input = stream.clone_htod(&x).unwrap();
+        let mut state = stream.alloc_zeros::<u16>(4 * HIDDEN).unwrap();
+        moe.enqueue(
+            layer,
+            RoutedPhase::Decode,
+            &input.slice(..),
+            &injection.slice(..),
+            &mut state.slice_mut(..),
+        )
+        .unwrap();
+        let slots = readback(&moe.routed.slots, TOP * HIDDEN);
+        let joint_shared = readback(&moe.shared, HIDDEN);
+        moe.routed
+            .project(
+                layer,
+                RoutedPhase::Decode,
+                &input.slice(..),
+                &moe.ids.slice(..TOP),
+                &moe.weights.slice(..TOP),
+            )
+            .unwrap();
+        moe.project_shared(layer, RoutedPhase::Decode, &input.slice(..))
+            .unwrap();
+        compare("slots", &slots, &readback(&moe.routed.slots, TOP * HIDDEN));
+        compare("shared", &joint_shared, &readback(&moe.shared, HIDDEN));
+    }
+}
