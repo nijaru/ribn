@@ -172,7 +172,10 @@ brought delivery to 87 ms and count to 204 tokens/s.
 [Routed Q4_K down](../benchmarks/qwen4-execution.md#routed-q4_k-down-projection)
 reduced delivery to 82 ms. [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
-Keep one lane by default. Measure sustained mixed arrivals separately.
+Keep one lane by default. At [sustained mixed arrivals](../benchmarks/qwen4-execution.md#sustained-mixed-arrivals)
+140 ms apart, one lane completed 49/60 versus 38/60 with two. Both
+rejected half the long prompts at 100 ms. Test irregular arrivals
+before inferring capacity from periodic schedules.
 
 Do not change chunk boundaries based on peer arrivals or publish a partial step. Keep the
 offered schedule, record the admitted mix and require an independent

@@ -968,6 +968,47 @@ request 196 ms. Keep one lane as default. This comparison spans several
 optimizations and does not isolate any one kernel or establish sustained
 goodput.
 
+### Sustained mixed arrivals
+
+At `2a4ef05` keep the [long overlap](#long-overlap-after-routed-down)
+server settings and process order (one, two, two, one lanes). Adapt
+[HTTP replay](matched_replay.py) to warm each kind once, then offer
+60 streaming completions per wave. At zero-based indices 2, 7, …, 57
+use the same 1,536 IDs as the overlap probe; otherwise use the five
+[short IDs](qwen4_http.py). Request ten greedy tokens in both cases.
+Check usage, length finish, short pieces and long joined text against
+the isolated control. Run 200, 140 and 100 ms spacing in the first
+process per lane setting and reverse in the second. Dispatch lag stayed
+below 1 ms. Count only request-slot exhaustion (503) as rejection.
+
+Each repeat gave the same counts. Useful means completed within 1 s of
+planned arrival with no inter-piece gap above 250 ms. Divide by elapsed
+time from first planned arrival through last response, including drain.
+Gap p95 is nearest-rank across completed short requests' worst gaps,
+reported as the range across repeats.
+
+| Spacing | Lanes | Short / 48 | Long / 12 | Rejected | Useful req/s | Short p95 gap, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 ms | 1 | 48 | 12 | 0 | 4.98 | 5.2–5.4 |
+| 200 ms | 2 | 48 | 12 | 0 | 4.98 | 17.8 |
+| 140 ms | 1 | 37 | 12 | 11 | 5.69 | 5.1 |
+| 140 ms | 2 | 26 | 12 | 22 | 4.41 | 17.7 |
+| 100 ms | 1 | 36 | 6 | 18 | 7.05 | 6.1 |
+| 100 ms | 2 | 36 | 6 | 18 | 7.05 | 17.7–17.8 |
+
+All 582 completions met both thresholds. At 100 ms the higher useful
+rate came with half the long prompts rejected. Keep one lane. These
+periodic arrivals do not establish capacity under irregular traffic.
+
+After each wave drain to idle. Submit a 128-token short request, disconnect
+after five pieces and offer two ten-token shorts at 15 and 60 ms from
+the same origin. In all 12 probes the disconnect fell between the offers,
+the second offer preceded survivor completion, and both shorts completed.
+Check accepted and cancelled counters, no active or waiting requests,
+no pending frees and all 1,330 or 2,660 pages returned. A final short
+request succeeded after each probe. This tests recovery after drain,
+not cancellation during overload.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
