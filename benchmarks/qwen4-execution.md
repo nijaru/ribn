@@ -898,6 +898,32 @@ four-byte alignment assumption used for IQ4_XS cannot simply transfer.
 Test packed reads against the existing ordered dot, not the rejected
 [four-row variant](#four-row-hc-down-screen).
 
+### Packed Q8 quartet loads
+
+At `4e31fc6` tell the compiler the alignment of the [quartet dot](../crates/ribn-cuda/kernels/qwen4_moe.cuh)
+inputs. The packed weight base is word-aligned, but its two-byte scale
+and 34-byte stride guarantee only halfword alignment across groups.
+Activations retain word alignment (four-byte scale, 36-byte stride).
+Load the unsplit scale as a halfword without changing its FP16 bits.
+Keep the integer reductions and FP32 accumulation order. The helper
+also serves split HC down, recurrent output and shared expert paths.
+
+Repeat the delivery screen with stock, halfword, alternating word loads
+with funnel shifts, then reverse. Warm first-text medians were 96.18 /
+95.75, 87.23 / 87.00 and 88.24 / 88.61 ms. Keep halfword alignment.
+Rebuild and repeat the [four-case protocol](#routed-gate-tile-loads):
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 51.44 / 51.36 | 68.24 / 67.86 | 96.06 / 95.69 | 200.73 / 200.57 |
+| Aligned Q8 | 47.90 / 48.17 | 62.68 / 62.62 | 87.16 / 87.25 | 204.71 / 203.67 |
+
+Count first text fell from 42.38 / 42.17 to 39.41 / 39.44 ms.
+All 96 responses matched in pieces, usage and finish. The 232-row
+full-logit hash and host greedy selections matched. Joint ranks, grouped
+routes, five decoder tests and four engine tests passed. The end-to-end
+gain cannot be attributed to HC down alone.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

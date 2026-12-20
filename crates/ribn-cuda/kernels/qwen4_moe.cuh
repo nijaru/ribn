@@ -137,13 +137,16 @@ __device__ float packed_q8_accumulate(const Byte *b, const Q8 &q, float acc) {
     return fmaf(fp16(b) * q.scale, float(dot), acc);
 }
 
+// Packed Q8 weights have a two-byte scale and a 34-byte stride, so
+// only halfword alignment survives every group. Q8 activations have
+// a four-byte scale and a 36-byte stride. Lane offsets are whole words.
 __device__ int quartet_q8_dot(const Byte *b, const Q8 &q) {
     int dot = 0;
 #pragma unroll
     for (int j = 4 * (threadIdx.x % 4); j < 32; j += 16) {
         int w, x;
-        memcpy(&w, b + 2 + j, 4);
-        memcpy(&x, q.values + j, 4);
+        memcpy(&w, __builtin_assume_aligned(b + 2 + j, 2), 4);
+        memcpy(&x, __builtin_assume_aligned(q.values + j, 4), 4);
         dot = __dp4a(w, x, dot);
     }
     dot += __shfl_xor_sync(0xffffffff, dot, 2, 4);
@@ -160,7 +163,9 @@ __device__ float unsplit_q8_dot(const Byte *bank, const Q8 *q) {
     for (int t = lane / 4; t < Groups; t += 4) {
         const Byte *b = bank + t * 34;
         int dot = quartet_q8_dot(b, q[t]);
-        acc = fmaf(fp16(b) * q[t].scale, float(dot), acc);
+        unsigned short scale;
+        memcpy(&scale, __builtin_assume_aligned(b, 2), 2);
+        acc = fmaf(__half2float(__ushort_as_half(scale)) * q[t].scale, float(dot), acc);
     }
     float sum = acc;
 #pragma unroll
