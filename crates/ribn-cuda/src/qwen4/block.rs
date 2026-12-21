@@ -238,6 +238,7 @@ macro_rules! launch {
 }
 
 mod decoder;
+pub(super) use decoder::Snapshot;
 pub use decoder::{Decoder, DecoderState};
 mod attention;
 use attention::Attention;

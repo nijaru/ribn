@@ -172,6 +172,7 @@ struct Generation {
     text: String,
     reason: FinishReason,
     prompt_tokens: usize,
+    cached_tokens: Option<usize>,
     completion_tokens: usize,
 }
 
@@ -195,12 +196,14 @@ async fn collect(
             Some(StreamEvent::Finished {
                 reason,
                 prompt_tokens,
+                cached_tokens,
                 completion_tokens,
             }) => {
                 return Ok(Generation {
                     text,
                     reason,
                     prompt_tokens,
+                    cached_tokens,
                     completion_tokens,
                 });
             }
@@ -488,12 +491,12 @@ fn chat_sse_stream(
                 }
                 events.push(Ok(chunk(choice)));
             }
-            StreamEvent::Finished { reason, prompt_tokens, completion_tokens } => {
+            StreamEvent::Finished { reason, prompt_tokens, cached_tokens, completion_tokens } => {
                 events.push(Ok(chunk(json!({"index":0,"delta":{},"finish_reason":finish_reason_str(reason)}))));
                 if include_usage {
                     events.push(Ok(sse_event(&json!({
                         "id": id, "object":"chat.completion.chunk", "model":model, "choices":[],
-                        "usage":usage_json(prompt_tokens,completion_tokens),
+                        "usage":prompt_usage(prompt_tokens,completion_tokens,cached_tokens),
                     }))));
                 }
                 events.push(Ok(sse_done()));
@@ -535,6 +538,7 @@ async fn collect_chat(
         text,
         reason,
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
     } = match collect(stream, |id, delta, lps, _| {
         lp_entries.push(chat_logprob_entry(tokenizer.as_ref(), id, delta, &lps));
@@ -553,7 +557,7 @@ async fn collect_chat(
             "message": { "role": "assistant", "content": text },
             "finish_reason": finish_reason_str(reason),
         }],
-        "usage": usage_json(prompt_tokens,completion_tokens),
+        "usage": prompt_usage(prompt_tokens,completion_tokens,cached_tokens),
     });
     if let Some(reasoning) = reasoning {
         value["choices"][0]["message"]["reasoning_content"] = json!(reasoning);
@@ -786,6 +790,7 @@ fn completions_sse_stream(
                 StreamEvent::Finished {
                     reason,
                     prompt_tokens,
+                    cached_tokens,
                     completion_tokens,
                 } => {
                     let mut frame = json!({
@@ -799,11 +804,8 @@ fn completions_sse_stream(
                         }],
                     });
                     if include_usage {
-                        frame["usage"] = json!({
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                        });
+                        frame["usage"] =
+                            prompt_usage(prompt_tokens, completion_tokens, cached_tokens);
                     }
                     frame
                 }
@@ -833,6 +835,7 @@ async fn collect_completions(
         text,
         reason,
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
     } = match collect(stream, |_, delta, lps, offset| {
         lp_entries.push((delta.to_owned(), lps, offset));
@@ -847,7 +850,7 @@ async fn collect_completions(
         "object": "text_completion",
         "model": model,
         "choices": [{ "index": 0, "text": text, "finish_reason": completion_finish_reason(reason) }],
-        "usage": usage_json(prompt_tokens,completion_tokens),
+        "usage": prompt_usage(prompt_tokens,completion_tokens,cached_tokens),
     });
     if want_logprobs {
         value["choices"][0]["logprobs"] = legacy_logprobs_object(tokenizer.as_ref(), &lp_entries);
@@ -978,6 +981,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: axum::body::Byt
                             prompt_tokens,
                             completion_tokens,
                             reason,
+                            ..
                         } => vec![
                             Ok(sse_event(&json!({
                                 "type": format!("response.{}",response_status(*reason)),
@@ -1019,6 +1023,7 @@ async fn collect_responses(
         text,
         reason,
         prompt_tokens,
+        cached_tokens: _,
         completion_tokens,
     } = match collect(stream, |_, _, _, _| {}).await {
         Ok(result) => result,
@@ -1169,6 +1174,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: axum::body::Byte
             text,
             reason,
             prompt_tokens,
+            cached_tokens: _,
             completion_tokens,
         } = match collect(stream, |_, _, _, _| {}).await {
             Ok(result) => result,
@@ -1233,6 +1239,7 @@ fn anthropic_sse(
                 reason,
                 completion_tokens,
                 prompt_tokens,
+                ..
             } => vec![
                 Ok(sse_event_named(
                     "content_block_stop",
@@ -1302,6 +1309,14 @@ fn sse_event_named(event: &str, data: &Value) -> axum::response::sse::Event {
 
 fn sse_done() -> axum::response::sse::Event {
     axum::response::sse::Event::default().data("[DONE]")
+}
+
+fn prompt_usage(prompt: usize, completion: usize, cached: Option<usize>) -> Value {
+    let mut usage = usage_json(prompt, completion);
+    if let Some(tokens) = cached {
+        usage["prompt_tokens_details"] = json!({"cached_tokens":tokens});
+    }
+    usage
 }
 
 /// Serialize an `OpenAI` usage object (shared by tests and receipts).

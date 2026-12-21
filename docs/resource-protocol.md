@@ -192,7 +192,26 @@ first, but query position `p` ranks only the first `floor((p+1)/4)` entries.
 Rows through key 2,048 use dense attention. Each later row owns 512
 scratch IDs until its attention finishes. Decode lanes reuse the same
 scratch in stream order. Reject a history from the other layout or any
-call ending past 2,112 before lookup. Neither layout supports prefix reuse.
+call ending past 2,112 before lookup. Neither layout exposes independently reusable KV pages.
+
+An optional single dense lane may reserve one complete prefix checkpoint
+at a fixed 768- or 1,024-token chunk boundary. Reserve 66,158,592 bytes
+plus 10,240 per checkpoint token outside live grants, plus a bounded
+host key and two PLE tokens. A pending replacement may hold a second
+host key. No sparse, paired or multi-tenant HTTP reuse. The operator
+must opt into sharing within a single trust domain.
+
+The scheduler matches the runner's published key by namespace and all
+prefix IDs before admission. Leave a nonempty suffix, preserve chunk
+boundaries and grant the entire live state as on a miss. On restore,
+retire graph bindings and copy complete state into fresh storage; never
+advance the saved image. On a miss only a non-emitting boundary may
+replace it. A synchronous copy fence precedes key publication. The
+worker cannot plan again until successful step completion. Failure
+faults the owner; cancellation before submission does no work, and
+later cancellation does not invalidate an already completed prefix.
+Dropping the owner releases the reservation. Report restored tokens
+after completion, not on lookup.
 
 The Qwen4 serving plan fixes the layout for all lanes before loading.
 The default dense slot costs 1,330 logical pages. An indexed slot costs

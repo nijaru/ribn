@@ -58,6 +58,7 @@ async fn offer(engine: Arc<ServingEngine>, origin: Instant, spec: Offer) -> Resu
                         reason: FinishReason::Length,
                         completion_tokens,
                         prompt_tokens,
+                        ..
                     } if completion_tokens == spec.max_tokens as usize
                         && prompt_tokens == expected_prompt =>
                     {

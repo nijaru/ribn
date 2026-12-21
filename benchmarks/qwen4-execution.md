@@ -1458,6 +1458,50 @@ repetition distances. Serving still needs an explicit reserved budget,
 namespace isolation, coverage accounting and safe publication and
 retirement on failure or cancellation.
 
+### Bounded checkpoint serving
+
+Compare `d760791`, then the candidate with `--prefix-checkpoint` set to
+768, 1024, 1024, 768, then the candidate with reuse off. Use the pinned
+4090 pair, one dense lane, three request slots, port 18080, fresh
+processes and the [shared-context workload](#shared-context-generation-and-peer-latency).
+Run [checkpoint checks](qwen4_checkpoint.py) with the selected width
+before each enabled workload. Use four rounds per process and discard
+the first for timing. All 168 workload streams matched expected answers,
+token counts and finish reasons. Warm first text in ms and isolated
+256-token generation in tokens/s:
+
+| Setting | Fresh | Repeat | New question | Edit | Generation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 265.18 | 254.36 | 253.96 | 254.15 | 202.59 |
+| 768 | 255.30 / 256.25 | 92.50 / 92.23 | 92.30 / 91.99 | 92.69 / 92.36 | 202.58 / 202.52 |
+| 1024 | 254.89 / 254.70 | 37.02 / 37.03 | 36.94 / 36.91 | 254.57 / 254.42 | 202.52 / 202.49 |
+| Off | 254.60 | 253.95 | 253.43 | 253.93 | 202.23 |
+
+Both widths reported full checkpoint coverage on repeats and question
+changes. Only 768 hit the edit at offset 872. Fresh and unrelated peer
+requests reported zero. Peer first text still exceeded 1.5 seconds
+during generation. No claim of improved cold latency: controls ran
+in different process order and without the checkpoint checks.
+
+Device payload increases by 70.59 or 73.09 MiB; measured ready process
+memory rose from 19,306 to 19,402 MiB for either. In a separate
+[pressure check](qwen4_checkpoint.py) for each width, hold one restored
+stream with two hits waiting. Require a fourth request to receive 503,
+disconnect the stream, verify both queued answers and another streaming
+hit, and check the exact-boundary miss and full page return. Both passed;
+process memory sampled afterward was 19,472 MiB, not a peak bound.
+
+Verify the existing 232-row logit reference with 1,024 enabled. Also
+compare off, 768 and 1,024 using full vocabulary readback on each
+emission. For lengths 769, 1,025 and 1,536 use the deterministic IDs in
+the pressure check. Request eight tokens each on original, repeat,
+last ID changed to 99, original with ID at offset 54 changed to 800,
+and original again. Append the seven [checkpoint experiment](#dense-checkpoint-experiment)
+chat requests with a five-token cap. All three 134-row FP32 streams
+matched byte-for-byte and greedy IDs matched host selection. The
+unmodified four-case control with reuse off matched all 96 responses;
+grouped routes, joint ranks, six decoder and four engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

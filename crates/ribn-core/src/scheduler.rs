@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::error::{Result, RibnError};
 use crate::memory::{FenceId, PageArena, PageId};
 use crate::radix::{InsertOutcome, PrefixMatch, PrefixNamespace, RadixCache, RadixNodeId};
+use crate::runner::{CheckpointKey, CheckpointOp, CheckpointView};
 use crate::runner::{
     GrammarMaskHandle, SamplingParams, SeqStep, StepOutput, StepPlan, TokenLogprobs,
 };
@@ -369,6 +370,30 @@ impl Scheduler {
     /// Build the next [`StepPlan`] enforcing decode priority, strict `max_tokens_per_step`
     /// chunked-prefill budgeting, salted LPM + aging admission, and unpinned prefix eviction.
     pub fn plan_step(&mut self) -> Result<Option<Arc<StepPlan>>> {
+        self.plan_with_checkpoint(None)
+    }
+
+    /// Only a fixed-chunk recurrent runner with one live grant can offer a
+    /// snapshot. It cannot be combined with radix or separate index pages.
+    pub fn plan_with_checkpoint(
+        &mut self,
+        checkpoint: Option<CheckpointView<'_>>,
+    ) -> Result<Option<Arc<StepPlan>>> {
+        if let Some(view) = checkpoint
+            && (self.config.max_concurrency != 1
+                || self.index.is_some()
+                || self.pages_per_block != 0
+                || !self.layout.has_recurrent_slots()
+                || self.config.fixed_prefill_chunk.is_none_or(|chunk| {
+                    view.width <= chunk.get() || !view.width.is_multiple_of(chunk.get())
+                })
+                || view.width >= self.config.max_model_len as usize
+                || view.ready.is_some_and(|key| key.ids.len() != view.width))
+        {
+            return Err(RibnError::InvalidConfig(
+                "incompatible prefix checkpoint".into(),
+            ));
+        }
         if self.in_flight_plan.is_some() {
             return Err(RibnError::Execution(
                 "cannot plan a new step before completing the previous in-flight step".into(),
@@ -386,7 +411,22 @@ impl Scheduler {
             remaining_budget = remaining_budget.min(self.config.prefill_cap_when_decoding);
         }
         self.schedule_running_prefills(&mut remaining_budget, &mut seqs, &mut scheduled_req_ids)?;
-        self.admit_waiting_requests(current_step, &mut remaining_budget, &mut seqs)?;
+        self.admit_waiting_requests(
+            current_step,
+            &mut remaining_budget,
+            &mut seqs,
+            checkpoint.and_then(|c| c.ready),
+        )?;
+        if let (Some(view), [seq]) = (checkpoint, seqs.as_mut_slice())
+            && !seq.emit_token
+            && seq.position_offset as usize + seq.token_ids.len() == view.width
+        {
+            let req = &self.running[0];
+            seq.checkpoint = Some(CheckpointOp::Save(Arc::new(CheckpointKey {
+                namespace: req.spec.namespace,
+                ids: req.all_tokens[..view.width].into(),
+            })));
+        }
 
         if seqs.is_empty() {
             return Ok(None);
@@ -422,6 +462,7 @@ impl Scheduler {
             let token_id = *req.all_tokens.last().expect("running req has tokens");
             seqs.push(SeqStep {
                 req_id: req.spec.req_id.0,
+                checkpoint: None,
                 token_ids: vec![token_id],
                 position_offset: pos,
                 kv_page_tables: req.flattened_kv_pages(&self.radix),
@@ -479,6 +520,7 @@ impl Scheduler {
             let emit_token = end == req.all_tokens.len();
             seqs.push(SeqStep {
                 req_id: req.spec.req_id.0,
+                checkpoint: None,
                 token_ids: req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
                 kv_page_tables: req.flattened_kv_pages(&self.radix),
@@ -500,6 +542,7 @@ impl Scheduler {
         current_step: u64,
         remaining_budget: &mut usize,
         seqs: &mut Vec<SeqStep>,
+        ready: Option<&Arc<CheckpointKey>>,
     ) -> Result<()> {
         while *remaining_budget > 0
             && self.running.len() < self.config.max_concurrency
@@ -507,13 +550,18 @@ impl Scheduler {
         {
             let best_wait_idx = self.pick_next_waiting(current_step);
             let candidate = &self.waiting[best_wait_idx];
+            let restore = ready.filter(|key| {
+                key.namespace == candidate.spec.namespace
+                    && candidate.spec.prompt.len() > key.ids.len()
+                    && candidate.spec.prompt.starts_with(&key.ids)
+            });
             let prefix = if self.cacheable {
                 self.radix
                     .match_prefix(candidate.spec.namespace, &candidate.spec.prompt, true)
             } else {
                 PrefixMatch {
                     nodes: Vec::new(),
-                    matched_tokens: 0,
+                    matched_tokens: restore.map_or(0, |key| key.ids.len()),
                     pages: Vec::new(),
                 }
             };
@@ -568,6 +616,7 @@ impl Scheduler {
             let emit_token = end == running_req.all_tokens.len();
             seqs.push(SeqStep {
                 req_id: running_req.spec.req_id.0,
+                checkpoint: restore.map(|key| CheckpointOp::Restore(Arc::clone(key))),
                 token_ids: running_req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
                 kv_page_tables: running_req.flattened_kv_pages(&self.radix),

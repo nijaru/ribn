@@ -121,6 +121,7 @@ async fn complete(
                 reason,
                 prompt_tokens,
                 completion_tokens,
+                ..
             } => {
                 if args.json {
                     let record = serde_json::json!({"text": text, "token_ids": token_ids,

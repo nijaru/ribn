@@ -14,6 +14,8 @@ pub struct Qwen4Options {
     pub max_output_tokens: Option<u32>,
     pub max_concurrency: usize,
     pub max_model_len: u32,
+    /// Opt into prefix sharing within this trusted server only.
+    pub prefix_checkpoint: Option<usize>,
 }
 
 impl Default for Qwen4Options {
@@ -24,6 +26,7 @@ impl Default for Qwen4Options {
             max_output_tokens: None,
             max_concurrency: 1,
             max_model_len: 2048,
+            prefix_checkpoint: None,
         }
     }
 }
@@ -49,6 +52,10 @@ impl Qwen4Options {
                     "Qwen4 context must be 2048 or 2112".into(),
                 ));
             }
+        };
+        let plan = match self.prefix_checkpoint {
+            Some(width) => plan.with_checkpoint(width)?,
+            None => plan,
         };
         crate::validate_limits(self.max_requests, self.max_output_tokens)?;
         let (checkpoint, vocab) = Checkpoint::open(model.as_ref(), ple.as_ref())?;

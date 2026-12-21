@@ -199,6 +199,7 @@ pub enum StreamEvent {
     Finished {
         reason: FinishReason,
         prompt_tokens: usize,
+        cached_tokens: Option<usize>,
         completion_tokens: usize,
     },
     Failed {
@@ -236,6 +237,7 @@ struct Delivery {
     tx: mpsc::Sender<StreamEvent>,
     _lease: Arc<OwnedSemaphorePermit>,
     prompt_tokens: usize,
+    cached_tokens: Option<usize>,
 }
 
 impl Delivery {
@@ -720,6 +722,7 @@ impl ServingEngine {
         let delivery = Delivery {
             tx,
             prompt_tokens: tokens.len(),
+            cached_tokens: None,
             _lease: lease.clone(),
         };
         let spec = RequestSpec {
@@ -913,6 +916,7 @@ impl<'a> Worker<'a> {
             ar.delivery.terminal(StreamEvent::Finished {
                 reason: FinishReason::Cancelled,
                 prompt_tokens: ar.delivery.prompt_tokens,
+                cached_tokens: ar.delivery.cached_tokens,
                 completion_tokens: ar.generated,
             });
             self.cancelled_total += 1;
@@ -951,9 +955,14 @@ impl<'a> Worker<'a> {
     }
 
     fn run_step(&mut self) -> Result<()> {
-        let plan = self.scheduler.plan_step()?.ok_or_else(|| {
-            RibnError::Execution("no progress despite reserved synchronous capacity".into())
-        })?;
+        let checkpoint = self.runner.checkpoint();
+        let track = checkpoint.is_some();
+        let plan = self
+            .scheduler
+            .plan_with_checkpoint(checkpoint)?
+            .ok_or_else(|| {
+                RibnError::Execution("no progress despite reserved synchronous capacity".into())
+            })?;
 
         // Pre-step grammar validation: a cancelled matcher aborts the request immediately.
         let cancelled = self.validate_step_grammars(&plan)?;
@@ -987,6 +996,19 @@ impl<'a> Worker<'a> {
         #[cfg(feature = "step-trace")]
         self.record_step(&exec_plan, start, Instant::now());
         let events = self.scheduler.complete_step(output)?;
+        if track {
+            for seq in &exec_plan.seqs {
+                let restored = matches!(
+                    seq.checkpoint,
+                    Some(ribn_core::runner::CheckpointOp::Restore(_))
+                );
+                if (restored || seq.position_offset == 0)
+                    && let Some(ar) = self.active.get_mut(&RequestId(seq.req_id))
+                {
+                    ar.delivery.cached_tokens = Some(seq.position_offset as usize);
+                }
+            }
+        }
         for event in events {
             self.dispatch_event(event)?;
         }
@@ -1054,6 +1076,7 @@ impl<'a> Worker<'a> {
                 ar.delivery.terminal(StreamEvent::Finished {
                     reason,
                     prompt_tokens,
+                    cached_tokens: ar.delivery.cached_tokens,
                     completion_tokens: generated_tokens,
                 });
                 self.completed_total += 1;
@@ -1132,6 +1155,7 @@ impl<'a> Worker<'a> {
                 ar.delivery.terminal(StreamEvent::Finished {
                     reason: FinishReason::Stop,
                     prompt_tokens: ar.delivery.prompt_tokens,
+                    cached_tokens: ar.delivery.cached_tokens,
                     completion_tokens: ar.generated + 1,
                 });
                 self.completed_total += 1;

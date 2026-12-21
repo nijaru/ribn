@@ -38,6 +38,9 @@ impl<'a> Head<'a> {
     }
 }
 
+mod snapshot;
+pub(in crate::qwen4) use snapshot::Snapshot;
+
 struct History {
     gdn: [GdnCarry; 3],
     kv: Kv,

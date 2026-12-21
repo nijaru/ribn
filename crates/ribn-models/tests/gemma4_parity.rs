@@ -998,6 +998,7 @@ fn forward_step_requires_bound_weights() {
     let plan = StepPlan {
         step_id: 1,
         seqs: vec![ribn_core::SeqStep {
+            checkpoint: None,
             req_id: 0,
             token_ids: vec![1, 2],
             position_offset: 0,

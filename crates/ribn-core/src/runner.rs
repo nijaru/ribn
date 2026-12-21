@@ -258,9 +258,38 @@ pub fn logprob_of_token(
         .map(|(_, lp)| lp)
 }
 
+/// Identity of a complete backend-owned continuation. Only the scheduler
+/// constructs keys from the admitted request, never from client cache hints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointKey {
+    pub(crate) namespace: crate::PrefixNamespace,
+    pub(crate) ids: Box<[u32]>,
+}
+
+impl CheckpointKey {
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+/// One fixed, separately budgeted snapshot, independent of the live grant.
+#[derive(Clone, Copy)]
+pub struct CheckpointView<'a> {
+    pub width: usize,
+    pub ready: Option<&'a std::sync::Arc<CheckpointKey>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckpointOp {
+    Save(std::sync::Arc<CheckpointKey>),
+    Restore(std::sync::Arc<CheckpointKey>),
+}
+
 /// Per-sequence ragged execution descriptor within a [`StepPlan`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct SeqStep {
+    pub checkpoint: Option<CheckpointOp>,
     pub req_id: u64,
     /// Ragged token slice (`len >= 1`: prefill chunk, decode=1, or future MTP/draft K).
     pub token_ids: Vec<u32>,
@@ -375,6 +404,10 @@ pub struct StepOutput {
 /// Runners prepared in place may borrow worker-owned storage or hold
 /// thread-affine handles. Require `Send` only when transferring a runner.
 pub trait ModelRunner {
+    /// A published snapshot remains valid through the next synchronous step.
+    fn checkpoint(&self) -> Option<CheckpointView<'_>> {
+        None
+    }
     /// Reject serving configurations that can plan work outside this
     /// runner's prepared shapes or physical state before publishing readiness.
     fn validate_binding(

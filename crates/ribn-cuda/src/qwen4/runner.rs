@@ -1,9 +1,10 @@
 //! Synchronous one- or two-lane lowering for the pinned Qwen4 base decoder.
 //! Scheduler pages reserve one whole non-cacheable continuation, including KV.
-use super::{Decoder, DecoderState, PackedWeights, upload_error};
+use super::{Decoder, DecoderState, PackedWeights, block::Snapshot, upload_error};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaGraph, CudaSlice, LaunchConfig, PushKernelArg,
 };
+use ribn_core::runner::{CheckpointOp, CheckpointView};
 use ribn_core::{
     FenceId, GrammarMaskRegistry, HostTable, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena,
     PageId, Result, RibnError, SchedulerConfig, SeqStep, StateLayout, StateSlotSpec, StepOutput,
@@ -72,6 +73,7 @@ pub enum ServingLanes {
 /// The history layout is fixed before admission, never inferred from a live batch.
 #[derive(Clone, Copy, Debug)]
 pub struct ServingPlan {
+    checkpoint: Option<usize>,
     lanes: ServingLanes,
     history: History,
 }
@@ -81,6 +83,7 @@ impl ServingLanes {
     pub fn dense(self) -> ServingPlan {
         ServingPlan {
             lanes: self,
+            checkpoint: None,
             history: History::Dense,
         }
     }
@@ -88,12 +91,27 @@ impl ServingLanes {
     pub fn indexed(self) -> ServingPlan {
         ServingPlan {
             lanes: self,
+            checkpoint: None,
             history: History::Indexed,
         }
     }
 }
 
 impl ServingPlan {
+    /// Reserve a complete prefix image in addition to the live history.
+    pub fn with_checkpoint(mut self, width: usize) -> Result<Self> {
+        if self.lanes != ServingLanes::One
+            || self.history != History::Dense
+            || !matches!(width, 768 | 1024)
+        {
+            return Err(RibnError::InvalidConfig(
+                "prefix checkpoint requires one dense lane and 768 or 1024 tokens".into(),
+            ));
+        }
+        self.checkpoint = Some(width);
+        Ok(self)
+    }
+
     fn count(self) -> usize {
         match self.lanes {
             ServingLanes::One => 1,
@@ -124,6 +142,7 @@ impl ServingPlan {
     pub fn device_bytes(self) -> Result<usize> {
         Ok(PackedWeights::RESIDENT_BYTES
             + self.history.workspace()?
+            + self.checkpoint.map_or(0, Snapshot::bytes)
             + self.count() * (self.history.bytes() + Decoder::VOCAB_SIZE * 4 + 4)
             + (CHUNK + 1) * BRANCHES * 2)
     }
@@ -196,6 +215,11 @@ impl ServingWeights {
         )?;
         let runner = Runner {
             replay: None,
+            snapshot: self
+                .plan
+                .checkpoint
+                .map(|n| Snapshot::new(stream, n))
+                .transpose()?,
             history,
             layout,
             greedy: decoder.greedy_kernel()?,
@@ -258,6 +282,7 @@ fn read_greedy(
 struct Runner<'a> {
     // Drop the executable before any allocation whose address it retains.
     replay: Option<(usize, CudaGraph)>,
+    snapshot: Option<Snapshot>,
     history: History,
     layout: StateLayout,
     decoder: Decoder<'a>,
@@ -279,7 +304,9 @@ impl History {
         let pos = seq.position_offset as usize;
         if !(1..=CHUNK).contains(&seq.token_ids.len())
             || pos + seq.token_ids.len() > self.context() as usize
-            || (pos != 0 && live[slot] != Some((seq.req_id, pos)))
+            || (pos != 0
+                && !matches!(seq.checkpoint, Some(CheckpointOp::Restore(_)))
+                && live[slot] != Some((seq.req_id, pos)))
             || seq.adapter_id.is_some()
             || !seq.kv_page_tables.is_empty()
             || !seq.index_pages.is_empty()
@@ -330,6 +357,24 @@ impl Runner<'_> {
         let slots = self
             .history
             .validate_offer(&plan.seqs, &live[..self.logits.len()])?;
+        for seq in &plan.seqs {
+            if let Some(op) = &seq.checkpoint {
+                let width = self
+                    .snapshot
+                    .as_ref()
+                    .ok_or_else(|| RibnError::Execution("unexpected checkpoint".into()))?
+                    .view()
+                    .width;
+                let pos = seq.position_offset as usize;
+                let valid = match op {
+                    CheckpointOp::Restore(_) => pos == width,
+                    CheckpointOp::Save(_) => !seq.emit_token && pos + seq.token_ids.len() == width,
+                };
+                if !valid {
+                    return Err(RibnError::Execution("invalid checkpoint step".into()));
+                }
+            }
+        }
         let stream = self.row.stream().clone();
         // Step row zero can refer to either physical history. Only the
         // same slot on consecutive solo steps can reuse captured addresses.
@@ -345,7 +390,13 @@ impl Runner<'_> {
         }
         let mut take = |i: usize| -> Result<DecoderState> {
             let slot = &mut self.active[slots[i]];
-            if plan.seqs[i].position_offset == 0 {
+            if let Some(CheckpointOp::Restore(key)) = &plan.seqs[i].checkpoint {
+                self.replay = None;
+                *slot = None;
+                let mut state = self.decoder.reset(self.history.bytes())?;
+                self.snapshot.as_mut().unwrap().restore(&mut state, key)?;
+                Ok(state)
+            } else if plan.seqs[i].position_offset == 0 {
                 // A retired grant can retain storage, but never its old suffix.
                 self.replay = None;
                 *slot = None;
@@ -394,7 +445,10 @@ impl Runner<'_> {
             // serialize scratch use on the same stream. Scores stay distinct.
             for (i, prior) in std::iter::once(first).chain(second).enumerate() {
                 let seq = &plan.seqs[i];
-                let next = self.enqueue_single(prior, seq, i)?;
+                let mut next = self.enqueue_single(prior, seq, i)?;
+                if let Some(CheckpointOp::Save(key)) = &seq.checkpoint {
+                    self.snapshot.as_mut().unwrap().save(&mut next, key)?;
+                }
                 self.active[slots[i]] = Some((seq.req_id, next));
             }
         }
@@ -428,6 +482,9 @@ impl Runner<'_> {
 }
 
 impl ModelRunner for Runner<'_> {
+    fn checkpoint(&self) -> Option<CheckpointView<'_>> {
+        self.snapshot.as_ref().map(Snapshot::view)
+    }
     fn validate_binding(
         &self,
         config: &SchedulerConfig,
@@ -543,6 +600,24 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_is_charged_outside_the_live_grant() {
+        let plan = ServingLanes::One.dense();
+        for (width, bytes) in [(768, 74_022_912), (1024, 76_644_352)] {
+            let cached = plan.with_checkpoint(width).unwrap();
+            assert_eq!(
+                cached.device_bytes().unwrap(),
+                plan.device_bytes().unwrap() + bytes
+            );
+            assert_eq!(
+                cached.arena().unwrap().total_pages,
+                plan.arena().unwrap().total_pages
+            );
+        }
+        assert!(ServingLanes::Two.dense().with_checkpoint(768).is_err());
+        assert!(ServingLanes::One.indexed().with_checkpoint(1024).is_err());
+    }
+
+    #[test]
     fn indexed_plan_charges_workspace_once_and_history_per_lane() {
         for lanes in [ServingLanes::One, ServingLanes::Two] {
             let dense = lanes.dense();
@@ -570,6 +645,7 @@ mod tests {
         for history in [History::Dense, History::Indexed] {
             let pages = history.pages();
             let mut seq = SeqStep {
+                checkpoint: None,
                 req_id: 7,
                 position_offset: 0,
                 token_ids: vec![1],

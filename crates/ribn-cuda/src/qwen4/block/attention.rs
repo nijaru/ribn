@@ -36,8 +36,8 @@ impl<'a> Attention<'a> {
 }
 
 pub(super) struct Kv {
-    keys: CudaSlice<u8>,
-    values: CudaSlice<u8>,
+    pub(super) keys: CudaSlice<u8>,
+    pub(super) values: CudaSlice<u8>,
     pub(super) index: Option<IndexState>,
 }
 impl Kv {
@@ -63,9 +63,9 @@ impl Kv {
 
 /// One private candidate history. Position counts complete rows, not bytes.
 pub struct GroupState {
-    prefix: PrefixState,
+    pub(super) prefix: PrefixState,
     pub(super) kv: Kv,
-    position: usize,
+    pub(super) position: usize,
 }
 
 impl GroupState {

@@ -49,6 +49,7 @@ struct ServeArgs {
     max_tokens_per_step: Option<usize>,
     prefill_cap_when_decoding: Option<usize>,
     max_concurrency: Option<usize>,
+    prefix_checkpoint: Option<usize>,
     max_requests: Option<usize>,
     max_connections: Option<usize>,
     max_output_tokens: Option<u32>,
@@ -135,6 +136,7 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
         max_tokens_per_step: None,
         prefill_cap_when_decoding: None,
         max_concurrency: None,
+        prefix_checkpoint: None,
         max_requests: None,
         max_connections: None,
         max_output_tokens: None,
@@ -189,6 +191,10 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
                     Some(parse_usize(flag, next_value(args, index, flag)?)?);
                 index += 2;
             }
+            "--prefix-checkpoint" => {
+                parsed.prefix_checkpoint = Some(parse_usize(flag, next_value(args, index, flag)?)?);
+                index += 2;
+            }
             "--max-concurrency" => {
                 parsed.max_concurrency = Some(parse_usize(flag, next_value(args, index, flag)?)?);
                 index += 2;
@@ -223,6 +229,16 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     if parsed.model.is_empty() {
         return Err(CliError(
             "`ribn serve` requires --model PATH or a positional checkpoint path".into(),
+        ));
+    }
+    if let Some(width) = parsed.prefix_checkpoint
+        && (parsed.ple_shard.is_none()
+            || !matches!(width, 768 | 1024)
+            || parsed.max_concurrency.unwrap_or(1) != 1
+            || parsed.max_model_len.unwrap_or(2048) != 2048)
+    {
+        return Err(CliError(
+            "--prefix-checkpoint needs 768 or 1024 and single-lane dense Qwen4".into(),
         ));
     }
     if parsed.ple_shard.is_some()
@@ -729,6 +745,7 @@ fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError>
         options.model_name.clone_from(name);
     }
     options.max_concurrency = args.max_concurrency.unwrap_or(options.max_concurrency);
+    options.prefix_checkpoint = args.prefix_checkpoint;
     options.max_model_len = args.max_model_len.unwrap_or(options.max_model_len);
     options.max_requests = args.max_requests.unwrap_or(options.max_requests);
     options.max_output_tokens = args.max_output_tokens;
@@ -802,6 +819,7 @@ ribn serve PATH [options]  (or --model PATH)
   --connection-deadline-secs N  Absolute connection lifetime (300)
   --max-requests N              Admitted through delivery (256)
   --max-concurrency N           Running sequences (Gemma: 4; Qwen4: 1, maximum 2)
+  --prefix-checkpoint N         Share one prefix within a trusted dense Qwen4 server (1 lane; 768 or 1024; default off)
   --max-model-len N             Prompt plus generation (8192)
   --max-output-tokens N         Optional generation ceiling
   --max-tokens-per-step N       Combined token budget (1024)
@@ -837,6 +855,21 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|&s| s.to_owned()).collect()
+    }
+
+    #[test]
+    fn prefix_checkpoint_requires_single_dense_pair() {
+        let mut flags = args(&["first", "--prefix-checkpoint", "768"]);
+        assert!(parse_serve(&flags).is_err());
+        flags.extend(args(&["--ple-shard", "second"]));
+        assert_eq!(parse_serve(&flags).unwrap().prefix_checkpoint, Some(768));
+        for (flag, value) in [("--max-concurrency", "2"), ("--max-model-len", "2112")] {
+            let mut invalid = flags.clone();
+            invalid.extend(args(&[flag, value]));
+            assert!(parse_serve(&invalid).is_err());
+        }
+        flags[2] = "769".into();
+        assert!(parse_serve(&flags).is_err());
     }
 
     #[test]
@@ -893,6 +926,7 @@ mod tests {
                 max_tokens_per_step: Some(1024),
                 prefill_cap_when_decoding: None,
                 max_concurrency: Some(32),
+                prefix_checkpoint: None,
                 max_requests: None,
                 max_connections: None,
                 max_output_tokens: None,

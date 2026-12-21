@@ -956,6 +956,7 @@ fn host_sampling_keeps_masked_model_distribution_and_bounded_reports() {
     let masks = ribn_core::GrammarMaskRegistry::default();
     let handle = GrammarMaskHandle(7);
     let mut seq = ribn_core::SeqStep {
+        checkpoint: None,
         req_id: 7,
         token_ids: vec![1, 2],
         position_offset: 3,
@@ -1804,6 +1805,101 @@ fn compressed_index_and_recurrent_state_follow_request_lifetimes() {
     sched.complete_step(output(last.step_id, &[2, 3])).unwrap();
     sched.cancel_request(RequestId(3)).unwrap();
     assert_eq!(sched.arena().free_pages(), 14);
+}
+
+#[test]
+fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
+    use ribn_core::runner::{CheckpointOp, CheckpointView};
+    let layout = StateLayout::new(
+        vec![StateSlotSpec::Recurrent {
+            bytes_per_request: 256,
+            supports_rollback: false,
+        }],
+        64,
+    )
+    .unwrap();
+    let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 1).unwrap();
+    let mut sched = Scheduler::new(
+        SchedulerConfig {
+            max_concurrency: 1,
+            max_model_len: 64,
+            max_tokens_per_step: 8,
+            fixed_prefill_chunk: std::num::NonZeroUsize::new(8),
+            prefill_cap_when_decoding: 0,
+            ..SchedulerConfig::default()
+        },
+        layout,
+        arena,
+    )
+    .unwrap();
+    let request = |id| RequestSpec {
+        req_id: RequestId(id),
+        namespace: ns(1),
+        prompt: (1..=20).collect(),
+        sampling: SamplingParams {
+            max_tokens: 1,
+            ..SamplingParams::default()
+        },
+        eos_token_ids: vec![],
+        grammar_mask: None,
+    };
+    sched.enqueue(request(1)).unwrap();
+    let empty = Some(CheckpointView {
+        width: 16,
+        ready: None,
+    });
+    let first = sched.plan_with_checkpoint(empty).unwrap().unwrap();
+    assert!(first.seqs[0].checkpoint.is_none());
+    sched
+        .complete_step(StepOutput {
+            step_id: first.step_id,
+            fence_id: FenceId(1),
+            sampled_tokens: vec![],
+            top_logprobs: None,
+        })
+        .unwrap();
+    let save = sched.plan_with_checkpoint(empty).unwrap().unwrap();
+    let Some(CheckpointOp::Save(key)) = &save.seqs[0].checkpoint else {
+        panic!()
+    };
+    assert_eq!(key.width(), 16);
+    sched
+        .complete_step(StepOutput {
+            step_id: save.step_id,
+            fence_id: FenceId(2),
+            sampled_tokens: vec![],
+            top_logprobs: None,
+        })
+        .unwrap();
+    sched.cancel_request(RequestId(1)).unwrap();
+    let ready = Some(CheckpointView {
+        width: 16,
+        ready: Some(key),
+    });
+    for id in 2..=8 {
+        let mut spec = request(id);
+        match id {
+            2 => spec.namespace.tenant_salt += 1,
+            3 => spec.namespace.model_id += 1,
+            4 => spec.namespace.adapter_id = Some(42),
+            5 => spec.prompt[15] += 1,
+            6 => spec.prompt.truncate(16),
+            7 => spec.prompt[16] += 1,
+            _ => {}
+        }
+        sched.enqueue(spec).unwrap();
+        let plan = sched.plan_with_checkpoint(ready).unwrap().unwrap();
+        let seq = &plan.seqs[0];
+        assert_eq!(
+            matches!(seq.checkpoint, Some(CheckpointOp::Restore(_))),
+            id >= 7
+        );
+        assert_eq!(seq.position_offset, if id >= 7 { 16 } else { 0 });
+        assert_eq!(seq.recurrent_pages.len(), 1);
+        sched.cancel_request(RequestId(id)).unwrap();
+        sched.abandon_in_flight_step().unwrap();
+        assert_eq!(sched.arena().free_pages(), 1);
+    }
 }
 
 #[test]

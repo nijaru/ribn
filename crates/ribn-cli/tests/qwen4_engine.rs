@@ -51,6 +51,7 @@ async fn complete(engine: &ServingEngine, req: EngineRequest, len: usize) -> (Ve
                 reason,
                 prompt_tokens,
                 completion_tokens,
+                ..
             } => {
                 assert_eq!(reason, FinishReason::Length);
                 assert_eq!((prompt_tokens, completion_tokens), (len, n as usize));

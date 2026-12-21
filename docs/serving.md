@@ -67,6 +67,26 @@ ends, the answer is empty and `finish_reason` is `length`. Allow enough
 room for both the framed prompt and output; try 200 output tokens for
 the short example in thinking modes.
 
+For repeated prompts on a **trusted, single-tenant server**, add
+`--prefix-checkpoint 1024` or `--prefix-checkpoint 768`. This is off by
+default and requires one lane and the 2,048-token dense context. All
+clients of this server share one entry; a hit can reveal that a prefix
+was previously submitted. Do not enable it across trust boundaries.
+Restart to clear retained state.
+
+The server saves one complete continuation after the chosen number of
+prompt tokens, including chat framing. Longer prompts with identical
+leading token IDs reuse it. A different eligible prefix replaces it;
+shorter prompts and prompts ending exactly at the boundary bypass it.
+Sampling always runs on fresh suffix logits. With the option enabled,
+Chat Completions and Completions report
+`usage.prompt_tokens_details.cached_tokens` (zero on a miss). For SSE
+request `stream_options: {"include_usage": true}`. Prompt totals still
+include reused tokens. The checkpoint is separate from live arena pages.
+Both sizes added 96 MiB to measured ready process memory on the 4090.
+See [checkpoint serving measurements](../benchmarks/qwen4-execution.md#bounded-checkpoint-serving)
+for the trade-off between longer hits and earlier edits.
+
 History, tools, media, stop strings, response formats, chat logprobs and
 `chat_template_kwargs` are unsupported. Responses, Messages and Messages
 token counting return 404. Discovery and health routes remain available.

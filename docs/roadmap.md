@@ -190,10 +190,12 @@ still pauses about 58 ms during peer prefill. An isolated
 [hybrid checkpoint](../benchmarks/qwen4-execution.md#dense-checkpoint-experiment)
 cut repeated 1,115-token decoder work from 254 to 37 ms at a 1,024-token
 boundary. Saving 768 tokens won across the edit-heavy sequence.
-Next qualify bounded dense reuse end to end. Keep the original chunk
-schedule and the uncached control. Vary edit location and reuse distance
-before selecting a retention policy. Check actual reused tokens, stale-answer controls, memory
-pressure, eviction and cancellation before enabling reuse. Track cold
+[Bounded serving reuse](../benchmarks/qwen4-execution.md#bounded-checkpoint-serving)
+is opt-in for a trusted one-lane dense server. Both checkpoint sizes
+passed exact logit, cancellation and eviction checks. Keep the uncached
+default. Vary edit location, reuse distance and working-set size before
+changing retention or reserving multiple entries. Measure cold misses,
+peer stalls and memory peaks alongside coverage. Track cold
 prefill and long generation independently; a hit cannot substitute for
 either. Keep the 2,048-token dense limit explicit.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)

@@ -66,6 +66,14 @@ holds the request permit through encoding and returns the stream plus
 the token ID that ends reasoning, if generation starts in that channel.
 Both chat response formats switch channels by ID, never by matching text.
 
+For optional single-lane dense reuse the runner advertises one immutable
+[checkpoint](../crates/ribn-cuda/src/qwen4/block/decoder/snapshot.rs)
+key. The scheduler checks all prefix IDs and the namespace at admission
+and plans a save or restore. The runner owns physical storage and rejects
+a stale restore. The engine reports actual restored coverage only after
+the synchronous step succeeds. This does not make recurrent pages
+independently shareable through the radix cache.
+
 There is no distributed rank plan, speculative acceptance or asynchronous
 submission API. The [resource protocol](resource-protocol.md) describes the
 current invariants. The [target design](inference-engine-design.md) and

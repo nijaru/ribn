@@ -14,9 +14,9 @@ const HISTORY: usize = 9 * BRANCHES;
 /// Private histories advance together. There is no reusable predecessor
 /// after enqueue, even if a later layer fails.
 pub struct PrefixState {
-    gdn: [GdnCarry; 3],
-    suffix: PleHistory,
-    history: CudaSlice<f32>,
+    pub(super) gdn: [GdnCarry; 3],
+    pub(super) suffix: PleHistory,
+    pub(super) history: CudaSlice<f32>,
 }
 
 impl PrefixState {
