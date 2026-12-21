@@ -186,10 +186,13 @@ Use [shared context, generation and peer latency](../benchmarks/qwen4-execution.
 alongside short prompts and sustained arrivals to choose improvements.
 [Solo replay](../benchmarks/qwen4-execution.md#solo-replay-with-two-lane-capacity)
 restored 203 tokens/s with two lanes configured, but the active stream
-still pauses about 58 ms during peer prefill. Next compare one bounded
-[hybrid checkpoint](../benchmarks/qwen4-execution.md#dense-prefix-checkpoint-cost)
-at 1,024 tokens against recomputation on repeats, changed suffixes
-and edits. Include the cost to populate it on a miss. Check actual reused tokens, stale-answer controls, memory
+still pauses about 58 ms during peer prefill. An isolated
+[hybrid checkpoint](../benchmarks/qwen4-execution.md#dense-checkpoint-experiment)
+cut repeated 1,115-token decoder work from 254 to 37 ms at a 1,024-token
+boundary. Saving 768 tokens won across the edit-heavy sequence.
+Next qualify bounded dense reuse end to end. Keep the original chunk
+schedule and the uncached control. Vary edit location and reuse distance
+before selecting a retention policy. Check actual reused tokens, stale-answer controls, memory
 pressure, eviction and cancellation before enabling reuse. Track cold
 prefill and long generation independently; a hit cannot substitute for
 either. Keep the 2,048-token dense limit explicit.

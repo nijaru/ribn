@@ -1402,6 +1402,62 @@ match; an earlier edit must miss. Never reuse a partial final chunk by
 changing the numerical schedule. Measure capture, restoration, cold
 miss overhead and eviction under pressure before reserving a pool.
 
+### Dense checkpoint experiment
+
+At `4e64803`, compare one preallocated device checkpoint at 1,024
+tokens with one at 768 in separate decoder processes. This is an
+isolated experiment, **not** an HTTP cache. Use the pinned pair on the
+4090, dense 2,048 context, one private stream, fixed 256-token chunks,
+and the [workload](qwen4_workload.py) source prompts. Prepare with
+`Vocabulary::prepare`, one user message, effort off. Relative to
+`source(200, 74)`, the first different token is at offset 1,094 for
+target 76, 872 for target 76 with the edit, and 21 for revision 201
+with target 74. All four prompts have 1,115 tokens.
+
+Use one model and one namespace. Keep a host key of all IDs through
+the boundary. Preallocate 66,158,592 bytes for FP32 history and
+10,240 bytes per saved token for KV. Copy the nine PLE rows, all 30
+convolution histories and matrices, and each of ten key and value
+arrays up to the boundary, plus the two host PLE tokens and position.
+On a miss, enqueue non-emitting chunks through the boundary, synchronize
+the device-to-device copies before replacing the key, then continue.
+On a hit restore into a fresh full-capacity state, leaving the saved
+copy immutable. Always emit from the final 91 tokens.
+
+Time from key check and decoder reset through synchronized last-row
+logits, including capture or restoration. Synchronize each chunk.
+Exclude model and pool setup, tokenization, host readback, sampling,
+queueing and delivery. Alternate four uncached controls before or after
+the following seven requests each round. Discard round zero of seven.
+Warm medians in ms; parentheses indicate actual reused tokens.
+
+| Request in order | 1,024 checkpoint | 768 checkpoint |
+| --- | ---: | ---: |
+| Original | 254.01 (0) | 254.09 (0) |
+| Repeat | 36.81 (1,024) | 91.93 (768) |
+| Question only | 36.81 (1,024) | 91.95 (768) |
+| Earlier edit | 254.42 (0) | 92.19 (768) |
+| Repeat edit | 36.80 (1,024) | 92.20 (768) |
+| Original again | 254.05 (0) | 91.82 (768) |
+| New revision | 253.42 (0) | 253.52 (0) |
+| Median total per seven requests | 1,126.67 | 967.75 |
+
+The original uncached control was 253.71 / 253.74 ms respectively.
+Capture and restore each took about 0.29 / 0.28 ms including the
+copy fence. Device payload was 73.09 / 70.59 MiB **in addition** to
+live state. These are payloads, not allocator peak measurements.
+Check East, North, South and East respectively and compare all finite
+FP32 logit bits at the prompt end and after each of four greedy steps
+against uncached controls. All 730 non-reference rows matched across
+the two runs, including after replacement and return to the original.
+
+The shorter boundary won on this sequence because it survived the edit
+and avoided eviction. Neither hit rate estimates production traffic.
+Compare policy choices on independently varied edit locations and
+repetition distances. Serving still needs an explicit reserved budget,
+namespace isolation, coverage accounting and safe publication and
+retirement on failure or cancellation.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
