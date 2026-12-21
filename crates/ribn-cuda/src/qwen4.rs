@@ -30,7 +30,11 @@ fn iq4_bank(name: &str) -> bool {
     name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight")
 }
 
-/// One allocation, with GDN inputs and routed gate/up in CUDA tile order. Views
+fn down_bank(name: &str) -> bool {
+    name.ends_with(".ffn_down_exps.weight")
+}
+
+/// One allocation, with GDN inputs and routed experts in CUDA tile order. Views
 /// borrow the allocation; no second host copy or per-expert allocation.
 pub struct PackedWeights {
     data: CudaSlice<u8>,
@@ -63,6 +67,7 @@ impl PackedWeights {
             .load_module(crate::kernels()?)
             .map_err(upload_error)?;
         let pack = module.load_function("q4_pack_gdn").map_err(upload_error)?;
+        let pack_down = module.load_function("q4_pack_down").map_err(upload_error)?;
         let pack_iq = module.load_function("q4_pack_iq").map_err(upload_error)?;
         let mut stripe = stream
             .alloc_zeros::<u8>(Self::STRIPE)
@@ -80,6 +85,7 @@ impl PackedWeights {
             if end > data.len()
                 || !start.is_multiple_of(4)
                 || (iq4_bank(name) && len != 256 * 512 * 1088)
+                || (down_bank(name) && len != 256 * 2048 * 288)
                 || (gdn && (len != Self::GDN_SOURCE || start % 16 != 0))
             {
                 return Err(RibnError::TensorFormat(format!(
@@ -117,16 +123,21 @@ impl PackedWeights {
                 stream.synchronize().map_err(upload_error)?;
                 cursor += n;
             }
-            if iq4_bank(name) {
+            if iq4_bank(name) || down_bank(name) {
+                let (kernel, channels) = if down_bank(name) {
+                    (&pack_down, 2048)
+                } else {
+                    (&pack_iq, 512)
+                };
                 let mut bank = data.slice_mut(start..end);
-                // SAFETY: validated 256 experts × 512 channels. Each block
+                // SAFETY: validated 256 experts × the selected channel count. Each block
                 // owns eight whole word-aligned rows in this exclusive view.
                 unsafe {
                     stream
-                        .launch_builder(&pack_iq)
+                        .launch_builder(kernel)
                         .arg(&mut bank)
                         .launch(LaunchConfig {
-                            grid_dim: (256 * 512 / 8, 1, 1),
+                            grid_dim: (256 * channels / 8, 1, 1),
                             block_dim: (256, 1, 1),
                             shared_mem_bytes: 0,
                         })
@@ -143,7 +154,7 @@ impl PackedWeights {
         Ok(Self { data, tensors })
     }
 
-    /// Resident bytes in device layout, including prepared `IQ4_XS` and GDN tiles.
+    /// Resident bytes in device layout, including prepared expert and GDN tiles.
     pub fn tensor(&self, name: &str) -> Result<CudaView<'_, u8>> {
         let range = self
             .tensors
@@ -167,6 +178,22 @@ mod tests {
             .find(|line| line.starts_with("VmHWM:"))
             .unwrap();
         eprintln!("{phase}: device free {free} of {total} bytes, host {peak}");
+    }
+
+    fn check_down(src: &[u8], packed: &[u8]) {
+        assert_eq!(src.len(), packed.len());
+        assert!(src.len().is_multiple_of(2304));
+        for (raw, tile) in src.chunks_exact(2304).zip(packed.chunks_exact(2304)) {
+            for (i, block) in raw.chunks_exact(144).enumerate() {
+                let channel = i / 2;
+                let header = (i % 2 * 8 + channel) * 16;
+                assert_eq!(&block[..16], &tile[header..header + 16]);
+                for (pair, codes) in block[16..].chunks_exact(32).enumerate() {
+                    let start = 256 + ((i % 2 * 4 + pair) * 8 + channel) * 32;
+                    assert_eq!(codes, &tile[start..start + 32]);
+                }
+            }
+        }
     }
 
     // Walk file-order blocks, checking every header and pair of code groups.
@@ -269,6 +296,8 @@ mod tests {
                 assert_eq!(tensor.len(), len);
                 let chunk = if iq4_bank(name) {
                     STAGING / 8704 * 8704
+                } else if down_bank(name) {
+                    STAGING / 2304 * 2304
                 } else {
                     STAGING
                 };
@@ -281,6 +310,8 @@ mod tests {
                     stream.synchronize().unwrap();
                     if iq4_bank(name) {
                         check_iq4(&expected[..n], &got[..n]);
+                    } else if down_bank(name) {
+                        check_down(&expected[..n], &got[..n]);
                     } else {
                         assert!(expected[..n] == got[..n], "{name} at {start}");
                     }
@@ -307,7 +338,7 @@ mod tests {
                 let actual = stream.clone_dtoh(&slice).unwrap();
                 stream.synchronize().unwrap();
                 if part == "down" {
-                    assert!(actual == bytes, "layer {layer} expert {id} {part}");
+                    check_down(&bytes, &actual);
                 } else {
                     check_iq4(&bytes, &actual);
                 }

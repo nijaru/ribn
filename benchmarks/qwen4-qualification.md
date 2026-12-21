@@ -1291,7 +1291,11 @@ blocks, including all routed experts and the output head, in one packed
 allocation. The [shard reader](../crates/ribn-models/src/arch/qwen4/shard.rs)
 excludes the host token embedding and prediction block 40. The second shard
 (PLE table) is not opened. No model forward, helper process or engine
-admission is involved.
+admission is involved. The original measurements below predate tile
+preparation. The current test compares prepared GDN stripes and routed
+[gate/up](qwen4-execution.md#in-place-routed-iq4-layout) and
+[down](qwen4-execution.md#in-place-routed-q4_k-layout) tiles against
+file-order inputs, and checks unmodified tensors byte for byte.
 
 After verifying both shard hashes as above, set `RIBN_QWEN4_SHARD` to
 the first shard and use an idle Linux CUDA device:

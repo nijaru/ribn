@@ -178,7 +178,8 @@ reached 70 ms. The [matched refresh](../benchmarks/qwen4-execution.md#matched-re
 puts Seppia at 32 ms. [Preparing routed gate/up weights](../benchmarks/qwen4-execution.md#in-place-routed-iq4-layout)
 in place reduced Ribn to 58 ms without growing the upload budget.
 [Register-fed scan products](../benchmarks/qwen4-execution.md#register-fed-scan-products)
-reached 52–53 ms. Routed down still takes 9.38 ms in the trace.
+reached 52–53 ms. [Preparing routed down weights](../benchmarks/qwen4-execution.md#in-place-routed-q4_k-layout)
+reached 50 ms without increasing device storage.
 For decode, disabling Seppia's pruned head reduced 258 to 238 tokens/s,
 still ahead of Ribn's 208.
 
@@ -196,9 +197,11 @@ passed exact logit, cancellation and eviction checks. Keep the uncached
 default. [Interleaved files and queued hits](../benchmarks/qwen4-execution.md#interleaved-files-and-queued-hits)
 showed no hits when alternating two files. Even a 1,024-token hit waited
 1.30 s behind generation. Prioritize cold prefill work shared by misses
-and active-stream stalls before reserving more entries. Next compare
-routed down on full 256-token chunks and tails, gating on exact scores,
-cold and hit latency, active gaps, pair completion and solo decode.
+and active-stream stalls before reserving more entries. The down layout cut two-lane
+peer first text from 276 to 264 ms but active gaps still reach 56 ms.
+Refresh the profile on full chunks, restored tails and sustained decode
+before choosing the next kernel. Check pair completion and isolated
+generation alongside exact scores.
 Keep the 2,048-token dense limit explicit.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.

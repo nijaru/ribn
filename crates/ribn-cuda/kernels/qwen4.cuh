@@ -142,6 +142,32 @@ extern "C" __global__ void q4_decode_gate(const Byte *gate_bank, const Byte *up_
     decode_gate(gate_bank, up_bank, ids, q, act);
 }
 
+// Eight rows of two Q4_K blocks. Keep each 16-byte header intact,
+// then interleave the eight rows by 32-byte low/high code pair.
+// The tile fits in 2,304 bytes and preserves every expert boundary.
+extern "C" __global__ void q4_pack_down(unsigned *bank) {
+    __shared__ unsigned raw[576];
+    bank += blockIdx.x * 576;
+    for (int i = threadIdx.x; i < 576; i += blockDim.x) raw[i] = bank[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < 64; i += blockDim.x)
+        bank[i] = raw[(i / 4 % 8 * 2 + i / 32) * 36 + i % 4];
+    for (int i = threadIdx.x; i < 512; i += blockDim.x) {
+        constexpr int words = 8;
+        int row = i / words % 8;
+        int word = i / (8 * words) * words + i % words;
+        bank[64 + i] = raw[row * 72 + word / 32 * 36 + 4 + word % 32];
+    }
+}
+
+__device__ const Byte *down_header(const Byte *bank, int row, int block) {
+    return bank + row / 8 * 2304 + (block * 8 + row % 8) * 16;
+}
+
+__device__ const Byte *down_codes(const Byte *bank, int row, int pair, int half) {
+    return bank + row / 8 * 2304 + 256 + (pair * 8 + row % 8) * 32 + half * 16;
+}
+
 // Q4_K down consumes BF16 directly. The partial sums and products round
 // after each BF16 operation, then the scales and reduction use FP32.
 __device__ __forceinline__ void decode_down(const Byte *bank, const Byte *ids,
@@ -153,7 +179,7 @@ __device__ __forceinline__ void decode_down(const Byte *bank, const Byte *ids,
     // Each half-warp owns one output row; both halves participate.
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 16, lane = threadIdx.x % 16;
     int block = lane / 8, pair = (lane / 2) % 4, start = (lane % 2) * 16;
-    const Byte *b = bank + row * 288 + block * 144;
+    const Byte *b = down_header(bank, row, block);
     float acc = 0;
     for (int k = 0; k < 2; ++k) {
         int g = pair * 2 + k;
@@ -162,7 +188,7 @@ __device__ __forceinline__ void decode_down(const Byte *bank, const Byte *ids,
         using Pair = __nv_bfloat162;
         Pair dot = __float2bfloat162_rn(0.f), sum = dot;
         const BF *x = act + block * 256 + g * 32 + start;
-        const Byte *codes = b + 16 + pair * 32 + start;
+        const Byte *codes = down_codes(bank, row, block * 4 + pair, start / 16);
 #pragma unroll
         for (int j = 0; j < 16; j += 4) {
             Pair a, c;
@@ -381,20 +407,21 @@ extern "C" __global__ void q4_gate_tiles(const Byte *gate, const Byte *up, const
 // A quartet reduces their integer dots and sums, then lane zero stores
 // the result of the original ordered scale/minimum FMAs.
 // Direct and tiled loads start at word-aligned bank and Q8 bases.
-// The 144-byte block, 16-byte header and 36-byte Q8 stride preserve it.
+// The 16-byte headers, 32-byte code pairs and 36-byte Q8 stride preserve it.
 __device__ void direct_down(const Byte *bank, const Byte *ids,
                             const Q8 *q, BF *result, int slot) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 4;
-    bank += (ids[slot] * Hidden + row) * 288;
+    bank += ids[slot] * Hidden * 288;
     q += slot * 16;
     float acc = 0;
     for (int t = 0; t < 16; t += 2) {
-        const Byte *b = bank + (t / 8) * 144;
+        const Byte *b = down_header(bank, row, t / 8);
         int sums[2] = {}, dots[2] = {};
 #pragma unroll
         for (int i = (threadIdx.x % 4) * 4; i < 32; i += 16) {
             unsigned packed;
-            memcpy(&packed, __builtin_assume_aligned(b + 16 + 32 * ((t % 8) / 2) + i, 4), 4);
+            const Byte *codes = down_codes(bank, row, t / 2, i / 16) + i % 16;
+            memcpy(&packed, __builtin_assume_aligned(codes, 4), 4);
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 int values;
@@ -451,7 +478,7 @@ extern "C" __global__ void q4_down_tiles(const Byte *bank, const Byte *ids, cons
         float scale[2], offset[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const Byte *w = bank + (group + i * 8) * 288 + t / 8 * 144;
+            const Byte *w = down_header(bank, group + i * 8, t / 8);
             int sc = g < 4 ? w[4 + g] & 63 : (w[8 + g] & 15) | ((w[g] >> 6) << 4);
             int mn = g < 4 ? w[8 + g] & 63 : (w[8 + g] >> 4) | ((w[4 + g] >> 6) << 4);
             scale[i] = fp16(w) * sc;
@@ -459,7 +486,7 @@ extern "C" __global__ void q4_down_tiles(const Byte *bank, const Byte *ids, cons
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 unsigned packed;
-                const Byte *codes = w + 16 + 32 * (g / 2) + 16 * h + p * 4;
+                const Byte *codes = down_codes(bank, group + i * 8, t / 2, h) + p * 4;
                 memcpy(&packed, __builtin_assume_aligned(codes, 4), 4);
                 a[i + 2 * h] = (packed >> (4 * (g % 2))) & 0x0f0f0f0f;
             }

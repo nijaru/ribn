@@ -1542,6 +1542,55 @@ Two lanes improve peer latency but barely change uncached pair completion.
 A hit on one lane finishes the pair sooner without addressing the queue.
 More entries could help interleaved files, but cannot remove that wait.
 
+### In-place routed Q4_K layout
+
+Compare against `3a6b420` on the pinned 4090 pair. At upload, stage
+eight 288-byte down rows in shared memory. Put the sixteen intact
+headers first, then interleave rows by 32-byte code pair. Expert offsets,
+device allocation, direct and tiled arithmetic and BF16 decode order
+stay fixed. This changes the resident representation, not the GGUF.
+
+Screen stock, 16-byte interleaving, 32-byte interleaving and reverse.
+Append raw completions to each four-case round: one token from the
+[checkpoint check](qwen4_checkpoint.py) ID formula at each length.
+Time send through JSON read, discard the first of six rounds per fresh
+process. All 252 responses agreed by case. Warm medians in ms:
+
+| Input tokens | Stock | 16 bytes | 32 bytes |
+| --- | ---: | ---: | ---: |
+| 91 | 30.79 / 30.82 | 29.43 / 29.61 | 29.44 / 29.40 |
+| 256 | 54.62 / 54.61 | 51.86 / 52.00 | 51.82 / 51.82 |
+| 1,115 | 244.06 / 243.97 | 231.94 / 232.57 | 232.49 / 232.55 |
+
+Keep whole pairs: splitting them had no consistent benefit. Rebuild and
+repeat the four-case control in stock / candidate / candidate / stock
+order. Delivery first text fell from 52.17 / 52.44 to 49.81 / 49.73 ms;
+count decode was 207.21 / 207.19 versus 207.62 / 207.12 tokens/s.
+All 96 responses matched. The real-shard residency check verified every
+header and code pair. Grouped routes, joint ranks, six decoder and four
+engine tests passed. Full FP32 rows matched both the 232-row reference
+and the [134-row sequence](#bounded-checkpoint-serving) off and at both widths.
+
+Run [shared context](qwen4_workload.py) on stock then candidate with
+one lane and 1,024 checkpoint, candidate then stock with two uncached
+lanes, then reverse all four. All 224 streams passed including coverage.
+Discard round zero. Medians in ms except generation:
+
+| Case | Stock | Prepared |
+| --- | ---: | ---: |
+| One lane, repeat hit | 36.90 / 37.25 | 35.78 / 35.58 |
+| One lane, edit miss | 255.11 / 255.05 | 242.76 / 242.78 |
+| One lane, unrelated queued peer | 1,525 / 1,516 | 1,503 / 1,503 |
+| Two lanes, fresh lookup | 254.36 / 254.42 | 242.49 / 242.47 |
+| Two lanes, peer first text | 275.34 / 275.75 | 263.30 / 263.62 |
+| Two lanes, active max gap | 58.32 / 58.43 | 55.77 / 55.78 |
+| Two lanes, pair finish | 1,538 / 1,539 | 1,529 / 1,534 |
+| Two lanes, solo tokens/s | 202.81 / 202.75 | 202.36 / 201.84 |
+| Two lanes, active tokens/s | 169.47 / 169.39 | 170.51 / 169.90 |
+
+Ready memory stayed at 19,402 and 19,338 MiB respectively. The prefill
+gain does not remove single-lane queueing or establish faster solo decode.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
