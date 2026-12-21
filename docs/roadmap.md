@@ -296,8 +296,11 @@ These checks remain open. They do not block Qwen4 integration.
   row count can [flip a stop](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12).
   [Fixed FP16 products with FP16 KV](../benchmarks/gemma4-cuda-serving.md#fixed-fp16-products-with-fp16-kv-2026-12-20)
   stabilized seven histories but cost 4.31× on mixed steps and missed
-  the separate stop at step 3047. Keep that stop in the numerical screen
-  before timing further candidates. Decide how to
+  the separate stop at step 3047. With [BF16 KV](../benchmarks/gemma4-cuda-serving.md#fixed-projections-with-bf16-kv-2026-12-20),
+  both residual variants matched all eight winners but each exceeded KL
+  0.001 once. Screen one more fixed accumulation grouping experiment
+  before moving to prefix reuse. Require width-stable rows, CPU winners
+  and KL below 0.001 on all eight histories before timing. Decide how to
   constrain vendor GEMM numerics across batch shapes and whether to supplement
   the CPU oracle with higher precision: [CPU normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)
   was less accurate than CUDA against FP64.

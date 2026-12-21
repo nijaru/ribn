@@ -818,6 +818,28 @@ Require the separate stop history alongside the seven width checks before
 timing another candidate. Matching the FP16 KV CPU alone would still allow
 this divergence from BF16 serving.
 
+### Fixed projections with BF16 KV (2026-12-20)
+
+Keep production BF16 KV and add request 1552 at step 3047 to the seven
+teacher-forced histories. At 1, 16 and 18 emitters, production returned
+three distinct FP32 rows per history. It chose 13581, 13581 and stop 106
+on the added history. On history 3 it chose 236775, 221656 and 221656.
+Only six histories matched the CPU winner at every width.
+
+With the fixed 64×64 tile and unsplit attention, each variant returned
+byte-identical rows across widths for all eight histories. Compare each
+262,144-logit row with the BF16-cache CPU reference:
+
+| Projection operands | CPU winners | Worst KL (CPU ‖ CUDA) | History | Stop margin (106 − 13581) |
+|---|---:|---:|---:|---:|
+| Scaled FP16, high only | 7/8 | 0.002421 | 3 | +0.00248 |
+| Scaled FP16, high + residual | 8/8 | 0.001240 | 4 | +0.06009 |
+| BF16, high + residual | 8/8 | 0.004026 | 3 | +0.02883 |
+
+Each variant exceeded KL 0.001 on exactly one history. The single product
+also chose 221656 instead of 236775. All three preserved the stop, but
+none passed the full numerical screen. No timing or live trials.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
