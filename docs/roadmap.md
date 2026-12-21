@@ -193,11 +193,13 @@ boundary. Saving 768 tokens won across the edit-heavy sequence.
 [Bounded serving reuse](../benchmarks/qwen4-execution.md#bounded-checkpoint-serving)
 is opt-in for a trusted one-lane dense server. Both checkpoint sizes
 passed exact logit, cancellation and eviction checks. Keep the uncached
-default. Vary edit location, reuse distance and working-set size before
-changing retention or reserving multiple entries. Measure cold misses,
-peer stalls and memory peaks alongside coverage. Track cold
-prefill and long generation independently; a hit cannot substitute for
-either. Keep the 2,048-token dense limit explicit.
+default. [Interleaved files and queued hits](../benchmarks/qwen4-execution.md#interleaved-files-and-queued-hits)
+showed no hits when alternating two files. Even a 1,024-token hit waited
+1.30 s behind generation. Prioritize cold prefill work shared by misses
+and active-stream stalls before reserving more entries. Next compare
+routed down on full 256-token chunks and tails, gating on exact scores,
+cold and hit latency, active gaps, pair completion and solo decode.
+Keep the 2,048-token dense limit explicit.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
 Keep one lane by default. At [sustained mixed arrivals](../benchmarks/qwen4-execution.md#sustained-mixed-arrivals)

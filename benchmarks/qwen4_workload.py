@@ -10,12 +10,12 @@ from time import monotonic
 from qwen4_chat_compare import cases, stream_chat
 
 
-def source(revision, target, changed=False):
+def source(revision, target, changed=False, *, edit_at=76):
     # Only the revision, query suffix or one dictionary entry changes.
     lines = [f"# Revision {revision}", "REGIONS = {"]
     for i in range(96):
         value = ("North", "South", "East", "West")[i % 4]
-        if changed and i == 76:
+        if changed and i == edit_at:
             value = "South"
         lines.append(f'    "worker_{i:02}": "{value}",')
     return "\n".join(lines) + (
@@ -74,14 +74,19 @@ def workload(port, revision):
     ]:
         yield measure(name, source(revision, target, changed), port, 1, origin)
 
-    # Release a different file lookup only once visible generation has begun.
+    yield from overlap(port, source(revision + 100, 74), origin)
+
+
+def overlap(port, prompt, origin):
+    # Release the lookup only once visible generation has begun.
+    count = next(cases())[1]
     first = Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(measure, "active", count, port, 256, origin, first.set)
         if not first.wait(10):
             future.result()
             raise TimeoutError("no first text within 10 seconds")
-        lookup = measure("peer", source(revision + 100, 74), port, 1, origin)
+        lookup = measure("peer", prompt, port, 1, origin)
         active = future.result()
     offset = lookup["sent_ms"] - active["sent_ms"]
     assert active["ttft_ms"] <= offset < active["arrivals_ms"][-1]

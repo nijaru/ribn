@@ -1502,6 +1502,46 @@ matched byte-for-byte and greedy IDs matched host selection. The
 unmodified four-case control with reuse off matched all 96 responses;
 grouped routes, joint ranks, six decoder and four engine tests passed.
 
+### Interleaved files and queued hits
+
+Run [the locality client](qwen4_locality.py) on the pinned 4090 pair
+at `5e507a9`, three request slots, port 18080. Start a fresh process for
+each configuration in table order, then reverse order. Pass the checkpoint
+width to the client (0 when disabled). All 928 streams including warmups
+passed answer, length, finish and coverage checks. Each process runs four
+rounds; discard the first for timing. Ranges span the two process medians,
+not confidence intervals. These access patterns test behavior, not the
+frequency of reuse in production.
+
+Each file is the same 1,115-token lookup fixture with a different revision
+near the start. Ask a new question on the second pass in the same order.
+With one file, first text took 92 ms at 768 or 37 ms at 1,024. With two
+or four files, every revisit missed at both widths (254 ms): one other
+eligible prefix replaced the entry. In separate edit/undo pairs, query
+the changed value itself (North → South → North). Neither width survived
+an edit at worker 32, only 768 survived worker 76, and both survived
+worker 92. Hits took 92–93 or 37 ms respectively. Misses took 254–255 ms.
+
+Prime one file, start the 42-token count prompt and release a lookup on
+first visible text. The short prompt does not replace the checkpoint.
+Time the peer from its own send and the pair from the count send through
+both streams finishing. Same-file results in ms except decode:
+
+| Lanes / checkpoint | Peer first text | Active tokens/s | Active max text gap | Active finish | Pair finish |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 / off | 1,513–1,514 | 202–203 | 5–6 | 1,293–1,294 | 1,547–1,548 |
+| 1 / 768 | 1,350 | 203 | 5 | 1,292 | 1,384 |
+| 1 / 1,024 | 1,298–1,300 | 202 | 5 | 1,295–1,297 | 1,332–1,334 |
+| 2 / off | 275–276 | 169 | 58 | 1,542–1,544 | 1,542–1,544 |
+
+Peer completion followed first text by less than 0.1 ms in the medians
+(one output token). A different file waited 1,511–1,523 ms on one lane
+versus 275–276 ms on two. Ready process memory was 19,306 MiB for one
+lane off, 19,402 with either checkpoint and 19,338 for two lanes off.
+Two lanes improve peer latency but barely change uncached pair completion.
+A hit on one lane finishes the pair sooner without addressing the queue.
+More entries could help interleaved files, but cannot remove that wait.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
