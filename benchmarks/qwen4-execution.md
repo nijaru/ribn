@@ -1178,6 +1178,62 @@ Both variants also regressed equipment and workshop. All 144 tail-screen
 responses matched by case in pieces, finish and usage. Keep one- and
 two-route tails direct. No full-logit qualification or dispatch change.
 
+### Matched refresh and GPU activity
+
+At `87728f4` (production `8b4413c`), repeat the four-case chat comparison
+on the RTX 4090, driver 620.85.02, same UD-IQ4_XS shards, one lane,
+greedy, no drafter. Run Ribn, Seppia v0.7.0, Seppia, Ribn in fresh
+processes. Discard round one of six. Separately run Seppia default,
+`SEPPIA_PRUNED_UNEMBED=0`, disabled again, default. Warm process medians:
+
+| Engine | 42 first text ms | 92 ms | 141 ms | 225 ms | Count tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ribn | 35.47 / 35.49 | 43.42 / 43.47 | 53.70 / 53.79 | 70.06 / 70.20 | 207.5 / 208.0 |
+| Seppia | 20.35 / 20.34 | 25.61 / 25.64 | 28.95 / 29.02 | 31.52 / 31.60 | 257.6 / 257.6 |
+
+The separate control gave 257.6 / 257.6 default and 238.2 / 238.2
+disabled. That setting accounts for about 0.32 ms of the 0.93 ms
+inter-token gap on count. Delivery stayed within 31.50–31.69 ms.
+All 192 responses matched by case in joined text, prompt and completion
+counts and finish, not event boundaries. This does not establish logit
+equivalence. Ribn projects the full vocabulary even for greedy selection.
+
+**Attribution only.** In separate fresh processes enable CUPTI 13.5.76
+concurrent kernel activity via CUDA injection. Flush after readiness
+and between serialized requests. Alternate count and delivery four times
+per engine, discard the first pair. Check no dropped records, positive
+durations and matching responses (16 total). Group by kernel symbol;
+union timestamp intervals across streams before comparing to elapsed
+time. These traces include profiler overhead and exclude host work and
+copy activity. Do not substitute them for endpoint timings.
+
+| Warm delivery, median ms | Ribn | Seppia |
+| --- | ---: | ---: |
+| First kernel start to last end | 67.62 | 31.50 |
+| Kernel interval union | 65.89 | 28.40 |
+| Routed gate/up projections | 24.48 | 9.02 |
+| Routed down projections | 9.41 | 4.12 |
+| Kernel count | 2,075 | 2,720 |
+
+Sum Ribn singles and tiles for each projection. Seppia's two
+`wgemm_q8_kernel` specializations (expert formats 13 and 9) each run
+40 times. Their boundaries and arithmetic need not match Ribn's.
+The roughly 21 ms difference makes expert projection layout and reuse
+the first prefill target, ahead of reducing launch count. Compare an
+upload-time, MMA-ordered packed layout with the current native GGUF
+reads. Budget resident and peak memory, retain ordered scale FMAs and
+original scatter slots, and check all logits before promotion.
+
+Across the **whole count request**, including prefill, Ribn recorded
+55,091 kernels and Seppia 43,125. Summed durations minus interval union
+were about 0.001 ms and 60.8–61.1 ms respectively. Seppia overlaps
+expert up with dense GEMV, two dense GEMVs with each other, and routing
+with SwiGLU. This difference is not recoverable time: concurrent work
+can lengthen individual kernels, and Ribn already combines some shared
+and routed work within joint kernels. Test independent dense branches
+against the current graph before adding streams or synchronization.
+Do not infer hardware utilization or stalls from these records.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

@@ -174,7 +174,11 @@ reduced delivery to 82 ms. [Aligned Q6 reads](../benchmarks/qwen4-execution.md#q
 reached 79 ms and 208 count tokens/s. [Integer MMA for wide HC down](../benchmarks/qwen4-execution.md#integer-mma-for-wide-hc-down)
 reduced delivery to 73 ms. Keep the half-warp path for 9–63 rows.
 [Fused scan application](../benchmarks/qwen4-execution.md#fused-recurrent-scan-application)
-reached 70 ms. Routed gate tiles remain the largest measured interval.
+reached 70 ms. The [matched refresh](../benchmarks/qwen4-execution.md#matched-refresh-and-gpu-activity)
+puts Seppia at 32 ms. Prioritize packed expert projection layout for
+prefill. For decode, separate vocabulary selection from independent
+branch overlap: disabling Seppia's pruned head reduced 258 to 238
+tokens/s, still ahead of Ribn's 208.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
 Keep one lane by default. At [sustained mixed arrivals](../benchmarks/qwen4-execution.md#sustained-mixed-arrivals)
