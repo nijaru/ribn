@@ -8,13 +8,21 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 ## Current execution order
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
-[Single-lane CUDA replay](../benchmarks/qwen4-execution.md#integrated-single-lane-replay)
-reached 164 tokens/s versus 143 eager. [Split replay](../benchmarks/qwen4-execution.md#replay-across-growing-histories)
-also saves about 0.5 ms at longer histories. [Parallel attention
-splits](../benchmarks/qwen4-execution.md#parallel-dense-attention-splits)
-brought 1,536-token prompts to 6.34 ms per output token. The short
-stream interval alone exceeds 5 ms. Target length-independent device
-work and compare current references. The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
+Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
+225-token delivery TTFT ([down-weight layout](../benchmarks/qwen4-execution.md#in-place-routed-q4_k-layout)).
+Further packed Qwen4 micro-kernel tuning is paused in favor of overall
+engine improvements:
+
+1. **Unify Gemma 4 onto `ribn-engine` and `ribn generate`** so both models
+   share one embedded, CLI and HTTP execution owner instead of CLI-specific
+   Gemma construction.
+2. **Resolve Gemma's batch-dependent numerical drift** (see [Gemma
+   regression gates](#gemma-regression-gates)), which currently blocks
+   multi-request BF16 serving progress against vLLM and SGLang.
+3. **Engine-level multi-entry prefix reuse and scheduling**, informed by
+   the [interleaved-file and queued-hit measurements](../benchmarks/qwen4-execution.md#interleaved-files-and-queued-hits).
+
+The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
 
 ### Focused sprints
@@ -199,9 +207,12 @@ showed no hits when alternating two files. Even a 1,024-token hit waited
 1.30 s behind generation. Prioritize cold prefill work shared by misses
 and active-stream stalls before reserving more entries. The down layout cut two-lane
 peer first text from 276 to 264 ms but active gaps still reach 56 ms.
-Refresh the profile on full chunks, restored tails and sustained decode
-before choosing the next kernel. Check pair completion and isolated
-generation alongside exact scores.
+Further packed Qwen4 micro-kernel tuning is paused while engine-level
+unification, Gemma batch-drift fixes and multi-entry prefix reuse take
+priority. If packed Qwen4 kernel work reopens, refresh the profile on full
+chunks, restored tails and sustained decode before choosing the next
+kernel, and check pair completion and isolated generation alongside exact
+scores.
 Keep the 2,048-token dense limit explicit.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
