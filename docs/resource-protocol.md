@@ -88,7 +88,10 @@ For the pinned Qwen4 GGUF, the [base decoder upload](../crates/ribn-cuda/src/qwe
 checks the peak upload payload against a caller-supplied weight allowance
 before allocation. The model filters out the host embedding and prediction
 block. The 30 GDN inputs replace their Q5_K blocks with prepared tiles;
-other tensors retain their encoded bytes. The 19,608,941,056-byte resident
+the 80 routed gate/up banks transpose their IQ4_XS headers and code
+pairs in place, eight channels per block. This uses 8,704 bytes of
+block-local shared memory, no additional device allocation. Other
+tensors retain file layout. The 19,608,941,056-byte resident
 allocation is shared by both lanes. One 1,441,792-byte device stripe brings
 the upload peak to 19,610,382,848 bytes and drops before workspace binding.
 The serving workspace exceeds this temporary charge; do not add both peaks.

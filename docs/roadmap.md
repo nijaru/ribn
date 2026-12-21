@@ -175,8 +175,10 @@ reached 79 ms and 208 count tokens/s. [Integer MMA for wide HC down](../benchmar
 reduced delivery to 73 ms. Keep the half-warp path for 9–63 rows.
 [Fused scan application](../benchmarks/qwen4-execution.md#fused-recurrent-scan-application)
 reached 70 ms. The [matched refresh](../benchmarks/qwen4-execution.md#matched-refresh-and-gpu-activity)
-puts Seppia at 32 ms. Prioritize packed expert projection layout for
-prefill. For decode, separate vocabulary selection from independent
+puts Seppia at 32 ms. [Preparing routed gate/up weights](../benchmarks/qwen4-execution.md#in-place-routed-iq4-layout)
+in place reduced Ribn to 58 ms without growing the upload budget.
+Refresh GPU activity before choosing between routed down and recurrent
+scan work. For decode, separate vocabulary selection from independent
 branch overlap: disabling Seppia's pruned head reduced 258 to 238
 tokens/s, still ahead of Ribn's 208.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)

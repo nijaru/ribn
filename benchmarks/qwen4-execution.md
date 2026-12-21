@@ -1234,6 +1234,37 @@ and routed work within joint kernels. Test independent dense branches
 against the current graph before adding streams or synchronization.
 Do not infer hardware utilization or stalls from these records.
 
+### In-place routed IQ4 layout
+
+Compare with `3a869bf` on the same 4090 and UD-IQ4_XS pair. During
+[upload](../crates/ribn-cuda/src/qwen4.rs), stage eight output channels
+of each routed gate/up bank in one block, write the 64 eight-byte
+headers first in file order, then interleave code groups across the
+eight channels. Keep the expert stride and use the same layout for
+direct prefill, tiled MMA and decode. No change to scale bits, nibble
+order, accumulation chains, scatter or Q4_K down.
+
+Screen stock, 16-byte groups, 32-byte pairs, then reverse. Delivery
+medians were 70.21 / 70.20, 57.46 / 57.83 and 57.70 / 57.65 ms.
+Count first text favored pairs (35.31 / 35.10 vs 35.50 / 35.57 ms for
+single groups). Rebuild the paired layout and repeat the
+[four-case protocol](#routed-gate-tile-loads):
+
+| Build | 42 first text ms | 92 ms | 141 ms | 225 ms | Count tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 35.45 / 35.27 | 43.40 / 43.21 | 53.59 / 53.39 | 70.08 / 69.76 | 208.45 / 208.58 |
+| Paired | 35.27 / 35.16 | 35.99 / 35.80 | 44.02 / 43.92 | 57.72 / 57.64 | 207.11 / 207.96 |
+
+Keep the layout for the 17–18% reduction in first-text latency on
+92–225 tokens. Count decode fell about 0.5% on average. Ready process
+memory stayed at 19,306 MiB. The [upload payload bound](../docs/resource-protocol.md#current-boundary)
+is unchanged. The resident test loaded in 4.23 s on one run, rejected
+a one-byte-short allowance and compared every prepared header and code
+pair to the shard in file order. All 96 qualification responses matched
+in pieces, usage and finish. The 232-row FP32 logit hash and greedy
+selections matched. Grouped routes, joint ranks, six decoder and four
+engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

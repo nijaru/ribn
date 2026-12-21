@@ -80,11 +80,33 @@ extern "C" __global__ void q4_quantize(const BF *input, Q8 *q, int decode) {
     quantize(input, q, decode, blockIdx.x);
 }
 
+// An eight-channel tile has 64 original IQ4_XS headers, then 32
+// pairs of 16-byte code groups, each pair striped across the channels.
+// Stage the entire tile before overwriting any word of the source.
+constexpr int IqTile = 8 * 1088;
+extern "C" __global__ void q4_pack_iq(unsigned *bank) {
+    __shared__ unsigned raw[IqTile / 4];
+    bank += blockIdx.x * (IqTile / 4);
+    for (int i = threadIdx.x; i < IqTile / 4; i += blockDim.x) raw[i] = bank[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < 128; i += blockDim.x)
+        bank[i] = raw[i / 2 * 34 + i % 2];
+    for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+        int row = i / 8 % 8;
+        int word = i / 64 * 8 + i % 8;
+        bank[128 + i] = raw[row * 272 + word / 32 * 34 + 2 + word % 32];
+    }
+}
+
+__device__ const Byte *iq4_codes(const Byte *tile, int channel, int t) {
+    return tile + 512 + (t / 2 * 8 + channel) * 32 + t % 2 * 16;
+}
+
 // One warp per output row. Each block uses four accumulators, split by
 // sub-block parity and by the two halves of its packed nibbles.
-__device__ float project(const Byte *row, const Q8 *q, int lane) {
+__device__ float project(const Byte *tile, const Q8 *q, int lane, int channel) {
     int block = lane / 4;
-    const Byte *b = row + block * 136;
+    const Byte *b = tile + channel * 64 + block * 8;
     float acc = 0;
     for (int g = (lane / 2) % 2; g < 8; g += 2) {
         int lo = (b[4 + g / 2] >> (4 * (g % 2))) & 15;
@@ -92,7 +114,7 @@ __device__ float project(const Byte *row, const Q8 *q, int lane) {
         float scale = fp16(b) * ((lo | (hi << 4)) - 32);
         const Q8 &a = q[block * 8 + g];
         int start = (lane % 2) * 8;
-        int dot = iq4_dot<8>(b + 8 + g * 16 + start, a.values + start);
+        int dot = iq4_dot<8>(iq4_codes(tile, channel, block * 8 + g) + start, a.values + start);
         acc = fmaf(scale * a.scale, float(dot), acc);
     }
     for (int d = 16; d; d >>= 1)
@@ -105,10 +127,10 @@ __device__ float project(const Byte *row, const Q8 *q, int lane) {
 __device__ __forceinline__ void decode_gate(const Byte *gate_bank, const Byte *up_bank,
                                           const Byte *ids, const Q8 *q, BF *act) {
     int i = blockIdx.x, lane = threadIdx.x, slot = blockIdx.y;
-    int offset = (ids ? ids[slot] : 0) * Matrix + i * 1088;
+    int offset = (ids ? ids[slot] : 0) * Matrix + i / 8 * IqTile;
     q += (slot / 8) * 64;
-    float gate = project(gate_bank + offset, q, lane);
-    float up = project(up_bank + offset, q, lane);
+    float gate = project(gate_bank + offset, q, lane, i % 8);
+    float up = project(up_bank + offset, q, lane, i % 8);
     if (!lane) {
         float sig = 1.f / (1.f + expf(-gate));
         act[slot * Inner + i] = __float2bfloat16_rn((gate * sig) * up);
@@ -179,15 +201,15 @@ extern "C" __global__ void q4_decode_down(const Byte *bank, const Byte *ids,
 
 // Eight lanes unpack one IQ4_XS block together. Broadcast the integer
 // dots and scales, not partial sums: prefill requires 64 ordered FMAs.
-__device__ float prefill_project(const Byte *row, const Q8 *q) {
+__device__ float prefill_project(const Byte *tile, const Q8 *q, int channel) {
     int g = threadIdx.x % 8;
     float acc = 0;
     for (int t = g; t < 64; t += 8) {
-        const Byte *b = row + (t / 8) * 136;
+        const Byte *b = tile + channel * 64 + (t / 8) * 8;
         int lo = (b[4 + g / 2] >> (4 * (g % 2))) & 15;
         int hi = (b[2 + g / 4] >> (2 * (g % 4))) & 3;
         float scale = fp16(b) * ((lo | (hi << 4)) - 32) * q[t].scale;
-        int dot = iq4_dot<16>(b + 8 + g * 16, q[t].values);
+        int dot = iq4_dot<16>(iq4_codes(tile, channel, t), q[t].values);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             acc = fmaf(__shfl_sync(0xffffffff, scale, i, 8),
@@ -270,10 +292,10 @@ extern "C" __global__ void q4_route_plan(const Byte *ids, RoutePlan *plan, int n
 __device__ void direct_gate(const Byte *gate_bank, const Byte *up_bank,
                             const Byte *ids, const Q8 *q, BF *act, int slot) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / 8;
-    int offset = ids[slot] * Matrix + i * 1088;
+    int offset = ids[slot] * Matrix + i / 8 * IqTile;
     q += (slot / 8) * 64;
-    float gate = prefill_project(gate_bank + offset, q);
-    float up = prefill_project(up_bank + offset, q);
+    float gate = prefill_project(gate_bank + offset, q, i % 8);
+    float up = prefill_project(up_bank + offset, q, i % 8);
     if (threadIdx.x % 8 != 0) return;
     float sig = 1.f / (1.f + expf(-gate));
     act[slot * Inner + i] = __float2bfloat16_rn((gate * sig) * up);
@@ -310,12 +332,13 @@ __device__ void grouped_project(const Byte *bank, const Q8 *q, float (&out)[4]) 
         float scales[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const Byte *w = bank + (group + i * 8) * 1088 + t / 8 * 136;
+            const Byte *w = bank + i * IqTile + group * 64 + t / 8 * 8;
             int lo = (w[4 + g / 2] >> (4 * (g % 2))) & 15;
             int hi = (w[2 + g / 4] >> (2 * (g % 4))) & 3;
             scales[i] = fp16(w) * ((lo | (hi << 4)) - 32);
             unsigned bytes;
-            memcpy(&bytes, __builtin_assume_aligned(w + 8 + g * 16 + p * 4, 4), 4);
+            const Byte *v = iq4_codes(bank + i * IqTile, group, t);
+            memcpy(&bytes, __builtin_assume_aligned(v + p * 4, 4), 4);
             a[i] = iq4_values(bytes);
             a[i + 2] = iq4_values(bytes >> 4);
             memcpy(&b[i], __builtin_assume_aligned(q[t].values + 16 * i + p * 4, 4), 4);
