@@ -178,10 +178,20 @@ reached 70 ms. The [matched refresh](../benchmarks/qwen4-execution.md#matched-re
 puts Seppia at 32 ms. [Preparing routed gate/up weights](../benchmarks/qwen4-execution.md#in-place-routed-iq4-layout)
 in place reduced Ribn to 58 ms without growing the upload budget.
 [Register-fed scan products](../benchmarks/qwen4-execution.md#register-fed-scan-products)
-reached 52–53 ms. Routed down still takes 9.38 ms in the trace; screen
-its packed layout next. For decode, separate vocabulary selection from independent
-branch overlap: disabling Seppia's pruned head reduced 258 to 238
-tokens/s, still ahead of Ribn's 208.
+reached 52–53 ms. Routed down still takes 9.38 ms in the trace.
+For decode, disabling Seppia's pruned head reduced 258 to 238 tokens/s,
+still ahead of Ribn's 208.
+
+Use [shared context, generation and peer latency](../benchmarks/qwen4-execution.md#shared-context-generation-and-peer-latency)
+alongside short prompts and sustained arrivals to choose improvements.
+First isolate the two-lane penalty with only one active decoder (182 vs
+203 tokens/s). Measure the effect on both users under overlap, not only
+aggregate throughput. Separately price complete hybrid checkpoints at
+valid chunk boundaries against recomputation on repeats, changed suffixes
+and edits. Check actual reused tokens, stale-answer controls, memory
+pressure, eviction and cancellation before enabling reuse. Track cold
+prefill and long generation independently; a hit cannot substitute for
+either. Keep the 2,048-token dense limit explicit.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
 Keep one lane by default. At [sustained mixed arrivals](../benchmarks/qwen4-execution.md#sustained-mixed-arrivals)

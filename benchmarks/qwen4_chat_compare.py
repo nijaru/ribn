@@ -47,15 +47,15 @@ def audit(row):
     return None
 
 
-def trial(name, prompt, port):
-    pieces = []
-    first = usage = finish = None
+def stream_chat(name, prompt, port, limit, *, on_first=None):
+    pieces, arrivals = [], []
+    usage = finish = None
     start = monotonic()
     with chat(
         port=port,
         messages=[{"role": "user", "content": prompt}],
         reasoning_effort="off",
-        max_tokens=EXPECTED[name][1],
+        max_tokens=limit,
         stream=True,
         stream_options={"include_usage": True},
     ) as response:
@@ -71,21 +71,28 @@ def trial(name, prompt, port):
                 delta = choice["delta"]
                 assert not delta.get("reasoning_content")
                 if delta.get("content"):
-                    first = first or now
+                    arrivals.append((now - start) * 1000)
                     pieces.append(delta["content"])
+                    if len(pieces) == 1 and on_first is not None:
+                        on_first()
                 finish = choice.get("finish_reason") or finish
         else:
             raise AssertionError("stream ended without [DONE]")
     end = monotonic()
-    assert first and usage, (first, usage)
-    row = {
+    assert arrivals and usage and finish, (arrivals, usage, finish)
+    return {
         "name": name,
         "pieces": pieces,
         "usage": usage,
         "finish": finish,
-        "ttft_ms": (first - start) * 1000,
+        "ttft_ms": arrivals[0],
+        "arrivals_ms": arrivals,
         "elapsed_ms": (end - start) * 1000,
     }
+
+
+def trial(name, prompt, port):
+    row = stream_chat(name, prompt, port, EXPECTED[name][1])
     row["decode_tps"] = audit(row)
     return row
 

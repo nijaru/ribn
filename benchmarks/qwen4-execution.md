@@ -1304,6 +1304,54 @@ in pieces, usage and finish. The 232-row full-logit hash and greedy
 selections matched. Joint ranks, grouped routes, six decoder and four
 engine tests passed.
 
+### Shared context, generation and peer latency
+
+At `feb0edc` run `python3 benchmarks/qwen4_workload.py --port PORT`
+once per fresh server using the [matched refresh](#matched-refresh-and-gpu-activity)
+settings. Use Ribn / Seppia / Seppia / Ribn, then Ribn with
+`--max-concurrency` 1 / 2 / 2 / 1 and three request slots. Discard
+round zero of four for timing. These are per-process medians of three
+samples, not tail estimates. All 224 streams including warmups passed
+joined text, prompt and completion counts and finish checks.
+
+Each round changes a revision near the start of a generated Python
+dictionary. Ask for one value, repeat exactly, change the question at
+the end, then edit the requested entry in the source. Expect East, East,
+North, South. These are single-turn prompts, not chat-history support.
+Fresh means a new file revision on a warm server, not a cold model.
+
+| 1,115-token lookup, first text ms | Ribn one lane | Seppia v0.7.0 | Seppia cached tokens |
+| --- | ---: | ---: | ---: |
+| Fresh | 264.81 / 264.94 | 71.50 / 71.66 | 0 |
+| Repeat | 254.37 / 254.05 | 9.00 / 8.93 | 1,110 |
+| Different question | 254.01 / 253.71 | 71.47 / 71.44 | 0 |
+| Source edit | 254.55 / 254.10 | 71.66 / 71.62 | 0 |
+
+Seppia reported checkpoint reuse and five prefilled tokens on every
+exact repeat. No other case reported a hit. Ribn omits cached-token
+usage; its Qwen4 continuation is non-cacheable across requests. A
+missing field is not a measured miss, and a faster repeat alone is
+not evidence of reuse. This designed sequence estimates no traffic
+hit rate. The fixed order also confounds fresh vs repeat timing.
+
+Run a 42-token count prompt for 256 generated tokens both alone and
+with a different 1,115-token lookup submitted after the first visible
+text. Check it was sent before the last text. Decode uses 255 tokens
+from first text through stream completion. Gaps are between visible
+events, not individual tokens. Use the lane sweep for both Ribn rows.
+
+| Server | Alone tokens/s | Active tokens/s | Active completion ms | Median worst active gap ms | Peer first text ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ribn one | 202.64 / 202.07 | 202.70 / 202.03 | 1292 / 1296 | 5.41 / 5.29 | 1520 / 1516 |
+| Ribn two | 182.33 / 182.14 | 155.02 / 154.85 | 1679 / 1681 | 58.91 / 58.94 | 278 / 278 |
+| Seppia | 257.43 / 257.43 | 257.40 / 257.41 | 1011 / 1011 | 7.90 / 7.88 | 1061 / 1061 |
+
+Two lanes help the waiting lookup but slow the active response and
+even isolated generation. The [runner](../crates/ribn-cuda/src/qwen4/runner.rs)
+restricts graph replay to a one-lane configuration. Isolate that cost
+before attributing the difference to scheduling. Keep one lane by
+default; neither setting wins on all objectives.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
