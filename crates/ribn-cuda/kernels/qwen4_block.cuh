@@ -134,6 +134,62 @@ extern "C" __global__ void q4_hc_down(const Byte *bank, const Q8 *q, BF *lo, flo
     if (lane == 0) hc_store(i, dot, lo + row * 256, inject + row * 4);
 }
 
+// Four warps share a 16-row tile. Warp c preserves the ordered FP32
+// chain for groups c, c+4, ... . Only the 32-byte integer dot uses MMA.
+extern "C" __global__ void q4_hc_down_wide(const Byte *bank, const Q8 *q, BF *lo, float *inject,
+                                          int rows) {
+    constexpr int tiles = 2; // Two 16x8 products reuse the same activation fragment.
+    __shared__ float parts[4][tiles][4][32];
+    int chain = threadIdx.x / 32, lane = threadIdx.x % 32;
+    int group = lane / 4, p = lane % 4;
+    int base = blockIdx.y * 16, first = blockIdx.x * tiles * 8;
+    // Clamp partial tiles for warp-wide MMA and shuffles. Only valid
+    // coordinates reach the stores after the block barrier.
+    float acc[tiles][4] = {};
+#pragma unroll 4
+    for (int t = chain; t < 256; t += 4) {
+        int a[4];
+        float scale[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Q8 &x = q[min(base + group + 8 * i, rows - 1) * 256 + t];
+            scale[i] = x.scale;
+            memcpy(&a[i], x.values + p * 4, 4);
+            memcpy(&a[i + 2], x.values + 16 + p * 4, 4);
+        }
+#pragma unroll
+        for (int n = 0; n < tiles; ++n) {
+            int channel = min(first + n * 8 + group, 259);
+            const Byte *w = bank + (channel * 256 + t) * 34;
+            int b[2], dot[4];
+            memcpy(&b[0], __builtin_assume_aligned(w + 2 + p * 4, 2), 4);
+            memcpy(&b[1], __builtin_assume_aligned(w + 18 + p * 4, 2), 4);
+            mma_s8_16x8x32(dot, a, b);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float ws = __shfl_sync(0xffffffff, fp16(w), (2 * p + j % 2) * 4);
+                acc[n][j] = fmaf(ws * scale[j / 2], float(dot[j]), acc[n][j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < tiles; ++n)
+        for (int j = 0; j < 4; ++j) parts[chain][n][j][lane] = acc[n][j];
+    __syncthreads();
+    // Each warp now owns one accumulator index across all four chains.
+    int j = chain, row = base + group + 8 * (j / 2);
+#pragma unroll
+    for (int n = 0; n < tiles; ++n) {
+        int channel = first + n * 8 + 2 * p + j % 2;
+        if (row < rows && channel < 260) {
+            float sum = parts[0][n][j][lane];
+#pragma unroll
+            for (int c = 1; c < 4; ++c) sum += parts[c][n][j][lane];
+            hc_store(channel, rounded(sum), lo + row * 256, inject + row * 4);
+        }
+    }
+}
+
 __device__ float half_round(float x) { return __half2float(__float2half_rn(x)); }
 
 __device__ int q6_codes(const Byte *b, int g, int j) {

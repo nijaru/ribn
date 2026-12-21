@@ -101,6 +101,7 @@ struct Kernels {
     hc_prepare: CudaFunction,
     down: CudaFunction,
     down_split: CudaFunction,
+    down_wide: CudaFunction,
     mix_one: CudaFunction,
     mix: CudaFunction,
     input: CudaFunction,
@@ -135,6 +136,7 @@ impl Kernels {
             hc_prepare: get("q4_hc_prepare")?,
             down: get("q4_hc_down")?,
             down_split: get("q4_hc_down_split")?,
+            down_wide: get("q4_hc_down_wide")?,
             mix_one: get("q4_mix_one")?,
             mix: get("q4_hc_mix")?,
             input: get("q4_gdn_input")?,
@@ -480,6 +482,20 @@ impl<'a> Blocks<'a> {
                     &self.q,
                     &mut self.lo,
                     &mut self.inject
+                );
+            } else if rows >= 64 {
+                // Four warps per 16x16 tile, including a final four-channel tail.
+                launch!(
+                    self,
+                    down_wide,
+                    17,
+                    rows.div_ceil(16),
+                    128,
+                    &w.down,
+                    &self.q,
+                    &mut self.lo,
+                    &mut self.inject,
+                    &i32::try_from(rows).unwrap()
                 );
             } else {
                 launch!(

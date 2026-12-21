@@ -1062,6 +1062,36 @@ Joint ranks, grouped routes, five decoder tests and four engine tests
 passed. The shared helper affects both mixing and vocabulary scoring;
 these timings do not isolate either one.
 
+### Integer MMA for wide HC down
+
+At `9954ae1` replace only the unsplit HC down integer dots. Give each
+warp one of the original four FP32 chains: warp c processes Q8 groups
+c, c+4, …, c+252 in order. Start each integer MMA from zero. Share the
+four partials per output in 4 KiB of block-local memory, add left to right
+and round to BF16 before the existing mixer. Clamp loads and predicate
+stores for partial rows and the four injection channels after channel 255.
+
+Screen 16 rows by eight or 16 channels against the half-warp kernel.
+Delivery warm first text was 79.42 / 79.61 ms stock, 75.04 / 74.96
+for eight channels and 72.53 / 72.58 for 16. But the 16-channel variant
+raised 42-token first text from 36.09 / 36.06 to 37.38 / 37.40 ms.
+Dispatch 16×16 only at 64 or more active rows. Repeat the
+[four-case protocol](#routed-gate-tile-loads) after rebuilding:
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 45.26 / 45.22 | 58.03 / 58.07 | 79.25 / 79.37 | 208.09 / 208.36 |
+| Wide MMA | 44.16 / 44.44 | 55.18 / 55.34 | 72.82 / 72.58 | 208.48 / 207.87 |
+
+Count first text was 36.10 / 35.99 versus 36.02 / 36.11 ms. Compare
+both kernels directly on identical synthetic packed weights and Q8 rows
+at 9, 15, 16, 17, 31, 32, 33, 64, 141, 224, 225, 255 and 256 rows.
+BF16 outputs and FP32 injection values matched bitwise and unused rows
+kept their sentinel bytes. All 96 qualification responses matched by case
+in pieces, usage and finish. The full 232-row logit hash and host greedy
+selections matched. Joint ranks, grouped routes, six decoder tests
+including wide capacity independence, and four engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
