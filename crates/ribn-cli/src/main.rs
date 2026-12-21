@@ -8,12 +8,6 @@ mod generate;
 use std::fmt;
 use std::process::{Command, ExitCode};
 
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-use std::time::Instant;
-
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-mod tokenizer;
-
 use ribn_core::{
     CpuRefBackend, DType, GpuOps, MemoryRegionId, PAGE_SIZE_64K, PageArena, Result, Scheduler,
     SchedulerConfig, StateLayout, StateSlotSpec, StepEvent, StepOutput, TensorView, TensorViewMut,
@@ -525,125 +519,7 @@ async fn resolve_bind(bind: &str) -> std::result::Result<std::net::SocketAddr, C
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-struct PhaseTimer {
-    enabled: bool,
-    last: Instant,
-}
-
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-impl PhaseTimer {
-    fn new() -> Self {
-        Self {
-            enabled: std::env::var_os("RIBN_STARTUP_TIMING").is_some(),
-            last: Instant::now(),
-        }
-    }
-
-    fn mark(&mut self, label: &str) {
-        if self.enabled {
-            eprintln!("ribn: startup {label}: {:?}", self.last.elapsed());
-        }
-        self.last = Instant::now();
-    }
-}
-
-/// Snapshot identity for prefix-cache namespacing: canonical model dir plus
-/// config/index file bytes and the safetensors shard listing (names + sizes).
-/// Distinct snapshots served under one `--model-name` get distinct namespace
-/// ids, so their KV entries can never be shared across different weights.
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-fn model_snapshot_fingerprint(model_dir: &std::path::Path) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let canonical = model_dir
-        .canonicalize()
-        .unwrap_or_else(|_| model_dir.to_path_buf());
-    canonical.hash(&mut hasher);
-    for name in [
-        "config.json",
-        "model.safetensors.index.json",
-        "generation_config.json",
-    ] {
-        if let Ok(bytes) = std::fs::read(model_dir.join(name)) {
-            name.hash(&mut hasher);
-            bytes.hash(&mut hasher);
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(model_dir) {
-        let mut shards: Vec<(String, u64)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name.ends_with(".safetensors")
-                    .then(|| (name, e.metadata().map_or(0, |m| m.len())))
-            })
-            .collect();
-        shards.sort();
-        shards.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
-fn build_runner(
-    prepared: &ribn_models::PreparedModel,
-    provider: ribn_core::SafeTensorsProvider,
-    quantize_fp8: bool,
-    timer: &mut PhaseTimer,
-) -> std::result::Result<Box<dyn ribn_core::ModelRunner + Send>, CliError> {
-    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
-        result.map_err(|err| CliError(err.to_string()))
-    }
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    let runner = cli(ribn_cuda::CudaModelRunner::new_streaming(
-        &prepared.architecture,
-        &prepared.plan,
-        &provider,
-        &prepared.tensors,
-        prepared.scratch_bytes,
-        prepared.kv_pages,
-        quantize_fp8,
-    ))?;
-    #[cfg(target_os = "macos")]
-    let runner = {
-        use ribn_core::{ResidencyClass, WeightStore};
-        if quantize_fp8 {
-            return Err(CliError("--quantize-fp8 requires CUDA".into()));
-        }
-        let store = cli(WeightStore::load_from_provider_filtered(
-            provider,
-            |_| ResidencyClass::PinnedDevice,
-            &prepared.tensors,
-        ))?;
-        timer.mark("weight load (host)");
-        cli(ribn_metal::MetalModelRunner::new(
-            &prepared.architecture,
-            &prepared.plan,
-            store,
-            prepared.scratch_bytes,
-            prepared.kv_pages,
-        ))?
-    };
-    // CUDA streams from borrowed descriptors; close them after the upload
-    // workers join. Metal transferred ownership to the placement loader.
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    drop(provider);
-    timer.mark("runner bind + H2D");
-    Ok(Box::new(runner))
-}
-
-#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
-    use std::sync::Arc;
-
-    use ribn_core::SafeTensorsProvider;
-    use ribn_engine::{EngineOptions, ServingEngine};
-    use ribn_models::{Gemma4Architecture, GpuBackend};
-
-    fn cli<T>(result: ribn_core::Result<T>) -> std::result::Result<T, CliError> {
-        result.map_err(|err| CliError(err.to_string()))
-    }
-
     if let Some(ple) = &args.ple_shard {
         #[cfg(target_os = "macos")]
         return Err(CliError(format!(
@@ -652,89 +528,19 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         return serve_qwen4(args, ple);
     }
-    let mut timer = PhaseTimer::new();
-
-    let model_dir = std::path::PathBuf::from(&args.model);
-    for required in ["config.json", "model.safetensors", "tokenizer.json"] {
-        let path = model_dir.join(required);
-        if !path.is_file() {
-            return Err(CliError(format!(
-                "--model {} is missing {required} (expected a checkpoint directory)",
-                model_dir.display()
-            )));
-        }
-    }
-    let cfg_text = std::fs::read_to_string(model_dir.join("config.json"))
-        .map_err(|err| CliError(format!("cannot read config.json: {err}")))?;
-    let cfg: serde_json::Value = serde_json::from_str(&cfg_text)
-        .map_err(|err| CliError(format!("invalid config.json: {err}")))?;
-    let provider = cli(SafeTensorsProvider::open_files(&[
-        model_dir.join("model.safetensors")
-    ]))?;
-    timer.mark("provider open");
-    let defaults = SchedulerConfig::default();
-    let scheduler_config = SchedulerConfig {
-        // Default step budget 1024 (Gate 0 evidence: vs 256, c32 TTFT p50
-        // 1313->266 ms and throughput 16.2->22.8 req/s with quality intact;
-        // 2048 showed no further gain). Scratch is sized from this value.
-        max_tokens_per_step: args.max_tokens_per_step.unwrap_or(1024),
-        prefill_cap_when_decoding: args.prefill_cap_when_decoding.unwrap_or(0),
-        max_concurrency: args.max_concurrency.unwrap_or(4),
-        max_model_len: args.max_model_len.unwrap_or(defaults.max_model_len),
-        ..defaults
+    let options = ribn_engine::Gemma4Options {
+        model_name: args.model_name.clone(),
+        max_requests: args.max_requests,
+        max_output_tokens: args.max_output_tokens,
+        max_tokens_per_step: args.max_tokens_per_step,
+        max_model_len: args.max_model_len,
+        max_concurrency: args.max_concurrency,
+        prefill_cap_when_decoding: args.prefill_cap_when_decoding,
+        quantize_fp8: args.quantize_fp8,
     };
-
-    #[cfg(target_os = "macos")]
-    let backend = GpuBackend::Metal;
-    #[cfg(all(target_os = "linux", feature = "cuda"))]
-    let backend = GpuBackend::Cuda;
-    let prepared =
-        cli(Gemma4Architecture::default().prepare(&cfg, &provider, &scheduler_config, backend))?;
-    let kv_pages = prepared.kv_pages;
-    let arena = cli(PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, kv_pages))?;
-    // Tokenizer parsing is pure CPU work; run it on a side thread so it
-    // overlaps runner construction (streaming reads/uploads) below.
-    let tokenizer_path = model_dir.join("tokenizer.json");
-    let tokenizer_thread =
-        std::thread::spawn(move || tokenizer::HfTokenizerBridge::load(&tokenizer_path));
-
-    let runner = build_runner(&prepared, provider, args.quantize_fp8, &mut timer)?;
-    let tokenizer: Arc<dyn ribn_core::TokenizerBridge> = Arc::new(cli(tokenizer_thread
-        .join()
-        .map_err(|_| CliError("tokenizer load thread panicked".into()))?)?);
-    timer.mark("tokenizer");
-    let model_name = args.model_name.clone().unwrap_or_else(|| {
-        model_dir
-            .file_name()
-            .map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned())
-    });
-    // Structured output: build the llguidance factory from the loaded
-    // tokenizer. Failure only disables JSON-schema requests (explicit
-    // 400 at submit), never plain generation.
-    let grammar_factory = match ribn_core::GrammarFactory::from_bridge(Arc::clone(&tokenizer)) {
-        Ok(factory) => {
-            eprintln!("ribn: structured-output grammars enabled");
-            Some(Arc::new(factory))
-        }
-        Err(err) => {
-            eprintln!("ribn: structured-output grammars unavailable: {err}");
-            None
-        }
-    };
-    let engine = cli(ServingEngine::new(
-        EngineOptions {
-            max_requests: args.max_requests.unwrap_or(256),
-            max_output_tokens: args.max_output_tokens,
-            scheduler_config,
-            arena,
-            tokenizer: Arc::clone(&tokenizer),
-            grammar_factory,
-            grammar_masks: None,
-            model_name: model_name.clone(),
-            model_fingerprint: model_snapshot_fingerprint(&model_dir),
-        },
-        runner,
-    ))?;
+    let model_name = options.model_id(std::path::Path::new(&args.model));
+    let engine = options.load(&args.model)?;
+    let tokenizer = engine.tokenizer();
     serve_engine(args, engine, tokenizer, model_name, true)
 }
 
@@ -802,13 +608,13 @@ fn main() -> ExitCode {
         CliCommand::Help => {
             println!(
                 "Usage: ribn <generate|serve|verify|doctor>
-  generate Local packed Qwen4 completion without a server (Linux CUDA)
+  generate Local Gemma 4 directory or Qwen4 pair (Linux CUDA only for Qwen4)
   verify   Fixed synthetic host checks (not a benchmark)
   doctor   Host inventory, not device qualification
   serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
 
-ribn generate FIRST --ple-shard SECOND --prompt TEXT [--max-tokens N] [--json]
-  Literal greedy text, 64 new tokens by default, 2048 including prompt.
+ribn generate MODEL [--ple-shard SECOND] --prompt TEXT [--max-tokens N] [--json]
+  Literal greedy text, 64 new tokens by default. Context: Gemma 8192, Qwen4 2048.
   --json reports token IDs, text, counts and finish reason instead of streaming.
 
 ribn serve PATH [options]  (or --model PATH)

@@ -37,6 +37,12 @@ cargo build --release --locked -p ribn-cli
 
 ### Generate locally
 
+For [Gemma 4](#serve-gemma), pass the checkpoint directory:
+
+```sh
+target/release/ribn generate /path/to/checkpoint --prompt "The capital of France is" --max-tokens 8 --json
+```
+
 On Linux CUDA, use the two [pinned Qwen4 GGUF shards](docs/serving.md#packed-qwen4)
 in order. No server is needed.
 

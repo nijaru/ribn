@@ -11,12 +11,11 @@ ALLOWED = {
     "ribn-models": {"ribn-core"},
     "ribn-cuda": {"ribn-core", "ribn-models"},
     "ribn-metal": {"ribn-core", "ribn-models"},
-    "ribn-engine": {"ribn-core", "ribn-models", "ribn-cuda"},
+    "ribn-engine": {"ribn-core", "ribn-models", "ribn-cuda", "ribn-metal"},
     "ribn-server": {"ribn-core", "ribn-engine"},
     "ribn-cli": {
         "ribn-core",
         "ribn-cuda",
-        "ribn-metal",
         "ribn-models",
         "ribn-engine",
         "ribn-server",

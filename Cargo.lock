@@ -1095,11 +1095,9 @@ dependencies = [
  "ribn-core",
  "ribn-cuda",
  "ribn-engine",
- "ribn-metal",
  "ribn-models",
  "ribn-server",
  "serde_json",
- "tokenizers",
  "tokio",
  "tokio-stream",
 ]
@@ -1132,9 +1130,11 @@ dependencies = [
  "futures-core",
  "ribn-core",
  "ribn-cuda",
+ "ribn-metal",
  "ribn-models",
  "serde",
  "serde_json",
+ "tokenizers",
  "tokio",
 ]
 

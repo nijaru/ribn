@@ -4,7 +4,7 @@ use super::{CliError, next_value, parse_u32};
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Args {
     model: String,
-    ple: String,
+    ple: Option<String>,
     prompt: String,
     max_tokens: u32,
     json: bool,
@@ -16,7 +16,7 @@ pub(super) fn parse(args: &[String]) -> Result<Args, CliError> {
         .filter(|s| !s.is_empty() && !s.starts_with('-'))
     else {
         return Err(CliError(
-            "generate requires the first Qwen4 GGUF path".into(),
+            "generate requires a Gemma directory or first Qwen4 GGUF path".into(),
         ));
     };
     let (mut ple, mut prompt, mut max_tokens, mut json) = (None, None, None, false);
@@ -43,17 +43,20 @@ pub(super) fn parse(args: &[String]) -> Result<Args, CliError> {
         i += 2;
     }
     let max_tokens = max_tokens.unwrap_or(64);
-    if !(1..2048).contains(&max_tokens) {
+    if ple == Some("") {
+        return Err(CliError("empty --ple-shard".into()));
+    }
+    if max_tokens == 0 {
+        return Err(CliError("--max-tokens must be positive".into()));
+    }
+    if ple.is_some() && max_tokens >= 2048 {
         return Err(CliError(
             "--max-tokens must be 1..=2047 (2048 including prompt)".into(),
         ));
     }
     Ok(Args {
         model: model.clone(),
-        ple: ple
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CliError("generate requires --ple-shard PATH".into()))?
-            .into(),
+        ple: ple.map(String::from),
         prompt: prompt
             .filter(|s| !s.is_empty())
             .ok_or_else(|| CliError("generate requires nonempty --prompt TEXT".into()))?
@@ -63,20 +66,29 @@ pub(super) fn parse(args: &[String]) -> Result<Args, CliError> {
     })
 }
 
-#[cfg(not(all(target_os = "linux", feature = "cuda")))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", feature = "cuda"))))]
 pub(super) fn run(_: Args) -> Result<(), CliError> {
     Err(CliError(
-        "generate requires packed Qwen4 on Linux built with --features cuda".into(),
+        "generate requires macOS or Linux built with --features cuda".into(),
     ))
 }
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 pub(super) fn run(args: Args) -> Result<(), CliError> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| CliError(e.to_string()))?;
-    let engine = ribn_engine::Qwen4Options::default().load(&args.model, &args.ple)?;
+    let engine = if let Some(ple) = &args.ple {
+        #[cfg(target_os = "macos")]
+        return Err(CliError(format!(
+            "packed Qwen4 (--ple-shard {ple}) requires Linux CUDA"
+        )));
+        #[cfg(target_os = "linux")]
+        ribn_engine::Qwen4Options::default().load(&args.model, ple)?
+    } else {
+        ribn_engine::Gemma4Options::default().load(&args.model)?
+    };
     rt.block_on(async {
         // Either exit drops the receiver before waiting for device teardown.
         let result = tokio::select! {
@@ -88,7 +100,7 @@ pub(super) fn run(args: Args) -> Result<(), CliError> {
     })
 }
 
-#[cfg(all(target_os = "linux", feature = "cuda"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 async fn complete(
     engine: &ribn_engine::ServingEngine,
     args: Args,
@@ -141,6 +153,11 @@ async fn complete(
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_generation() {
+        let args = ["dir", "--prompt", "hello", "--max-tokens", "2048"].map(str::to_owned);
+        assert!(parse(&args).unwrap().ple.is_none());
+    }
     #[test]
     fn literal_prompt_and_limits() {
         let args = [

@@ -9,7 +9,7 @@ publish = false
 
 [features]
 step-trace = []
-cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "dep:ribn-models"]
+cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "dep:ribn-models", "dep:tokenizers"]
 
 [dependencies]
 ribn-core = { path = "../ribn-core" }
@@ -19,8 +19,14 @@ tokio = { version = "1", features = ["rt", "sync"] }
 futures-core = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokenizers = { optional = true, version = "0.23", default-features = false, features = ["fancy-regex"] }
 ribn-cuda = { path = "../ribn-cuda", optional = true }
 ribn-models = { path = "../ribn-models", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+ribn-metal = { path = "../ribn-metal" }
+ribn-models = { path = "../ribn-models" }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["time"] }

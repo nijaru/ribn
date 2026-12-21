@@ -13,8 +13,8 @@ The HTTP runtime never drives device work directly.
 
 | Owner | Responsibility |
 | --- | --- |
-| [ribn-cli](../crates/ribn-cli/src/main.rs) | Parse flags, stream local completions and assemble the service. Gemma loading and platform selection remain here. The [tokenizer bridge](../crates/ribn-cli/src/tokenizer.rs) handles Gemma token IDs and turn formatting. |
-| [ribn-engine](../crates/ribn-engine/src/lib.rs) | Admission, blocking preparation, execution thread, response streams and drain. [Packed Qwen4 loading](../crates/ribn-engine/src/qwen4.rs) is shared by local and HTTP callers. |
+| [ribn-cli](../crates/ribn-cli/src/main.rs) | Parse flags, stream local completions and assemble the service. |
+| [ribn-engine](../crates/ribn-engine/src/lib.rs) | Admission, blocking preparation, execution thread, response streams and drain. [Gemma loading](../crates/ribn-engine/src/gemma4.rs), its [tokenizer bridge](../crates/ribn-engine/src/gemma4/tokenizer.rs) and [packed Qwen4 loading](../crates/ribn-engine/src/qwen4.rs) are shared by local and HTTP callers. |
 | [ribn-server](../crates/ribn-server/src) | HTTP lifetimes in `router.rs` and wire formats in `api.rs`. Depends on the engine, never the reverse. |
 | [ribn-core](../crates/ribn-core/src) | Logical scheduling, state layouts, page ownership, radix reuse, step contracts, shared sampling and CPU reference operations. |
 | [ribn-models](../crates/ribn-models/src) | Checkpoint inspection, model-specific preparation and forward execution, CPU oracle runner. |

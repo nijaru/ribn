@@ -67,11 +67,11 @@ A user who needs only tensor math should not pay for model loaders or
 networking. A user who needs only inference should not have to choose
 a tensor execution strategy.
 
-**Implemented for packed Qwen4 on Linux CUDA.** A [Rust caller](../crates/ribn-engine/examples/embedded.rs),
+**Implemented for Gemma 4 and packed Qwen4.** A [Rust caller](../crates/ribn-engine/examples/embedded.rs),
 `ribn generate` and `ribn serve` use the same loader and execution owner.
 [The engine](../crates/ribn-engine/src/lib.rs) does not import the HTTP
-adapter. Gemma still uses CLI-specific construction and is not supported
-by the local generation command.
+adapter. [Gemma](../crates/ribn-engine/src/gemma4.rs) selects CUDA on Linux
+or Metal on macOS; packed Qwen4 requires Linux CUDA.
 
 ## Four boundaries
 

@@ -2,6 +2,10 @@
 //! queued work, execution and the response mailbox. Receiver closure is the
 //! cancellation signal: it cannot be blocked behind a full command channel.
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+mod gemma4;
+#[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
+pub use gemma4::Gemma4Options;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};

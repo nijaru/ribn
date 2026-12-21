@@ -13,9 +13,11 @@ Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
 Further packed Qwen4 micro-kernel tuning is paused in favor of overall
 engine improvements:
 
-1. **Unify Gemma 4 onto `ribn-engine` and `ribn generate`** so both models
-   share one embedded, CLI and HTTP execution owner instead of CLI-specific
-   Gemma construction.
+1. **Shared Gemma loading implemented.** [Rust, local CLI and HTTP](serving.md#embed-in-rust)
+   now use one loader. On RTX 4090, E4B IT BF16 local JSON and HTTP
+   completions agreed on greedy text, length finish and usage (6 prompt,
+   8 output, `The capital of France is`). This debug smoke test does not
+   qualify Metal, downstream embedding or mixed batches.
 2. **Resolve Gemma's batch-dependent numerical drift** (see [Gemma
    regression gates](#gemma-regression-gates)), which currently blocks
    multi-request BF16 serving progress against vLLM and SGLang.
@@ -88,8 +90,7 @@ second workload tests whether the extra machinery pays for itself.
 **Embedding result (Sprint 4).** [Packed Qwen4](../benchmarks/qwen4-qualification.md#embedded-and-local-generation)
 ran through a downstream Rust application without HTTP dependencies, local
 CLI and loopback serving. Rust and CLI expose sampled IDs; the HTTP check
-compares text, counts and finish reason, not IDs. Gemma still uses CLI
-construction. No framework migration was needed.
+compares text, counts and finish reason, not IDs. Gemma used CLI-specific construction at that milestone. No framework migration was needed.
 
 **Still unqualified:** standalone CUDA execution does not settle [engine
 interop](tensor-tradeoffs.md#can-candle-execute-inside-the-current-engine)
