@@ -1120,6 +1120,30 @@ finish. The 232-row full-logit hash and host greedy selections matched.
 Joint ranks, grouped routes, six decoder tests including wide capacity
 independence and four engine tests passed.
 
+### Routed gate reuse and packed lookup screen
+
+At `8b4413c` repeat the [four-case protocol](#routed-gate-tile-loads)
+in stock, paired, lookup order and reverse. Change only tiled gate/up.
+The paired variant walks both banks in one loop, sharing Q8 fragments
+and scale shuffles but keeping independent ordered accumulators. The
+lookup variant keeps separate projections and uses the sign-extension
+mode of PTX `prmt` on four adjacent nibbles. Select either a negative
+level plus zero or −1 plus a positive level incremented by one. Add
+per byte and permute back to the two MMA fragments. Compare both
+fragments against the original unpacker for all 65,536 low halfwords
+with complementary high halfwords before running HTTP. No mismatches.
+
+| Screen | Equipment ms | Workshop ms | Delivery ms |
+| --- | ---: | ---: | ---: |
+| Stock | 43.57 / 43.39 | 53.83 / 53.64 | 70.16 / 70.03 |
+| Paired | 44.61 / 44.78 | 55.53 / 55.56 | 70.60 / 70.82 |
+| Lookup | 43.31 / 43.33 | 53.63 / 53.67 | 70.00 / 70.20 |
+
+All 144 responses matched by case in pieces, finish and usage. Reject
+both before full-logit qualification. Pairing regressed delivery in both
+orders and lookup did not consistently improve it. Neither experiment
+changed the routed tile fill or packed bank layout.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
