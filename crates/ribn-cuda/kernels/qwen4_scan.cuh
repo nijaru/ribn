@@ -1,40 +1,60 @@
 #pragma once
 #include "qwen4_block.cuh"
-#include <mma.h>
 
 namespace qwen4 {
 // A warp computes a 16x16 product. Each input is split into a rounded
 // half plus its rounded residual. Keep the MMA order across K tiles.
-struct alignas(32) Product {
-    half ah[256], al[256], bh[256], bl[256];
+struct Product {
     float out[256];
 };
 
+__device__ unsigned scan_pair(half a, half b) {
+    return unsigned(__half_as_ushort(a)) | (unsigned(__half_as_ushort(b)) << 16);
+}
+
+__device__ void split_pair(float a, float b, unsigned &hi, unsigned &lo) {
+    half x = __float2half_rn(a), y = __float2half_rn(b);
+    hi = scan_pair(x, y);
+    lo = scan_pair(__float2half_rn(a - __half2float(x)), __float2half_rn(b - __half2float(y)));
+}
+
+__device__ void scan_mma(float *acc, const unsigned *a, const unsigned *b) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
 template<int width, class Left, class Right>
 __device__ void product(Product &p, Left left, Right right) {
-    using namespace nvcuda::wmma;
-    fragment<accumulator,16,16,16,float> acc;
-    fill_fragment(acc, 0.f);
+    // Each lane supplies a K pair for rows (or columns) r and r+8.
+    // A registers are K-major; each B pair serves one eight-column MMA.
+    int row = threadIdx.x / 4, pair = threadIdx.x % 4 * 2;
+    float acc[2][4] = {};
     for (int start = 0; start < width; start += 16) {
-        __syncwarp();
-        for (int i = threadIdx.x; i < 256; i += 32) {
-            int row = i / 16, k = start + i % 16;
-            float a = left(row,k), b = right(row,k);
-            p.ah[i] = __float2half_rn(a);
-            p.al[i] = __float2half_rn(a - __half2float(p.ah[i]));
-            p.bh[i] = __float2half_rn(b);
-            p.bl[i] = __float2half_rn(b - __half2float(p.bh[i]));
+        unsigned ah[4], al[4], bh[2][2], bl[2][2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int r = row + i * 8, k = start + pair + j * 8;
+                split_pair(left(r, k), left(r, k + 1), ah[j * 2 + i], al[j * 2 + i]);
+                split_pair(right(r, k), right(r, k + 1), bh[i][j], bl[i][j]);
+            }
         }
-        __syncwarp();
-        fragment<matrix_a,16,16,16,half,row_major> ah, al;
-        fragment<matrix_b,16,16,16,half,col_major> bh, bl;
-        load_matrix_sync(ah,p.ah,16); load_matrix_sync(al,p.al,16);
-        load_matrix_sync(bh,p.bh,16); load_matrix_sync(bl,p.bl,16);
-        mma_sync(acc,al,bh,acc);
-        mma_sync(acc,ah,bl,acc);
-        mma_sync(acc,ah,bh,acc);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            scan_mma(acc[i], al, bh[i]);
+            scan_mma(acc[i], ah, bl[i]);
+            scan_mma(acc[i], ah, bh[i]);
+        }
     }
-    store_matrix_sync(p.out,acc,16,mem_row_major);
+    // The previous product may still be read by other lanes.
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 4; ++j)
+            p.out[(row + j / 2 * 8) * 16 + i * 8 + pair + j % 2] = acc[i][j];
     __syncwarp();
 }
 

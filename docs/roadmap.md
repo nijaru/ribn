@@ -177,8 +177,9 @@ reduced delivery to 73 ms. Keep the half-warp path for 9–63 rows.
 reached 70 ms. The [matched refresh](../benchmarks/qwen4-execution.md#matched-refresh-and-gpu-activity)
 puts Seppia at 32 ms. [Preparing routed gate/up weights](../benchmarks/qwen4-execution.md#in-place-routed-iq4-layout)
 in place reduced Ribn to 58 ms without growing the upload budget.
-Refresh GPU activity before choosing between routed down and recurrent
-scan work. For decode, separate vocabulary selection from independent
+[Register-fed scan products](../benchmarks/qwen4-execution.md#register-fed-scan-products)
+reached 52–53 ms. Routed down still takes 9.38 ms in the trace; screen
+its packed layout next. For decode, separate vocabulary selection from independent
 branch overlap: disabling Seppia's pruned head reduced 258 to 238
 tokens/s, still ahead of Ribn's 208.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)

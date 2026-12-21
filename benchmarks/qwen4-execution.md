@@ -1265,6 +1265,45 @@ in pieces, usage and finish. The 232-row FP32 logit hash and greedy
 selections matched. Grouped routes, joint ranks, six decoder and four
 engine tests passed.
 
+### Register-fed scan products
+
+Repeat the [kernel activity protocol](#matched-refresh-and-gpu-activity)
+on Ribn at `ba24ccc` and with register-fed products. The new IQ4 layout
+had reduced tiled gate/up to 7.73 ms, leaving scan application the
+largest single kernel family. Warm 225-token delivery medians, ms:
+
+| Activity | Stock | Register inputs |
+| --- | ---: | ---: |
+| Scan preparation | 1.92 | 0.99 |
+| Scan application | 9.89 | 5.45 |
+| Routed gate/up, singles and tiles | 12.00 | 11.97 |
+| Routed down, singles and tiles | 9.39 | 9.38 |
+| Kernel interval union | 53.38 | 47.93 |
+
+Both traces had 2,075 kernels per delivery. All eight traced requests
+matched across builds. Use separate untraced processes for performance.
+
+In the [scan](../crates/ribn-cuda/kernels/qwen4_scan.cuh), construct
+FP16 pairs and residuals directly in the operand registers for two
+16×8×16 MMAs instead of staging four 16×16 half matrices for WMMA.
+Keep the shared FP32 output and the same residual-high, high-residual,
+high-high accumulation order for each K slice. For K = 32, 64 and 128,
+compare 256 independent 16×16 products per width against the previous
+WMMA implementation on device. All 196,608 FP32 results matched bitwise.
+
+Repeat the [four-case protocol](#routed-gate-tile-loads) on the rebuilt
+candidate. Warm first text in ms and count decode tokens/s:
+
+| Build | 42 | 92 | 141 | 225 | Count decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 35.10 / 35.30 | 35.62 / 35.79 | 43.65 / 44.01 | 57.43 / 57.71 | 208.19 / 208.18 |
+| Register inputs | 33.63 / 33.47 | 33.42 / 33.60 | 40.64 / 40.63 | 52.58 / 52.34 | 208.14 / 207.65 |
+
+Ready process memory stayed at 19,306 MiB. All 96 responses matched
+in pieces, usage and finish. The 232-row full-logit hash and greedy
+selections matched. Joint ranks, grouped routes, six decoder and four
+engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
