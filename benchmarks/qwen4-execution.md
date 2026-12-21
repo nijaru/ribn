@@ -1144,6 +1144,40 @@ both before full-logit qualification. Pairing regressed delivery in both
 orders and lookup did not consistently improve it. Neither experiment
 changed the routed tile fill or packed bank layout.
 
+### Expert tile fill and tails
+
+At `f657002` count live slots by tile size in block zero of the tiled
+gate kernel. Sum over all 40 layers; each distribution repeated across
+six rounds. Fill excludes direct slots and unused launch blocks. Stock
+sends 42 rows entirely through the direct path, so that row measures
+a candidate extending histogram grouping to 33–63 rows.
+
+| Prompt | Live slots / tiled capacity | Direct share of all routes | Full tiles / all tiles |
+| --- | ---: | ---: | ---: |
+| 42 (candidate) | 72.41% | 20.61% | 723 / 1,842 |
+| 92 | 77.07% | 11.66% | 1,979 / 4,218 |
+| 141 | 82.01% | 7.91% | 3,635 / 6,333 |
+| 225 | 87.30% | 4.99% | 6,785 / 9,795 |
+
+Exclude the instrumented process from timing. On the four-case protocol,
+extending grouping alone moved count first text from 35.61 / 35.39 to
+34.65 / 34.67 ms. This does not establish a crossover for 33–63 rows.
+
+Separately, keep the extension and screen minimum tile lengths of two
+and one instead of three. Bound tile launches by the lesser of route
+count and 256 plus one per eight routes. The one-route build omits both
+direct launches. Run stock, two, one, then reverse. Warm medians:
+
+| Minimum | Count first text, ms | Delivery first text, ms |
+| --- | ---: | ---: |
+| Stock dispatch | 35.61 / 35.60 | 70.18 / 70.41 |
+| Two | 36.72 / 36.62 | 72.67 / 72.67 |
+| One | 40.37 / 40.17 | 72.69 / 72.70 |
+
+Both variants also regressed equipment and workshop. All 144 tail-screen
+responses matched by case in pieces, finish and usage. Keep one- and
+two-route tails direct. No full-logit qualification or dispatch change.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)
