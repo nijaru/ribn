@@ -1092,6 +1092,34 @@ in pieces, usage and finish. The full 232-row logit hash and host greedy
 selections matched. Joint ranks, grouped routes, six decoder tests
 including wide capacity independence, and four engine tests passed.
 
+### Fused recurrent scan application
+
+Repeat [delivery attribution](#delivery-prefill-attribution) at `98e7d78`.
+All 27 responses matched. First text was 72.93 / 71.46 / 72.38 ms in
+stock / probe / stock order. In the 67.12 ms median marked span, gate
+tiles took 16.28 ms, scan application 12.36 ms, wide HC down 4.12 ms and
+scan preparation 2.83 ms. These are instrumented intervals, not isolated
+kernel timings.
+
+Keep parallel preparation. For delivery, replace 240 application launches
+with 30, one per recurrent layer. Each warp advances its 16 carry rows
+through the prepared tiles in order. Screen stock, fused with global
+carry, fused with 8 KiB of block-local carry, then reverse. Delivery
+medians were 72.51 / 72.66, 71.88 / 72.17 and 70.31 / 69.94 ms.
+A rewrite passing a per-head reference and looping over tile indices
+gave only 71.68 / 71.74 ms. Keep the row-offset loop and pass the tile
+base. Rebuild and repeat the [four-case protocol](#routed-gate-tile-loads):
+
+| Build | Equipment ms | Workshop ms | Delivery ms | Count decode tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Stock | 44.48 / 44.28 | 55.13 / 55.14 | 72.54 / 72.32 | 207.63 / 208.55 |
+| Fused, local carry | 43.40 / 43.42 | 53.80 / 53.63 | 70.06 / 70.03 | 207.58 / 207.65 |
+
+All 96 qualification responses matched by case in pieces, usage and
+finish. The 232-row full-logit hash and host greedy selections matched.
+Joint ranks, grouped routes, six decoder tests including wide capacity
+independence and four engine tests passed.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

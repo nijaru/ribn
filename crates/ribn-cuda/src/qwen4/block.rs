@@ -569,8 +569,8 @@ impl<'a> Blocks<'a> {
                     &mut self.core.slice_mut(lane * 4096..)
                 );
             } else {
-                // Preparation depends only on this tile's inputs. Only apply
-                // consumes the previous tile's carry, in stream order.
+                // Prepare independent tiles together. Each apply warp advances
+                // its carry through all tiles in token order.
                 launch!(
                     self,
                     prepare,
@@ -583,25 +583,20 @@ impl<'a> Blocks<'a> {
                     &i32::try_from(rows).unwrap(),
                     &mut self.scan
                 );
-                for (tile, start) in (0..rows).step_by(32).enumerate() {
-                    let n = i32::try_from((rows - start).min(32)).unwrap();
-                    let offset = i32::try_from(start).unwrap();
-                    launch!(
-                        self,
-                        apply,
-                        256,
-                        1,
-                        32,
-                        &self.scan.slice(tile * SCAN_TILE..(tile + 1) * SCAN_TILE),
-                        &self.qk,
-                        &self.conv,
-                        &self.beta,
-                        &offset,
-                        &n,
-                        &mut carry.matrix,
-                        &mut self.core
-                    );
-                }
+                launch!(
+                    self,
+                    apply,
+                    256,
+                    1,
+                    32,
+                    &self.scan,
+                    &self.qk,
+                    &self.conv,
+                    &self.beta,
+                    &i32::try_from(rows).unwrap(),
+                    &mut carry.matrix,
+                    &mut self.core
+                );
             }
         }
         Ok(())

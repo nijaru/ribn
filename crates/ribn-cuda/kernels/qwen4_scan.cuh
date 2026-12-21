@@ -117,14 +117,13 @@ __device__ void time_mix(Product &p, const float *x, const float *matrix, float 
 
 // One warp per 16 value channels. Each warp reads and updates only its own
 // carry rows, including when the tile is a tail or starts a subsequent call.
-extern "C" __global__ void q4_scan_apply(const Scan *scratch, const float *qk, const BF *conv,
-                                         const float *beta, int start, int n, float *carry, BF *core) {
+__device__ void apply_tile(const Scan *scratch, const float *qk, const BF *conv,
+                           const float *beta, int start, int n, float *carry, BF *core) {
     __shared__ Product p;
     __shared__ float values[512], prior[512], updates[512];
     int h = blockIdx.x / 8, base = blockIdx.x * 16, lane = threadIdx.x;
     const Scan &s = scratch[h];
     qk += start * 4096 + (h % 16) * 128;
-    carry += base * 128;
     for (int i = lane; i < 512; i += 32) values[i] = prior[i] = 0.f;
     __syncwarp();
     for (int k0 = 0; k0 < 128; k0 += 64) {
@@ -168,5 +167,20 @@ extern "C" __global__ void q4_scan_apply(const Scan *scratch, const float *qk, c
             carry[j] = fmaf(p.out[i], (1.f/factor)/KeyScale, carry[j] * s.prefix[n-1]);
         }
     }
+}
+
+extern "C" __global__ void q4_scan_apply(const Scan *scratch, const float *qk, const BF *conv,
+                                         const float *beta, int rows, float *carry, BF *core) {
+    // This warp owns the same 16 value channels for all time tiles.
+    carry += blockIdx.x * 16 * 128;
+    __shared__ float state[16 * 128];
+    for (int i = threadIdx.x; i < 16 * 128; i += 32) state[i] = carry[i];
+    __syncwarp();
+    for (int start = 0; start < rows; start += 32) {
+        // Each 32-row tile has 32 head records, so its offset equals start.
+        apply_tile(scratch + start, qk, conv, beta, start, min(rows - start, 32), state, core);
+        __syncwarp();
+    }
+    for (int i = threadIdx.x; i < 16 * 128; i += 32) carry[i] = state[i];
 }
 } // namespace qwen4

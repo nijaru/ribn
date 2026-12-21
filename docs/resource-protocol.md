@@ -135,8 +135,9 @@ The [Qwen4 GDN prefix](../crates/ribn-cuda/src/qwen4/block/prefix.rs)
 reuses one projection, scan and MoE workspace across blocks 0–2.
 Reserve 270,336 device bytes per 32-row scan tile, rounding prepared
 capacity up to whole tiles. Each active tile prepares its own matrices
-from layer inputs in parallel. Apply tiles in token order on the same
-stream: only application reads and advances the recurrent carry. The
+from layer inputs in parallel. One application launch on the same stream
+advances all tiles in token order. Each warp holds 16 carry rows in 8 KiB
+of block-local memory and writes back once after the final tile. The
 workspace belongs to the prepared decoder, not to each history.
 PLE and router GEMMs share the same 32 MiB scratch in stream order. Reserve
 pinned staging separately: one 8,192-byte lookup pair for decode and one

@@ -173,6 +173,8 @@ brought delivery to 87 ms and count to 204 tokens/s.
 reduced delivery to 82 ms. [Aligned Q6 reads](../benchmarks/qwen4-execution.md#q6-branch-mixing-and-vocabulary-reads)
 reached 79 ms and 208 count tokens/s. [Integer MMA for wide HC down](../benchmarks/qwen4-execution.md#integer-mma-for-wide-hc-down)
 reduced delivery to 73 ms. Keep the half-warp path for 9–63 rows.
+[Fused scan application](../benchmarks/qwen4-execution.md#fused-recurrent-scan-application)
+reached 70 ms. Routed gate tiles remain the largest measured interval.
 [Repeating long overlap](../benchmarks/qwen4-execution.md#long-overlap-after-routed-down)
 reduced the two-lane median worst gap to 86 ms versus 5 ms with one lane.
 Keep one lane by default. At [sustained mixed arrivals](../benchmarks/qwen4-execution.md#sustained-mixed-arrivals)
