@@ -294,7 +294,10 @@ These checks remain open. They do not block Qwen4 integration.
   [repeatability fix](../benchmarks/gemma4-cuda-serving.md#clean-cache-replay-2026-12-12)
   did not resolve all losses against vLLM. Changing only the prefill GEMM
   row count can [flip a stop](../benchmarks/gemma4-cuda-serving.md#missed-stops-under-load-2026-12-12).
-  Replay captured mixed steps before promoting a change. Decide how to
+  [Fixed FP16 products with FP16 KV](../benchmarks/gemma4-cuda-serving.md#fixed-fp16-products-with-fp16-kv-2026-12-20)
+  stabilized seven histories but cost 4.31× on mixed steps and missed
+  the separate stop at step 3047. Keep that stop in the numerical screen
+  before timing further candidates. Decide how to
   constrain vendor GEMM numerics across batch shapes and whether to supplement
   the CPU oracle with higher precision: [CPU normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)
   was less accurate than CUDA against FP64.

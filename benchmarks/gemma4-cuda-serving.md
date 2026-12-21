@@ -783,6 +783,41 @@ KL from BF16 KV CPU to FP16 and FP32 KV CPU was only 0.000859 and
 the KL bound. The seven-history screen did not cover it. Keep the winner
 check independent of KL; this forced replay does not score free generation.
 
+### Fixed FP16 products with FP16 KV (2026-12-20)
+
+At `5d2656c` on the RTX 4090, test whether a single FP16 product can
+replace the two BF16 products in the [fixed tile](#fixed-tensor-core-reduction-order-2026-12-19).
+Keep the 64 × 64 tile, ascending K, FP32 accumulation, unsplit attention
+and [FP16 KV probe](#native-fp32-and-fp16-kv-controls-2026-12-19).
+Convert BF16 weights times 2¹⁵ and FP32 activations to FP16 during each
+cooperative load. Scale output by 2⁻¹⁵. Reject out-of-range inputs before
+use. This scale covers the tested weights, not arbitrary checkpoints.
+
+With graphs disabled, teacher-force the seven histories at 1, 16 and 18
+emitters. Normal dispatch with FP16 KV reproduced all 21 archived control
+rows and stabilized none across widths. Each fixed variant produced seven
+byte-identical triples of 262,144 logits. Count each triple once:
+
+| FP16 projection | Winners and KL < 0.001 vs both CPUs | Worst KL, FP16 KV CPU | Worst KL, BF16 KV CPU |
+| --- | ---: | ---: | ---: |
+| One product | 7/7 | 0.000228 | 0.000285 |
+| Also accumulate FP16 activation residual | 7/7 | 0.000086 | 0.000741 |
+| One product, sum 32-term partials | 6/7 | 0.004827 | 0.004667 |
+
+Replay the [same mixed plans](#fixed-residual-projection-cost-on-mixed-plans-2026-12-19)
+in fresh production / one product / one product / production processes.
+The 359 mixed steps took 9.911 / 42.733 / 42.720 / 9.903 seconds.
+All hashes repeated within each pair and production matched the archive.
+One of 5,089 decisions changed: request 1552 at step 3047 continued with
+13581 instead of stopping at 106, as in the FP16 KV-only control.
+
+Reject this implementation before live trials. Removing the second product
+did not make this probe competitive. The 4.31× cost includes conversion,
+range checks, padding and attention changes; it does not isolate FP16 MMA.
+Require the separate stop history alongside the seven width checks before
+timing another candidate. Matching the FP16 KV CPU alone would still allow
+this divergence from BF16 serving.
+
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
