@@ -525,6 +525,8 @@ fn two_lanes() {
         scheduler.arena().total_pages as usize
     );
     assert_eq!(scheduler.arena().pending_free_pages(), 0);
+    check_solo_switches(&mut *runner, &steps[0].0);
+
     // Replay identical chunks and inputs one sequence at a time. Every
     // request starts from reset, including C after reusing A's grant.
     for (plan, expected) in steps {
@@ -549,4 +551,30 @@ fn two_lanes() {
         assert_eq!(reports, expected.top_logprobs.unwrap_or_default());
     }
     eprintln!("{paired} shared decode steps matched serial replay");
+}
+
+fn check_solo_switches(runner: &mut dyn ribn_core::ModelRunner, initial: &ribn_core::StepPlan) {
+    use ribn_core::StepPlan;
+    // Compare consecutive solo replay to switching between live slots
+    // without a reset. Both slots use row zero and must never share a graph.
+    let mut solo = |order: [usize; 8]| {
+        let mut seqs = initial.seqs.clone();
+        let mut reports = [Vec::new(), Vec::new()];
+        for (step, slot) in order.into_iter().enumerate() {
+            let seq = &mut seqs[slot];
+            seq.sampling.top_logprobs = Some(2);
+            let output = runner
+                .execute_step(&StepPlan {
+                    step_id: step as u64,
+                    seqs: vec![seq.clone()],
+                })
+                .unwrap();
+            reports[slot].push(output.top_logprobs.unwrap());
+            seq.position_offset += seq.token_ids.len() as u32;
+            seq.token_ids.clone_from(&output.sampled_tokens[0].1);
+        }
+        reports
+    };
+    let consecutive = solo([0, 0, 0, 0, 1, 1, 1, 1]);
+    assert_eq!(consecutive, solo([0, 1, 0, 1, 0, 1, 0, 1]));
 }

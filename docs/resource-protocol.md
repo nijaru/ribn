@@ -207,8 +207,11 @@ remainder. The aggregate step budget is 256 for one lane, 257 for two.
 One decode therefore leaves room for a full chunk. Two prefills must
 still fit together or defer without splitting the next chunk, reserving
 a new slot or bypassing the waiter. A single 257-token row is invalid.
-Mixed steps run serially with separate logits. A single dense lane owns
-one private stream and may retain one CUDA graph for the current grant.
+Mixed steps run serially with separate logits. A dense runner owns one
+private stream and may retain one CUDA graph for a solo step, regardless
+of configured capacity. Bind it to the validated history slot, not the
+step row. Retire it before reset, slot change, non-replay work or a
+two-request step, including when the other history remains live.
 The first hybrid group stays eager and publishes the decode position in
 one four-byte workspace scalar. Only emitting single-token steps may
 replay the remaining groups and head. At 257 visible keys, retire the

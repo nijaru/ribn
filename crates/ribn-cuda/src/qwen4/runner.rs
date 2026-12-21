@@ -150,9 +150,9 @@ impl ServingPlan {
             ));
         }
         let stream = context.new_stream().map_err(upload_error)?;
-        if self.count() == 1 && self.history == History::Dense {
+        if self.history == History::Dense {
             // SAFETY: this private cudarc context wrapper creates only this
-            // stream. No device allocation escapes ServingWeights or its
+            // stream for both lanes. No allocation escapes ServingWeights or its
             // runner. Copies, kernels and frees are ordered on that stream;
             // the worker synchronizes before handing results to the host.
             // Cross-stream dependency events would invalidate capture.
@@ -257,7 +257,7 @@ fn read_greedy(
 
 struct Runner<'a> {
     // Drop the executable before any allocation whose address it retains.
-    replay: Option<CudaGraph>,
+    replay: Option<(usize, CudaGraph)>,
     history: History,
     layout: StateLayout,
     decoder: Decoder<'a>,
@@ -322,31 +322,91 @@ impl History {
 }
 
 impl Runner<'_> {
+    fn enqueue_step(&mut self, plan: &StepPlan) -> Result<()> {
+        let live = self
+            .active
+            .each_ref()
+            .map(|entry| entry.as_ref().map(|(id, s)| (*id, s.position())));
+        let slots = self
+            .history
+            .validate_offer(&plan.seqs, &live[..self.logits.len()])?;
+        let stream = self.row.stream().clone();
+        // Step row zero can refer to either physical history. Only the
+        // same slot on consecutive solo steps can reuse captured addresses.
+        let solo = matches!(plan.seqs.as_slice(), [seq]
+            if self.history == History::Dense && seq.emit_token && seq.token_ids.len() == 1);
+        if !solo
+            || self
+                .replay
+                .as_ref()
+                .is_some_and(|(slot, _)| *slot != slots[0])
+        {
+            self.replay = None;
+        }
+        let mut take = |i: usize| -> Result<DecoderState> {
+            let slot = &mut self.active[slots[i]];
+            if plan.seqs[i].position_offset == 0 {
+                // A retired grant can retain storage, but never its old suffix.
+                self.replay = None;
+                *slot = None;
+                self.decoder.reset(self.history.bytes())
+            } else {
+                Ok(slot.take().unwrap().1)
+            }
+        };
+        let first = take(0)?;
+        let second = (plan.seqs.len() == 2).then(|| take(1)).transpose()?;
+        if solo {
+            let seq = &plan.seqs[0];
+            let mut graph = self.replay.take().map(|(_, graph)| graph);
+            // SAFETY: validation bound this continuation to the retained
+            // slot, or reset retired its graph. Solo work always uses the
+            // permanent row and first logits buffer on the private stream.
+            let next = unsafe {
+                self.decoder.enqueue_replay(
+                    first,
+                    seq.token_ids[0],
+                    &mut self.row,
+                    &mut self.logits[0],
+                    &mut graph,
+                )?
+            };
+            self.replay = graph.map(|graph| (slots[0], graph));
+            self.active[slots[0]] = Some((seq.req_id, next));
+        } else if let [a, b] = plan.seqs.as_slice()
+            && a.token_ids.len() == 1
+            && b.token_ids.len() == 1
+        {
+            let mut branches = stream.alloc_zeros(2 * BRANCHES).map_err(upload_error)?;
+            let [left, right] = self.logits.as_mut_slice() else {
+                unreachable!()
+            };
+            let [x, y] = self.decoder.enqueue_pair(
+                [first, second.unwrap()],
+                [a.token_ids[0], b.token_ids[0]],
+                &mut branches,
+                [left, right],
+            )?;
+            self.active[slots[0]] = Some((a.req_id, x));
+            self.active[slots[1]] = Some((b.req_id, y));
+        } else {
+            // Mixed steps retain the original per-prompt arithmetic and
+            // serialize scratch use on the same stream. Scores stay distinct.
+            for (i, prior) in std::iter::once(first).chain(second).enumerate() {
+                let seq = &plan.seqs[i];
+                let next = self.enqueue_single(prior, seq, i)?;
+                self.active[slots[i]] = Some((seq.req_id, next));
+            }
+        }
+        Ok(())
+    }
+
     fn enqueue_single(
         &mut self,
         prior: DecoderState,
         seq: &SeqStep,
         i: usize,
     ) -> Result<DecoderState> {
-        if self.logits.len() == 1
-            && self.history == History::Dense
-            && seq.emit_token
-            && let [token] = seq.token_ids.as_slice()
-        {
-            // SAFETY: one lane, one permanent row and logit buffer.
-            // Validation binds nonzero positions to the live history;
-            // position zero dropped the graph before resetting it.
-            return unsafe {
-                self.decoder.enqueue_replay(
-                    prior,
-                    *token,
-                    &mut self.row,
-                    &mut self.logits[0],
-                    &mut self.replay,
-                )
-            };
-        }
-        self.replay = None;
         let mut batch;
         let branches = if seq.token_ids.len() == 1 {
             &mut self.row
@@ -399,52 +459,8 @@ impl ModelRunner for Runner<'_> {
     }
 
     fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
-        let live = self
-            .active
-            .each_ref()
-            .map(|entry| entry.as_ref().map(|(id, s)| (*id, s.position())));
-        let slots = self
-            .history
-            .validate_offer(&plan.seqs, &live[..self.logits.len()])?;
+        self.enqueue_step(plan)?;
         let stream = self.row.stream().clone();
-        let mut take = |i: usize| -> Result<DecoderState> {
-            let slot = &mut self.active[slots[i]];
-            if plan.seqs[i].position_offset == 0 {
-                // A retired grant can retain storage, but never its old suffix.
-                self.replay = None;
-                *slot = None;
-                self.decoder.reset(self.history.bytes())
-            } else {
-                Ok(slot.take().unwrap().1)
-            }
-        };
-        let first = take(0)?;
-        let second = (plan.seqs.len() == 2).then(|| take(1)).transpose()?;
-        if let [a, b] = plan.seqs.as_slice()
-            && a.token_ids.len() == 1
-            && b.token_ids.len() == 1
-        {
-            let mut branches = stream.alloc_zeros(2 * BRANCHES).map_err(upload_error)?;
-            let [left, right] = self.logits.as_mut_slice() else {
-                unreachable!()
-            };
-            let [x, y] = self.decoder.enqueue_pair(
-                [first, second.unwrap()],
-                [a.token_ids[0], b.token_ids[0]],
-                &mut branches,
-                [left, right],
-            )?;
-            self.active[slots[0]] = Some((a.req_id, x));
-            self.active[slots[1]] = Some((b.req_id, y));
-        } else {
-            // Mixed steps retain the original per-prompt arithmetic and
-            // serialize scratch use on the same stream. Scores stay distinct.
-            for (i, prior) in std::iter::once(first).chain(second).enumerate() {
-                let seq = &plan.seqs[i];
-                let next = self.enqueue_single(prior, seq, i)?;
-                self.active[slots[i]] = Some((seq.req_id, next));
-            }
-        }
         // Sampling is outside replay: a lane can change sampling policy
         // without changing graph topology or the lifetime of its logits.
         let mut rows = [Readback::Skip, Readback::Skip];

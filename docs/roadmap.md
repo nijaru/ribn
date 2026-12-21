@@ -184,11 +184,12 @@ still ahead of Ribn's 208.
 
 Use [shared context, generation and peer latency](../benchmarks/qwen4-execution.md#shared-context-generation-and-peer-latency)
 alongside short prompts and sustained arrivals to choose improvements.
-First isolate the two-lane penalty with only one active decoder (182 vs
-203 tokens/s). Measure the effect on both users under overlap, not only
-aggregate throughput. Separately price complete hybrid checkpoints at
-valid chunk boundaries against recomputation on repeats, changed suffixes
-and edits. Check actual reused tokens, stale-answer controls, memory
+[Solo replay](../benchmarks/qwen4-execution.md#solo-replay-with-two-lane-capacity)
+restored 203 tokens/s with two lanes configured, but the active stream
+still pauses about 58 ms during peer prefill. Next compare one bounded
+[hybrid checkpoint](../benchmarks/qwen4-execution.md#dense-prefix-checkpoint-cost)
+at 1,024 tokens against recomputation on repeats, changed suffixes
+and edits. Include the cost to populate it on a miss. Check actual reused tokens, stale-answer controls, memory
 pressure, eviction and cancellation before enabling reuse. Track cold
 prefill and long generation independently; a hit cannot substitute for
 either. Keep the 2,048-token dense limit explicit.

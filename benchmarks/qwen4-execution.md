@@ -1352,6 +1352,56 @@ restricts graph replay to a one-lane configuration. Isolate that cost
 before attributing the difference to scheduling. Keep one lane by
 default; neither setting wins on all objectives.
 
+### Solo replay with two-lane capacity
+
+At `95a65d4`, repeat the [shared-context workload](#shared-context-generation-and-peer-latency)
+with two lanes. Both lanes use one private CUDA stream. Enabling capture
+while retaining cudarc cross-stream dependency tracking failed with
+`CUDA_ERROR_STREAM_CAPTURE_ISOLATION` on the first request. Discard the
+failed process. Compare stock, eager without dependency events, solo
+replay without events, then reverse. Isolated generation reached
+182.87 / 181.70, 185.25 / 185.97 and 202.15 / 202.09 tokens/s respectively.
+
+Retain at most one graph, keyed by validated history slot rather than
+step row. See [retirement rules](../docs/resource-protocol.md#current-boundary).
+Rebuild and run stock, candidate, candidate, stock. Medians over three
+warm rounds per process, 42 prompt and 256 generated tokens, with a
+1,115-token lookup arriving after first text in the overlap case:
+
+| Two lanes | Alone tokens/s | Active tokens/s | Active completion ms | Median worst gap ms | Lookup first text ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stock | 182.66 / 182.99 | 154.48 / 155.51 | 1685 / 1674 | 67.00 / 58.87 | 286.88 / 277.64 |
+| Solo replay | 202.67 / 202.70 | 169.31 / 169.38 | 1540 / 1539 | 58.52 / 58.43 | 276.14 / 275.78 |
+
+All 112 workload streams passed. The one-lane four-case control matched
+all 96 responses and stayed near 208 tokens/s on the shorter count case.
+At **each** capacity all 232 full-logit rows matched the reference hash
+and device greedy IDs agreed with host selection. Joint ranks, grouped
+routes, six decoder and four engine tests passed. The two-lane test
+also compares top-logprob reports for consecutive solo steps against
+alternating two live slots on the same output row. Keep one lane as
+default: graph replay does not overlap the serialized prefill chunks.
+
+### Dense prefix checkpoint cost
+
+This is a storage estimate, not an enabled cache or a measured hit.
+From [decoder state](../crates/ribn-cuda/src/qwen4/block/decoder.rs),
+30 FP32 recurrent matrices and convolution histories plus the nine
+PLE rows cost `4 × (30 × (32 × 128 × 128 + 3 × 8192) + 9 × 8192)`
+= 66,158,592 bytes. Ten pairs of 512-byte E4M3 KV rows add 10,240
+bytes per valid token. A compact snapshot after 1,024 tokens therefore
+needs 76,644,352 device bytes (73.09 MiB); cloning full dense capacity
+needs 87,130,112 (83.09 MiB). Neither includes the live destination,
+host token suffix, position, prefix identity, metadata or allocator costs.
+
+For a 1,115-token prompt, restoring the first four complete 256-token
+chunks would leave the original 91-token tail. Require identical input
+IDs through the boundary, compatible execution and tenant namespace,
+and all hybrid state at the same position. A changed question can still
+match; an earlier edit must miss. Never reuse a partial final chunk by
+changing the numerical schedule. Measure capture, restoration, cold
+miss overhead and eviction under pressure before reserving a pool.
+
 ## Experiments in order
 
 1. **Test layout at fixed arithmetic.** [Prepared Q5_K inputs](qwen4-qualification.md#prepared-gdn-inputs)

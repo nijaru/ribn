@@ -220,7 +220,7 @@ impl<'a> Decoder<'a> {
     /// advances the host position and publishes the device position.
     ///
     /// # Safety
-    /// Only the single dense runner may call this. A cached graph must have
+    /// Only a solo dense step may call this. A cached graph must have
     /// been captured with this decoder, history, branch row and logits on
     /// its exclusive stream on the immediately preceding step. All allocations
     /// must outlive the launch.
