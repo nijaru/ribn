@@ -91,5 +91,5 @@
     "remaining_gates_if_revisited": "Serving-owner reuse/disable, partial enqueue, failed drain; broader performance and endpoint qualification. No unchanged rerun without new evidence."
   },
   "capture_corrections": "First c1 control retained. A cached 6% utilization sample with zero clients blocked the next candidate BEFORE launch. Frozen amendment added <=5s idle-settle checks; only29unexecuted cases resumed in original schedule, same source/binary, thresholds, sample count and whole-job deadline. Blocked directory and original launcher retained; nothing overwritten or excluded based on performance.",
-  "postrun_access_limit": "All30processes, exports and both analyzers were read back successfully before remote access became unreachable. A later local artifact-copy/additional cross-check attempt could not connect. Raw artifacts remain on desktop; this is a derived summary of the verified aggregate output, not a reconstructed raw capture."
+  "postrun_access_limit": "All 30 processes, exports and both analyzers were read back successfully before the host became unavailable. A later local artifact-copy/additional cross-check attempt could not connect. Raw artifacts remain on desktop; this is a derived summary of the verified aggregate output, not a reconstructed raw capture."
 }

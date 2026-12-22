@@ -6,7 +6,7 @@ tokdir=$(find "$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots"
 out="$HOME/qwen38-bench/aiperf-llama-isl256-osl128-c1"
 rm -rf "$out"
 exec aiperf profile \
-  --model ~/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf \
+  --model "$HOME"/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf \
   --tokenizer "$tokdir" \
   --endpoint-type chat \
   --streaming \

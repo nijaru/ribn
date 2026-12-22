@@ -525,7 +525,7 @@ errors relinquish delivery immediately. Physical retirement remains runtime-owne
   intent. Removal of blocked outcomes later replaced this with partial-completion
   cancellation coverage.
 - CUDA text lifecycle: **4/4, 77.32 s**, serialized on the RTX 4090 with the pinned
-  Qwen artifact. Log: `~/ribn-lifecycle-2026-09-14/01-runtime-discard.log`.
+  Qwen artifact. Log: `benchmarks/results/legacy-desktop/ribn-lifecycle-2026-09-14/01-runtime-discard.log`.
 - Other newly added discard tests exercise a new API, not failing-before tests against
   an API that previously existed. Host fixture tests do not exercise text decoding.
 - Full CUDA kernel/reference and exact-token gates were not rerun for this slice;
@@ -550,7 +550,7 @@ failed release with mailbox reuse and uncertain completion through shutdown.
 All required host checks passed with actual zero exit codes. Serialized device gates
 against the pinned Qwen artifact on the RTX 4090:
 
-| Gate | Result | Time | Log under `~/ribn-lifecycle-2026-09-14/` |
+| Gate | Result | Time | Log under `benchmarks/results/legacy-desktop/ribn-lifecycle-2026-09-14/` |
 | --- | --- | --- | --- |
 | Text lifecycle | 4/4, exit 0 | 76.91 s | `02-completion-text.log` |
 | Exact-token runtime | 1/1, exit 0 | 174.22 s | `03-completion-runtime.log` |
@@ -592,13 +592,9 @@ record the observed host cost and raw CSV, not inference throughput.
 the tested revision and the pinned artifact verified by SHA-256 before running. Both
 runtime tests passed serially, exit 0: **2/2 in 199.11 s**, including
 `owned_driver_preserves_reference_with_stalled_and_abandoned_peers`. Private log:
-`/tmp/gate1.log`. This qualifies the owned driver for the tested device path.
+`gate1.log`. This qualifies the owned driver for the tested device path.
 
-Superseded blocker (kept for history): desktop qualification and checkout synchronization
-could not run because the GPU host was unavailable.
-`owned_driver_preserves_reference_with_stalled_and_abandoned_peers` in the existing
-Qwen CUDA runtime test is compiled but unrun. Do not infer GPU qualification from host
-success. Once desktop is idle/reachable, run both runtime gates serialized:
+Run both runtime gates serially on an idle GPU:
 
 ```sh
 RIBN_MODEL=/path/to/pinned/model.gguf \
@@ -671,14 +667,14 @@ RTX 4090 with the pinned artifact, exit 0: **5/5 in 95.83 s**
 (`an_invalid_token_fails_only_its_own_batch_member`,
 `an_unpreparable_batch_input_settles_only_its_own_item`,
 `cancellation_is_request_local`, `dropping_a_stream_does_not_poison_a_later_batch`,
-`repeated_abandonment_stays_bounded`). Private log: `/tmp/gate2.log`.
+`repeated_abandonment_stays_bounded`). Private log: `gate2.log`.
 
 A further device test, `repeated_requests_are_deterministic_and_coherent`, covers what
 those gates could not: four identical requests to one owner must reproduce identical
 text (greedy sampling has no legitimate reason to change), which catches cross-request
 delivery, shared state or a stale continuation. It passed, **1/1 in 19.52 s**, and the
 example ran four concurrent callers, an abandoned stream and explicit shutdown
-successfully. Private log: `/tmp/det2.log`.
+successfully. Private log: `det2.log`.
 
 Observed model behavior under the **superseded** stop policy, **not** a pipeline defect:
 with greedy sampling and only `eos_token_id` in the stop list, this artifact can emit
@@ -736,7 +732,7 @@ user-visible content, so a blanket rule would truncate valid model output.
 
 A/B probe on the device, identical builds except the change, 48-token budget, one chat
 request per prompt (untracked diagnostic, deleted after the run; logs
-`/tmp/probe_old.log`, `/tmp/probe_new.log`):
+`probe_old.log`, `probe_new.log`):
 
 | prompt (chat) | `9d839b3`, prior policy | `1e2080f`, this policy |
 | --- | --- | --- |
@@ -752,9 +748,9 @@ writing: that is verbosity, not marker leakage, and the text remains marker-free
 
 **Device gates re-run after the termination change (2026-09-14):** serialized on the idle
 RTX 4090 with the same pinned artifact (SHA-256 `322e194f…23482`), all exit 0 — driver
-runtime **2/2 in 198.96 s** (`/tmp/gate1.log`), text lifecycle **5/5 in 95.86 s**
-(`/tmp/gate2.log`), multi-request determinism **1/1 in 19.52 s**
-(`/tmp/det3.log`).
+runtime **2/2 in 198.96 s** (`gate1.log`), text lifecycle **5/5 in 95.86 s**
+(`gate2.log`), multi-request determinism **1/1 in 19.52 s**
+(`det3.log`).
 
 Superseded status (kept for history): this layer's device gate was unrun. `TextOwner::load` and the Qwen executor are unchanged
 arithmetic; this gate still needs a reachable device:
@@ -2499,8 +2495,7 @@ All **30 model processes, six profile exports and both analyzers exit 0**.
 A cached utilization sample falsely blocked the first candidate before launch; a frozen
 idle-settle amendment resumed only unexecuted cases, retaining the first control and
 original order, sample count, thresholds and deadline. No capture was overwritten or
-excluded based on performance. Results were verified before remote access became
-unreachable; a subsequent artifact-copy/additional cross-check attempt was blocked.
+excluded based on performance. Results were verified, but a subsequent artifact copy and additional cross-check were blocked.
 
 The modest burst benefit does not close the mixed workload deficit. Do not promote,
 widen scope or repeat this unchanged screen. Remaining serving-owner lifetime gates
@@ -3470,7 +3465,7 @@ No real device fault/failed synchronization was injected: the quarantine transit
 host-tested, and the CUDA gate requalifies the healthy/cancellation/shutdown path only.
 Physical free completion, allocator-failure ownership, BERT final quarantine Drop and
 hard shared-memory peaks remain unqualified. This is not competitive measurement.
-Raw desktop evidence is retained under `~/ribn-qualification/f8c69c3-audit/`; all four
+Raw desktop evidence is retained under `benchmarks/results/qualification/f8c69c3-audit/`; all four
 untracked SIMT artifacts retain their fingerprints.
 
 ## Legacy-runtime retirement: device re-execution passed

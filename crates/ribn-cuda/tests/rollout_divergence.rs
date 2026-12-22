@@ -3,7 +3,7 @@
 //! Gate 0 harness), plus first-step and first-divergence logit margins.
 //! Diagnostic only: prints a report, asserts completion, not equality.
 //!
-//! Ignored by default. Run on desktop with:
+//! Ignored by default. Run on a CUDA host with:
 //! `RIBN_GEMMA4_E4B=<snapshot> RIBN_ROLLOUT_IDS=/tmp/losing-prompts.json cargo test --release -p ribn-cuda --features cuda --test rollout_divergence -- --ignored --nocapture`
 
 #![cfg(all(feature = "cuda", target_os = "linux"))]
@@ -28,9 +28,9 @@ fn snapshot_dir() -> PathBuf {
     if let Ok(path) = std::env::var("RIBN_GEMMA4_E4B") {
         return PathBuf::from(path);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    let base =
-        PathBuf::from(home).join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
+    let base = std::env::home_dir()
+        .expect("cannot locate home directory for the model cache")
+        .join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", base.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))

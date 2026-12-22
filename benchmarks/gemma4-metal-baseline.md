@@ -226,7 +226,7 @@ token sequences matched across the six processes. No numerical tolerance was
 widened; token agreement is not task-quality acceptance.
 
 All six model processes exited zero. Raw evidence is retained under
-`~/ribn-qualification/gemma4-prefill-head/20261022T212720Z/`: input/acceptance
+`benchmarks/results/qualification/gemma4-prefill-head/20261022T212720Z/`: input/acceptance
 `plan.json`, `candidate.patch`, isolated worktree/builds, probe and analyzer sources,
 invocations and exit codes, full rows, runtime traces and `analysis.json`.
 This is a local token-runtime diagnostic, not a new MLX comparison, HTTP study,
@@ -325,7 +325,7 @@ remain failures, not missing-device skips. Existing synchronous terminal waits s
 precede output publication and native-buffer retirement.
 
 All three paired model processes exited zero. The evidence root is
-`~/ribn-qualification/gemma4-metal-ple-norm/20261022T235759Z/`.
+`benchmarks/results/qualification/gemma4-metal-ple-norm/20261022T235759Z/`.
 The initial six-process screen is at that root; authoritative promotion evidence is
 under `paired/`: the predeclared `plan.json`, isolated ablation patch/source, probe,
 randomized schedules, invocations/exits, full rows, per-poll work traces, analyzer,
@@ -435,7 +435,7 @@ readable value buffers; final primitive/model gates pass. The timing captures pr
 these final host-only extent guards; valid inputs, buffers, kernels and dispatches
 are unchanged.
 
-Evidence: `~/ribn-qualification/gemma4-metal-attention-chain/20261023T023356Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-attention-chain/20261023T023356Z/`.
 `paired/` owns the primary plan, isolated ablation/source diffs, probe, raw rows,
 work traces, exits, analyzer and `analysis.json`; `shapes/` owns the independently
 declared supplemental plan, captures and analyzer. All six model processes exited zero.
@@ -536,7 +536,7 @@ and overflow. Actual release decoder/executor/text-facade gates and repository c
 pass. Independent read-only review found no blocking issue and confirmed the exact
 allocation formula for the model-owned descriptor.
 
-Evidence: `~/ribn-qualification/gemma4-metal-attention-output/20261023T052027Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-attention-output/20261023T052027Z/`.
 The primary `plan.json`, `candidate.patch`, isolated source/control diffs and native
 probes, `paired/analysis.json`, `shapes/analysis.json`, full rows, traces, process/GPU
 snapshots and actual exits retain the experiment. All six timed model processes
@@ -628,7 +628,7 @@ also pass shape/finiteness and paired equality, with hashes agreeing across proc
 30 representative timing rows are retained. These timing rows are not all independent
 prior-reference comparisons. No numerical tolerance or CPU oracle changed.
 
-Evidence: `~/ribn-qualification/gemma4-metal-cost-profile/20261023T075312Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-cost-profile/20261023T075312Z/`.
 It retains the predeclared plan, isolated instrumented worktree/patch, pinned probe,
 SDK header, source/binary hashes, raw rows/traces, GPU/process snapshots, invocation/
 exit records and `analysis.json`. All three model processes exited zero
@@ -746,7 +746,7 @@ before committing to full-model FP32 weight shadows; retain the qualified BF16 p
 The [BF16-storage follow-up](#bf16-storage-vendor-pre-screen-2026-10-23) below now
 establishes an MPSGraph component candidate without caller-created FP32 shadows.
 
-Evidence: `~/ribn-qualification/gemma4-metal-ffn-components/20261023T083429Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-ffn-components/20261023T083429Z/`.
 It retains predeclared plans/schedules, isolated source worktrees, pinned capture and
 component binaries, raw operands/results, FP64 dots, both vendor probes/analyses and
 actual exit records. One cleanup launcher aborted before spawning; its correction record
@@ -914,7 +914,7 @@ memory envelope. Native BF16 remains the default/control/fallback; opaque Graph
 submission is not a single-command chain.
 
 Retirement evidence:
-`~/ribn-qualification/gemma4-metal-graph-retirement/20261023T102653Z/`.
+`benchmarks/results/qualification/gemma4-metal-graph-retirement/20261023T102653Z/`.
 Only `runs/final-*`, `final-source/`, prearchived `binaries/<sha>/` and
 `final-analysis.json` are final qualification evidence. Earlier prototype executables
 were overwritten by rebuilds; an aborted launcher also replaced two superseded
@@ -922,12 +922,12 @@ prelaunch snapshots before spawning any child. Those cohorts are not primary evi
 `capture-corrections.json` records the limits without reconstructing provenance.
 
 Rust-pilot evidence:
-`~/ribn-qualification/gemma4-metal-graph-pilot/20261023T094336Z/` retains the frozen plan,
+`benchmarks/results/qualification/gemma4-metal-graph-pilot/20261023T094336Z/` retains the frozen plan,
 separate source/bridge worktrees, compiler/static-analysis output, actual three-process
 exits, source/binary/lock hashes, full rows/cache hashes, balanced schedules and analyses.
 The pilot builds with the prior registry dependency versions and Rust 1.98.0 unchanged.
 
-Evidence: `~/ribn-qualification/gemma4-metal-bf16-vendor/20261023T092014Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-bf16-vendor/20261023T092014Z/`.
 It retains plans/schedules, both Matrix abort logs/checkpoints/actual exits, Graph source/
 binary/hashes, three successful process invocations, full result matrices and analysis.
 No MAX internals, dependencies, compiler pins or production interfaces changed.
@@ -1044,7 +1044,7 @@ Internal Graph precision, repacking/workspace, full-model physical peaks, hardwa
 recovery and mixed-arrival serving/SLO acceptance remain unqualified. These results do
 not promote automatic Graph selection or establish competitive serving performance.
 
-Evidence: `~/ribn-qualification/gemma4-metal-graph-integration/20261023T200555Z/`.
+Evidence: `benchmarks/results/qualification/gemma4-metal-graph-integration/20261023T200555Z/`.
 Plans, source manifests/snapshots, prearchived binaries, actual exits, complete rows and
 `analysis.json` retain the numerical/timing cohort. `native-overhead/frozen/` and
 `runs-1/` retain its separate native control; `availability-final/` retains build/link
@@ -1137,7 +1137,7 @@ The final observer-release sleeps are incremental, nominally 0/100/1100 ms. Abru
 or timeout can lose the RAM sampler trace; such runs cannot establish peaks. No final
 process timed out, hit the experimental 48 GiB observed stop or reported a query error.
 
-Evidence: `~/ribn-qualification/gemma4-metal-graph-memory/20261023T222343Z/` retains
+Evidence: `benchmarks/results/qualification/gemma4-metal-graph-memory/20261023T222343Z/` retains
 `plan-v3.json`, `frozen-v3/`, `manifest-v3.json`, immutable binary
 `2a209abf797141a356b0825d6b9e449111876cb6bcfc497b79bc411b63586b46`,
 `runs-v3/`, complete rows/samples, SDK headers, `analysis-v3.json` and `verification.json`.
@@ -1261,7 +1261,7 @@ stream-open terminology, run/package/shim identity checks, unique balanced-pair
 validation and separate token-pooled/per-request ITL
 reporting. No clocks, workloads or decision thresholds were changed after the cohort.
 
-Evidence: `~/ribn-qualification/gemma4-metal-text-arrivals/20261024T003442Z/` retains
+Evidence: `benchmarks/results/qualification/gemma4-metal-text-arrivals/20261024T003442Z/` retains
 `plan.json`, `frozen/`, `manifest.json`, immutable executable
 `ff20746485ee48412fa5aec952e7bf9024c9cf34ddcb5785d3d660976b197bb3`,
 `runs/`, `analysis.json`, `analysis-reviewed.json` and `verification.json`. All three
@@ -2393,14 +2393,14 @@ invocation uses `CARGO_BUILD_JOBS=2`; dependencies and toolchain remain pinned. 
 Graph and retirement qualification is reused; ignored Metal decoder/executor suites and
 CUDA device tests are not rerun for this follow-up.
 
-Evidence: `~/ribn-qualification/gemma4-metal-http/20261024T015229Z/` retains the plans,
+Evidence: `benchmarks/results/qualification/gemma4-metal-http/20261024T015229Z/` retains the plans,
 `frozen/` and `frozen-v1/` source/environment snapshots, manifests, immutable executable,
 all raw client/server captures, `matching-diagnostic.json`, `outcome-summary.json`,
 `analysis-v1.json` and `verification.json`. The analyzer and post-run verification exit
 zero while explicitly recording the stopped, unqualified comparative cohort. Earlier
 failed captures and verifier revisions remain intact; no accepted capture is replaced.
 
-Common-history evidence: `~/ribn-qualification/gemma4-metal-http-quality/20261024T031051Z/`
+Common-history evidence: `benchmarks/results/qualification/gemma4-metal-http-quality/20261024T031051Z/`
 retains the predeclared plan, exact inputs, frozen `80e0aa1` source and installed-file
 manifests, original-dtype tensors, observers, `analysis-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered Native probe SHA256 is
@@ -2416,7 +2416,7 @@ Unused preliminary build artifacts and failed build captures are also retained, 
 substituted for the qualified executable. Analysis and post-run provenance verification
 exit zero; these checks do not turn the failed serving-quality gate into acceptance.
 
-Layer-localization evidence: `~/ribn-qualification/gemma4-metal-layer-trace/20261024T041113Z/`
+Layer-localization evidence: `benchmarks/results/qualification/gemma4-metal-layer-trace/20261024T041113Z/`
 retains the frozen `b578d0d` source plus private trace-only patch, source/installed-file
 manifests, `layer-analysis-v1.json`, exact/ascending replay sources and reports, and
 `verification-v1.json`. All four model processes exit zero, serially within the original
@@ -2427,7 +2427,7 @@ zero. An independent mathematical review finds no material replay defect in this
 the exact rounder rejects overflow and is not an unrestricted BF16 implementation.
 The earlier unused build and all prior captures remain preserved.
 
-Causal-substitution evidence: `~/ribn-qualification/gemma4-metal-ple-causality/20261024T045515Z/`
+Causal-substitution evidence: `benchmarks/results/qualification/gemma4-metal-ple-causality/20261024T045515Z/`
 retains the plan, frozen `defc167` source plus private boundary-only patch, replay/input
 and installed-file manifests, `analysis-v1.json` and `verification-v1.json`. The qualified
 Native probe SHA256 is `42bbeca49a1240c355b42f9d7c33625049ba8d6365822d4331a2fcdbd18f6875`.
@@ -2438,7 +2438,7 @@ intervention guards, unchanged pins and both five-row identity controls. An inde
 collector review finds no material defect within this fixed-history scope. Build,
 analysis and post-run verification exit zero; no production hook or kernel is added.
 
-Head-replay evidence: `~/ribn-qualification/gemma4-metal-head-causality/20261024T080854Z/`
+Head-replay evidence: `benchmarks/results/qualification/gemma4-metal-head-causality/20261024T080854Z/`
 retains the plan, pristine frozen `9c0e125` source, private component probes, exact input
 provenance, installed-file manifests, `analysis-v3.json`, `decimal-check-v3.json` and
 `verification-v3.json`. The Cargo-artifact-discovered executable SHA256 is
@@ -2452,7 +2452,7 @@ The corrected analyzer passes all 30 independent full-vocabulary distribution ch
 Build, accepted analysis and post-run verification exit zero. This is neither serving
 performance nor physical-memory qualification.
 
-Final-RMS evidence: `~/ribn-qualification/gemma4-metal-final-rms/20261024T181052Z/`
+Final-RMS evidence: `benchmarks/results/qualification/gemma4-metal-final-rms/20261024T181052Z/`
 retains the plan, pristine frozen `05d819d` source, private probes, exact full-chunk/tail
 provenance, installed-file manifests, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v2.json`. The Cargo-artifact-discovered executable SHA256 is
@@ -2469,7 +2469,7 @@ guard also stops before Cargo; the actual build explicitly pins installed Rust 1
 Build, analysis, independent distribution checks and corrected post-run verification exit
 zero. This is neither a serving-performance nor a general decoder-quality qualification.
 
-Last-layer evidence: `~/ribn-qualification/gemma4-metal-last-layer/20261024T201341Z/`
+Last-layer evidence: `benchmarks/results/qualification/gemma4-metal-last-layer/20261024T201341Z/`
 retains the frozen `32891ef` base and private replay changes, subset-weight inventory,
 70 copied input/expected tensors, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered executable SHA256 is
@@ -2482,7 +2482,7 @@ interpreter, executable and Rust pins. All 30 full-vocabulary distribution compa
 agree to nine significant digits with the independent 80-digit calculation.
 
 The deleted CPU cache environment is restored separately at
-`~/ribn-qualification/gemma4-reference-environment/20261024T195933Z/`, not recreated as
+`benchmarks/results/qualification/gemma4-reference-environment/20261024T195933Z/`, not recreated as
 historical provenance. Python, the five pinned package versions and all seven reference
 source hashes match; 5,666 of 5,669 archived package-file hashes match exactly. Only three
 new installation `RECORD` files differ, and all 20,496 hash-bearing entries across the
@@ -2493,7 +2493,7 @@ and preflight-inspector failures remain preserved; the accepted build, preflight
 independent distribution check and post-run verification exit zero. No component is rerun
 or production hook merged.
 
-Shared-suffix evidence: `~/ribn-qualification/gemma4-metal-shared-suffix/20261024T210356Z/`
+Shared-suffix evidence: `benchmarks/results/qualification/gemma4-metal-shared-suffix/20261024T210356Z/`
 retains the frozen `642277b` base and private replay changes, exact subset-weight inventory,
 420 copied input/expected tensors, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered executable SHA256 is
@@ -2509,7 +2509,7 @@ The offline build, preflight, analysis, independent check and post-run verificat
 exit zero; no component rerun or production change is needed. This study runs locally
 on the M3 Max, without desktop/CUDA access.
 
-Body-factorial evidence: `~/ribn-qualification/gemma4-metal-body-factorial/20261024T214059Z/`
+Body-factorial evidence: `benchmarks/results/qualification/gemma4-metal-body-factorial/20261024T214059Z/`
 retains the frozen `999f62c` base, private actual-layer replay, 920 copied input/expected
 files, `analysis-v1.json`, `decimal-check-v1.json` and `verification-v1.json`. The actual
 Cargo-discovered executable SHA256 is
@@ -2540,7 +2540,7 @@ exit zero. Exploratory tail-analysis V1 is retained; accepted V2 freezes the sam
 method before its calculations, without model reruns or tolerance changes.
 
 Labeled-quality evidence:
-`~/ribn-qualification/gemma4-metal-labeled-quality/20261024T231839Z/` retains the
+`benchmarks/results/qualification/gemma4-metal-labeled-quality/20261024T231839Z/` retains the
 predeclared protocol, original archive and 57 CSVs, deterministic sample, pristine
 `018e9ec` source, public Native-decoder probe and actual pinned CPU collectors.
 The Cargo-discovered executable SHA256 is
@@ -2559,7 +2559,7 @@ and no desktop/CUDA access is used. The unchanged-code gates above are reused; t
 ignored device suites are not rerun.
 
 Generated-QA evidence:
-`~/ribn-qualification/gemma4-metal-generated-qa/20261025T000551Z/` retains the
+`benchmarks/results/qualification/gemma4-metal-generated-qa/20261025T000551Z/` retains the
 predeclared protocol, actual dataset/evaluator bytes and source-resolution record,
 deterministic sample, both rendered input sets, pristine `d0f7290` source and raw
 requests/responses. It reuses the actual Cargo-discovered `10925f0f…2ac84` CLI above,

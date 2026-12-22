@@ -136,7 +136,7 @@ No case was excluded or rerun to extend its answer. This is a synthetic conditio
 sanity check and numerical-reference corpus, not vision task-quality acceptance.
 
 Evidence is retained under
-`~/ribn-qualification/gemma4-vision-reference/20261025T013142Z/attempt-2/`.
+`benchmarks/results/qualification/gemma4-vision-reference/20261025T013142Z/attempt-2/`.
 The canonical input tensor archive has SHA256
 `0912fa4be76996f77a6250e74f218937e2b6210df83ee7bb423ac7a7d36de92b`.
 Both model processes exited 0, non-forced, with positive process-group absence inside
@@ -236,7 +236,7 @@ differed; their maximum absolute errors ranged from 0.09375 to 0.1796875. These 
 diagnostics, not an accepted tolerance or a unique-operator diagnosis. The strict
 gate exited **101**, non-forced, with positive process-group absence inside the
 original bounds. Its frozen binary, source and complete failed report remain at
-`~/ribn-qualification/gemma4-cpu-vision/20261025T025733Z/`. Full-checkpoint
+`benchmarks/results/qualification/gemma4-cpu-vision/20261025T025733Z/`. Full-checkpoint
 fidelity remains **unqualified**. No media route, device variant or serving claim is
 promoted by this component.
 
@@ -283,7 +283,7 @@ narrow the investigation but do not establish a unique faulty operator or show t
 the full-model errors are harmless. No tolerance or production arithmetic changed.
 Both workers exited **0**, non-forced, with positive process-group absence inside
 the original bounds. Frozen source, binary, operands and reports remain at
-`~/ribn-qualification/gemma4-vision-layer0/20261025T052646Z/`.
+`benchmarks/results/qualification/gemma4-vision-layer0/20261025T052646Z/`.
 The strict full-checkpoint gate above remains failed.
 
 ### Vision RMS working-precision audit
@@ -344,7 +344,7 @@ BF16 encoding distances were not measured; no adjacency or near-boundary claim f
 Both workers exited **0**, non-forced, with positive process-group absence inside
 the original 5,400-second overall/1,800-second process bounds, including cleanup;
 output stayed below 1.5 GiB. Sources, binary, operands and reports remain at
-`~/ribn-qualification/gemma4-vision-rms/20261025T071719Z/`.
+`benchmarks/results/qualification/gemma4-vision-rms/20261025T071719Z/`.
 Production math and precision policy are unchanged. The strict full-checkpoint
 vision gate remains **failed**; this audit establishes neither harmless error nor
 media execution, GPU correctness, task quality or performance.

@@ -69,7 +69,7 @@ options, and the same incremental UTF-8 decoding work. Raw observations:
 [owned-text-facade-cuda-overhead-2026-09-15.csv](owned-text-facade-cuda-overhead-2026-09-15.csv).
 
 ```sh
-ssh gpu-host   # idle GPU, one process at a time
+# Run on an idle GPU, one process at a time
 RIBN_MODEL=/path/pinned.gguf cargo test --release -p ribn-text --features cuda \
   --locked --offline --lib matched_frontend_overhead -- --ignored --test-threads=1 --nocapture
 ```

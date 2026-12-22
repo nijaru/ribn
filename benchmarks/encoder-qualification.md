@@ -54,8 +54,7 @@ removes the last position as a key.
 Run serially on an idle GPU, one model process at a time:
 
 ```sh
-ssh gpu-host
-cd /path/to/checkout
+# From the repository root on the CUDA host
 nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader
 cargo test --release -p engine-bert --features cuda --offline \
   -- --ignored --test-threads=1 --nocapture

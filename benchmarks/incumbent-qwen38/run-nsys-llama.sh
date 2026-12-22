@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
-model=~/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf
+model="$HOME"/models/qwen38-27b/Qwen3.8-27B-UD-Q4_K_M.gguf
 tokdir=$(find "$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots" -mindepth 2 -maxdepth 2 -name tokenizer.json -printf '%h\n' | head -1)
 outdir="$HOME/qwen38-bench/nsys-llama-ar-c1"
 rm -rf "$outdir"

@@ -290,7 +290,7 @@ GPU                     RTX 4090, 24564 MiB, idle (only gnome-shell/Xwayland res
 
 Across the 72 timing runs the GPU stayed at 45-57 C and 241-361 W with no reported
 HW or thermal slowdown. Raw output is kept at
-`~/ribn-prefill-gate-2026-09-12/`; benchmark output is gitignored by the
+`benchmarks/results/legacy-desktop/ribn-prefill-gate-2026-09-12/`; benchmark output is gitignored by the
 `benchmarks/results/` policy, so the summary below is the committed record.
 
 ### Correctness
@@ -526,7 +526,7 @@ eight batch-1 launches.
 Raw output - the `int_dot_bench` before/after tables, the nsys report and its kernel
 summary, both margin tables, the serving streams, the two gate logs, and per-stage
 preconditions (same artifact sha256 as above, driver 615.71.09, RTX 4090) - is in the
-session evidence directory `~/ribn-prefill-kernels-2026-09-13/`.
+session evidence directory `benchmarks/results/legacy-desktop/ribn-prefill-kernels-2026-09-13/`.
 
 Each lane now owns four consecutive activations in the low half of a quantization
 block (elements `4*lane`) and four in the high half (elements `128 + 4*lane`). Both
@@ -692,7 +692,7 @@ interleave it replaces was never load-bearing.
 
 `nsys` over the same chunk-8 257-token prefill as the batched-GEMV section, one
 release build. Raw output for both kernel changes is in the session evidence directory
-`~/ribn-prefill-kernels-2026-09-13/`:
+`benchmarks/results/legacy-desktop/ribn-prefill-kernels-2026-09-13/`:
 
 | | before | after |
 | --- | --- | --- |
@@ -848,7 +848,7 @@ and the logits are unchanged in every way the gates can see. The 10% is worth ke
 because it is reproducible across five prefill runs and two serving concurrencies, and
 because the bit-equality assertion it added protects the chunked-versus-serial property
 for every future kernel change. The evidence for this section is in
-`~/ribn-prefill-kernels-2026-09-13/` alongside the earlier two.
+`benchmarks/results/legacy-desktop/ribn-prefill-kernels-2026-09-13/` alongside the earlier two.
 
 ## Chunk-parallel recurrent scan, 2026-09-13 (head `d1fb55d`)
 
@@ -926,8 +926,8 @@ as same-input numerical evidence, even though its selected token agrees again.
 Recomputing over same-history steps 0–18 gives mean gap errors of approximately
 0.11221 and 0.11224 nats. Source logs are `29-margins-serial-rows2.log`,
 `41-margins-chunk8-gdn-scan.log`, and `46-llama-reference-margins.log` under
-`~/ribn-prefill-kernels-2026-09-13/`; the reference was originally recorded
-under `~/ribn-prefill-serving-gate-2026-09-12/11-margins-reference.log`.
+`benchmarks/results/legacy-desktop/ribn-prefill-kernels-2026-09-13/`; the reference was originally recorded
+under `benchmarks/results/legacy-desktop/ribn-prefill-serving-gate-2026-09-12/11-margins-reference.log`.
 
 These similar aggregates on one prompt do not establish distributional or
 long-context equivalence. An existing discrepancy against llama.cpp is not an error

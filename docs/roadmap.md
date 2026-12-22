@@ -21,9 +21,10 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    52-layer text decoder, including the 2,048-token sliding window and every fourth
    layer's full attention. Then verify greedy continuation and tokenizer
    parity through the shared engine, CLI and HTTP.
-3. Measure multi-turn tool use, cache reuse across alternating conversations,
-   queued TTFT, stream pauses, throughput and memory on Glimmer. Separate
-   ordinary decoding from DFlash and compare like artifacts where possible.
+3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
+   cache reuse across alternating conversations, queued TTFT, stream pauses,
+   throughput and memory. Separate ordinary decoding from DFlash and compare
+   like artifacts where possible.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

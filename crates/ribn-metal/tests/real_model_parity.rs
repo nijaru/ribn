@@ -27,9 +27,9 @@ fn snapshot_dir() -> PathBuf {
     if let Ok(path) = std::env::var("RIBN_GEMMA4_E4B") {
         return PathBuf::from(path);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    let base =
-        PathBuf::from(home).join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
+    let base = std::env::home_dir()
+        .expect("cannot locate home directory for the model cache")
+        .join(".cache/huggingface/hub/models--google--gemma-4-E4B-it/snapshots");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&base)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", base.display()))
         .filter_map(|e| e.ok().map(|e| e.path()))
