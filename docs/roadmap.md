@@ -10,19 +10,19 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
 Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
 225-token delivery TTFT ([down-weight layout](../benchmarks/qwen4-execution.md#in-place-routed-q4_k-layout)).
-Further packed Qwen4 micro-kernel tuning is paused in favor of overall
-engine improvements:
+**Muse Glimmer 1.5 30B is the integration target.** Use Gemma for faster
+shared checks and Qwen4 for regression coverage, not as prerequisites.
 
-1. **Shared Gemma loading implemented.** [Rust, local CLI and HTTP](serving.md#embed-in-rust)
-   now use one loader. On RTX 4090, E4B IT BF16 local JSON and HTTP
-   completions agreed on greedy text, length finish and usage (6 prompt,
-   8 output, `The capital of France is`). This debug smoke test does not
-   qualify Metal, downstream embedding or mixed batches.
-2. **Resolve Gemma's batch-dependent numerical drift** (see [Gemma
-   regression gates](#gemma-regression-gates)), which currently blocks
-   multi-request BF16 serving progress against vLLM and SGLang.
-3. **Engine-level multi-entry prefix reuse and scheduling**, informed by
-   the [interleaved-file and queued-hit measurements](../benchmarks/qwen4-execution.md#interleaved-files-and-queued-hits).
+1. The pinned Unsloth UD-Q4_K_XL text GGUF passes layout checks for all
+   731 tensors. Run `RIBN_GLIMMER_GGUF=... cargo test -p ribn-models --lib glimmer::tests::text_weights -- --ignored`.
+   This checks metadata and sample reads, not inference or NInfer weights.
+2. Match reference logits for fixed token IDs through the 52-layer text
+   decoder, including the 2,048-token sliding window and every fourth
+   layer's full attention. Then verify greedy continuation and tokenizer
+   parity through the shared engine, CLI and HTTP.
+3. Measure multi-turn tool use, cache reuse across alternating conversations,
+   queued TTFT, stream pauses, throughput and memory on Glimmer. Separate
+   ordinary decoding from DFlash and compare like artifacts where possible.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
@@ -208,9 +208,8 @@ showed no hits when alternating two files. Even a 1,024-token hit waited
 1.30 s behind generation. Prioritize cold prefill work shared by misses
 and active-stream stalls before reserving more entries. The down layout cut two-lane
 peer first text from 276 to 264 ms but active gaps still reach 56 ms.
-Further packed Qwen4 micro-kernel tuning is paused while engine-level
-unification, Gemma batch-drift fixes and multi-entry prefix reuse take
-priority. If packed Qwen4 kernel work reopens, refresh the profile on full
+Further packed Qwen4 micro-kernel tuning is paused while Glimmer integration
+takes priority. If packed Qwen4 kernel work reopens, refresh the profile on full
 chunks, restored tails and sustained decode before choosing the next
 kernel, and check pair completion and isolated generation alongside exact
 scores.
@@ -298,8 +297,7 @@ These checks remain open. They do not block Qwen4 integration.
   stabilized seven histories but cost 4.31× on mixed steps and missed
   the separate stop at step 3047. With [BF16 KV](../benchmarks/gemma4-cuda-serving.md#fixed-projections-with-bf16-kv-2026-12-20),
   both residual variants matched all eight winners but each exceeded KL
-  0.001 once. Screen one more fixed accumulation grouping experiment
-  before moving to prefix reuse. Require width-stable rows, CPU winners
+  0.001 once. Defer further Gemma-only tuning. Require width-stable rows, CPU winners
   and KL below 0.001 on all eight histories before timing. Decide how to
   constrain vendor GEMM numerics across batch shapes and whether to supplement
   the CPU oracle with higher precision: [CPU normalization](../benchmarks/gemma4-cuda-serving.md#first-layer-normalization-and-rope-2026-12-13)

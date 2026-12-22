@@ -36,59 +36,15 @@ pub(super) enum Kind {
     Bf16 = 30,
 }
 
-fn take<const N: usize>(src: &mut &[u8]) -> [u8; N] {
-    *src.split_off(..N).unwrap().first_chunk().unwrap()
-}
-
-struct Entry {
-    kind: u32,
-    shape: Vec<usize>,
-    start: u64,
-    bytes: usize,
-}
+use super::super::gguf::{self, Entry, take};
 
 pub struct Shard {
     file: File,
     entries: BTreeMap<String, Entry>,
 }
 
-// Only parse the authenticated, fixed GGUF v3 directory. No tokenizer parsing
-// or allocation based on untrusted lengths. Offsets are in physical file order.
 fn directory(header: &[u8]) -> Result<BTreeMap<String, Entry>> {
-    if header.len() != HEADER || Sha256::digest(header).as_slice() != DIGEST {
-        return Err(RibnError::TensorFormat(
-            "unexpected Qwen4 shard-one directory".into(),
-        ));
-    }
-    let mut src = &header[DIRECTORY..];
-    let mut entries = BTreeMap::new();
-    let count = u64::from_le_bytes(header[8..16].try_into().unwrap());
-    let mut records = Vec::new();
-    for _ in 0..count {
-        let n = u64::from_le_bytes(take(&mut src)) as usize;
-        let name = std::str::from_utf8(src.split_off(..n).unwrap()).unwrap();
-        let rank = u32::from_le_bytes(take(&mut src));
-        let shape = (0..rank)
-            .map(|_| u64::from_le_bytes(take(&mut src)) as usize)
-            .collect();
-        let kind = u32::from_le_bytes(take(&mut src));
-        let start = HEADER as u64 + u64::from_le_bytes(take(&mut src));
-        records.push((name, kind, shape, start));
-    }
-    let mut end = SIZE;
-    for (name, kind, shape, start) in records.into_iter().rev() {
-        entries.insert(
-            name.to_owned(),
-            Entry {
-                kind,
-                shape,
-                start,
-                bytes: (end - start) as usize,
-            },
-        );
-        end = start;
-    }
-    Ok(entries)
+    gguf::directory(header, DIGEST, DIRECTORY, SIZE)
 }
 
 // The optional prediction block is not part of the text decoder. Keep the

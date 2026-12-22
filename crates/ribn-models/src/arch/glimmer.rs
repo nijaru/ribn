@@ -1,0 +1,125 @@
+//! Muse Glimmer 1.5 30B text weights, Unsloth UD-Q4_K_XL revision
+//! 2dd5a0f81302c37277e463196ef0f0fe71d331ee. No drafter or vision tower.
+use super::gguf;
+use ribn_core::{Result, RibnError};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+};
+
+const SIZE: u64 = 15_686_273_120;
+const HEADER: usize = 13_123_680;
+const DIGEST: [u8; 32] = [
+    0xe9, 0xd7, 0x0a, 0xe2, 0x32, 0x54, 0xf1, 0x11, 0x52, 0x29, 0x54, 0x90, 0x06, 0xd8, 0xc8, 0xa4,
+    0x8a, 0xf7, 0x6d, 0xf9, 0x4a, 0x81, 0x1e, 0x3e, 0x5d, 0x29, 0x4c, 0xbb, 0x67, 0x6c, 0xe9, 0x63,
+];
+const H: usize = 6656;
+const FF: usize = 19968;
+const VOCAB: usize = 202_048;
+
+pub struct Checkpoint {
+    file: File,
+    entries: std::collections::BTreeMap<String, gguf::Entry>,
+}
+
+impl Checkpoint {
+    /// Validate the layout, not the contents of the tensor payload.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let mut file = File::open(path)?;
+        if file.metadata()?.len() != SIZE {
+            return Err(RibnError::TensorFormat(
+                "unexpected Glimmer file length".into(),
+            ));
+        }
+        let mut header = vec![0; HEADER];
+        file.read_exact(&mut header)?;
+        let entries = gguf::directory(&header, DIGEST, 13_080_029, SIZE)?;
+        let check = |name: &str, shape: &[usize]| -> Result<()> {
+            // GGML dimensions are innermost first. Norms are F32; matrices
+            // contain 144-byte Q4_K blocks of 256 elements.
+            let (kind, bytes) = match shape {
+                [n] => (0, n * 4),
+                [k, n] => (12, k / 256 * 144 * n),
+                _ => unreachable!(),
+            };
+            if !entries
+                .get(name)
+                .is_some_and(|e| e.kind == kind && e.shape == shape && e.bytes == bytes)
+            {
+                return Err(RibnError::TensorFormat(format!(
+                    "invalid Glimmer tensor {name}"
+                )));
+            }
+            Ok(())
+        };
+        check("token_embd.weight", &[H, VOCAB])?;
+        check("output.weight", &[H, VOCAB])?;
+        check("output_norm.weight", &[H])?;
+        for i in 0..52 {
+            for (name, shape) in [
+                ("attn_norm", &[H][..]),
+                ("ffn_norm", &[H]),
+                ("post_attention_norm", &[H]),
+                ("post_ffw_norm", &[H]),
+                ("attn_q_norm", &[128]),
+                ("attn_k_norm", &[128]),
+                ("attn_q", &[H, 4096]),
+                ("attn_gate", &[H, 4096]),
+                ("attn_k", &[H, 256]),
+                ("attn_v", &[H, 256]),
+                ("attn_output", &[4096, H]),
+                ("ffn_up", &[H, FF]),
+                ("ffn_gate", &[H, FF]),
+                ("ffn_down", &[FF, H]),
+            ] {
+                check(&format!("blk.{i}.{name}.weight"), shape)?;
+            }
+        }
+        Ok(Self { file, entries })
+    }
+
+    /// Read one packed matrix or F32 norm without staging the full model.
+    pub fn read_weight(&mut self, name: &str) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| RibnError::TensorFormat(format!("unknown Glimmer tensor {name}")))?;
+        self.file.seek(SeekFrom::Start(entry.start))?;
+        let mut data = vec![0; entry.bytes];
+        self.file.read_exact(&mut data)?;
+        Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_unknown_header() {
+        assert!(gguf::directory(&[0; 24], DIGEST, 13_080_029, SIZE).is_err());
+    }
+    #[test]
+    #[ignore = "requires RIBN_GLIMMER_GGUF"]
+    fn text_weights() {
+        let mut model = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+        assert_eq!(model.entries.len(), 731);
+        assert!(model.read_weight("blk.52.attn_norm.weight").is_err());
+        for i in [0, 51] {
+            let norm = model
+                .read_weight(&format!("blk.{i}.attn_norm.weight"))
+                .unwrap();
+            assert!(
+                norm.chunks_exact(4)
+                    .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite())
+            );
+            assert_eq!(
+                model
+                    .read_weight(&format!("blk.{i}.attn_k.weight"))
+                    .unwrap()
+                    .len(),
+                H * 144
+            );
+        }
+    }
+}

@@ -5,6 +5,8 @@
 //! `ribn-core`, the scheduler, or the serving adapter.
 
 pub mod gemma4;
+mod gguf;
+pub mod glimmer;
 pub mod qwen4;
 
 pub use gemma4::{
