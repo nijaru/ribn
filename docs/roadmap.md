@@ -16,8 +16,9 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 1. The pinned Unsloth UD-Q4_K_XL text GGUF passes layout checks for all
    731 tensors. Run `RIBN_GLIMMER_GGUF=... cargo test -p ribn-models --lib glimmer::tests::text_weights -- --ignored`.
    This checks metadata and sample reads, not inference or NInfer weights.
-2. Match reference logits for fixed token IDs through the 52-layer text
-   decoder, including the 2,048-token sliding window and every fourth
+2. Compare first-block outputs for fixed token IDs against an independent
+   implementation using the same GGUF. Then match logits through the
+   52-layer text decoder, including the 2,048-token sliding window and every fourth
    layer's full attention. Then verify greedy continuation and tokenizer
    parity through the shared engine, CLI and HTTP.
 3. Measure multi-turn tool use, cache reuse across alternating conversations,
@@ -109,10 +110,10 @@ activations. Metal shader verification remains open. This is not a routed
 checkpoint qualification. Keep packed Qwen4 separate and do not promote
 the private scoring interface.
 
-**Active: serving comparison (Sprint 6).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
+**Qwen4 serving baseline (Sprint 6, before optimization).** The [matched replay](../benchmarks/qwen4-qualification.md#matched-rust-and-http-arrivals)
 reproduced the two-lane peer gap without HTTP. [Six traced runs](../benchmarks/qwen4-qualification.md#synchronous-step-attribution)
 placed the pause inside the synchronous runner. The [matched chat comparison](../benchmarks/qwen4-qualification.md#seppia-chat-comparison)
-puts plain Seppia ahead of Ribn on the same 4090, packed weights and FP8
+put plain Seppia ahead of Ribn on the same 4090, packed weights and FP8
 KV: 258 vs 92 tokens/s and 32 vs 606 ms to first text at 225 tokens.
 With 32-token chunks and graphs disabled Seppia still reached 221–223
 tokens/s and 137 ms. Keep the [llama.cpp control](../benchmarks/qwen4-qualification.md#natural-prompt-comparison)
