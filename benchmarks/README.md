@@ -291,7 +291,7 @@ A workload is a JSON array. Each row specifies a nondecreasing `arrival_ms`,
 positive `output_tokens`, a `prompt_fixture` path relative to the workload file,
 and optional `prompt_tokens` selecting a nonempty fixture prefix. Fixture files use
 the three-line artifact/prompt/reference format in
-[`crates/qwen/tests/fixtures`](https://github.com/nijaru/ribn/blob/cce4238caeff38e8da14f59d5aa0f16c96117a85/crates/qwen/tests/fixtures/README.md).
+[`crates/qwen/tests/fixtures`](https://github.com/nijaru/ribn/blob/a59be8ee929151acfcbba2c0d2c1ac1e601e4f33/crates/qwen/tests/fixtures/README.md).
 The trace supplies request lengths; do not combine it with burst prompt/token flags.
 
 `--concurrency` bounds active requests; `--queue-capacity` bounds additional requests
@@ -330,7 +330,7 @@ enqueue is not device completion, logical output usage or numerical acceptance.
 failed cleanup, but excludes initial validation and diagnostic publication. It is
 not device time, host/device idle time or a sum of per-row durations. Counters saturate;
 publication uses one fixed-size snapshot per observed attempt, with no per-step log.
-[Bounded device probes](runtime-contract.md#bounded-device-mapping-and-trace-2026-10-16-dc4aed0)
+[Bounded device probes](runtime-contract.md#bounded-device-mapping-and-trace-2026-10-16-7d99af9)
 now cover specific lane/chunk histories; broad instrumentation overhead remains unqualified.
 Keep observation settings matched across performance comparisons. Device phase costs,
 queue age and physical-memory peaks still need separate instrumentation/qualification;
@@ -347,8 +347,8 @@ continuation padding is introduced. Mixed prefill/decode and larger offers still
 their existing fallbacks. The v0 diagnostics reason `incompatible_kv` replaces
 `nonuniform_kv`; historical snapshots retain their original keys.
 
-The 2026-10-07 subgroup comparison used three `8427f63` baseline runs followed by three
-`c0c0242` runs with `--grouped-decode`, otherwise identical flags including
+The 2026-10-07 subgroup comparison used three `33a6f4a` baseline runs followed by three
+`ea9e5bf` runs with `--grouped-decode`, otherwise identical flags including
 `--print-tokens`. At four active/four queued requests and 500 MiB continuation capacity,
 median throughput was 13.735 versus 13.736 tok/s; TTFT/ITL/E2E p95 were effectively
 unchanged and both earned zero goodput at 5000/200/10000 ms objectives. All runs completed
@@ -670,7 +670,7 @@ same server after saturation clears. The snapshots distinguish transport
 rejection, actual model admission and terminal usage. They do not qualify
 device KV pressure, sustained overload or planned-arrival latency.
 
-The pinned 0.13.0 gate passed at `6cd6950`. Later macOS repeats for the
+The pinned 0.13.0 gate passed at `b53e835`. Later macOS repeats for the
 initial-model-refusal fix did not reproduce that result: two timed out before
 a client capture, and a copy-mode environment reported `records_manager`
 exiting before registration. The fixture never reached saturation in those

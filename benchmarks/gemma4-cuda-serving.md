@@ -37,7 +37,7 @@ The runner executable was identical; the loaded `sm_89` cubin differed.
 | Separate scratch | 2 | 0 / 211 | 0 |
 | Separate scratch | 3 | 0 / 211 | 0 |
 
-All 422 repeat comparisons at `4b4b092` matched bit for bit. Of the 15
+All 422 repeat comparisons at `22e4dd8` matched bit for bit. Of the 15
 selected prompts, four now returned the same text as the archived vLLM
 answers; the other 11 still had an exact-match or token-F1 loss on all
 three passes. This is not a fresh comparison of both engines at concurrency
@@ -52,7 +52,7 @@ agreement with another engine.
 
 ### Production recheck
 
-The uninstrumented release server at `4b4b092` reran the same schedules
+The uninstrumented release server at `22e4dd8` reran the same schedules
 against the archived vLLM ledger. Goodput was 15.94, 31.00, 42.50 and
 52.88/s at 16, 32, 48 and 64 offers/s. At 64/s the client refused 11
 arrivals. This is a correctness fix, not evidence of a speedup. The strict
@@ -79,7 +79,7 @@ rounding the 15-row GEMV inputs to BF16 nor forcing those rows through
 cuBLAS recovered the 143-row result. A single precision switch at 16 rows
 would not make this prompt independent of batch shape.
 
-To reproduce the diagnostic at `4aef020`, use direct CUDA launches, BF16 KV,
+To reproduce the diagnostic at `56a1805`, use direct CUDA launches, BF16 KV,
 16-token blocks and one greedy output token. Prime the scheduler with SQuAD
 `56f85e71a6d7ea1400e175c3`, then submit `572915e43f37b31900478005` twice.
 Check the offsets (0, 16, 144) and the 159-token target length. Both target
@@ -127,7 +127,7 @@ matched the CPU token in all ten cases **when they built their own prefix**.
 The cases are different executions of one prompt, not ten independent
 questions.
 
-In a diagnostic build of `de5b783`, split each FP32 activation into
+In a diagnostic build of `df0f9fc`, split each FP32 activation into
 `hi = bf16(x)` and `lo = bf16(x - fp32(hi))`, rounding to nearest even.
 Use the existing BF16 weights and FP32 output. For the two-call variant,
 run `W × hi` then add `W × lo` with GEMM beta one. For the stacked variant,
@@ -193,7 +193,7 @@ disabled. Require a one-to-one match to all expected prompts. Do not infer
 ID equality from the API's usage counts.
 
 Separately, submit the 15 original loss cases serially without prefix reuse
-on either engine. Ribn at `2bf5629` reproduced all 211 raw logit rows from
+on either engine. Ribn at `5d02ed2` reproduced all 211 raw logit rows from
 the fixed attention replay. Capture vLLM's BF16 vocabulary rows before and
 after its `30 × tanh(logit / 30)` softcap and the actual sampler output.
 Check identical input IDs and positions through the first changed token;
@@ -256,7 +256,7 @@ IDs, not traces of the historical batches. Append only the common output
 prefix to each prompt and verify the combined IDs again. Compare full
 262,144-element raw logit rows before softcapping.
 
-The CPU diagnostic at `67c3241` parallelized independent columns and rows
+The CPU diagnostic at `5611b22` parallelized independent columns and rows
 while retaining sequential FP32 accumulation within each dot product. Its
 159-token control matched the earlier scalar CPU logits bit for bit. For
 all five nonempty output prefixes, processing the last input token
@@ -283,7 +283,7 @@ neither reproduced as a Ribn loss in isolation.
 ### Missed stops under load (2026-12-12)
 
 **Changing only the prefill projection row count restored both stops.**
-An instrumented [arrival sweep](#reproduce-the-sweep) at `b84855b`
+An instrumented [arrival sweep](#reproduce-the-sweep) at `c581aa8`
 reproduced both archived Ribn answers exactly. The two requests reused
 the first 16 tokens of the same 187-token warmup prompt. After 10 and
 seven generated tokens respectively, Ribn chose a comma (236764) instead
@@ -326,7 +326,7 @@ quality and goodput gates.
 **Fixing the algorithm eliminated prefill-width drift on these controls,
 but did not establish CPU accuracy.** No dispatch change qualified.
 
-At `d08da09` on the same 4090 (cuBLASLt 13.8.0.4), keep the production
+At `3ec669f` on the same 4090 (cuBLASLt 13.8.0.4), keep the production
 FP32-to-BF16 activation cast, FP32 accumulation and output, and small-row
 GEMV path. In a disposable build, replace mixed-input `cublasGemmEx` calls
 with `cublasLtMatmul`. For each output/input feature pair, request up to
@@ -381,7 +381,7 @@ goodput gain. It does not measure endpoint performance for fixed 128.
 
 ### Decode history and the 16-row boundary (2026-12-13)
 
-**Both prior KV and the final projection dispatch matter.** At `2daec62`,
+**Both prior KV and the final projection dispatch matter.** At `4250161`,
 repeat the fixed-128 direct CUDA probe for `57273c19` with the same cached
 prefix and 468-row mixed prefill. Supply the seven common generated IDs.
 For each of the six decode steps before the stop decision, independently
@@ -435,7 +435,7 @@ trial. These are numerical controls, not serving or throughput results.
 
 ### Isolating projection and attention drift (2026-12-19)
 
-At `5edca9f`, replay the [seven CPU-adjudicated decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12)
+At `bf7eb5e`, replay the [seven CPU-adjudicated decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12)
 on the RTX 4090 with graphs disabled. Start each target cold, teacher-force
 its common answer prefix and compare its last 262,144 raw logits. Place the
 target first. Append 0, 15 or 17 independent one-token emitters (ID 107,
@@ -476,7 +476,7 @@ when peers change. Disabling splitting globally is not an accuracy fix.
 
 ### Query-local attention partitions (2026-12-19)
 
-At `626cb53`, test whether splitting can retain parallelism without making
+At `2a22c95`, test whether splitting can retain parallelism without making
 one query's arithmetic depend on its peers. In a disposable E4B build,
 use one partition through 128 visible keys and two equal-size partitions
 (round up the first) thereafter. Launch a second grid plane and merge only
@@ -538,7 +538,7 @@ a device rerun. It does not explain the batch-dependent disagreements.
 
 ### FP16 staging feasibility, host only (2026-12-19)
 
-At `b041f72`, test whether FP16's three extra fraction bits could reduce
+At `2a79421`, test whether FP16's three extra fraction bits could reduce
 activation error without a second projection. Scan all 344 matrices used
 by the E4B text projections, counting the tied vocabulary head once and
 excluding unused sharing-layer K/V weights and the PLE lookup table.
@@ -583,7 +583,7 @@ width comparisons and a measured cost. No CUDA execution in this study.
 
 ### FP16 staging across CUDA batch widths (2026-12-19)
 
-On the RTX 4090 at `f49e586`, repeat the seven teacher-forced histories
+On the RTX 4090 at `cecd0cf`, repeat the seven teacher-forced histories
 with 1, 16 and 18 emitters, graphs disabled. All 21 production logit rows
 matched the earlier drift capture byte for byte. In a disposable build,
 round FP32 activations and BF16 weights to FP16 in scratch before each
@@ -610,7 +610,7 @@ wrong answer for a consistent wrong answer on this sample.
 
 ### Fixed tensor-core reduction order (2026-12-19)
 
-At `b243abb` on the RTX 4090, replay the same seven histories at 1, 16
+At `eb9a498` on the RTX 4090, replay the same seven histories at 1, 16
 and 18 emitters. All 21 production rows again matched the archived
 control byte for byte. In disposable builds, use one attention partition
 and the same 64 × 64 output tile for every projection, including solo
@@ -644,7 +644,7 @@ tiles for serving on this evidence.
 ### Sensitivity of the fixed-tile miss to KV rounding (2026-12-19)
 
 The high + residual tile missed the scalar CPU KL limit only on
-`56f88690`. At `2b5addf`, rerun that 185-token cold prefill and the
+`56f88690`. At `670d270`, rerun that 185-token cold prefill and the
 171-token control `571cc881` on CPU. Neither needs a decode step.
 Use Apple Accelerate DGEMM for all 344 projections, then also widen RMS
 normalization, then attention (QK dot, softmax and weighted V sum) to
@@ -679,7 +679,7 @@ same cache dtype alone does not do that.
 
 ### Replaying identical BF16 cache contents (2026-12-19)
 
-At `f5dd4f7`, repeat the two CPU attention precisions above with FP64
+At `1f920e6`, repeat the two CPU attention precisions above with FP64
 projections and RMS. Capture K and V after BF16 rounding at all 24 owner
 writes. Both native runs for each prompt reproduced the prior logits
 byte for byte. Then cross the caches: at each write substitute the other
@@ -705,7 +705,7 @@ cache equivalence or change the scalar acceptance gate.
 
 ### Native FP32 and FP16 KV controls (2026-12-19)
 
-At `0da551c`, repeat the [fixed-tile experiment](#fixed-tensor-core-reduction-order-2026-12-19)
+At `f38c354`, repeat the [fixed-tile experiment](#fixed-tensor-core-reduction-order-2026-12-19)
 on the RTX 4090 with two other cache formats. Use native FP32 pages
 (28 × 64 KiB per 16-token block), then in a disposable build use FP16
 pages (14, the same as BF16). For FP16, round K/V at scatter and decode
@@ -754,7 +754,7 @@ idealized model. Even eliminating all padding only lowers those estimates
 to 14.79 and 4.62 ms: the narrow group remains bandwidth-limited in the
 model. Do not attribute measured stalls to padding from this count alone.
 
-At `96be678` on the RTX 4090, run fresh processes in A B C C B A order
+At `2d60c4c` on the RTX 4090, run fresh processes in A B C C B A order
 against the same prefix prime and 417 recorded plans. Time runner execution
 only; read back, check finiteness and hash full logits outside timing. Each
 pair repeated its hashes exactly. A also matched the archived control.
@@ -785,7 +785,7 @@ check independent of KL; this forced replay does not score free generation.
 
 ### Fixed FP16 products with FP16 KV (2026-12-20)
 
-At `5d2656c` on the RTX 4090, test whether a single FP16 product can
+At `b26cb8b` on the RTX 4090, test whether a single FP16 product can
 replace the two BF16 products in the [fixed tile](#fixed-tensor-core-reduction-order-2026-12-19).
 Keep the 64 × 64 tile, ascending K, FP32 accumulation, unsplit attention
 and [FP16 KV probe](#native-fp32-and-fp16-kv-controls-2026-12-19).
@@ -843,7 +843,7 @@ none passed the full numerical screen. No timing or live trials.
 ### Projection rounding versus accumulation (2026-12-13)
 
 **BF16 input rounding dominated local projection error. Removing it did
-not recover end-to-end CPU parity.** At `81c3741`, run the two cold,
+not recover end-to-end CPU parity.** At `14c8d41`, run the two cold,
 prefill-only [CPU decisions](#cpu-decisions-on-the-seven-shared-losses-2026-12-12)
 on the 4090 with direct launches: `56f88690` (185 tokens) and `571cc881`
 (171). Both CPU and unmodified CUDA controls reproduced their respective
@@ -899,7 +899,7 @@ a precision policy. These diagnostic overwrites are not timing results.
 
 **Replacing just the first layer's K and V restored both CPU decisions
 below the KL limit.** This was a diagnostic substitution, not a cache
-fix. At `1b21a50`, retain the [sequential FP32 CUDA projection
+fix. At `a67c746`, retain the [sequential FP32 CUDA projection
 control](#projection-rounding-versus-accumulation-2026-12-13) for all 217
 projections. Use cold direct launches and compare every prompt position,
 not just the emitting row. CPU and CUDA both store BF16 KV.
@@ -952,7 +952,7 @@ production projections, graph execution or endpoint performance.
 
 **Matching CPU normalization explains most first-layer KV differences in
 one diagnostic path, but makes production token agreement worse.** At
-`7495aa4`, repeat the [first-layer controls](#first-layer-kv-rounding-and-attention-2026-12-13)
+`65e9400`, repeat the [first-layer controls](#first-layer-kv-rounding-and-attention-2026-12-13)
 with direct launches. Capture all rows before and after the input RMS
 norm, Q/K/V head norms and rotary embedding. Compare K after RoPE and V
 after normalization, rounded to BF16. For the CPU-order RMS intervention,
@@ -1007,7 +1007,7 @@ does not necessarily improve the final decision.
 
 ## Planned arrivals (2026-12-12)
 
-Ribn `023319a` reached 42.52 good requests/s at 48 offers/s, versus
+Ribn `38e9295` reached 42.52 good requests/s at 48 offers/s, versus
 44.75 for vLLM and 15.90 for SGLang. Ribn and vLLM completed all 480
 requests at that rate. All 19 Ribn misses crossed the last-content deadline;
 none missed TTFT or mean ITL. The p95 TTFTs were close (62.9 vs 61.7 ms),
@@ -1050,7 +1050,7 @@ failed requests and drain. This differs from the backlog clocks below.
 
 ### BF16 baseline refresh (2026-12-18)
 
-At `59cd840` the full E4B CUDA/CPU greedy parity test passed on the RTX
+At `dbad459` the full E4B CUDA/CPU greedy parity test passed on the RTX
 4090 (driver 620.85.02). With a fresh BF16 server at concurrency 32 and
 context 1024, replay the [same sweep](#reproduce-the-sweep) after a
 four-token Paris smoke request. This run recovered the exact payloads
@@ -1117,7 +1117,7 @@ candidate credibly targets a double-digit mixed-step reduction.
 
 ### Decode attribution
 
-A separate `RIBN_STEP_TIMING=1` run on `023319a` measured 19.05 ms/step
+A separate `RIBN_STEP_TIMING=1` run on `38e9295` measured 19.05 ms/step
 in cumulative CUDA events after 128 steps. cuBLAS linears accounted for
 12.94 ms, paged attention 2.10 ms, RMS normalization 1.40 ms, residual
 adds 0.51 ms and greedy selection 0.038 ms. Event timing forces direct
@@ -1146,7 +1146,7 @@ was not promoted or put through device qualification.
 
 ### Mixed-step replay at 48 offers per second (2026-12-13)
 
-At `8acf09d`, replay the [instrumented arrival trace](#missed-stops-under-load-2026-12-12)
+At `f05990a`, replay the [instrumented arrival trace](#missed-stops-under-load-2026-12-12)
 through the streaming CUDA runner. Prime the shared prefix with the
 187-token warmup plan. Replay all 417 plans of the 48/s phase in order,
 including the producers of four 32-token prefix hits. Preserve sequence
@@ -1234,7 +1234,7 @@ there is no evidence yet that one change can deliver it.
 
 ### Adjacent prefill query reuse (2026-12-19)
 
-At `0f2a3b9`, keep the launch grid and let the even token block handle
+At `40a7582`, keep the launch grid and let the even token block handle
 both queries when its odd neighbor belongs to the same sequence, follows
 immediately and ends in the same 128-key chunk. The odd block returns.
 Require aligned BF16, head width 256 or 512, one split and no sliding
@@ -1263,7 +1263,7 @@ value path that contributed to the earlier full-block result.
 
 ### CUDA graph reuse under mixed load (2026-12-19)
 
-At `6993d5d`, test whether submission overhead justifies capturing mixed
+At `c4bca42`, test whether submission overhead justifies capturing mixed
 steps containing cuBLAS. Production bypasses graph capture for these steps.
 In a disposable build on the RTX 4090, repeat each mixed plan in order:
 direct, capture and execute, two verified cache hits, direct. Destroy the
@@ -1299,7 +1299,7 @@ plans only; no general cuBLAS capture or resource-lifetime qualification.
 
 ### Residual stream traffic (2026-12-19)
 
-At `38c4c38`, screen two disposable E4B execution changes against the
+At `1174bcf`, screen two disposable E4B execution changes against the
 same mixed plans. Unlike the earlier pre-FFN-only experiment, fuse each
 2,560-wide post-attention, post-FFN and post-PLE RMS normalization with
 its residual addition. Cache each thread's input values across the block
@@ -1332,7 +1332,7 @@ advances to CPU parity, live quality or recovery testing.
 
 ### Producer-side BF16 staging (2026-12-19)
 
-At `f4d18e5`, extend the residual chain above in a disposable E4B build.
+At `e52e48f`, extend the residual chain above in a disposable E4B build.
 When the next projection already casts GeGLU output for a single BF16
 cuBLAS tile, write the activation directly to the existing staging buffer
 with the same round-to-nearest-even conversion. This covers both 10,240-wide
@@ -1371,7 +1371,7 @@ this combination.
 
 ### Full-block attention with fused staging (2026-12-19)
 
-At `00c151d`, combine [full-block attention](#full-block-bf16-value-accumulation-2026-12-18)
+At `29bc1a8`, combine [full-block attention](#full-block-bf16-value-accumulation-2026-12-18)
 with the [residual chain and producer-side staging](#producer-side-bf16-staging-2026-12-19)
 in one disposable CUDA build. On the RTX 4090 the 359 mixed steps took
 9.922 and 9.907 s for production versus 8.886 and 8.903 s combined (ABBA).
@@ -1415,7 +1415,7 @@ run for the combination.
 
 ### Does the CPU winner favor the higher-scoring live answer? (2026-12-19)
 
-Only on two of four questions. At `7bb8bc1`, take **all** questions with
+Only on two of four questions. At `33c8b30`, take **all** questions with
 score differences across the four combined-path runs above, including
 the improvement at 48/s. On each, the shorter response was a strict token
 prefix of the longer one and scored higher F1. Re-encode the prompt and
@@ -1491,7 +1491,7 @@ recovery qualification were not run for the rejected candidate.
 
 ### Reusing activations across output columns (2026-12-18)
 
-At `f3acaf4`, repeat the [mixed replay](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+At `ea58933`, repeat the [mixed replay](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
 on the RTX 4090 with three disposable `linear_gemv_b_impl` variants.
 For aligned BF16 weights and vectorizable FP32 inputs in buckets up to
 16, load each pair of activation `float4`s once per lane and apply it to
@@ -1520,7 +1520,7 @@ cost of the wider variants.
 ### Mixed paged attention (2026-12-13)
 
 Replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
-at `45b32ce` with direct CUDA events on the RTX 4090. Average over the 359
+at `b3b3825` with direct CUDA events on the RTX 4090. Average over the 359
 mixed steps. First time the unmodified attention launches. Then partition
 only the query grid, once decode first and once prefill first. Finish with
 another unpartitioned pass. All 5,089 sampled IDs matched the trace and
@@ -1566,7 +1566,7 @@ Keep the joint grid and original dispatch.
 
 ### Full-block BF16 value accumulation (2026-12-18)
 
-At `4dfd282` on the RTX 4090, distribute each value row over all 128
+At `30a8525` on the RTX 4090, distribute each value row over all 128
 threads rather than assigning eight channels each to 32 or 64 threads.
 For aligned BF16 KV, specialize the head dimension to 256 or 512 and
 accumulate two or four adjacent channels per thread in FP32. Unroll the
@@ -1708,7 +1708,7 @@ reason to investigate, not a reason to waive coverage or infer a kernel bug.
 
 ### Stop decisions at fixed widths (2026-12-18)
 
-At `66d094b`, both production and the full-block trial reproduced both
+At `a4bd564`, both production and the full-block trial reproduced both
 outcomes of each loss above on the RTX 4090. **Changing only the number
 of non-emitting filler rows was sufficient.** At each matched shape the
 two kernels produced byte-identical target logits (262,144 FP32 values)
@@ -1742,7 +1742,7 @@ failed; matching fixed shapes does not guarantee matching served answers.
 
 ### Which projections flip the stops? (2026-12-18)
 
-At `b794d35`, the KV-owner **feed-forward projections alone** reproduced
+At `a829dbc`, the KV-owner **feed-forward projections alone** reproduced
 both [narrow-width logit rows](#stop-decisions-at-fixed-widths-2026-12-18)
 inside the wider plans. Keep the wider plan and run its usual GEMMs. For
 selected calls on the changed step, immediately repeat `cublasGemmEx`
@@ -1779,7 +1779,7 @@ quality, recovery or performance qualification for this selective policy.
 
 ### Selective FFN policy on independent histories (2026-12-18)
 
-At `50678e5` on the RTX 4090, combine full-block attention with the
+At `5088084` on the RTX 4090, combine full-block attention with the
 [fixed selector](#fixed-cublaslt-algorithms-2026-12-12) for every mixed
 BF16 GEMM of shape 2,560 ↔ 10,240, not just the step that flipped a stop.
 Keep other projections on production dispatch. Use the five distinct
@@ -1823,7 +1823,7 @@ live losses still block promotion of attention alone.
 
 ### Owner projection casts and cuBLAS (2026-12-13)
 
-At `bf7c699`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+At `6c29969`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
 with direct CUDA event timing. On all 359 mixed steps, verify the first
 217 projections against the model's ordered shapes: one packed per-layer
 embedding projection, then nine projections per KV owner. Each used one
@@ -1865,7 +1865,7 @@ no endpoint, CPU parity or recovery qualification followed.
 
 ### Joint gate and up projection (2026-12-13)
 
-At `7556f65`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+At `b023a90`, replay the [same 417 plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
 on the RTX 4090. In each of the 24 KV-owner layers, replace the two
 2,560 → 10,240 projections with one 2,560 → 20,480 cuBLAS call. Stack
 the BF16 weights gate first, cast the shared input once and feed the
@@ -1935,7 +1935,7 @@ On the first pass through 128 frozen questions, moving the KV-sharing tail
 from all prompt rows to just emitters raised Ribn throughput from 42.70 to
 54.47 requests/s and cut median inter-token latency from 45.25 to 33.48 ms.
 The immediate repeat improved less (92.12 to 94.57 requests/s). Those runs
-used `dd733a5` and `b61ff10`, respectively. Each completed all requests with
+used `7c2d068` and `47492c6`, respectively. Each completed all requests with
 no per-question exact-match or token-F1 losses against its corresponding
 vLLM pass. This is a sample check, not general quality equivalence.
 
@@ -1945,12 +1945,12 @@ by the measured profiling interval. TTFT and ITL below are client medians.
 
 | Engine | Pass | Requests/s | Good/s | Met / 128 | TTFT ms | ITL ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Ribn `dd733a5` | First | 43.25 | 25.34 | 75 | 135.31 | 44.31 |
-| Ribn `b61ff10` | First | 55.15 | 50.41 | 117 | 92.33 | 33.29 |
+| Ribn `7c2d068` | First | 43.25 | 25.34 | 75 | 135.31 | 44.31 |
+| Ribn `47492c6` | First | 55.15 | 50.41 | 117 | 92.33 | 33.29 |
 | vLLM 0.34.0 | First | 60.54 | 58.18 | 123 | 116.58 | 29.59 |
 | SGLang 1.0.0 | First | 50.21 | 41.58 | 106 | 114.61 | 34.04 |
-| Ribn `dd733a5` | Repeat | 91.11 | 90.39 | 127 | 47.49 | 19.05 |
-| Ribn `b61ff10` | Repeat | 94.70 | 93.96 | 127 | 44.18 | 18.33 |
+| Ribn `7c2d068` | Repeat | 91.11 | 90.39 | 127 | 47.49 | 19.05 |
+| Ribn `47492c6` | Repeat | 94.70 | 93.96 | 127 | 44.18 | 18.33 |
 | vLLM 0.34.0 | Repeat | 104.87 | 104.05 | 127 | 62.04 | 14.61 |
 | SGLang 1.0.0 | Repeat | 55.21 | 44.00 | 102 | 90.58 | 33.28 |
 
@@ -1978,9 +1978,9 @@ now start with `507, 236743, 478`. The [live parity test](../crates/ribn-cuda/te
 checks the shared fixture so the [cold test](../crates/ribn-cuda/tests/cold_start_parity.rs)
 can run immediately after construction without a CPU pass masking timing bugs.
 
-There was also a real numerical regression at `3141a46`: both modes agreed
+There was also a real numerical regression at `3c18397`: both modes agreed
 on greedy tokens but failed the second step's raw-logit KL gate (0.001166
-against 0.001). At `dd733a5` the small batched GEMV path keeps FP32 inputs
+against 0.001). At `7c2d068` the small batched GEMV path keeps FP32 inputs
 through 16 rows instead of rounding them to BF16 for cuBLAS. Step-two KL
 fell to 0.000347. This control doesn't qualify every larger cuBLAS shape.
 
@@ -1991,7 +1991,7 @@ embedding, retaining sequence IDs and absolute positions. It runs the last
 counts can change the selected linear kernel, so compare logits and served
 answers rather than assuming bit identity.
 
-At `b61ff10`, CUDA passed seven synthetic tests and the cold-start and
+At `47492c6`, CUDA passed seven synthetic tests and the cold-start and
 eight-step live parity gates with graphs enabled and disabled. Metal passed
 four synthetic tests and eight steps against the CPU reference. After the
 second CUDA serving round, three clients disconnected after first content.

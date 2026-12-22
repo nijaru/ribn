@@ -375,7 +375,7 @@
   ],
   "evidence": {
     "date_utc": "2026-10-06",
-    "base_revision": "9a78aa8b7a1c905a21c3ec0f15d3d249f98a8c63",
+    "base_revision": "f70b71faae9431a7c12b77742ebeca0b8ca6e6b9",
     "source_state": "base plus mixed-arrival harness and uniform-KV selection fix, uncommitted at execution",
     "device": "NVIDIA GeForce RTX 4090",
     "driver": "615.71.09",

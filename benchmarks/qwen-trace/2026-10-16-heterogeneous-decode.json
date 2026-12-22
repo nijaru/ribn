@@ -2,10 +2,10 @@
   "schema_version": 1,
   "date": "2026-10-16",
   "decision": "promote_existing_decode_batch_lane_for_compatible_layouts_with_different_KV_capacities",
-  "base_commit": "bf76a6a65c0a7bd23a3b0306926940853dd3a5d9",
+  "base_commit": "43c5f9be922fb0ec7b9e00992811e3549196fa8c",
   "candidate_identity": {
-    "control_source": "bf76a6a",
-    "candidate_source": "bf76a6a+sha256:3a67f64c70da97497fdc6a604cd2bf248ee27caeea938bcbbfa296fa2ae5499d",
+    "control_source": "43c5f9b",
+    "candidate_source": "43c5f9b+sha256:3a67f64c70da97497fdc6a604cd2bf248ee27caeea938bcbbfa296fa2ae5499d",
     "sha256": {
       "ribn-control": "eec00878abf3b1b1511aa4669fe9439a65a19be58d3e4fcfc4e9affa7f7270fe",
       "ribn-candidate": "a473f6b95055b5566130f1b7a581585a76ff346dd8e3aea5145da75a12607070"

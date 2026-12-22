@@ -185,7 +185,7 @@ or integration effects from algorithm changes. Qualify both quantized projection
 persistent state before promoting the gate; if one is blocked, retain that distinction
 rather than declaring the whole migration ready.
 
-#### Partial gate-2 evidence (2026-09-22, `39b44cb`)
+#### Partial gate-2 evidence (2026-09-22, `9d37f62`)
 
 [`cuda-rust-probe/gate2`](../cuda-rust-probe/gate2/README.md) now runs real
 Rust-authored packing, projection and persistent-state kernels. **Gate 2 remains
@@ -197,7 +197,7 @@ Host: RTX 4090, driver 615.71.09, toolkit 13.3.73, sanitizer 2026.2.1.0;
 nightly-2026-08-28 (`rustc 1.100.0-nightly e457a7b0d`), cuda-oxide
 `26754ae52c26c097dc1c465a1e42c4c5d05a3d40`, cuda-core 0.3.1. The probe lock file
 pins dependencies; the normal workspace retains its own toolchain. The desktop
-checkout was `4d0a627` plus the exact probe sources committed as `39b44cb`.
+checkout was `c20e00b` plus the exact probe sources committed as `9d37f62`.
 No other compute process occupied the GPU; existing SIMT artifacts were preserved.
 
 Commands from `cuda-rust-probe/gate2`, all exit 0:

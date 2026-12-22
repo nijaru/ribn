@@ -7,7 +7,7 @@ establish equal task quality or complete the roadmap's competitive serving basel
 
 ## Pinned inputs and implementations
 
-- Ribn `ff01225`, Rust 1.98.0 release build: current qualified Metal kernels, exact
+- Ribn `18769e6`, Rust 1.98.0 release build: current qualified Metal kernels, exact
   prepared GELU table, synchronous execution and full host K/V histories.
 - Published wheels: `mlx-lm==0.32.2`, `mlx==0.32.4`, `mlx-metal==0.32.4`,
   `numpy==2.5.4`, `transformers==5.20.1`, Python 3.13.11. No upstream source patches.
@@ -176,7 +176,7 @@ row arithmetic, cache retention and sampling were unchanged.
 
 ### Method and acceptance
 
-The control was `58f2fbe`, with a detached baseline worktree and separate release
+The control was `549be8f`, with a detached baseline worktree and separate release
 target directories for control and candidate. Both probes used Rust 1.98.0 and the
 unchanged package/reference manifest above on the M3 Max, 128 GiB, macOS 26.6.2.
 All nine package files were hash-checked before each model load.
@@ -416,7 +416,7 @@ runtime TTFT/decode clocks. They cover odd/scalar, two-row and four-row kernel c
 and the largest selected chunk; the primary runtime already exercises 1/2/16-row calls.
 
 All **72** primary full-vocabulary rows were finite and bit-identical across both modes,
-all three processes and the archived promoted `b6717a9` captures. All 72 winners match
+all three processes and the archived promoted `f5597e1` captures. All 72 winners match
 stock CPU; full-distribution diagnostics are unchanged. Every runtime pair generated
 identical tokens. All 192 supplemental paired rows also compare exactly and are finite;
 24 representative raw rows are retained. No oracle or tolerance changed.
@@ -520,7 +520,7 @@ The third process's 32-row median paired ratio regressed **4.04%**; the aggregat
 owned full BF16 row and are not pooled with runtime TTFT/decode.
 
 All **72 full 262,144-element primary BF16 rows** are finite and bit-identical across
-modes/processes and the archived promoted `4822a99` captures. All stock CPU winners
+modes/processes and the archived promoted `d24077e` captures. All stock CPU winners
 and full-distribution diagnostics are unchanged; every runtime pair generated identical
 tokens. All 192 supplemental paired rows compare exactly and are finite, with 24
 representative raw rows retained. A real 512-token prefix followed by a whole 64-token
@@ -546,7 +546,7 @@ physical-pressure/recovery, independent task-quality or other-device acceptance.
 
 ## Execution-cost refresh (2026-10-23)
 
-A temporary instrumented `ba9e119` refreshes the cost breakdown after command
+A temporary instrumented `ac39d5d` refreshes the cost breakdown after command
 consolidation. **No production code, profiling switch or execution variant ships.**
 The result selects a bounded FFN component investigation, not another optimization
 promotion or a new incumbent comparison.
@@ -623,7 +623,7 @@ This evidence prioritizes the FFN region; it does not prove a particular kernel 
 select a new algorithm/row width, or justify abandoning command/transfer optimization.
 
 All **72 full common-history quality rows** are finite and bit-identical across on/off
-and processes and to the archived promoted `ba9e119` rows. All 120 measured-call rows
+and processes and to the archived promoted `ac39d5d` rows. All 120 measured-call rows
 also pass shape/finiteness and paired equality, with hashes agreeing across processes;
 30 representative timing rows are retained. These timing rows are not all independent
 prior-reference comparisons. No numerical tolerance or CPU oracle changed.
@@ -646,7 +646,7 @@ some BF16 results. No production source, dependency, profiler or automatic selec
 
 ### Native decomposition
 
-A temporary `a88486d` worktree captures real FFN operands at layers **0/20/41** for
+A temporary `f3d6e51` worktree captures real FFN operands at layers **0/20/41** for
 whole 16/64-token prefill and one decode after the 18-token chat prefix. The three full
 262,144-element final logit rows match the previous cost-profile captures bit-for-bit.
 Standalone input RMS, gate/up projections, down projection and output RMS reproduce the
@@ -823,7 +823,7 @@ of internal FP32 conversion/repacking/workspace or qualify full-model physical p
 
 ### Native Rust full-model pilot
 
-A private worktree at `1379b51` now integrates three prepared BF16 executables with the
+A private worktree at `293a616` now integrates three prepared BF16 executables with the
 real Rust E4B decoder: a **Gate/Up pair at exactly 16 or 64 rows**, and a **Down projection
 at exactly 64 rows**. The existing native RMS runs before the pair and after Down, with
 terminal completion at each handoff. Graph borrows the existing immutable BF16 weight
@@ -871,7 +871,7 @@ The bridge also uses a private macOS 26 deployment target, not a new supported f
 
 ### Completion-owned Graph retirement proof
 
-A subsequent **private** worktree at `5bdad2a` replaces the fail-stop bridge with
+A subsequent **private** worktree at `92b2a40` replaces the fail-stop bridge with
 an explicit owner. One mutex serializes native commands and all three FFN Graphs.
 Before possible enqueue, the owner retains buffers, tensor wrappers, compiled
 execution, device and queue. Graph runs asynchronously inside the synchronous backend
@@ -994,7 +994,7 @@ logits, excluding preparation, decoder construction/drop and validation. It is n
 busy time. Timing remains nonisolated: 16-row native calls span 172.5–448.2 ms and Graph
 142.2–512.2 ms; no process or trial was excluded.
 
-A separate six-process comparison against pristine `b3bb3c1` uses one native inventory
+A separate six-process comparison against pristine `fe24cdd` uses one native inventory
 per process and eight trials after warmup at decode/16/64 rows. The median of three
 process-paired ratios of trial medians is **0.9932 / 0.9947 / 0.9983**, passing the
 predeclared ≤3% regression gate. The first pair has large timing drift; later pairs
@@ -1062,7 +1062,7 @@ No production source, dependency, environment pin or selection policy changes.
 
 ### Method and SDK boundary
 
-Six fresh processes use one frozen private executable linked to unchanged `8bbf0a2`,
+Six fresh processes use one frozen private executable linked to unchanged `7e92576`,
 with Native/Graph order N/G, G/N, N/G. Each process loads, executes and drops **three models sequentially**;
 only one weight inventory is live at a time. This avoids the two-inventory comparison
 used for the earlier timing integration. The BF16 package, Rust 1.98.0 and M3 Max remain
@@ -1127,7 +1127,7 @@ Neither equal sampled maxima nor post-Drop residuals prove zero internal Graph w
 All six final processes and the corrected analyzer exit zero. Private release build
 and clippy pass with `CARGO_BUILD_JOBS=2`; registry pins are an audited subset of the
 unchanged workspace lock. Existing production/model ownership evidence remains tied
-to unchanged `8bbf0a2`; this docs-only follow-up does not rerun every workspace/device gate.
+to unchanged `7e92576`; this docs-only follow-up does not rerun every workspace/device gate.
 
 Independent review exposed analyzer gaps, corrected before accepting these results:
 validate the exact state manifest, separate instantaneous maxima from lifetime high-water
@@ -1162,8 +1162,8 @@ change. A text-test comment is corrected: default scheduling chunks the archived
 
 ### Entry point and offered work
 
-Three fresh M3 Max processes use one frozen release executable against `819d1c6`
-(production implementation unchanged from `8bbf0a2`). Each process loads two independent
+Three fresh M3 Max processes use one frozen release executable against `849e1df`
+(production implementation unchanged from `7e92576`). Each process loads two independent
 `TextOwner::load_gemma` owners, Native and ExperimentalGraph, with separate weight
 inventories and queues. Only one owner receives requests at a time. The combined
 active BF16 parameter payload is **29,852,053,672 bytes**, not a physical-memory bound.
@@ -1296,7 +1296,7 @@ The committed component gate compares 1,566,720 products against scalar CPU arit
 covering every finite input encoding and 24 factors including subnormals, non-power-of-two
 mantissas, infinities and NaN. Separate gates check row-kernel boundaries, non-finite gate
 rejection, invalid geometry and healthy reuse. Full-model qualification uses baseline
-`3aa8171`, the unchanged cached E4B package/reference, Rust 1.98.0 offline with two build
+`c9b9651`, the unchanged cached E4B package/reference, Rust 1.98.0 offline with two build
 jobs, and one model process at a time. Forty-six complete 262,144-word logit rows and
 all KV words/lengths/positions match the baseline, including 1/2/7/8/16/31/32/33/63/64-row
 chunks, 65-row fallback and 512/513/576/577-token continuation boundaries. The private
@@ -1343,7 +1343,7 @@ cross-engine quality disagreements remain open; exact preservation does not reso
 cutoff interrupted the fourth server process before the three-pair cohort finished.
 No workload was shortened, device cutoff extended or measurement retried.
 
-This compares uninstrumented `3aa8171` with `e08775b` through the real loopback
+This compares uninstrumented `c9b9651` with `f0cde98` through the real loopback
 `serve-gemma` HTTP/TextOwner/Driver/Engine path on the same M3 Max and cached E4B BF16
 package. AIPerf 0.13.0 uses seed 42, positive-normal nominal input mean 64/stddev 48,
 32-token caps, greedy EOS-enabled generation, 16 profiling requests and two warmups
@@ -1408,7 +1408,7 @@ complete matched processes place about 99.7% of request wall time inside synchro
 decoder calls. They do not support a large text/HTTP overhead outside those calls.
 This does not attribute the older AIPerf timing gap or separate CPU work from GPU waits.
 
-A private instrumented `e9736cc` harness shares one prepared native M3 Max/E4B model
+A private instrumented `2fe8274` harness shares one prepared native M3 Max/E4B model
 inventory across sequential raw-decoder, direct-Engine, TextOwner/Driver and real
 `Server` HTTP owners. Owner assembly uses the ordinary defaults; load and shutdown
 are excluded. The HTTP caller is a finite stdlib client, not AIPerf. Two fixed completion
@@ -1460,7 +1460,7 @@ physical-pressure, cross-engine or broad task-quality acceptance.
 
 ## Native-command cost (2026-10-28)
 
-A separate private profile of `4078dd7` completes its three-process, **36-generation**
+A separate private profile of `d75402e` completes its three-process, **36-generation**
 cohort through ordinary `TextOwner::load_gemma` with default Engine/Driver scheduling
 and native FFNs. It does not fill the earlier entrypoint campaign's missing samples.
 The pinned BF16 E4B package on M3 Max, the 18/113-token completion strings, 16-token
@@ -1539,7 +1539,7 @@ or main build cache changes.
 ## Single-row FFN fusion screen (2026-10-28)
 
 **Numerical checks pass; the frozen performance gate fails. No variant is promoted.**
-A private candidate based on `0877c99` fuses the single-row Gate and Up projections,
+A private candidate based on `df511af` fuses the single-row Gate and Up projections,
 GELU-table lookup and integer BF16 product. It targets only native E4B FFNs on M3 Max
 with hidden/intermediate widths 2,560/10,240. Each projection retains ascending-k FP32
 additions and its BF16 rounding boundary before the unchanged lookup/product. The
@@ -1591,12 +1591,12 @@ forced cleanup occurs. Device work finishes at 07:23:15 UTC, before the separate
 07:57:06 cutoff. Production source, shaders, selection, precision policy, dependencies
 and the main build cache remain unchanged. Production workspace/CUDA-feature/Metal
 suites are not rerun for this documentation-only result; the unchanged implementation
-retains its `e08775b` qualification. The experiment's isolated release build and all
+retains its `f0cde98` qualification. The experiment's isolated release build and all
 three device tests pass.
 
 ## Current Metal HTTP serial versus burst smoke (2026-11-22)
 
-Release Metal CLI at `0ee0804` on the 40-core M3 Max, macOS 26.7.3, with the
+Release Metal CLI at `3e5dfd3` on the 40-core M3 Max, macOS 26.7.3, with the
 pinned BF16 E4B snapshot `ee0ef6023621cff504d758262d4e04895a5af4a2`. The ignored
 Metal decoder gate separately matched all four archived greedy tokens and its
 common-history row checks. For HTTP, one fresh loopback `serve-gemma` process
@@ -1626,7 +1626,7 @@ metrics, exact prompts and binary identity are local in
 
 ### Offer settlement trace (2026-11-22)
 
-A separate release build at `29c1caa` with private host timestamps repeated two
+A separate release build at `9e653f5` with private host timestamps repeated two
 four-way bursts of the same prompts after one warmup. Text, usage and terminal
 reasons match both corresponding uninstrumented bursts; all nine requests
 finish and the server exits cleanly. Instrumentation records entry/exit of each
@@ -1654,7 +1654,7 @@ rows and response samples are local under
 
 ### Phase-separated offer A/B (2026-11-22)
 
-Four fresh Metal HTTP processes at `c1f03e7` plus a private scheduler-only patch,
+Four fresh Metal HTTP processes at `93de94c` plus a private scheduler-only patch,
 in control/split/split/control order, each served a warmup and two copies of the
 same four-way burst. Both roles used the same binary and physical decoder path.
 The split candidate offers runnable decode alone; when none is eligible it offers
@@ -1685,7 +1685,7 @@ Raw client records, counters, executable identity and private patch are local in
 
 ### Short final prefill allowance (2026-11-22)
 
-A second private A/B at `12deb8f` used the same four-process/two-burst protocol,
+A second private A/B at `cb169ab` used the same four-process/two-burst protocol,
 with pure phase separation as the control. The candidate permits at most one
 final prefill of up to eight tokens beside runnable decode, subject to the
 existing offer budget and output credits. It still isolates aged prefill and
@@ -1739,7 +1739,7 @@ Private patch and log: `benchmarks/results/qualification/gemma-metal-wide-prefil
 
 ### Wider idle prefill through HTTP (2026-11-23)
 
-Four fresh release Metal HTTP processes at `8dd47ff` plus a private patch ran
+Four fresh release Metal HTTP processes at `9d3d1ed` plus a private patch ran
 in 16/64/64/16 order, with a warmup and two identical four-request bursts each.
 Both roles use phase separation and the same 16-token aged-prefill cap. Only
 when no decode row is runnable can the candidate offer up to 64 prefill tokens
@@ -1766,7 +1766,7 @@ The source patch was removed. Evidence is in
 
 ### One wide row with arrivals during prefill (2026-11-23)
 
-Four fresh release Metal HTTP processes at `f5b65e0` plus a private patch ran in
+Four fresh release Metal HTTP processes at `bba8bc1` plus a private patch ran in
 16/64/64/16 order, with one warmup and two staggered four-request trials each.
 The 337-token prompt starts at the planned origin; the 5-, 8- and 113-token
 prompts follow at 90, 550 and 850 ms. The largest observed client start lag was
@@ -1796,7 +1796,7 @@ Raw evidence and removed source patch are local in
 
 ### FIFO single-row wide prefill under recurring arrivals (2026-11-23)
 
-Four fresh release Metal HTTP processes at `8d35275` plus a private patch ran
+Four fresh release Metal HTTP processes at `7ed10a3` plus a private patch ran
 in 16/64/64/16 order. The control and candidate both remove final-prefill
 priority: when decode is not runnable they take one eligible prefill at the
 head of the existing ready queue and return unfinished rows to its tail.
@@ -1876,7 +1876,7 @@ offers. Local device log:
 `benchmarks/results/qualification/gemma-metal-typed-policy-20261123T032720Z`.
 
 **Allocation sampling through typed HTTP assembly (2026-11-23).** Two fresh
-processes at `e20820b` plus a private loader override replayed the recurring
+processes at `8d5cfc9` plus a private loader override replayed the recurring
 arrival cohort, width 16 then 64, with the same typed phase-separated policy.
 Both completed 15/15 including warmup, with matching measured text, usage and
 finish reasons, zero rejections/abandonments/failures, and clean SIGTERM exit.
@@ -1946,8 +1946,8 @@ not establish which decoder, if either, is wrong.
 ### Serving contract and offered work
 
 The same 40-core M3 Max, 128 GiB host runs macOS 26.6.2, Xcode 27.1 with SDK 27.0,
-and Rust 1.98.0. The archived Ribn release CLI is built from `8ebe5a8` (production
-implementation unchanged from `8bbf0a2`); its SHA256 is
+and Rust 1.98.0. The archived Ribn release CLI is built from `2e31d75` (production
+implementation unchanged from `7e92576`); its SHA256 is
 `10925f0f91adf665ca7942c0e8c7ab71f95e74c06912e20411fc9944dec2ac84`.
 The stock MLX-LM/MLX wheels and unconverted BF16 snapshot remain those in
 [Pinned inputs and implementations](#pinned-inputs-and-implementations).
@@ -2401,7 +2401,7 @@ zero while explicitly recording the stopped, unqualified comparative cohort. Ear
 failed captures and verifier revisions remain intact; no accepted capture is replaced.
 
 Common-history evidence: `benchmarks/results/qualification/gemma4-metal-http-quality/20261024T031051Z/`
-retains the predeclared plan, exact inputs, frozen `80e0aa1` source and installed-file
+retains the predeclared plan, exact inputs, frozen `df79355` source and installed-file
 manifests, original-dtype tensors, observers, `analysis-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered Native probe SHA256 is
 `3a6d0cf08b8a7b251bd601483b65f7a92f67bc9cae649963be07eed3deb7bf41`;
@@ -2417,7 +2417,7 @@ substituted for the qualified executable. Analysis and post-run provenance verif
 exit zero; these checks do not turn the failed serving-quality gate into acceptance.
 
 Layer-localization evidence: `benchmarks/results/qualification/gemma4-metal-layer-trace/20261024T041113Z/`
-retains the frozen `b578d0d` source plus private trace-only patch, source/installed-file
+retains the frozen `3d04c66` source plus private trace-only patch, source/installed-file
 manifests, `layer-analysis-v1.json`, exact/ascending replay sources and reports, and
 `verification-v1.json`. All four model processes exit zero, serially within the original
 30-minute model-phase deadline, with owned groups retired. The qualified Native probe
@@ -2428,7 +2428,7 @@ the exact rounder rejects overflow and is not an unrestricted BF16 implementatio
 The earlier unused build and all prior captures remain preserved.
 
 Causal-substitution evidence: `benchmarks/results/qualification/gemma4-metal-ple-causality/20261024T045515Z/`
-retains the plan, frozen `defc167` source plus private boundary-only patch, replay/input
+retains the plan, frozen `6311e91` source plus private boundary-only patch, replay/input
 and installed-file manifests, `analysis-v1.json` and `verification-v1.json`. The qualified
 Native probe SHA256 is `42bbeca49a1240c355b42f9d7c33625049ba8d6365822d4331a2fcdbd18f6875`.
 Three Native processes and one CPU process with three fresh-cache policies exit zero,
@@ -2439,7 +2439,7 @@ collector review finds no material defect within this fixed-history scope. Build
 analysis and post-run verification exit zero; no production hook or kernel is added.
 
 Head-replay evidence: `benchmarks/results/qualification/gemma4-metal-head-causality/20261024T080854Z/`
-retains the plan, pristine frozen `9c0e125` source, private component probes, exact input
+retains the plan, pristine frozen `78200a6` source, private component probes, exact input
 provenance, installed-file manifests, `analysis-v3.json`, `decimal-check-v3.json` and
 `verification-v3.json`. The Cargo-artifact-discovered executable SHA256 is
 `69b7b4196934fd40f4fbc7faa741ca7532c8215b98f8f263b26b7f49397ec33b`.
@@ -2453,7 +2453,7 @@ Build, accepted analysis and post-run verification exit zero. This is neither se
 performance nor physical-memory qualification.
 
 Final-RMS evidence: `benchmarks/results/qualification/gemma4-metal-final-rms/20261024T181052Z/`
-retains the plan, pristine frozen `05d819d` source, private probes, exact full-chunk/tail
+retains the plan, pristine frozen `8c7f436` source, private probes, exact full-chunk/tail
 provenance, installed-file manifests, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v2.json`. The Cargo-artifact-discovered executable SHA256 is
 `994dc8876d758123db2855c93dbad7ea03f054abef7f051db28f3c2dbdd650f0`.
@@ -2470,7 +2470,7 @@ Build, analysis, independent distribution checks and corrected post-run verifica
 zero. This is neither a serving-performance nor a general decoder-quality qualification.
 
 Last-layer evidence: `benchmarks/results/qualification/gemma4-metal-last-layer/20261024T201341Z/`
-retains the frozen `32891ef` base and private replay changes, subset-weight inventory,
+retains the frozen `2c175d8` base and private replay changes, subset-weight inventory,
 70 copied input/expected tensors, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered executable SHA256 is
 `b677c98341e5e9c4ac4fbba8b84ee19407d0e1b0efec28b605586eb09d7859b6`.
@@ -2494,7 +2494,7 @@ independent distribution check and post-run verification exit zero. No component
 or production hook merged.
 
 Shared-suffix evidence: `benchmarks/results/qualification/gemma4-metal-shared-suffix/20261024T210356Z/`
-retains the frozen `642277b` base and private replay changes, exact subset-weight inventory,
+retains the frozen `94dec19` base and private replay changes, exact subset-weight inventory,
 420 copied input/expected tensors, `analysis-v1.json`, `decimal-check-v1.json` and
 `verification-v1.json`. The Cargo-artifact-discovered executable SHA256 is
 `eb3eea5a741fff3e12e5613b924cd6cd62fc563fe639f338bd33a7e96d972065`.
@@ -2510,7 +2510,7 @@ exit zero; no component rerun or production change is needed. This study runs lo
 on the M3 Max, without desktop/CUDA access.
 
 Body-factorial evidence: `benchmarks/results/qualification/gemma4-metal-body-factorial/20261024T214059Z/`
-retains the frozen `999f62c` base, private actual-layer replay, 920 copied input/expected
+retains the frozen `882e11f` base, private actual-layer replay, 920 copied input/expected
 files, `analysis-v1.json`, `decimal-check-v1.json` and `verification-v1.json`. The actual
 Cargo-discovered executable SHA256 is
 `275bd6078e48bb744386548050551aa4c3a808c01ef1640acd617ceb0341477b`.
@@ -2542,7 +2542,7 @@ method before its calculations, without model reruns or tolerance changes.
 Labeled-quality evidence:
 `benchmarks/results/qualification/gemma4-metal-labeled-quality/20261024T231839Z/` retains the
 predeclared protocol, original archive and 57 CSVs, deterministic sample, pristine
-`018e9ec` source, public Native-decoder probe and actual pinned CPU collectors.
+`18e5ce0` source, public Native-decoder probe and actual pinned CPU collectors.
 The Cargo-discovered executable SHA256 is
 `19a9c0301189c86810cf54e693d008ff1407462e74992b6bab185f5dfad32a5d`.
 `analysis-v1.json`, `decimal-check-v1.json` and `verification-v1.json` pass:
@@ -2561,7 +2561,7 @@ ignored device suites are not rerun.
 Generated-QA evidence:
 `benchmarks/results/qualification/gemma4-metal-generated-qa/20261025T000551Z/` retains the
 predeclared protocol, actual dataset/evaluator bytes and source-resolution record,
-deterministic sample, both rendered input sets, pristine `d0f7290` source and raw
+deterministic sample, both rendered input sets, pristine `1f2cbd5` source and raw
 requests/responses. It reuses the actual Cargo-discovered `10925f0f…2ac84` CLI above,
 without a new Rust build: all 343 tracked files outside `docs/` and `benchmarks/`
 are byte-identical to the original build's frozen source. `analysis.json`,
@@ -2839,7 +2839,7 @@ winner/KL audit), quantized pre-packed checkpoint serialization, and CUDA/4090 q
 
 ### KV-pool admission backpressure, fused `M=1` decode kernels, and Q4 head-to-head vs `mlx-lm==0.32.2` (2026-11-24)
 
-Added two serving and kernel upgrades on top of `541ae31`:
+Added two serving and kernel upgrades on top of `8e3f623`:
 1. **Exact KV-pool & slot admission backpressure (`crates/gemma4/src/metal/{kv_pool,modelwide,modelwide_executor}.rs`):**
    `PagedKvPool` now tracks exact distinct `pinned_blocks` (`ref_count > 0`) and provides non-mutating
    `peek_prefix_match`. `Gemma4MetalModelWideExecutor::admit` rejects permanently infeasible requests
@@ -2936,7 +2936,7 @@ CUDA/4090 packed-batch parity.
 
 ### Partial-envelope device requalification (2026-11-24)
 
-On the M3 Max at `fbb8c9a`, the non-ignored suites below passed, including
+On the M3 Max at `018224f`, the non-ignored suites below passed, including
 `kv_pool_partial_envelope_batches_preempts_and_replays_bit_identically`. That
 fixture exercises pressure and replay on a small Metal pool through the AR engine.
 
@@ -3053,7 +3053,7 @@ and `benchmarks/results/qualification/metal-cli-daily/20261130T070543Z-metrics-f
 
 #### Fixed-history packing and replay isolation
 
-A release probe at `30814a0` on the same M3 Max reproduced each selected HTTP
+A release probe at `fb4b193` on the same M3 Max reproduced each selected HTTP
 serial trace for all 32 output steps. The regenerated Q4/Q8 model shards and JSON
 files matched the preceding run's SHA-256 manifests. The probe called `step_packed`
 directly, using the same four rendered prompts and forcing the archived serial
@@ -3120,7 +3120,7 @@ per row. Unlike the earlier packed-loop candidate, width 1 and packed widths
 used the same executable reduction. Fused singleton operations and widths above
 4 were unchanged.
 
-At `09b64d3` on M3 Max, the same rebuilt, hash-verified Q4 package and four
+At `2ad72a0` on M3 Max, the same rebuilt, hash-verified Q4 package and four
 HTTP token tapes exercised all four prompts as targets in the direct fixed-history
 probe. The candidate preserved all 128 stock serial rows bit-for-bit. It matched
 serial on 128/128 rows at each decode width (2, 3 and 4), and 128/128 for the
@@ -3158,7 +3158,7 @@ runs are in `shared-row-grid/` alongside the ignored pressure evidence.
 
 #### Q4 weight reuse and grid-order screen (2026-11-29)
 
-Two disposable kernels at `89220b0` tried to keep the singleton projection's
+Two disposable kernels at `5c51d79` tried to keep the singleton projection's
 arithmetic while sharing weight loads across widths 1–4. The register variant
 loaded each packed chunk and its affine metadata outside the row loop, with one
 output column per SIMD group. The threadgroup variant staged four columns of
@@ -3204,7 +3204,7 @@ ignored pressure evidence.
 
 #### Explicit Q4/Q8 reduction on captured FFN inputs (2026-11-29)
 
-**Not promoted.** On M3 Max at `0db2bc3`, a disposable tap captured layer 0's
+**Not promoted.** On M3 Max at `a4afb12`, a disposable tap captured layer 0's
 actual BF16 FFN inputs, packed gate and up weights, affine metadata, and stock
 fused output. The native group-64 packages rebuilt from the same E4B snapshot
 matched the archived SHA-256 manifests. The four Q4 rows came from the forced
@@ -3260,7 +3260,7 @@ at the parent's original age. This changes victim selection from a full scan
 to an ordered lookup without changing the policy or resident KV storage.
 
 On M3 Max, a single-threaded release probe compared seven interleaved runs of
-20,000 two-page prompt cycles per configuration against `d295fb2`. Each run
+20,000 two-page prompt cycles per configuration against `51f0fc5`. Each run
 started with a full pool. Block-ID digests, hit-token totals and eviction
 counts matched the scan. Median host times, in ns per cycle:
 
@@ -3420,7 +3420,7 @@ The pinned tokenizer JSON in raw mode and MLX-LM's default raw encoder both
 reproduced all frozen prompt IDs offline; the HTTP usage audit separately verifies
 the per-request counts, totaling 26,421 prompt tokens per engine. The client was
 AIPerf 0.13.0 with Python 3.13.11, Transformers 5.24.1 and tokenizers 0.23.3.
-Ribn was built from `3eacddb` with `--release --locked --features metal`; the
+Ribn was built from `c177003` with `--release --locked --features metal`; the
 incumbent was MLX-LM 0.32.2 with MLX 0.32.4.
 
 Run the servers serially using the prepared fixed schedule (greedy, EOS enabled,
@@ -3482,7 +3482,7 @@ the c1/c4 control in `decision.json`.
 
 ### Matched Gemma E4B BF16 versus llama.cpp on Metal (2026-12-01)
 
-Ribn `0321de6` and llama.cpp `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`
+Ribn `6198704` and llama.cpp `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`
 completed the same frozen 128-question SQuAD workload on one Apple M3 Max.
 Across c1 and both c4 orders, every visible answer, finish reason and core
 token count matched. Each run used 26,421 input and 1,224 output tokens,
@@ -3785,7 +3785,7 @@ device run was used.
 
 #### Instrumented Ribn mixed-c4 server timing (2026-11-30)
 
-One fresh Ribn E4B BF16 server at `3b8273e` served the identical 128-request
+One fresh Ribn E4B BF16 server at `f45b857` served the identical 128-request
 mixed schedule with `capture_server_timing = true`. The two uninstrumented
 pairs were kept unchanged; no incumbent was run. AIPerf 0.13.0 revalidation
 verifies 128 terminals and 128 first-content receipts. Text, usage and finish
@@ -3819,11 +3819,11 @@ attest physical batch width.
 Local evidence: `benchmarks/results/qualification/gemma4-metal-frozen-endpoint-qa/20261130T043608Z-server-timing/`
 contains the frozen input hash, native exports, revalidation, stage analysis
 and clean server retirement. This run used the five-mark receipt; revalidate
-it with `3b8273e` rather than inferring a submit mark.
+it with `f45b857` rather than inferring a submit mark.
 
 #### First prefill submit in the mixed-c4 tail (2026-11-30)
 
-One fresh Ribn server at `b0aa635` replayed the same frozen E4B BF16 trace
+One fresh Ribn server at `a075cca` replayed the same frozen E4B BF16 trace
 with the six-mark receipt. All 128 terminals and receipts revalidate, and
 text, usage and finish match both uninstrumented Ribn runs. Client lifetimes
 peak at four; burst launches span at most 7.75 ms, with no other group's

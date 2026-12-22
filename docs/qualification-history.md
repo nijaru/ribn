@@ -20,13 +20,13 @@ grade, not yet competitive).
 compacted logits, vectorized WMMA prefill and streaming weight bind have substantial
 reported local gains; matched incumbent goodput and numerical equivalence remain
 unqualified. Prioritize runtime and numerical correctness over further GEMV/startup
-tuning. The source fixes at `25ded6c` and `d281409` preserve BF16 storage, prevent
+tuning. The source fixes at `a7d7619` and `fa4e873` preserve BF16 storage, prevent
 reuse of pending pages, protect planned rows and admission prefix pins, and reject
 unexpected graph capture failure rather than silently falling back. Host gates
 (boundaries, fmt, workspace tests, clippy incl. `cuda` feature) and device gates
-(synthetic parity 7/7, real E4B parity) pass at `05046f3`.
+(synthetic parity 7/7, real E4B parity) pass at `2235b59`.
 
-**Direct-launch cold-start corruption fixed at `1c17f13`:** the first step after
+**Direct-launch cold-start corruption fixed at `ce75a2f`:** the first step after
 construction copied the full scratch high-water mark through the legacy default
 stream (`cuMemcpyHtoD_v2`) while kernels ran on the backend's non-blocking
 stream. With serve-sized allocations and an immediate first step this corrupts
@@ -37,9 +37,9 @@ host-written range from step 2 on) eliminates it. Evidence: the new
 `cold_start_parity` gate (serve construction, immediate first step, fresh
 process) passes graphs-off and graphs-on; real E4B parity passes graphs-off;
 a cold `ribn serve` chat-first request is correct in both modes. Capture
-failure still fails closed (`d281409`); do not add automatic direct fallback.
+failure still fails closed (`fa4e873`); do not add automatic direct fallback.
 
-**Execution-ownership progress (`bf6e62b`, `992a420`):** completion receipts
+**Execution-ownership progress (`9d561d7`, `06755a0`):** completion receipts
 are validated in full before any logical state mutates (duplicate, missing,
 unexpected and empty rows, logprob rows, step-id mismatch all reject with the
 in-flight plan and committed progress untouched; rows for sequences cancelled
@@ -57,7 +57,7 @@ current depth-1 synchronous execution, output-capacity reservation proof
 for the runner scratch path, and physical retirement/quarantine for
 uncertain device completion once overlap exists.
 
-**Continuation-state accounting (`fbf16b1`):** the capacity envelope now
+**Continuation-state accounting (`0e03d9f`):** the capacity envelope now
 matches allocation. `pages_for_sequence` counts sliding-window groups at
 full history (the scheduler allocates absolute-addressed full-history blocks;
 window-capped retention is future runner-addressing work, and counting it
@@ -74,7 +74,7 @@ fingerprint (CLI: canonical model dir + config/index bytes + shard listing)
 into the namespace id, so distinct checkpoints under one `--model-name`
 never share KV entries.
 
-**CUDA/sampling semantics (`dc8882a`, cleanups `1ccf245`/`7b187eb`):** the
+**CUDA/sampling semantics (`1115b94`, cleanups `08a926a`/`06aad57`):** the
 CUDA Graph cache is bounded (128 execs, LRU eviction with destroy; the
 signature already covered every kernel/grid/block/argument, so identity was
 sound — only growth was not). Desktop `cargo clippy --features cuda
@@ -85,7 +85,7 @@ now rejects non-greedy requests (`temperature > 0`, `top_p < 1`, `top_k`,
 logprobs) and invalid ranges with `InvalidArgument`, and the HTTP layer maps
 admission `InvalidArgument` to 400 instead of 500 (this also fixed the
 grammar-factory-absent error, previously a 500). Grammar-mask application
-landed (`40f73b7`): the CLI builds the llguidance factory from the HF
+landed (`7d04d76`): the CLI builds the llguidance factory from the HF
 tokenizer at startup (failure only disables structured output), the
 engine publishes each grammar sequence's current mask into a shared
 `GrammarMaskRegistry` before every step (removed on every terminal path),
@@ -93,13 +93,13 @@ and the CUDA/Metal runners re-pick masked rows host-side with
 softcap-aware `masked_greedy_argmax`, failing closed when no mask was
 published. Verified on the 4090 with Gemma 4: schema requests return
 valid JSON even under an adversarial prose prompt; plain requests
-unaffected. Stochastic sampling landed (`2a4412c`): a shared core sampler
+unaffected. Stochastic sampling landed (`1042b6d`): a shared core sampler
 (temperature/top-k/top-p over softcapped, mask-filtered candidates; seeded
 splitmix64 uniform at the absolute emission position, so results are
 batch-invariant and reproducible per seed) runs host-side in all three
 runners for non-greedy rows, forced onto sync-barrier steps by the
 scheduler; greedy rows keep the device argmax fast path. Logprob reporting
-landed (`76deb76`): sampled-token logprob plus top-k alternatives
+landed (`e237f1c`): sampled-token logprob plus top-k alternatives
 (temperature-free model distribution; EOS terminators excluded) flow
 runner → scheduler → engine → API as chat `logprobs.content` entries
 (streaming and non-streaming) and the legacy completions parallel-array
@@ -109,7 +109,7 @@ chat. Both verified on the 4090 with Gemma 4 (seed-identical repeats,
 per-row device masked/stochastic sampling remains a possible optimization
 (the host readback already reuses the qualified grammar contract).
 
-**Gate 0 evidence at HEAD (`691c0b3`) vs pinned vLLM 0.34.0** (RTX 4090,
+**Gate 0 evidence at HEAD (`f58c8a4`) vs pinned vLLM 0.34.0** (RTX 4090,
 frozen 128-case SQuAD trace, greedy, cap 64, AIPerf 0.13.0; artifacts
 `~/ribn-bench/gate0-head/{ribn,vllm}-c{1,4}` + `quality-c{1,4}` on desktop;
 vLLM run with `VLLM_USE_FLASHINFER_SAMPLER=0` because its FlashInfer JIT
@@ -150,7 +150,7 @@ GEMV for rows 2..=32 (`linear_gemv_b{2,4,8,16,32}`) fixes it; Gate0 c4
 rerun (`ribn-c4-batched` + `quality-c4-batched`, quality still 0 losses):
 10.18 req/s, 96.6 out tok/s, TTFT p50 92.8 ms, ITL p50 27.3 ms.
 
-Concurrency scaling at `7227fa4` (same frozen trace, `--max-model-len
+Concurrency scaling at `2183a3d` (same frozen trace, `--max-model-len
 1024` both engines; artifacts `gate0-head/{ribn,vllm}-c{8,16,32,64}` +
 `quality-c{8,16,32,64}`): Ribn req/s 13.13/15.99/16.15/16.09 with TTFT
 p50 147/315/1313/3182 ms and ITL p50 40.4/63.2/66.0/66.3 ms — throughput
@@ -171,7 +171,7 @@ meets 0/256 (TTFT p50 1408 ms, ITL p50 80.9 ms) — Ribn's sustainable
 offered rate under this SLO is between 8 and 16 req/s for this shape.
 Scaling runs are single runs per point (no opposite-arm-order repeat).
 
-Step-budget and decode-dispatch follow-ups at `979f25a`: the serve
+Step-budget and decode-dispatch follow-ups at `9c086d5`: the serve
 default step budget rose 256→1024 tokens (evidence: c32 TTFT p50
 1313→266 ms, throughput 16.2→22.8 req/s; 512 trades TTFT back for ITL
 with no SLO gain, 2048 showed no further gain), decode rows 33..=64 now
@@ -192,7 +192,7 @@ throughput drops (22.8→17.3, 24.1→17.1 req/s) and SLO goodput worsens
 sharing, so the cap stays opt-in (artifacts `ribn-c{32,64}-cap256`,
 `ribn-slo16-cap256`, quality PASS).
 
-cuBLAS GEMM for decode rows 16..=64 followed (`8d7a3e5`): a standalone
+cuBLAS GEMM for decode rows 16..=64 followed (`77751c8`): a standalone
 bench showed the hand b32 kernel at ~240 GB/s effective vs cuBLAS
 ~850 GB/s (b16 ~500 GB/s, b8 at parity). Integrated via cudarc's
 `cublasGemmEx` as a pending-launch kind (graph capture bypassed for
@@ -212,7 +212,7 @@ are modest (+3–6% throughput): `RIBN_STEP_TIMING` attribution shows
 host launch (~11 ms/step at c1, ~28 ms/step at c32 under
 instrumentation) and non-linear kernels now dominate the step.
 
-Host-overhead fix followed (`6dfb2fb`): cudarc event tracking is
+Host-overhead fix followed (`dbf8551`): cudarc event tracking is
 disabled for the backend's context (single-stream, depth-1
 synchronous — every `device_ptr` call previously waited on the slice
 write event and recorded a read event, ~9.4k driver calls/step under
@@ -222,7 +222,7 @@ Gate0 c32 bench moves only 24.07→24.54 req/s, ITL p50 86.0→85.2 ms
 (quality PASS, artifact `ribn-c32-blas3`) — prefill steps (WMMA GEMM
 rows>64) now dominate mixed-load step time, which is the next lever.
 
-cuBLAS for prefill (rows > 64) followed (`49023eb`): a standalone
+cuBLAS for prefill (rows > 64) followed (`57525a4`): a standalone
 bench showed cast+cuBLAS beating the WMMA `linear_gemm` by 2.3–4.4x
 at every Gemma 4 shape (rows 128–1024; e.g. K2560/N10240 rows=1024:
 0.34 ms vs 0.77 ms). Prefill now routes through the same cuBLAS
@@ -610,10 +610,10 @@ prove ordering; an early shared-read fence must not release model state.
 | 4a. Request-reachable continuation | Prompt plus output reach, not maximum context. Three reference-matching requests fit a 500 MiB authority that cannot hold two context-sized charges. [Evidence](../benchmarks/runtime-contract.md) |
 | 4b host preparation | Aggregate accepted ranges, credit refunds, readiness/local rejection and uncertain ownership through the AR engine. Qwen validates/retains a fully reserved backend batch; no physical growth. [Host gate](../benchmarks/runtime-contract.md#ar-pre-submit-preparation-host-gate) |
 | 4b host authority | Supplied `BytePool` authorities, atomic hybrid grants and sibling readiness/closure. Production Qwen remains private. [Host gate](../benchmarks/runtime-contract.md#ar-reservation-authority-host-gate) |
-| 4b page addressing | Host continuation is page-granular and production Qwen decode appends and attends through a device page table (`e82f58d`, `e36e097`). Tables are identity-bound from a per-sequence run, so a shared arena, non-identity pages and page growth remain. [Addressing evidence](../benchmarks/runtime-contract.md#page-table-continuation-e36e097) |
+| 4b page addressing | Host continuation is page-granular and production Qwen decode appends and attends through a device page table (`8e0496c`, `b013f9e`). Tables are identity-bound from a per-sequence run, so a shared arena, non-identity pages and page growth remain. [Addressing evidence](../benchmarks/runtime-contract.md#page-table-continuation-b013f9e) |
 | 4b recomputation preemption (host) | `ribn::Engine` implements opt-in completion-safe recomputation preemption (`GenerationExecutor::supports_preemption`) with bounded prompt+generated replay history, separate replay vs committed `Usage` counters, protected output-ready survivor priority (including queue-front/batch priority over non-survivor peers), LIFO victim selection, aged victim readmission ahead of fresh arrivals, consumer-stall survivor preemption, and fault retention on release failure (`crates/runtime/tests/preemption.rs`). `engine-gemma4` wires partial-envelope admission, pre-submit KV page growth/prefill-shrinking/rollback, and preemption opt-in via `PagedModelWideExecutor` (`crates/gemma4/src/paged_executor.rs`, host-qualified over `PagedBlockPool<16>`) backing `Gemma4MetalModelWideExecutor`; the [Metal device gate](../benchmarks/gemma4-metal-baseline.md#partial-envelope-device-requalification-2026-11-24) passed the synthetic pressure/replay test on M3 Max. The [later HTTP gate](../benchmarks/gemma4-metal-baseline.md#pre-quantized-requalification-and-http-kv-pressure-2026-11-28) forced real pool pressure and recovery; quantized numerical invariance remains open. |
 
-Admission notification (`3e4dbec`) and shared batch/AR readiness (`e8e3b48`) are
+Admission notification (`0f40cd1`) and shared batch/AR readiness (`6472596`) are
 host-qualified; their device requalification remains pending. Only pending device
 completion retains timed polling; idle resource waits arm one-shot notifications.
 
@@ -630,7 +630,7 @@ cancellation and retirement gates pass.
 
 ## Immediate bounds and lifecycle repairs
 
-Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not cover:
+Source audits at `61102ac` and `80c217a` found gaps that passing fixtures do not cover:
 
 1. **Text accepted-allocation retention — repaired, host-qualified.**
    `ProcessorLimits::max_retained_bytes` bounds input/options heap capacity separately
@@ -689,7 +689,7 @@ Source audits at `093cd28` and `70e5586` found gaps that passing fixtures do not
    CUDA resources alive if the final Drop barrier fails. BERT serializes enqueue and
    retirement drain on the same encoder, waits on each submission's completion
    event, and finishes weight uploads before returning from `from_host`.
-   At `8aeb8cd` on the RTX 4090, all 15 BERT CUDA fixture tests (including
+   At `6ae5531` on the RTX 4090, all 15 BERT CUDA fixture tests (including
    concurrent submission and consumer retirement, plus `BatchRuntime` faulting on
    partial-workspace `Uncertain`), both Qwen deferred-release/retirement device
    gates (`serves_qwen_tokens_asynchronously_matching_the_eager_path` and
@@ -710,7 +710,7 @@ owns that geometry and its numerical bits as data, and a mirror test fails if it
 from the compiled kernel constants; a second executable geometry still needs its own
 kernel specialization. [Host preflight evidence](../benchmarks/runtime-contract.md#qwen-model-metadata-preflight-host-gate)
 covers normalization/RoPE and same-width head decompositions. The actual pinned header
-and affected Qwen/HTTP/BERT device gates [passed at `dc4aed0`](../benchmarks/runtime-contract.md#device-re-execution-2026-10-16-dc4aed0),
+and affected Qwen/HTTP/BERT device gates [passed at `7d99af9`](../benchmarks/runtime-contract.md#device-re-execution-2026-10-16-7d99af9),
 within their existing bounded reference scope—not broad-context qualification.
 Qwen preparation now binds geometry, tokenizer/template, complete-artifact identity and
 weight streams to one pinned GGUF source, and returns the tokenizer with its prepared
@@ -733,7 +733,7 @@ that scope independently justified.
 Gemma executor preparation now validates the whole offered batch before decoder mutation,
 retains the exact offer through submission and checks completion identity. Malformed later
 rows no longer follow earlier continuation execution; logical state commits only after
-all rows succeed. The initial blanket quarantine in `7abb830` incorrectly treated every
+all rows succeed. The initial blanket quarantine in `66f6b15` incorrectly treated every
 execution failure as unretired device access, permanently retaining even completed CPU
 work. That policy and its retention assertions are replaced by backend-owned teardown:
 execution stays faulted, but CPU and terminal-Metal resources can be destroyed. Failed

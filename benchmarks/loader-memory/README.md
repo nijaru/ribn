@@ -10,7 +10,7 @@ still explicitly retain their supplied bytes. No unsafe mapping or GPU work is i
 ### Matched BERT comparison
 
 Measured in release mode on Apple M3 Max, 128-GiB host RAM, macOS 26.6.2 (25G83),
-Rust 1.98.0. The baseline is `527bebf`; the candidate uses streamed artifact readers
+Rust 1.98.0. The baseline is `f6d73e1`; the candidate uses streamed artifact readers
 and a fixed 16-KiB F32 decode buffer feeding each final BERT parameter owner. Both load
 and retain the same 437,950,960-byte, four-shard package described below. Three
 alternating baseline/candidate pairs ran directly under `/usr/bin/time -l`; input
@@ -34,7 +34,7 @@ cargo build --release -p engine-bert --example bert_loading_bench --locked
 /usr/bin/time -l target/release/examples/bert_loading_bench /tmp/ribn-loader-fixture
 ```
 
-Build the unchanged probe in a detached `527bebf` worktree for the matched baseline;
+Build the unchanged probe in a detached `f6d73e1` worktree for the matched baseline;
 run both binaries against the same generated directory.
 
 ### Real E4B artifact gate
@@ -69,7 +69,7 @@ BF16 device materialization or serving-quality evidence**. No device tests ran.
 ## Historical decoded-cache repair (2026-10-06)
 
 Measured on Apple M3 Max, macOS 26.6.2 (25G83), Rust 1.98.0, release mode,
-2026-10-06. The baseline is `1dadac1`; candidate `dd10c72` removes BERT's duplicate decoded
+2026-10-06. The baseline is `94cd8d0`; candidate `0820c90` removes BERT's duplicate decoded
 parameter cache, retains one source shard and evicts old cache entries before opening
 incoming shards. No CUDA execution or upload runs.
 
@@ -106,7 +106,7 @@ cargo build --release -p engine-bert --example bert_loading_bench --locked
 /usr/bin/time -l target/release/examples/bert_loading_bench /tmp/ribn-loader-fixture
 ```
 
-For this historical comparison, use detached `1dadac1` and `dd10c72` worktrees rather
+For this historical comparison, use detached `94cd8d0` and `0820c90` worktrees rather
 than current main. Copy the probe into the baseline, build both and use the same fixture.
 The FNV-1a digest checks decoded bits, not cryptographic artifact identity.
 

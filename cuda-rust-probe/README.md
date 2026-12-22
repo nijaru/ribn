@@ -98,4 +98,4 @@ the interop probe demonstrates ownership transfer while the tile probe demonstra
 The separate [`gate2`](gate2/README.md) probe now exercises actual Q8_1 packing,
 Q4_K projection and persistent batched GDN state against the retained C++ path.
 Its numerical/performance coverage is still incomplete; gates 2 and 3 have not
-passed. See the [partial evidence](../docs/cuda-rust-migration.md#partial-gate-2-evidence-2026-09-22-39b44cb).
+passed. See the [partial evidence](../docs/cuda-rust-migration.md#partial-gate-2-evidence-2026-09-22-9d37f62).

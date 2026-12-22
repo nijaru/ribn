@@ -3,7 +3,7 @@
 > Historical evidence only. Commands and feature names refer to the recorded
 > revisions. Use the [verification guide](README.md#verification) for current gates.
 
-**Audited commit:** `6ec66052a12ec98275366438c3bf3951724acbf2` (`main`)  
+**Audited commit:** `ba7f275b220cc5eeb1ac2ce605a25dbfee037509` (`main`)\
 **Date:** 2026-12-08  
 **Hardware:** Apple M3 Max (40-core GPU, Metal 4, 128 GiB unified memory), macOS 26.7.3 (`25G342`)  
 **Model:** `google/gemma-4-E4B-it` BF16 SafeTensors (`snapshots/ee0ef6023621cff504d758262d4e04895a5af4a2`)  
@@ -13,7 +13,7 @@
 
 ## 1. M3 Max Gemma 4 E4B Hard Performance Baselines (`ribn-metal` v2 Must Match or Beat)
 
-### 1.1 128-Prompt Serving Benchmark (Measured on `6ec66052`, `ribn serve --features metal`)
+### 1.1 128-Prompt Serving Benchmark (Measured on `ba7f275b`, `ribn serve --features metal`)
 
 Workload totals across all 128 prompts (identical to the 2026-12-01 `llama.cpp` comparison in `AUDIT.md`):
 - **Prompt tokens:** 26,421 total (`min=75`, `median=181`, `max=581`)
@@ -31,7 +31,7 @@ Workload totals across all 128 prompts (identical to the 2026-12-01 `llama.cpp` 
 | Peak RSS (`ps` / `rusage`) | **16,518.4 / 16,518.5 MiB** | **16,533.6 / 16,533.7 MiB** | — |
 
 Notes:
-- `6ec66052` is faster than the earlier `0321de6` measurement (`48.113 s` vs `61.013 s` at `c1`; `23.520 s` vs `31.795–35.780 s` at `c4`) due to fused dual-GEMV/GeGLU kernels and `last_kv_owner` prefill tail pruning landed between those revisions.
+- `ba7f275b` is faster than the earlier `6198704` measurement (`48.113 s` vs `61.013 s` at `c1`; `23.520 s` vs `31.795–35.780 s` at `c4`) due to fused dual-GEMV/GeGLU kernels and `last_kv_owner` prefill tail pruning landed between those revisions.
 - Under `c4`, p95/p99 ITL degrades from `33.68 ms` to `149.34 / 228.56 ms` because unchunked/coarse prefill rows share the synchronous single-command forward with active decode rows. `ribn-core` v2's strict chunked-prefill token budget (`max_tokens_per_step`) must preserve or beat `c4` throughput while flattening `c4` p99 ITL.
 
 ### 1.2 Xcode Metal System Trace (`xctrace`) — 1 Decode Step Attribution

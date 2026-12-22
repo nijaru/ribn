@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_commit": "8b7294fec538bb2e0b5679d58fd3a6b7b110829f",
+  "source_commit": "653091b8ee573c917cc5c9de7738e0e2f4d64eb9",
   "binary_sha256": "d1f68da4c31f2a71934866ca07a7b417db907ecaa29623935cd51510b8774ec3",
   "evidence_root": "benchmarks/results/qualification/member-descriptor-ab/20261023T185422Z/",
   "hardware": "RTX 4090, driver 615.71.10, CUDA toolkit 13.3.73, Nsight Systems 2026.3.2.476",

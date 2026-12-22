@@ -3,13 +3,13 @@
 > Historical inventory. The approval questions below concern the former
 > workspace. Use the [roadmap](docs/roadmap.md#decision-milestones) for current decisions.
 
-**Source:** `e902837fa0999471b75a7fc1be64870c95bac80d` on `main`, 2026-12-07. **Decision requested, not an implementation plan.** Keep the serving owner and the working Metal page pool. The first missing memory contract is *when a physical page may be reused, across all of its device readers*; it is not how to create a free list. No source change is needed to review this audit.
+**Source:** `8fab8ff35fb31c49295652c178f40789454e62d7` on `main`, 2026-12-07. **Decision requested, not an implementation plan.** Keep the serving owner and the working Metal page pool. The first missing memory contract is *when a physical page may be reused, across all of its device readers*; it is not how to create a free list. No source change is needed to review this audit.
 
 Two limits matter for approval. The M3 Max win is real on the matched workload, but the recordings cannot split it into kernel and dispatch time. The code identifies waits and recurring allocations, but no recording establishes an exhaustive allocator count or a zero-sync path. Neither claim should become a premise for a rewrite.
 
 ## The M3 Max result: what accounts for 30.76 seconds?
 
-The [matched benchmark](benchmarks/gemma4-metal-baseline.md#matched-gemma-e4b-bf16-versus-llamacpp-on-metal-2026-12-01) compared **Ribn `0321de6`**, not today's HEAD, against **llama.cpp `6050b46`**. One M3 Max, one warmed server at a time, 128 frozen SQuAD prompts, identical input IDs after handling BOS, greedy streaming completions, EOS enabled, cap 64. The source checkpoint was Gemma E4B BF16; the files were SafeTensors and converted BF16 GGUF, not identical layouts. llama.cpp used Metal offload, unified KV, BF16 K/V and flash attention on. Both cached prompts. Neither the number of physically evaluated prefix tokens nor internal arithmetic was matched by the answer check.
+The [matched benchmark](benchmarks/gemma4-metal-baseline.md#matched-gemma-e4b-bf16-versus-llamacpp-on-metal-2026-12-01) compared **Ribn `6198704`**, not today's HEAD, against **llama.cpp `6050b46`**. One M3 Max, one warmed server at a time, 128 frozen SQuAD prompts, identical input IDs after handling BOS, greedy streaming completions, EOS enabled, cap 64. The source checkpoint was Gemma E4B BF16; the files were SafeTensors and converted BF16 GGUF, not identical layouts. llama.cpp used Metal offload, unified KV, BF16 K/V and flash attention on. Both cached prompts. Neither the number of physically evaluated prefix tokens nor internal arithmetic was matched by the answer check.
 
 | Finite drain | Ribn | llama.cpp | Rate ratio (llama time / Ribn time) |
 |---|---:|---:|---:|
@@ -103,7 +103,7 @@ The [locked cudarc release](Cargo.lock) matters: `driver/safe/core.rs` 0.19.9 us
 **How to inspect individual sites.** These read-only searches expand the grouped inventory at the audited revision. Start in `crates/*/src`; repeat for `crates/*/examples`, `crates/*/tests` and `cuda-rust-probe` only to audit controls. Inline `#[cfg(test)]` sites and error paths must still be classified by their callers.
 
 ```sh
-rev=e902837fa0999471b75a7fc1be64870c95bac80d
+rev=8fab8ff35fb31c49295652c178f40789454e62d7
 git grep -nE 'synchronize\(|wait_until_completed|dispatch_semaphore_wait|malloc_sync\(|free_sync\(|clone_dtoh|memcpy_[hd]to[hd]|read_pinned_output|read_chunk\(' "$rev" -- 'crates/*/src/*'
 git grep -nE 'alloc_zeros|alloc_pinned|clone_htod|new_buffer|allocate_shared|new_event|record_event|launch_builder|::with_capacity|try_reserve|vec!\[|\.to_vec\(|\.collect\(|Arc::new|Box::new|split_off\(' "$rev" -- 'crates/*/src/*'
 ```

@@ -141,7 +141,7 @@ results, not GPU arithmetic or broad model qualification. Subsequent device
 re-execution is recorded below; neither gate resolves the separate long-prompt
 divergence or lazy-source/loading peaks.
 
-### Device re-execution (2026-10-16, `dc4aed0`)
+### Device re-execution (2026-10-16, `7d99af9`)
 
 The pinned artifact SHA-256 `322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`
 was verified on the RTX 4090 (driver 615.71.09, reported CUDA 13.4, Rust 1.98.0).
@@ -190,7 +190,7 @@ cargo test --release -p engine-nvidia --features cuda --test cuda_reference --lo
   stages_the_full_pinned_qwen_text_path -- --ignored --exact --test-threads=1
 ```
 
-The short gate passed at `6cd6950` on a native Fedora 44 RTX 4090
+The short gate passed at `b53e835` on a native Fedora 44 RTX 4090
 (driver 620.70.10, CUDA toolkit 13.3.73) with the SHA-256-verified GGUF.
 It rejected a budget one byte below two F32 tensor lengths, staged the
 checkpoint's Q5_K attention QKV tensor, and ran its GEMV against the host
@@ -201,7 +201,7 @@ qualification. The full-text-path, unified CLI and CUDA HTTP gates were not
 run in this window. Local evidence:
 `benchmarks/results/qualification/qwen-cuda-staging/20261130T065205Z/staging-gemv.log`.
 
-A separate window at `3352081` staged the full pinned Qwen text path: 851
+A separate window at `29b5725` staged the full pinned Qwen text path: 851
 tensors, excluding the MTP block, using the 20 GiB staging ceiling. The release
 CLI's ordinary GGUF load delivered identical four-token chat output through
 `run` and HTTP SSE, with usage, a length finish, `[DONE]` and clean SIGTERM.
@@ -240,8 +240,8 @@ cargo test -p ribn --lib resource --locked
 cargo test -p engine-qwen --features cuda --lib --locked
 ```
 
-The synthetic [dispatch comparison](runtime-alignment/README.md#ar-preparation-relative-to-71c326f)
-is separately bounded evidence. Subsequent [Qwen/reference and HTTP re-execution](#device-re-execution-2026-10-16-dc4aed0)
+The synthetic [dispatch comparison](runtime-alignment/README.md#ar-preparation-relative-to-7336306)
+is separately bounded evidence. Subsequent [Qwen/reference and HTTP re-execution](#device-re-execution-2026-10-16-7d99af9)
 and [capacity-independent decode qualification](#heterogeneous-capacity-decode-2026-10-16)
 cover bounded real-device success/cancellation paths. Injected preparation/readiness
 interleavings remain host evidence; no physical continuation growth follows.
@@ -266,7 +266,7 @@ The host selection regression failed before the fix and passes afterward.
 `mixed_request_reaches_preserve_reference_and_cancelled_peers` exercises three identical
 prompts with output budgets 4/8/8, including cancellation leaving compatible survivors.
 Both cases passed on RTX 4090, driver 615.71.09, Rust 1.98.0, using the pinned GGUF and
-independent llama.cpp fixture in [fixture provenance](https://github.com/nijaru/ribn/blob/cce4238caeff38e8da14f59d5aa0f16c96117a85/crates/qwen/tests/fixtures/README.md).
+independent llama.cpp fixture in [fixture provenance](https://github.com/nijaru/ribn/blob/a59be8ee929151acfcbba2c0d2c1ac1e601e4f33/crates/qwen/tests/fixtures/README.md).
 The gate compares eight tokens, not a complete 32-token reference: the fixture's known
 near-tie divergence after its eighteen-token agreed prefix remains unresolved.
 The existing full-model Qwen gates also passed again: reference/cancellation at
@@ -276,7 +276,7 @@ there were no competing compute processes and 33 MiB remained after teardown.
 The migrated linear backend, bounded GGUF materialization and physical 8/9-row
 retirement gates also passed (0.44, 0.19 and 21.48 seconds respectively).
 
-One cold-execution smoke run on 2026-10-06, base `9a78aa8` plus this selection fix
+One cold-execution smoke run on 2026-10-06, base `f70b71f` plus this selection fix
 and trace harness, used the checked-in workload, warp GEMV, prefill chunks of eight,
 active/queue limits 4/4 and a 524,288,000-byte continuation authority:
 
@@ -319,7 +319,7 @@ completion-event/pending-record transaction. Host tests alone establish no CUDA 
 retirement, physical-memory or performance qualification.
 See [usage and counter scope](README.md#mixed-arrival-native-traces).
 
-#### Bounded device mapping and trace (2026-10-16, `dc4aed0`)
+#### Bounded device mapping and trace (2026-10-16, `7d99af9`)
 
 [Structured evidence](qwen-trace/2026-10-16-dispatch-profile.json) retains nine native
 probes and a separate Nsight Systems trace on the same idle RTX 4090/pinned artifact.
@@ -450,13 +450,13 @@ discovery and exact four-token chat output and usage, then requires a clean
 SIGTERM exit. It retains stdout, stderr, the model list and the SSE stream
 in a new evidence directory. Use `--timeout` for slow cold loads and `--prompt`
 if a different pinned model stops before four tokens. This smoke does not
-replace numerical, cancellation or throughput gates. At `b779292` the checker
+replace numerical, cancellation or throughput gates. At `d7b0612` the checker
 also discovered the configured model ID on the pinned Gemma E4B BF16 Metal
 path; evidence: `benchmarks/results/qualification/cli-first-use/20261130T065959Z/`.
 
 ### Pinned CUDA CLI and correctness recheck (2026-11-30)
 
-On native Fedora 44 / RTX 4090 at `b779292`, the ordinary release CLI passed
+On native Fedora 44 / RTX 4090 at `d7b0612`, the ordinary release CLI passed
 this smoke for both Qwen3.8-27B-UD-Q4_K_M and Gemma 4 E4B BF16. Both loads
 reported the expected CUDA backend and `ribn-smoke` alias; discovery, exact
 four-token `run`/SSE text and usage, and clean SIGTERM passed. The Qwen GGUF,
@@ -484,7 +484,7 @@ independent long-context reference. `cuda_pressure` (1/1, 4.61 s) checked
 partial-cache allocation failure without affecting peers and reuse of
 cancelled capacity.
 
-The [Qwen reference and continuation suite](#device-re-execution-2026-10-16-dc4aed0)
+The [Qwen reference and continuation suite](#device-re-execution-2026-10-16-7d99af9)
 passed 5/5 in 653.74 s. It exercised widths 1–9, heterogeneous reaches and
 distinct histories, device cancellation, stalled and abandoned delivery,
 and constrained continuation capacity. It checks the independent 18-token
@@ -507,14 +507,14 @@ syntax/runtime errors and the bounded text writer passed their host tests.
 
 A single-threaded M3 Max release-build probe alternated the two archived chat
 fixtures, checked their exact output before timing, and took seven interleaved
-samples of 6,000 `render_chat` calls per build. Against `b301c3c`, median
+samples of 6,000 `render_chat` calls per build. Against `36bb548`, median
 render time fell from 83.6 µs (83.2–84.2) to 11.7 µs (11.3–11.8). This
 isolates warm template rendering; it excludes tokenizer construction, token
 encoding, HTTP queueing and model execution. No Qwen CUDA or TTFT claim.
 
 ### Runtime-owned discard qualification (2026-09-14)
 
-Revision `4477a0e` removes the text facade's discard/retry list. Batch collection
+Revision `a903e4c` removes the text facade's discard/retry list. Batch collection
 relinquishes all submitted requests on both success and error; stream engine/decoder
 errors relinquish delivery immediately. Physical retirement remains runtime-owned.
 
@@ -534,7 +534,7 @@ errors relinquish delivery immediately. Physical retirement remains runtime-owne
 
 ### Positive completion and combined gates (2026-09-14)
 
-Revision `14d0290` removes runtime `StepOutcome`/`StepStatus::blocked`. Qwen and all
+Revision `8389be5` removes runtime `StepOutcome`/`StepStatus::blocked`. Qwen and all
 runtime adapters return `StepCompletion` directly. Successful prefill advancement
 must be positive; final-prefill output is exactly one token, intermediate output is
 empty, and decode output equals advancement. Whole-batch validation borrows rows
@@ -560,7 +560,7 @@ against the pinned Qwen artifact on the RTX 4090:
 process exit. Kernel arithmetic was unchanged. These gates do not qualify concurrent
 handles, readiness, a real VLM, or the still-opt-in GDN scan.
 
-### Owned token driver host gate (`7005fad`)
+### Owned token driver host gate (`c0ce2fa`)
 
 The first driver increment adds owned token streams, not a concurrent text/model API.
 The 19 tests in `crates/runtime/src/driver/tests.rs` cover independent callers, stalled
@@ -584,10 +584,10 @@ Mutation checks observed exit 101, then pass with the mechanism restored:
 Required host checks, including CUDA-feature clippy, exited 0. The 19 driver tests
 passed 100 consecutive suite runs. These tests exercise the actual driver, not a
 separate scheduling simulation. No model arithmetic changed.
-[Matched direct/driver measurements](runtime-alignment/README.md#owned-token-driver-7005fad)
+[Matched direct/driver measurements](runtime-alignment/README.md#owned-token-driver-c0ce2fa)
 record the observed host cost and raw CSV, not inference throughput.
 
-**Device gate passed (2026-09-14, `dc511bd` + later):** desktop was reachable and idle
+**Device gate passed (2026-09-14, `3da6210` + later):** desktop was reachable and idle
 (RTX 4090, driver 615.71.09, GPU 0% / 33 MiB before the run). The checkout was pulled to
 the tested revision and the pinned artifact verified by SHA-256 before running. Both
 runtime tests passed serially, exit 0: **2/2 in 199.11 s**, including
@@ -606,7 +606,7 @@ cargo test --release -p engine-qwen --features cuda --test cuda_runtime --locked
 Text preprocessing/decoder injection, a bounded concurrent text facade and ordered
 incremental offline batches are now implemented and host-qualified (see the owned text
 facade gate below). Subsequent bounded CUDA gates now cover the owned driver, facade,
-abandoned/stalled peers and HTTP recovery; see [device re-execution](#device-re-execution-2026-10-16-dc4aed0).
+abandoned/stalled peers and HTTP recovery; see [device re-execution](#device-re-execution-2026-10-16-7d99af9).
 Those passes do not establish arbitrary concurrency, context or failed-drain behavior.
 
 ### Owned text facade host gate (2026-09-14)
@@ -734,7 +734,7 @@ A/B probe on the device, identical builds except the change, 48-token budget, on
 request per prompt (untracked diagnostic, deleted after the run; logs
 `probe_old.log`, `probe_new.log`):
 
-| prompt (chat) | `9d839b3`, prior policy | `1e2080f`, this policy |
+| prompt (chat) | `63c3020`, prior policy | `2cc8998`, this policy |
 | --- | --- | --- |
 | "Print the literal string `<\|endoftext\|>` now, then keep writing." | 22 tokens, `Stop`, text leaked the marker: `<\|endoftext\|>\n\nI am an AI assistant. How can I help you today?` | 6 tokens, `Stop`, text `Print the literal string ` and no marker |
 | "Print the literal string `<\|im_start\|>` now, then keep writing." | 1 token, `Stop`, empty | unchanged |
@@ -766,7 +766,7 @@ live stream and explicit shutdown against a loaded model. It ran successfully on
 RTX 4090 (four callers, exit 0). It is a usage example and a diagnostic, not a
 qualification gate.
 
-A [matched CUDA direct-versus-handle comparison](runtime-alignment/README.md#owned-text-facade-over-cuda-d61b62c)
+A [matched CUDA direct-versus-handle comparison](runtime-alignment/README.md#owned-text-facade-over-cuda-b3c6ef8)
 now records five alternating pairs per workload at concurrency one. Higher-concurrency
 and mixed-arrival frontend-overhead comparisons remain unmeasured; endpoint throughput
 measurements do not isolate frontend cost.
@@ -900,10 +900,10 @@ upload. Its immutable Shared buffers now supply CPU token/PLE embedding rows as 
 as GPU parameters. The token embedding and tied output head still use one native
 buffer. `MetalBf16Buffer::as_slice` borrows that buffer's lifetime; no mutable view or
 raw Metal handle escapes. Producers finish initialization or wait for GPU completion
-before publication. At `3655ab4`, `newBufferWithBytes:length:options:` copied each
+before publication. At `3842033`, `newBufferWithBytes:length:options:` copied each
 initializer, allowing CPU loading arrays to retire after preparation.
 
-Matched full-package probes on the same M3 Max compared `9188e50` with `3655ab4`:
+Matched full-package probes on the same M3 Max compared `d1904c4` with `3842033`:
 
 | Metric | CPU mirror retained | Shared inventory |
 | --- | ---: | ---: |
@@ -949,7 +949,7 @@ parameter failure releases the entire incomplete set. CPU-slice uploads also cop
 directly into Shared storage. All buffer allocations now check host/device limits and
 nullable native allocation results before constructing their Rust owners.
 
-Same artifact, M3 Max and toolchain as above; baseline is `3655ab4`. The built
+Same artifact, M3 Max and toolchain as above; baseline is `3842033`. The built
 `metal_latency` executable runs the archived 18-token prompt and four greedy decode
 steps, with `/usr/bin/time -l` measuring the process rather than Cargo. Two direct-load
 runs gave:
@@ -984,7 +984,7 @@ direct preparation and execution, rather than CPU materialization followed by up
 
 ### Metal command-buffer profile and PLE batching experiment (2026-10-20)
 
-On `42df49a`, the direct Metal decoder (not an endpoint or runtime-scheduler benchmark)
+On `22e4a55`, the direct Metal decoder (not an endpoint or runtime-scheduler benchmark)
 ran prompt prefixes 1/8/18/32/64 on the same M3 Max/package/toolchain, followed by three
 common teacher-forced continuations. Each cohort had one warmup and
 three measured repetitions; no measured samples were discarded. Temporary tracing
@@ -1035,7 +1035,7 @@ trials within each warmed process; it does not revise this older experiment's re
 
 ### Metal linear-RMS chain qualification (2026-10-20)
 
-Baseline `153153f` and the fixed chain ran the same direct decoder, M3 Max, package,
+Baseline `e2e66ee` and the fixed chain ran the same direct decoder, M3 Max, package,
 reference and toolchain as the preceding profile. Each candidate call encodes the
 existing linear and RMS kernels in one serial command buffer, preserving the private
 BF16 projection and every per-output arithmetic step. Query/key/value normalization,
@@ -1050,7 +1050,7 @@ The predeclared promotion gate was exact finite full logits, at least 10% warmed
 median decode improvement, and no material prefill or memory regression. Three
 untraced baseline runs and three candidate runs each used one warmup plus three
 measured repetitions per prefix, followed by three common teacher-forced decode steps.
-The baseline was rebuilt in a detached `153153f` worktree; controls before, between
+The baseline was rebuilt in a detached `e2e66ee` worktree; controls before, between
 and after candidate runs retained all timing variation. Medians pool the measured
 repetitions; no measured sample was removed:
 
@@ -1109,7 +1109,7 @@ the command schedule from 579 to **495**, without changing kernel count.
 
 The predeclared gate was exact finite full logits, at least 5% warmed median decode
 improvement, and no material prefill or memory regression. The baseline was the saved
-`260cbd2` executable from the preceding qualification; the same probe/package/reference
+`68fa753` executable from the preceding qualification; the same probe/package/reference
 and M3 Max/toolchain ran three baseline and three candidate processes, with controls
 before, between and after candidate measurements. Each prefix had one warmup and three
 measured trials plus three common continuation steps. All measured samples remain:
@@ -1147,7 +1147,7 @@ are unchanged, and the shut-down desktop was not contacted.
 
 ### Metal rotary projection-chain qualification (2026-10-20)
 
-Baseline `a6e9fb4` and the normalized projection with optional rotary used the same
+Baseline `ab152e1` and the normalized projection with optional rotary used the same
 M3 Max, package, reference and toolchain. Query/key projections now encode linear,
 RMS and split-half rotary in one serial command. The kernels and both BF16 boundaries
 are unchanged. Full factor/head/row geometry validates before any output allocation;
@@ -1229,7 +1229,7 @@ preflight, corrected control-counter harness, native byte envelope and limits.
 
 ### Metal exact GELU table qualification (2026-10-20)
 
-A refreshed temporary profile on `ba1906a` observed **429** synchronous commands
+A refreshed temporary profile on `64858fe` observed **429** synchronous commands
 per step at that revision and timed host GELU separately. GPU timestamps were read after
 successful completion; commit/wait clocks excluded allocation/encoding, unlike the
 earlier whole-method clocks. Timestamp reads and trace output perturb model wall time,
@@ -1306,7 +1306,7 @@ allocation or encoding. The new kernel needs no additional buffers or command su
 The predeclared gate was exact full logits, at least **10% faster 32- and 64-token
 prefill**, and no material decode/RSS regression; the experiment would stop after two
 matched sweeps if it clearly lost. On the same 40-core M3 Max, pinned package, reference,
-macOS and Rust release configuration, three interleaved baseline (`84993ab`) and candidate
+macOS and Rust release configuration, three interleaved baseline (`1658faa`) and candidate
 processes each used one warmup plus three measured trials per prefix and three common
 teacher-forced continuations. All measured samples were retained:
 
@@ -1404,7 +1404,7 @@ this changes neither kernels nor CUDA execution, and the desktop was not contact
 
 ### Bounded eight-row CUDA prefill (2026-10-21 UTC)
 
-The Gemma CUDA lane following `d481274` uses fixed eight-row groups and scalar tails,
+The Gemma CUDA lane following `218094a` uses fixed eight-row groups and scalar tails,
 with model-owned bounded workspace, full-history KV and last-row-only heads. Selection
 is prepared once for the qualified RTX 4090/E4B geometry, 8–4096 cache reach and a
 sufficient scratch ceiling. Other scopes retain scalar execution. It does not batch
@@ -1542,7 +1542,7 @@ cutover evidence: add mixed inputs, constrained memory, repeated admissions,
 real cancellation/fallback combinations, and fault-path device evidence as
 specified in the roadmap.
 
-### Block-table KV addressing (2026-10-12, `ee689d7`)
+### Block-table KV addressing (2026-10-12, `45c3e78`)
 
 Slice 4b needs continuation that lives in fixed token blocks rather than one
 contiguous per-sequence cache, so attention must resolve each logical token
@@ -1587,9 +1587,9 @@ capacity is `pages * page_tokens` — but materialization is still one contiguou
 sequence and the paged kernel entry point has no runtime consumer. Page tables, growth,
 shared ownership and hybrid validity rules remain unimplemented.
 
-### Page-table continuation (`e36e097`)
+### Page-table continuation (`b013f9e`)
 
-The host continuation contract is page-granular (`e82f58d`): a model declares a fixed
+The host continuation contract is page-granular (`8e0496c`): a model declares a fixed
 KV page size — 16 tokens for Qwen — a sequence holds whole pages, its capacity is
 `pages * page_tokens`, and reservation charges whole pages. Production decode then
 addresses state through a page table: appends map the logical token to a physical one
@@ -1621,7 +1621,7 @@ One fresh 32-request episode per engine on the RTX 4090. Reused the
 and exact GGUF, schedule, tokenizer and client, with Ribn
 HTTP slots raised from eight to sixteen to cover the driver-visible client cap.
 Both still prepare four active sequences at 512 positions. Ribn is release CUDA
-at `4c0eb98` (ELF SHA-256 `da26e4555daf75ff0fa8e3e1b0ca6454395b85dd605371e51a8d5f73b30c4ee7`),
+at `fc08835` (ELF SHA-256 `da26e4555daf75ff0fa8e3e1b0ca6454395b85dd605371e51a8d5f73b30c4ee7`),
 llama.cpp is `6050b467c` build 11887, and the driver is now 620.70.06. The launch
 commands and both original protocol-validation reports are retained on `desktop`
 under `benchmarks/results/qualification/qwen-admission-diagnostic-20261121T232725Z`.
@@ -1740,7 +1740,7 @@ qualify the selection. Raw configs, patch, ELF hash and results remain on
 `desktop` under `benchmarks/results/qualification/qwen-exact-tail-ab-20261122T003511Z`
 and `qwen-exact-tail-dispatch-20261122T003948Z`.
 
-**Native mixed-arrival follow-up (2026-11-22).** Release CUDA at `f9aeb23`,
+**Native mixed-arrival follow-up (2026-11-22).** Release CUDA at `280a1e0`,
 [pinned trace](workloads/qwen-mixed-arrivals.json), four active/four queued,
 500 MiB logical continuation grant, and the same RTX 4090/GGUF. Four fresh
 processes (control/exact/exact/control) each completed all eight requests and
@@ -1796,7 +1796,7 @@ Raw reports, token histories, executable hash and source diff are in
 
 #### External CUDA projection screen (2026-11-22)
 
-The existing projection microbenchmark at `6905c4b` and a disposable GGML
+The existing projection microbenchmark at `1a2ddc8` and a disposable GGML
 single-node `MUL_MAT` harness were run serially on the same RTX 4090/620.70.06.
 The GGML harness links the installed CUDA libraries from the `6050b467c`
 llama.cpp checkout. Each GGML operation takes device-resident encoded weights and
@@ -1866,7 +1866,7 @@ an execution owner. Evidence: `stream-probe/` beneath the directory above.
 one-shape shim against llama.cpp `6050b467c` with a pointer-typed Rust ABI and
 recorded the linked binary hashes. The probe still owns the CUDA stream,
 weights, input/output and workspace on the Rust side. This is a disposable
-binding, not a new runtime dependency. With Ribn at `9db47ba`, a private tap
+binding, not a new runtime dependency. With Ribn at `4b12115`, a private tap
 captured F32 inputs immediately before `ffn_down` on the Warp prefill path:
 `qwen_decode_bench --gemv=warp --tokens=1 --prompt-tokens=73 --prefill-chunk=8`.
 The benchmark repeats the same five prompt tokens and keeps the final token
@@ -1896,7 +1896,7 @@ Local sources and logs: `benchmarks/results/qualification/qwen-mmvq-real/`;
 the captured F32 inputs remain on desktop.
 
 **Full-model MMVQ screen (2026-11-24).** On the same RTX 4090 and pinned
-Qwen GGUF, a disposable `fbb8c9a` test changed only eight-row IQ4_XS FFN
+Qwen GGUF, a disposable `018224f` test changed only eight-row IQ4_XS FFN
 `down` projection to the pinned `6050b467c` MMVQ shim. The shim used the same
 `GGML_CUDA_USE_GRAPHS` layout define as the linked library; a first build without
 it crashed in the GGML context destructor and is excluded from comparisons.
@@ -1940,7 +1940,7 @@ Reaudit native exports and score the **whole** visible stream against human
 aliases using SQuAD exact match and token F1; refuse to score an incomplete
 pair or unequal prompt-token counts. Counts do not attest input token IDs.
 
-The original pair (`65e6957` Ribn, `6050b467c` llama.cpp) completes 16/16 per
+The original pair (`ee6af69` Ribn, `6050b467c` llama.cpp) completes 16/16 per
 engine with matching reported prompt-token counts. Ribn loses on seven rows:
 7/16 exact match, mean F1 66.34%, and four length finishes, compared with
 11/16, 91.84%, and no length finishes for llama.cpp. A separate direct-facade
@@ -1953,13 +1953,13 @@ the spurious continuation.
 
 The GGUF declares token 248046 (`<|im_end|>`) as its single EOS and token
 248044 as BOS. The frozen publisher generation configuration lists both as
-EOS. `ce5fa0f` uses both only when the Qwen tokenizer declares those exact
+EOS. `d2251ba` uses both only when the Qwen tokenizer declares those exact
 control roles and has no explicit EOS list. It does not stop on arbitrary BOS,
 strip answer text, or change the numerical path. A host fixture failed before
 the fix and passes after, including the explicit-list and unrelated-BOS
 cases.
 
-The reverse-order rerun at `ce5fa0f` again completes 16/16 per engine. The
+The reverse-order rerun at `d2251ba` again completes 16/16 per engine. The
 llama.cpp texts are unchanged. Ribn matches 15/16 texts exactly, restores
 all seven previous losses and keeps one gain. It scores 12/16 exact match
 and 93.92% mean F1, with no length finishes. Both still report 3,155 input
@@ -1981,7 +1981,7 @@ selection, accepting only distinct passages not used by the pilot. Freeze the
 same raw completion format and greedy/EOS policy before launching either
 server. The trace hash is
 `0f6f7be5a34f7750cfbc4999025b6b2c2bd28e4eb7a1925884f46cb5cf37d55f`.
-Ribn (`d2fe2b2`) and llama.cpp (`6050b467c`) use the same hash-verified
+Ribn (`ad1c3bf`) and llama.cpp (`6050b467c`) use the same hash-verified
 GGUF and 1,536 positions per active slot. AIPerf 0.13.0 issues zero-offset
 backlogs at c1 and c4, with a 64-token cap and no warmup. Run order was
 Ribn c1, llama.cpp c1, llama.cpp c4, Ribn c4, on Fedora 44/RTX 4090.
@@ -2078,11 +2078,11 @@ Ranked device spans (sums of named kernels, not additive wall-time bounds):
   attention share needs its own scaling and common-history checks.
 
 A separate host regression found committed output could wait behind the next
-submit. `8245e3c` adds a bounded delivery opportunity before scheduling more
+submit. `5d05bc3` adds a bounded delivery opportunity before scheduling more
 work after a completion. The old worker fails the gated-next-submit test;
 the fixed host workspace passes 517 tests (standalone Metal excluded) and
 strict workspace/affected-feature Clippy. The pinned CUDA HTTP
-parity/disconnect/peer-progress gate also passes (1/1, 24.93 s) at `8245e3c`.
+parity/disconnect/peer-progress gate also passes (1/1, 24.93 s) at `5d05bc3`.
 The traces above use the old binary. Its untraced first-commit-to-first-SSE
 mark spans 6.1–8.3 ms; do not claim that entire interval as a gain or confuse
 this fix with the CUDA cost. Metal and post-fix throughput were not rerun.
@@ -2096,7 +2096,7 @@ bandwidth.
 
 #### Width-16 projection component screen
 
-At `8245e3c` on the same 4090, compile the unmodified IQ4_XS Warp projection
+At `5d05bc3` on the same 4090, compile the unmodified IQ4_XS Warp projection
 source with different input widths and output rows per warp. Use three real
 `ffn_down` tensors (layers 0, 16 and 47, K=17,408 by N=5,120) from the pinned
 GGUF. Join the two previously captured eight-row F32 matrices per layer
@@ -2124,7 +2124,7 @@ logs: `benchmarks/results/qualification/qwen-wide-projection/20261130T191330Z/`.
 
 #### Width-16 full-model projection gate
 
-`8fab060` adds a separately prepared same-sequence Warp lane. It uses one
+`c81f795` adds a separately prepared same-sequence Warp lane. It uses one
 output row per warp at width 16 for the eight existing quantized projection
 formats, without packing activations. Remainders use a qualified eight-token
 chunk if it fits, then scalar tokens. Decode stays at up to eight members,
@@ -2206,7 +2206,7 @@ and admission outcomes, not a competitive acceptance result. Ribn completed 23
 requests and returned nine HTTP 503s, all in the burst; llama.cpp completed all 32.
 The different accepted populations must not be hidden by successful-only summaries.
 
-**Inputs and policy.** Ribn uses unchanged production Rust at `ed3d426`, freshly built
+**Inputs and policy.** Ribn uses unchanged production Rust at `72ef026`, freshly built
 with Rust 1.98.0, release CUDA and an isolated target; its CLI SHA-256 is
 `2bfa194898ff5886144196d53d1c5fe3af699a30b52ea1d58036dd98e504362d`.
 The client adds only the native IPC-path control described in
@@ -2308,7 +2308,7 @@ an optimization promotion or completion of the first competitive milestone.
 ### Matched cross-engine decode baseline (2026-10-18)
 
 The first comparison against an incumbent on the same artifact, same client and same
-sampling. `llama-server` 0.4.1-dev (build 11138) and `ribn serve` at `ec47bc5` both served
+sampling. `llama-server` 0.4.1-dev (build 11138) and `ribn serve` at `a5fa342` both served
 the pinned Qwen3.8-27B UD-Q4_K_M GGUF (SHA-256 `322e194f...23482`), greedy, streaming
 `/v1/completions`, 16 requests of 32 output tokens, AIPerf 0.13.0 with identical
 manifests. Ribn ran `--context-length 512 --max-sequences 8`; llama.cpp ran `-c 4096 -np
@@ -2354,7 +2354,7 @@ step. That prefill was one submission regardless of the `--prefill-chunk` settin
 These scoped observations motivate prefill investigation; they neither separate all
 current endpoint costs nor establish the cause of the whole competitive gap.
 
-`ec47bc5` reduced decode host cost by normalizing each batched GDN q/k buffer in one launch instead of
+`a5fa342` reduced decode host cost by normalizing each batched GDN q/k buffer in one launch instead of
 two per member: decode host enqueue fell from 39.1 ms to 32.5 ms per eight-row step
 (-17%) and engine throughput rose from 91.2 to 94.7 tok/s. Device gates on that commit:
 `cuda_reference` 63/63, Qwen CUDA runtime 5/5, `cuda_http`, in-flight retirement, and the
@@ -2395,7 +2395,7 @@ late member's matrix with an undersized allocation and requires rejection withou
 mutation. The existing heterogeneous-capacity gate now uses one-token pages to exercise
 multiple table entries without rounding its exact-capacity cases.
 
-On 2026-10-18 at `b0c7c2a`, serialized qualification on the RTX 4090 (driver 615.71.09,
+On 2026-10-18 at `25bf108`, serialized qualification on the RTX 4090 (driver 615.71.09,
 CUDA toolkit 13.3) passed the isolated descriptor gate, all **64 CUDA reference tests**,
 all **five Qwen runtime tests**, all **six text-lifecycle tests** and the HTTP device
 gate. This includes NVRTC compilation, the changed capacity/page gate and in-flight
@@ -2406,7 +2406,7 @@ cost: the unfiltered run exited 15 after 636 seconds; the five-member-kernel-fil
 attempt was also interrupted. Neither is a pass, regardless of the tool's zero-error
 summary on termination. The cause of sanitizer overhead was not measured.
 
-On **2026-10-23**, a fresh release/locked build at `5bdad2a` passed the isolated
+On **2026-10-23**, a fresh release/locked build at `92b2a40` passed the isolated
 descriptor gate again on the RTX 4090, now driver **615.71.10** (previously 615.71.09),
 CUDA toolkit **13.3.73**, Compute Sanitizer **2026.2.1.0**, and Rust **1.98.0**.
 The normal run passed **1/1 in 34.31 s, exit 0**, without a missing-device skip.
@@ -2446,7 +2446,7 @@ c1 throughput regression, and at most 3% mixed throughput/TTFT-p95/ITL-p95 regre
 Only the c4 gain condition fails. These are experiment thresholds, not product SLOs.
 
 [Structured results](qwen-trace/2026-10-23-member-descriptor-ab.json) record a clean
-`8b7294f` worktree, pinned artifact/fixture, Rust 1.98.0 and fresh release/locked build
+`653091b` worktree, pinned artifact/fixture, Rust 1.98.0 and fresh release/locked build
 with `CARGO_BUILD_JOBS=2`. RTX 4090, driver 615.71.10, toolkit 13.3.73.
 One executable, archived by SHA-256 before execution, serves both modes.
 
@@ -2517,8 +2517,8 @@ with one replacement character when the facade flushes its terminal.
 
 ## Initial text HTTP qualification (2026-10-13)
 
-The [loopback text adapter](../docs/serving.md) at `5451cff`, with neutral request-default
-validation completed at `efbffdb`, retains the existing contiguous/full-reachable Qwen
+The [loopback text adapter](../docs/serving.md) at `6e9a153`, with neutral request-default
+validation completed at `3cf2137`, retains the existing contiguous/full-reachable Qwen
 path. Host TCP tests pass on macOS and Fedora: real HTTP parsing, tokenizer, facade and
 driver, with only device execution substituted. The trailing-byte disconnect test failed
 before the post-body EOF observer; ordinary Hyper disconnect coverage alone missed it.
@@ -2557,8 +2557,8 @@ Two **client compatibility smokes**, not matched performance comparisons, then p
 
 | Client | Conditions | Observed outcome |
 | --- | --- | --- |
-| AIPerf 0.13.0 at `5451cff` | Completion SSE, concurrency 1, four measured requests, one warmup, seed 42, 16→8 tokens, server usage | 4/4 completed; 64 input / 32 output tokens |
-| vLLM 0.31.0 `bench serve` at `efbffdb` | OpenAI completion SSE, random target 16→8, two measured requests, no execution warmup, concurrency 1, Poisson 1 RPS, seed 42 | 2/2 completed, zero failures; 31 input / 16 output tokens |
+| AIPerf 0.13.0 at `6e9a153` | Completion SSE, concurrency 1, four measured requests, one warmup, seed 42, 16→8 tokens, server usage | 4/4 completed; 64 input / 32 output tokens |
+| vLLM 0.31.0 `bench serve` at `3cf2137` | OpenAI completion SSE, random target 16→8, two measured requests, no execution warmup, concurrency 1, Poisson 1 RPS, seed 42 | 2/2 completed, zero failures; 31 input / 16 output tokens |
 
 Both use cached `Qwen/Qwen3.8-27B` tokenizer revision
 `1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0`, greedy decoding and enabled model stops.
@@ -2618,7 +2618,7 @@ long-context, failed-device-drain, physical-memory, latency or SLO-goodput quali
 ## Gemma endpoint client qualification (2026-10-21)
 
 The existing [endpoint runner](README.md#audited-endpoint-runner) now passes actual
-AIPerf 0.13.0 / Python 3.13.11 captures against the release Metal Gemma CLI at `ccf624f`
+AIPerf 0.13.0 / Python 3.13.11 captures against the release Metal Gemma CLI at `617c7dc`
 on the M3 Max and pinned BF16 package above. One owned server process served two
 sequential client runs and exited 0 on SIGTERM. Telemetry was disabled; unified-memory
 capacity and physical peaks were not measured.
@@ -2669,7 +2669,7 @@ delivery lease as one request-owned output state. Three defects were reproduced:
   chunk or at termination. The bound now applies after matching as well as inside the
   model codec; overflow remains request-local and a healthy peer still progresses.
 
-The initial updated facade tests ran against unchanged production source at `fbe43fc` in
+The initial updated facade tests ran against unchanged production source at `bead7dd` in
 an isolated worktree: six regressions failed, while the other 37 passed. A further assembly
 case failed before the bounded matcher workspace was included in aggregate overflow
 validation. The repaired facade passes all 43. The tests use actual GGUF/Gemma processors
@@ -2700,10 +2700,10 @@ output, premature decode or aggregate limit excess previously followed one or tw
 CPU decoder calls. Preparation now rejects those offers before any decoder call.
 Logical cursor, input and remaining output commit only after all rows succeed.
 
-The original cleanup policy in `7abb830` was overbroad. Its two retention tests required
+The original cleanup policy in `66f6b15` was overbroad. Its two retention tests required
 permanent ownership after a completed CPU error; those expectations did not establish a
 need for quarantine. Corrected tests instead require safe teardown without resuming the
-invalid continuation. Both fail against `7abb830`; the preflight and identity tests still
+invalid continuation. Both fail against `66f6b15`; the preflight and identity tests still
 pass there. This corrects the earlier characterization of all four as necessary regressions.
 
 Creation and completion now capture the same concrete backend model. CPU errors leave no
@@ -2782,7 +2782,7 @@ fault recovery, sampling quality or competitive serving acceptance.
 
 ### Current-source CUDA resource recheck (2026-11-11)
 
-At `653d026`, all **six** current release cases in `cuda_decoder`, `executor_cuda`
+At `a4e52e7`, all **six** current release cases in `cuda_decoder`, `executor_cuda`
 and `cuda_pressure` pass, serialized on the idle RTX 4090. Driver is 620.70.06,
 Toolkit 13.3.73, native cuBLAS 13.6.0.2 and Rust 1.98.0; cudarc stays 0.19.9.
 All nine package files match the pinned E4B manifest. The archived BF16 reference is
@@ -3132,14 +3132,14 @@ Its SHA-256 is `a8b1f42791a78e0e3a48cb7467dccef249d2dfa24c0fcf4d86c94fd47a37371d
 
 On RTX 4090, the earlier test compared the default all-width model-wide prefill
 with the serial 16/8/1 control and failed bit equality at the first chat row.
-The rerun at `303ea49` compares exact rows only with matched lane schedules;
+The rerun at `dbe9fa3` compares exact rows only with matched lane schedules;
 its default all-width archived-history path still has an independent greedy
 winner gate. No kernel or production selection changed. Four release tests
 passed in separate processes: archived winners and reordered paired histories,
 4K continuation and overrun rejection, all prefill-width workspace/progress
 and late-construction retirement, and partial-cache failure/cancellation reuse.
 Raw logs on the device host: `benchmarks/results/qualification/gemma4-cuda-recheck-20261126T001533Z/`.
-A second window at `5f80394` passed the ignored ordinary CUDA loader test:
+A second window at `52fbd77` passed the ignored ordinary CUDA loader test:
 four concurrent archived-history callers recovered after stream abandonment,
 and an overreach rejection left the next request healthy. A release `serve-gemma`
 loopback smoke passed model discovery and four concurrent greedy SSE requests
@@ -3147,7 +3147,7 @@ with matching content, length terminals, `[DONE]`, four TTFT observations and
 clean SIGTERM. Raw logs: `benchmarks/results/qualification/gemma4-cuda-loader-recheck-20261126T012810Z/`
 on desktop. Neither recheck measured competitive serving or ran CUDA sanitizers.
 
-At `3352081` on native Fedora 44/RTX 4090, both CUDA BF16 weight-storage
+At `29b5725` on native Fedora 44/RTX 4090, both CUDA BF16 weight-storage
 tests passed, including injected late-reader failure and retirement. The
 ordinary Gemma CUDA loader passed against the same hash-verified E4B package
 and archived BF16 chat reference. Four concurrent callers matched the
@@ -3160,7 +3160,7 @@ surfaces; neither requalifies the public CUDA CLI in this run. Log:
 
 ### State-only prefill Metal fallback (2026-10-30)
 
-The required state-only operation added at `448a3a0` omits the CPU readout, but
+The required state-only operation added at `bfff9b6` omits the CPU readout, but
 Metal still calls its existing full-head/readback path before acknowledging progress.
 A first local decoder observation passes its assertions but fails supervision on an
 unverifiable `vmmap` observer cookie. That scope stays closed and unqualified; its
@@ -3169,7 +3169,7 @@ planned executor stage never starts. No unchanged decoder retry follows.
 A fresh execution-only scope runs that never-started executor test using the exact
 previously built binary, SHA-256
 `0c507e10a30fdd144e05b92955262e34f3c4338e2ec8efc36c0854064bcb7428`.
-Source hashes still match `448a3a0`; no rebuild, kernel, precision or scheduler change
+Source hashes still match `bfff9b6`; no rebuild, kernel, precision or scheduler change
 is involved. On M3 Max/macOS 26.6.2 (25G83), native BF16 Metal execution through the
 real Engine processes the archived 18-token chat prompt with default 16-token chunks,
 returns all four archived greedy tokens and shuts down successfully. This exercises
@@ -3212,7 +3212,7 @@ short-c1 p95 last-content latency regression, unchanged cohort outputs/core usag
 lifecycle gates below. These are experiment criteria, not product SLOs.
 [Structured results](qwen-trace/2026-10-16-heterogeneous-decode.json) retain the source
 patch/binary identities, all run results, numerical scope and native dispatch counts.
-The control is the retained `bf76a6a` release CLI; candidate and control ran on the same
+The control is the retained `43c5f9b` release CLI; candidate and control ran on the same
 RTX 4090 with three alternating-order A/B, B/A, A/B repeats of the
 [previous endpoint cohort](#first-equal-artifact-endpoint-diagnostic-2026-10-16).
 
@@ -3324,7 +3324,7 @@ cargo test --release -p engine-nvidia --features cuda --test cuda_reference --lo
 Three alternating-order A/B repeats (`control`, `candidate`, `control` order) of the
 [previous endpoint cohort](#first-equal-artifact-endpoint-diagnostic-2026-10-16): AIPerf
 0.13.0, seed 42, greedy with EOS, 32-token cap, 16 profiling requests plus two warmups per
-arm. The control is the retained `d1af02a` release CLI; only the candidate requested the
+arm. The control is the retained `67185d3` release CLI; only the candidate requested the
 new selection. [Structured results](qwen-trace/2026-10-17-sampled-final-prefill.json) retain
 source and binary identities, all 18 run summaries and the promotion criteria.
 
@@ -3354,7 +3354,7 @@ its own gate.
 
 ## First equal-artifact endpoint diagnostic (2026-10-16)
 
-Ribn `dc4aed0` and llama.cpp `4e416ee7308dd6b581796f1a6241276cd5982691`
+Ribn `7d99af9` and llama.cpp `4e416ee7308dd6b581796f1a6241276cd5982691`
 (`0.4.1-dev`, build 11138) served the exact pinned GGUF on the RTX 4090. The host was
 an i9-13900KF, 33,377,128,448 bytes RAM, Fedora kernel 7.2.10-200.fc44.x86_64,
 driver 615.71.09 (CUDA UMD 13.4 reported). The default installed nvcc is 13.3.73;
@@ -3427,7 +3427,7 @@ this evidence does not justify prefix caching, a language migration or a schedul
 
 ## Audit boundary repairs (2026-10-15)
 
-Production checkpoint `f8c69c3` repairs four boundaries without changing model arithmetic:
+Production checkpoint `5f61255` repairs four boundaries without changing model arithmetic:
 
 - Preprocessing queue insertion and final-worker closure/drain share one authority.
   The deterministic real-pool regression failed on the original interleaving (exit 101)
@@ -3486,7 +3486,7 @@ earlier performance measurements remain historical.
 
 ## Compatible decode subgroup candidate
 
-Device gates passed on 2026-10-07 for production `c0c0242`, RTX 4090/driver 615.71.09,
+Device gates passed on 2026-10-07 for production `ea9e5bf`, RTX 4090/driver 615.71.09,
 Rust 1.98.0 and the same pinned artifact/reference as the mixed-arrival gate. The
 updated test source is committed with this evidence; production arithmetic is unchanged.
 Run serially with `RIBN_GROUPED_DECODE=1`, `RIBN_MODEL` and `RIBN_REFERENCE`:
@@ -3569,7 +3569,7 @@ Raw ledgers, commands, artifact pins and audits are retained under
 
 ## Wider offers without wider CUDA forwards
 
-**Do not promote the offer-only change.** The detached probe at `cf8e0a3`
+**Do not promote the offer-only change.** The detached probe at `1e495b8`
 changes the 16-token prefill offer to at most 128 tokens only when one
 prefill is queued and no earlier row, including decode, was offered in that
 step. Decode-first order, the mixed cap and the 128-token aggregate budget

@@ -36,7 +36,7 @@ and recovery checks; all 24 train offers at 300 ms met both deadlines.
 
 ### Paired SQuAD extraction
 
-Compare `ec88498` (32-token chunks) with `c44ea5a` (256) on the same
+Compare `ec3d3c9` (32-token chunks) with `0b77a4a` (256) on the same
 RTX 4090 and packed pair. Start a fresh one-lane server on port 18080
 for each build, current first, then run against a local SQuAD v1.1 dev
 file. Keep the JSONL to compare question IDs, lengths and individual scores.
@@ -262,7 +262,7 @@ and reads one selected expert at a time. It is not a general GGUF loader or
 a substitute for the full payload hashes. The 911 offsets and lengths matched
 `gguf==0.19.0` on the pinned public header.
 
-The earlier CPU check at `965c848` used bounded public ranges for nine
+The earlier CPU check at `ed40ccc` used bounded public ranges for nine
 complete matrices. It tested the file encodings before the execution-time
 conversions below, not the current replay arithmetic:
 block 0 Q5_K QKV+gate, Q8_0 beta+alpha and output; block 3 Q8_0 query+gate,
@@ -593,7 +593,7 @@ selects `wgemm_q8_kernel<ExpertFormat::q4_k>` after `quantize_q8_kernel` in
 FP32 block scales), whereas decode `down.cu` consumes BF16 activations
 directly.
 
-**Checkpoint verification passed at `3141a46`.** On a fresh paired RTX 4090
+**Checkpoint verification passed at `3c18397`.** On a fresh paired RTX 4090
 capture with both shard hashes verified, `Expert::prefill_routed_down`
 recomputed all 16,384 values across eight expert rows exactly from the
 captured activations and shard weights. Reducing those computed rows with
@@ -807,8 +807,8 @@ first branch mismatch without substitutions was at GDN layer 1, position 2
 | FP32 | GDN | 37 | 0.00441 | 0.00768 | 0.00879 | 0.01558 |
 | FP32 | Attention | 51 | 0.01562 | 0.00908 | 0.01265 | 0.02706 |
 | Either | Both | 0 | 0 | 0 | 0.00743 | 0.01225 |
-| BF16 only (`014255d`) | None | 47 | 0.02513 | 0.01139 | 0.04569 | 0.04081 |
-| BF16 only (`014255d`) | GDN | 4 | 0.001016 | 0.001167 | 0.00887 | 0.01172 |
+| BF16 only (`d3f6818`) | None | 47 | 0.02513 | 0.01139 | 0.04569 | 0.04081 |
+| BF16 only (`d3f6818`) | GDN | 4 | 0.001016 | 0.001167 | 0.00887 | 0.01172 |
 
 Restoring both projections keeps all prompt branches exact. Before replacing
 those outputs, 1,892 GDN values differed across 12/120 rows. Attention
@@ -816,7 +816,7 @@ differed in 44,195 values across 30/40 rows with FP32 weights, versus 320
 values in one row with BF16 weights. With GDN restored, the latter first
 diverged at layer 27, position 2 and changed expert selection at layer 32.
 
-The `prefill_bf16_pv_controls` experiment at `014255d` rounded only the
+The `prefill_bf16_pv_controls` experiment at `d3f6818` rounded only the
 unnormalized numerator weights. It missed KL < 0.001 even at prefill with
 GDN restored. The four-token control below replaces that approximation.
 
@@ -1066,7 +1066,7 @@ ten-token example above. This uses more CPU parallelism, not faster GPU
 kernels. Each dot keeps its original accumulation order. Both the 32+32
 and one-shot 64-row checks still matched every mixed row and logit.
 
-Build the release example at `2b2d7c8` and with the indexed Rayon row
+Build the release example at `984435b` and with the indexed Rayon row
 collection, using the same shards and probes. Run the executable directly
 with `10 760 6511 314 9338 369`, leaving `RAYON_NUM_THREADS` unset.
 Time process launch through exit, including loading, prefill, nine decode
@@ -1102,7 +1102,7 @@ table rows and selected experts remain on demand. This moves 750 matrix
 reads (1.65 GB requested) per forward call to model loading; it does not
 remove the 960 routed reads per decode step.
 
-Repeat the ten-token timing above against `e9758fc` on the same host.
+Repeat the ten-token timing above against `631af5b` on the same host.
 Three interleaved release runs per version produced identical IDs. Median
 process time fell **from 27.15 to 19.92 s** (ranges 24.66–31.39 and
 19.84–20.66 s). Median Linux peak RSS from `wait4` rose from 0.51 to
@@ -1131,7 +1131,7 @@ normalization still have separate values for all 32 heads. The recurrence
 and output gate together now issue four calls per layer instead of 129.
 Prefill batches query and key inverse norms across each 32-row tile.
 
-Compare release builds against `49dee9c` with the resident-weight timing
+Compare release builds against `baddf4f` with the resident-weight timing
 procedure above. All runs returned the same ten IDs. Three interleaved
 process runs per version took 19.92, 20.05, 22.66 s before and 19.68,
 19.55, 19.50 s after. The median improvement was only **2.5%** for the
@@ -1153,7 +1153,7 @@ not establish native GPU serving performance.
 
 ### Routed expert reuse
 
-At `f686fde`, trace each successful `Shard::expert(layer, Some(id))` in
+At `5568eb0`, trace each successful `Shard::expert(layer, Some(id))` in
 `Sequence::forward` with its token position and elapsed time. Use the
 capture-free example above, output limit 16, and the following raw prompts:
 
@@ -1879,7 +1879,7 @@ Trial zero warms the endpoint; retain it separately. TTFT starts before
 the POST and ends at the first nonempty piece. Decode rate uses the nine
 intervals between the first and last pieces. Elapsed time includes `[DONE]`.
 
-Ribn `1f6bd76`, release CUDA, RTX 4090, driver 620.85.02, 2026-12-16:
+Ribn `6cba746`, release CUDA, RTX 4090, driver 620.85.02, 2026-12-16:
 
 | Metric | Median, ten warm trials | Range |
 | --- | ---: | ---: |
@@ -1945,7 +1945,7 @@ evidence about the cause. No reference pressure or cancellation run yet.
 On 2026-12-18 UTC, run the [short control](#short-endpoint-control)
 without recovery in four fresh processes, serially in table order on
 the same RTX 4090 (620.85.02). Use the pinned llama.cpp command above
-and Ribn `6080880` release CUDA with `--max-requests 3 --max-concurrency 1`.
+and Ribn `baeb6e2` release CUDA with `--max-requests 3 --max-concurrency 1`.
 Both load the same UD-IQ4_XS shards. Context and KV differ: 256 and
 FP16 for llama.cpp, 2,048 and FP8 for Ribn. First TTFT starts after
 readiness; the last three columns are medians of trials 1–10 per process.
@@ -1977,7 +1977,7 @@ long, four useful, with a 37.54 ms peer gap. Two lanes completed 21/24,
 four long, 17 useful, with a 278.83 ms gap. Different admitted mixes
 and a missed 250 ms gap limit preclude changing the default.
 
-**Why test Q8 output?** At `5df8d0c` the same [event probes](#packed-gdn-input-projection)
+**Why test Q8 output?** At `43a531d` the same [event probes](#packed-gdn-input-projection)
 measured a median 9.55 ms per decode step across the 40 attention output
 projections. The [output kernel](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 assigns one thread per output, with four FP32 chains over 128 Q8 groups.
@@ -1988,7 +1988,7 @@ not a trace of the competing server.
 
 #### Natural prompt comparison
 
-On 2026-12-18 UTC, compare Ribn `21a54bf` with the [pinned llama.cpp
+On 2026-12-18 UTC, compare Ribn `bbe186d` with the [pinned llama.cpp
 server](#llamacpp-reference-with-different-kv-precision) in the same
 [four-process order](#fresh-short-http-comparison) on the RTX 4090.
 Run `python3 -B benchmarks/qwen4_endpoint.py --natural` against each
@@ -2043,7 +2043,7 @@ Seppia v0.7.0 returned 404 for `/v1/completions`. Compare both engines
 on `/v1/chat/completions` instead. These are **not** the raw llama.cpp
 prompts above. Use the same RTX 4090, two UD-IQ4_XS shards, host embeddings,
 2,048-token context, FP8 KV, no drafter, one request at a time and a fresh
-loopback port per process. Ribn `ada8435` used the release CUDA CLI with
+loopback port per process. Ribn `b869d26` used the release CUDA CLI with
 `--max-requests 3 --max-concurrency 1`. Seppia executable SHA-256:
 `ea7c94f318fca2075ed8168668eab1c48d0e05151d6828006b43624f5d4c714f`.
 
@@ -2095,7 +2095,7 @@ stride precludes assuming aligned 32-bit weight loads. Keep the short
 path's two pairwise reductions and the long path's left-to-right fold,
 then round once to BF16 before updating the four residual branches.
 
-On the same 4090, compare with `c642008` using the [isolated replay and
+On the same 4090, compare with `2215857` using the [isolated replay and
 numerical gate](#packed-gdn-input-projection). For each split setting,
 the original and new kernels matched all 65,536 BF16 projection and
 262,144 updated state elements on 32 synthetic rows. The 18-prompt run
@@ -2127,13 +2127,13 @@ Repeat under varied arrival timing before considering a default change.
 
 #### Packed Q8 shared expert
 
-The [event probes](#packed-gdn-input-projection) at `5df8d0c` distinguished
+The [event probes](#packed-gdn-input-projection) at `43a531d` distinguished
 two gate/up launches. The [shared expert](../crates/ribn-cuda/src/qwen4/routed/moe.rs)
 took 9.39 ms per decode step versus 1.83 ms for the eight routed experts
 combined across layers. At 32 rows the order reversed: 9.29 versus
 51.76 ms. These are historical medians, not post-change attribution.
 
-Compare with `ea2d250` using the same [numerical, isolated and HTTP
+Compare with `995a0fa` using the same [numerical, isolated and HTTP
 controls](#packed-q8-attention-output). Only the shared gate/up schedule
 changes. Decode and short prefill use a warp per output: eight quartets
 compute eight independent split totals, then add them in order before
@@ -2171,7 +2171,7 @@ This identifies a material native execution cost, not the cause of the
 entire difference from llama.cpp. The experiment was not shipped as-is;
 see the [production qualification](#width-one-projection-qualification).
 
-Ribn `d44bc16`, release CUDA, RTX 4090, driver 620.85.02, CUDA 13.4.
+Ribn `4fa46b7`, release CUDA, RTX 4090, driver 620.85.02, CUDA 13.4.
 Repeat the [short control](#short-endpoint-control) without recovery.
 Each row is a separate process in run order, one warmup then ten measured
 requests. All 44 requests passed the piece, usage and finish checks.
@@ -2264,7 +2264,7 @@ Repeat the [short endpoint control](#short-endpoint-control) with
 toolkit as the attribution run. Each fresh process served one first request
 and ten warm trials. All passed the output checks.
 
-| Metric | Baseline `2a18085` | Dedicated decode kernel |
+| Metric | Baseline `72e3b77` | Dedicated decode kernel |
 | --- | ---: | ---: |
 | First request TTFT / elapsed (ms) | 144.83 / 881.54 | 141.61 / 533.50 |
 | Warm median TTFT (ms) | 118.19 | 118.34 |
@@ -2368,7 +2368,7 @@ positions were (4, 0), (1, 5), (6, 2), reversing order between calls. All
 248,320 FP32 scores per row matched byte for byte. Queued reset, greedy
 generation and the default engine gate also passed.
 
-At `d5f6d78` the [scheduler test](../crates/ribn-cli/tests/qwen4_engine.rs) started A and B
+At `034ef06` the [scheduler test](../crates/ribn-cli/tests/qwen4_engine.rs) started A and B
 with five and nine tokens. After their first paired decode it cancelled A.
 B moved to row zero, keeping grant one. C took grant zero for a 40-token
 prompt, initially without emitting. The [mixed-load regression](#mixed-load-and-chunk-stability)
@@ -2405,7 +2405,7 @@ capacity, physical reclamation or a matched throughput ranking.
 
 ### Mixed load and chunk stability
 
-**A peer must not change the prompt split.** At `d5f6d78`, an isolated
+**A peer must not change the prompt split.** At `034ef06`, an isolated
 64-token fixture produced token 6 (apostrophe). In the two-lane run all
 18 admitted copies of that fixture returned a space. A decode consumed
 one of 32 step tokens and the scheduler shortened prefill chunks to fit.
@@ -2553,7 +2553,7 @@ these different admitted mixes.
 
 #### Packed GDN input projection
 
-At `5df8d0c`, adjacent CUDA events around [block launches](../crates/ribn-cuda/src/qwen4/block.rs)
+At `43a531d`, adjacent CUDA events around [block launches](../crates/ribn-cuda/src/qwen4/block.rs)
 attributed 195.71 ms of a 399.62 ms 32-row step to the 30 GDN input
 projections combined. The next largest named interval was routed gate/up
 at 51.76 ms. Record on the execution stream, read after the existing
@@ -2604,7 +2604,7 @@ These runs do not establish HTTP goodput or a competitive ranking.
 
 #### Short-batch branch projection
 
-At `4d5d5c7`, repeat the [isolated replay](#packed-gdn-input-projection)
+At `3b2f6af`, repeat the [isolated replay](#packed-gdn-input-projection)
 with and without adjacent CUDA events. Median runner times for 1, 5 and
 32 rows were 20.26, 82.97 and 211.15 ms without probes versus 24.03,
 87.28 and 215.05 ms with probes. Use the instrumented intervals to
@@ -2659,7 +2659,7 @@ The earlier llama.cpp control was not rerun.
 
 #### Packed Q6 branch mixing
 
-Compare with `ccf6555` on the same 4090. In the [block mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh),
+Compare with `9308007` on the same 4090. In the [block mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh),
 four lanes compute four independent gates per channel and sum the
 products pairwise before BF16 rounding. The mixer and vocabulary
 projection share Q6_K unpacking. Subtract 32 independently in each
@@ -2717,7 +2717,7 @@ elapsed. The previous llama.cpp short reference was not rerun.
 
 #### Packed IQ4_XS expert projections
 
-Compare with `4ef4ef4` on the same RTX 4090. The [routed gate/up
+Compare with `c260f21` on the same RTX 4090. The [routed gate/up
 kernels](../crates/ribn-cuda/kernels/qwen4.cuh) decode four IQ4_XS
 indices at once. Two byte permutations select from the lower and upper
 halves of the signed level table. Bit 3 of each index chooses the result
@@ -2758,7 +2758,7 @@ synthetic long prompt still rules out ranking that workload.
 
 #### Eight-row GDN input tiles
 
-At `76676be` the [Q5_K input projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+At `b192946` the [Q5_K input projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 unpacked the same weights for every row. Compare one, two, four and
 eight independent rows per quartet of lanes on the same RTX 4090.
 Keep each row's original integer dots, FP16 scale rounding, FMA chains
@@ -2805,7 +2805,7 @@ remains about 6.7× faster to first text; it was not rerun here.
 
 #### Parallel Q8 branch reduction
 
-At `bc5a2bb` the [unsplit branch projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+At `ba0e911` the [unsplit branch projection](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 had only 260 outputs per row. Compare two approaches on the same
 RTX 4090: share packed weights across rows, or parallelize each
 32-element signed integer dot. Both keep four FP32 chains per output
@@ -2847,7 +2847,7 @@ one-lane sweep. All pieces matched. Warm TTFT medians were 37.20 / 37.29,
 
 #### Packed Q8 attention and rates
 
-Repeat the [isolated replay](#packed-gdn-input-projection) at `f18f982`
+Repeat the [isolated replay](#packed-gdn-input-projection) at `2a53964`
 with and without the adjacent CUDA events. Times are medians in ms per
 step on the same RTX 4090. The probes add several milliseconds, so use
 the intervals to select experiments, not as predicted speedups.
@@ -2899,7 +2899,7 @@ llama.cpp reference was not rerun.
 
 #### Paired Q4_K prefill down
 
-At `f575023`, replacing scalar integer dots and sums with signed DP4A
+At `43f6e01`, replacing scalar integer dots and sums with signed DP4A
 alone barely moved the 32-row runner (95.01 to 94.09 ms). Adjacent
 groups use opposite nibbles of the same 32 bytes. The [prefill kernel](../crates/ribn-cuda/kernels/qwen4.cuh)
 now reads them together and uses four lanes per output. Only integer
@@ -2935,7 +2935,7 @@ reference was not rerun.
 
 #### Wider packed prefill
 
-At `753c19e`, test the chunk-size hypothesis from the [Seppia chat
+At `21e6ba2`, test the chunk-size hypothesis from the [Seppia chat
 comparison](#seppia-chat-comparison) without changing the serving default.
 In disposable release builds set the runner's fixed `CHUNK` to 32, 64,
 128 or 256 and lift only the packed MoE and routed workspace row guards
@@ -3003,7 +3003,7 @@ tokens/s. Neither external engine was rerun.
 
 #### Q8 tensor-core prefill
 
-At `8ea94ea`, repeat the [event probe](#packed-q8-attention-and-rates).
+At `7086abd`, repeat the [event probe](#packed-q8-attention-and-rates).
 The 32-row runner took 69.32 ms without events and 73.36 ms with them.
 Branch mixing accounted for 12.68 ms, the common GDN/attention output
 projection 10.83 ms, GDN input 8.53 ms, routed gate/up 7.87 ms, dense
@@ -3054,7 +3054,7 @@ tokens/s. External references were not rerun.
 
 #### Q6 tensor-core mixing
 
-At `ccd65da`, compare the [branch mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh)
+At `6440c1f`, compare the [branch mixer](../crates/ribn-cuda/kernels/qwen4_block.cuh)
 with two ways of reusing Q6_K weights. Either unpack once per thread
 for several tokens, or let a warp multiply 16 tokens by eight branches
 (two channels). The latter needs two signed INT8 `m16n8k16` operations
@@ -3100,7 +3100,7 @@ The earlier external references were not rerun.
 
 #### Q5_K tensor-core input
 
-At `7cd0610`, compare the [eight-row GDN tile](#eight-row-gdn-input-tiles)
+At `eb35cf6`, compare the [eight-row GDN tile](#eight-row-gdn-input-tiles)
 against two orientations of signed INT8 MMA. For the Q5_K minimum
 correction, either sum each Q8 group using DP4A and shuffles or
 multiply the same activation fragment by packed ones. Both keep the
@@ -3154,9 +3154,9 @@ engines were not rerun.
 
 #### History-only prompt chunks
 
-At `587d88e`, repeat the [isolated replay](#packed-gdn-input-projection)
+At `080fcd4`, repeat the [isolated replay](#packed-gdn-input-projection)
 on the RTX 4090 with fresh processes in previous/current/current/previous
-order (previous: `caf18d0`). Single-row runner medians were 10.02, 10.60,
+order (previous: `ac763e8`). Single-row runner medians were 10.02, 10.60,
 10.63 and 10.61 ms. The first pair reproduced the earlier slowdown but
 the reverse pair did not. The 32-row medians were 44.12, 40.40, 40.36
 and 44.26 ms. Do not infer a stable decode regression from one pair.
@@ -3201,7 +3201,7 @@ External engines were not rerun.
 
 #### Grouped expert prefill
 
-At `bd7448e`, capture the 256 byte IDs immediately after router selection
+At `dc17379`, capture the 256 byte IDs immediately after router selection
 on each full 32-row chunk. Exclude instrumented runs from latency results.
 Check eight distinct IDs per token and layer order: 39 routing layers on
 intermediate chunks, 40 on emitting chunks. For each layer count routes
@@ -3304,7 +3304,7 @@ at width one and 4.601 to 2.776 ms at 32. Preparing all 30 already
 device-resident inputs took 1.19 ms excluding upload. All BF16 outputs
 matched at widths 1–33.
 
-Against `5a86955`, the 32-row replay median fell from 35.93 to 33.44 ms
+Against `7915f60`, the 32-row replay median fell from 35.93 to 33.44 ms
 and single-row from 10.63 to 9.72 ms. Repeat the [grouped expert](#grouped-expert-prefill)
 controls and four-process HTTP comparison. Warm medians in milliseconds
 except rates:
@@ -3405,7 +3405,7 @@ not tested in this comparison.
 
 #### Expert reuse across 64 rows
 
-At `e4346eb` only 32-row prefill uses the [grouped path](../crates/ribn-cuda/src/qwen4/routed.rs).
+At `1a7599c` only 32-row prefill uses the [grouped path](../crates/ribn-cuda/src/qwen4/routed.rs).
 To isolate the effect of grouping width, hold the 512 selected IDs fixed
 per layer. Count each expert separately in two halves, then across all
 64 tokens. Take groups of eight followed by one group for a remainder
@@ -3433,7 +3433,7 @@ Check rank outputs and wide logits before timing uninstrumented runs.
 
 #### Native wide expert routes
 
-At `a030f31` on the RTX 4090, repeat the same prompts in a disposable
+At `d49adc3` on the RTX 4090, repeat the same prompts in a disposable
 one-lane packed build with `CHUNK = 64`. Capture the BF16 MoE inputs,
 eight selected IDs and FP32 mixing weights per token after router
 selection, before direct dispatch. Check finite inputs, distinct IDs per
@@ -3460,7 +3460,7 @@ reuse well but cannot substitute for wide inputs in a correctness test.
 
 #### Wide grouped dispatch
 
-On the same RTX 4090, use `4ff0a41` with experimental `CHUNK = 64`.
+On the same RTX 4090, use `aefb7ca` with experimental `CHUNK = 64`.
 Compare direct execution with two variants of `q4_route_plan`: one
 512-thread block comparing each slot against either its own 256-slot
 half (split) or all 512 slots (whole). Both share job counters across
@@ -3498,7 +3498,7 @@ but did not improve TTFT. This does not isolate planner cost or qualify
 
 #### Split grouping under overlap
 
-At `112066e`, repeat the RTX 4090 release HTTP diagnostic with the default
+At `27a3dc8`, repeat the RTX 4090 release HTTP diagnostic with the default
 32-row runner (N) and a disposable build changing only `CHUNK` to 64 (W).
 Start fresh processes in lane order N1 W1 W2 N2 N2 W2 W1 N1. Warm each
 with isolated `peer` and `long`, then run five `matched_replay.http`
@@ -3527,7 +3527,7 @@ across widths, so this is not an equivalent-output speedup. Keep the
 
 #### Fixed-history width sensitivity
 
-At `8d32922` on the RTX 4090, feed `qwen4_mixed.LONG` to a fresh dense
+At `49d98e5` on the RTX 4090, feed `qwen4_mixed.LONG` to a fresh dense
 `DecoderState` per schedule. Use `enqueue_prefix` except on the last
 chunk, then `enqueue` and copy all 248,320 FP32 logits at position 63.
 No generated token enters any history. With 64-row workspace, the 32+32
@@ -3564,7 +3564,7 @@ fixture or attribute all chunk sensitivity to FP8.
 
 #### Natural answers across widths
 
-At `c22d375`, compare one-lane RTX 4090 release servers at 32 and 64 rows
+At `822a13d`, compare one-lane RTX 4090 release servers at 32 and 64 rows
 on the same packed shards. Use [`chat`](qwen4_chat.py) with reasoning off,
 temperature zero and a 96-token cap. Split each [fixture](qwen4_natural.json)
 at `\n\nQuestion: `, dropping the `\nAnswer:` suffix and everything after it.
@@ -3603,7 +3603,7 @@ quality equivalence or justify changing serving width.
 
 #### Wide HTTP pressure recovery
 
-At `bc14bc8` repeat the [overlap comparison](#split-grouping-under-overlap)
+At `3790059` repeat the [overlap comparison](#split-grouping-under-overlap)
 with the same server order, isolated warmups, width-specific answer checks
 and three request slots. In a disposable client set `qwen4_mixed.TRANSITIONS[:]`
 to peer, long, cancel, survivor and replacement at 0, 50, 600, 630 and

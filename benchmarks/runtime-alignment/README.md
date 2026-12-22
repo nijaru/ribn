@@ -1,6 +1,6 @@
 # Host runtime and delivery cost
 
-## AR preparation relative to `71c326f`
+## AR preparation relative to `7336306`
 
 Apple M3 Max, macOS 26.6.2 (25G83), Rust 1.98.0, release mode. Same
 `host_overhead` immediate executor and 128 warmup/10,000 measured iterations per
@@ -20,7 +20,7 @@ The unchanged full-range path returns `BatchPreparation::Ready` without a row-re
 allocation. The measured differences are within 0.8%, with timer quantization and
 run-order uncertainty. This does **not** establish zero overhead or serving performance:
 there is no model/device work, growth allocation, resource pressure or owned driver in
-these timings. Subsequent [bounded Qwen/reference and HTTP gates](../runtime-contract.md#device-re-execution-2026-10-16-dc4aed0)
+these timings. Subsequent [bounded Qwen/reference and HTTP gates](../runtime-contract.md#device-re-execution-2026-10-16-7d99af9)
 passed on device. Injected preparation/readiness interleavings remain host evidence,
 and physical growth is not implemented or qualified.
 
@@ -28,7 +28,7 @@ and physical growth is not implemented or qualified.
 cargo run --release -p ribn --example host_overhead --locked
 ```
 
-## Owned token driver (`7005fad`)
+## Owned token driver (`c0ce2fa`)
 
 Measured 2026-09-14 on Apple M3 Max, macOS 26.6.2 (25G83), Rust 1.98.0, release
 mode. Same immediate executor, one input token and 512 generated tokens per request,
@@ -58,7 +58,7 @@ claim of faster execution follows from the async interface.
 cargo run --release -p ribn --example host_overhead --locked -- --driver
 ```
 
-## Owned text facade over CUDA (`d61b62c`)
+## Owned text facade over CUDA (`b3c6ef8`)
 
 Measured 2026-09-15 on the idle RTX 4090, Fedora, Rust 1.98.0, release mode, pinned
 artifact SHA-256 `322e194f…23482`, concurrency 1. Five independently loaded direct/handle
@@ -106,7 +106,7 @@ claim follows from it.
 This is a synthetic CPU scheduling/completion/event benchmark, not model
 inference and not hardware qualification. Both versions use the same immediate
 mock and include its result-vector allocation. The baseline is the code at
-`47878859` (exported through snapshot `a926e181`); the candidate is the ground-up
+`1e725ed8` (exported through snapshot `1be4c585`); the candidate is the ground-up
 alignment in this change. Rust 1.98.0, release mode, shared Linux x86-64 sandbox.
 Three alternating runs per version, each with 128 warmup and 10,000 measured
 iterations. Raw CSVs are beside this note.

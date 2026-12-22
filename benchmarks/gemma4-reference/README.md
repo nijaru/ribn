@@ -735,7 +735,7 @@ readers after package drop/path replacement. These checks do not qualify executi
 
 ## Native BF16 device weight gate
 
-At `1d4a7fb`, the model-owned CUDA loader materialized all **665 active parameters**
+At `9401e9a`, the model-owned CUDA loader materialized all **665 active parameters**
 without F32 conversion or a second output-head allocation. On the same RTX 4090,
 two complete load/readback/unload runs matched every parameter's shape, dtype,
 encoded length and SHA256 against the independently audited source. Readback compared
@@ -788,12 +788,12 @@ retains every accessed allocation and the handle until an acknowledged drain.
 CUDA's per-thread default pseudo-stream is rejected because these owners/errors can
 move between threads. This is an execution building block, not a Gemma decoder.
 
-At `53c8aed` on 2026-10-19, the shared-allocation/access-owner refactor and linear
+At `a93547a` on 2026-10-19, the shared-allocation/access-owner refactor and linear
 operations passed all six device tests on the RTX 4090 (driver 615.71.09), both
 normally and under unfiltered Compute Sanitizer memcheck, with zero reported errors:
 one storage test, two model-weight tests, two linear tests and one logical-binding
 test. These rerun the weight byte/readback/unload and partial-source cleanup protection
-rather than inheriting it from the earlier `1d4a7fb` result.
+rather than inheriting it from the earlier `9401e9a` result.
 
 Two fresh real-package diagnostics also matched every byte, shape, dtype and source
 SHA256 for all 665 parameters against the independent host audit. Both explicit
@@ -921,7 +921,7 @@ NVRTC 13.3.33) passed twelve storage/weight/linear/binding/RMS/rotary/factor cas
 across nine device binaries normally and under nine unfiltered memcheck binaries with
 zero reported errors. The stock fixture recorded 580/2370/346/1259 single-rounding
 mismatches for E4B and 12/39/7/13 for the alternate geometry, so exact comparison is
-not vacuous. The two 665-parameter readback/unload probes requalified at `309ac25`
+not vacuous. The two 665-parameter readback/unload probes requalified at `8174005`
 remain valid because weight storage and allocation are unchanged. Linux workspace
 tests (354) and Python tests (25) passed.
 
@@ -964,7 +964,7 @@ On 2026-10-20 the RTX 4090 (driver 615.71.10, toolkit 13.3) passed both device t
 normally and under memcheck with zero reported errors; racecheck and synccheck were
 clean for the component. Worst GELU bound usage was 1/64; the soft-capped logits
 matched all 262,144 archived encodings exactly. This qualifies the remaining
-elementwise layer math at `24f1ac2`, not attention, MLP projections, a decoder,
+elementwise layer math at `c3652d1`, not attention, MLP projections, a decoder,
 mixed-KV lifetime or performance.
 
 ## Native BF16 attention component gate
@@ -999,7 +999,7 @@ RIBN_GEMMA_ATTENTION=/path/to/attention/corpus \
 
 On 2026-10-20 the RTX 4090 (driver 615.71.10, toolkit 13.3) passed both device tests
 normally and under memcheck with zero reported errors; racecheck and synccheck were
-clean for the component. This qualifies the attention component at `7a8293e`, not KV
+clean for the component. This qualifies the attention component at `5c9b1bc`, not KV
 cache ownership, decoder wiring, donor-span lifetime, prefill/softmax performance or a
 full forward pass. The serial per-head softmax and three-pass key traversal are
 correctness choices, not optimized execution.
@@ -1029,8 +1029,8 @@ RIBN_GEMMA_PACKAGE=/path/to/package RIBN_GEMMA_REFERENCE=/path/to/reference.json
   cargo test --release -p engine-gemma4 --features cuda --test cuda_decoder --locked -- --ignored --test-threads=1
 ```
 
-At `88b5da5` this establishes executable CUDA Gemma arithmetic end to end. At
-`6bfdf87` the same decoder is bound to `Gemma4Executor`, the text facade and the
+At `f046849` this establishes executable CUDA Gemma arithmetic end to end. At
+`31993a3` the same decoder is bound to `Gemma4Executor`, the text facade and the
 `ribn run-gemma` CLI: the executor and text-path tests reproduce the archived chat
 tokens (text path 9.24 s including load), and the CLI streams coherent text on the
 4090. This still does not qualify sampling, eviction, mixed-width cache lifetime,
@@ -1039,7 +1039,7 @@ separately below.
 
 ## Device-side K/V append
 
-At `a8e5d23` (2026-10-20), `CudaBf16Matrix::copy_rows_from` replaces the decoder's K/V D2H/H2D
+At `4ac73e4` (2026-10-20), `CudaBf16Matrix::copy_rows_from` replaces the decoder's K/V D2H/H2D
 round trip with a same-stream device copy. It preserves encodings without arithmetic,
 retains both allocations and their charges before possible enqueue, and drains before
 returning success. Failed enqueue/completion retains the existing retry/quarantine
@@ -1098,8 +1098,8 @@ cargo test --release -p engine-gemma4 --features cuda --locked \
 
 ## CUDA prompt-head and upload cleanup
 
-The cleanup at `2ae340f` (2026-10-20) removes host-orchestration waste without changing
-kernels or physical batching. A temporary timer at `3c60043` measured about **16 ms**
+The cleanup at `99d33f3` (2026-10-20) removes host-orchestration waste without changing
+kernels or physical batching. A temporary timer at `019d784` measured about **16 ms**
 per token for embedding uploads (including an unused device PLE identity), **13 ms**
 for all per-layer PLE-context uploads, and **3.1 ms** for final normalization, the tied
 vocabulary head, logit readback and host soft cap. Uploads used five-byte staging and
@@ -1187,7 +1187,7 @@ common-history reference comparisons and device lifetime/memory qualification.
 
 ## CUDA common-history calibration (2026-10-21 UTC)
 
-The scalar decoder at `7965b5b` now has full-row numerical observations against the
+The scalar decoder at `6408e5e` now has full-row numerical observations against the
 independent stock CPU BF16 reference, not just the archived chat-token smoke. It
 executes the actual **18/511/513-token prompts**, resets between cases, then
 teacher-forces the reference's three continuation tokens. Every input/history and
@@ -1229,7 +1229,7 @@ prefixes 1/18/64/129 plus continuations. Median prefill was
 Before implementing batched prefill, a separate probe asked whether changing only
 cuBLAS's row count preserved the scalar BF16 result. Hardware was the RTX 4090,
 driver 615.71.10, CUDA toolkit 13.3.73 and loaded cuBLAS **13.6.0**
-(`libcublas.so.13.6.0.2`). The source was `7965b5b`, with one stable stream, an 8 MiB
+(`libcublas.so.13.6.0.2`). The source was `6408e5e`, with one stable stream, an 8 MiB
 explicit cuBLAS workspace, BF16 inputs, weights and outputs, `CUBLAS_COMPUTE_32F`,
 `CUBLAS_GEMM_DEFAULT`, and reduced-precision reductions disabled.
 

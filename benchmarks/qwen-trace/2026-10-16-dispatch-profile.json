@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-10-16",
-  "ribn_commit": "dc4aed00fdf8224168a3de829917df9a74b30589",
+  "ribn_commit": "7d99af9690483f050302ee856e66e210e80ca6ca",
   "artifact_sha256": "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482",
   "native_counter_probes": [
     {

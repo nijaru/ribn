@@ -2,17 +2,17 @@
   "schema_version": 1,
   "date": "2026-10-17",
   "decision": "promote_sampling_the_final_prefill_chunk_row_by_default",
-  "base_commit": "0d553dd0b540fc6b706695284640e330827e1123",
+  "base_commit": "353b48c0317305a14bada19c5bbff1bebaa91f04",
   "control": {
-    "source": "d1af02a",
+    "source": "67185d3",
     "binary_sha256": "a473f6b95055b5566130f1b7a581585a76ff346dd8e3aea5145da75a12607070",
     "frozen_at": "2026-10-17T04:49Z before any candidate rebuild"
   },
   "candidate": {
-    "source": "466042728b26109fd56d05c7fa67361dd7fa0d0f",
-    "source_plus_crates_diff": "466042728b26109fd56d05c7fa67361dd7fa0d0f+sha256:9cd497a3c3c0c0b069938b73894ee02f2c2d92b9d53976319b147968f25ef522",
+    "source": "3dc1be4c25190704a26f635ea39c7335c2973e57",
+    "source_plus_crates_diff": "3dc1be4c25190704a26f635ea39c7335c2973e57+sha256:9cd497a3c3c0c0b069938b73894ee02f2c2d92b9d53976319b147968f25ef522",
     "binary_sha256": "fdcc34b932a6e51a8bb36045d9021b711f487b57e53b5c98bd50220f6da65736",
-    "configuration": "default release CLI plus --sampled-prefill-final (the opt-in surface measured in this experiment; 360c8fc makes that behaviour the default and removes the flag)"
+    "configuration": "default release CLI plus --sampled-prefill-final (the opt-in surface measured in this experiment; 9b5c05f makes that behaviour the default and removes the flag)"
   },
   "cohort_configuration_reference": "2026-10-16-endpoint-diagnostic.json",
   "criteria": {

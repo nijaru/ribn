@@ -662,9 +662,9 @@ Before exposing owned encoder access, establish these contracts through the real
 ## AR continuation resources
 
 Status: the declared-shape/concrete-capacity split and capacity backpressure are
-implemented for the Qwen path (2026-09-15, roadmap 4a, device-qualified at `323f258`).
-The backend block-table reader was qualified at `ee689d7`; production Qwen append and
-attention now use table addressing (`e36e097`). The host contract is page-granular —
+implemented for the Qwen path (2026-09-15, roadmap 4a, device-qualified at `cc6dc0a`).
+The backend block-table reader was qualified at `45c3e78`; production Qwen append and
+attention now use table addressing (`b013f9e`). The host contract is page-granular —
 fixed page size per model, whole pages per sequence, capacity `pages * page_tokens` —
 while Qwen still materializes one contiguous run per sequence with an identity-bound
 table. The Gemma 4 Metal model-wide path shares a resident pool of 16-token blocks,

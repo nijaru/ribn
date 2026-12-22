@@ -480,7 +480,7 @@ and distributed training need separate qualification. Training is not an AR sche
   scale modes measured ~8x slower in-server (36.2 vs 7.0 ms/step for
   the matmul bracket) and return `INVALID_VALUE` for these layouts in
   the standalone bench (`/tmp/fp8vecbench.cu`); bf16 hand/cuBLAS
-  fallback on `NOT_SUPPORTED`. Measured on the 4090 at `0a1e54a`:
+  fallback on `NOT_SUPPORTED`. Measured on the 4090 at `aea4bbe`:
   decode-only probe c32 ITL 12.6 ms (bf16 16.5); mixed-load c32
   100.77 req/s TTFT 38.3 ms ITL 15.3 ms (bf16 43.20 / 130.9 / 44.4);
   c1 6.75 req/s TTFT 20.1 ITL 11.8 (bf16 6.88 / 22.4 / 11.7). Gate0

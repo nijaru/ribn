@@ -2,7 +2,7 @@
   "schema_version": 1,
   "date": "2026-10-16",
   "status": "equal_artifact_diagnostic_not_quality_equivalent_competitive_acceptance",
-  "ribn_commit": "dc4aed00fdf8224168a3de829917df9a74b30589",
+  "ribn_commit": "7d99af9690483f050302ee856e66e210e80ca6ca",
   "client_python": "CPython 3.12.12 linux-x86_64-gnu",
   "client_packages": [
     "aiofiles==24.1.0",
@@ -161,7 +161,7 @@
       "name": "ribn-short-c1-r1",
       "engine": "ribn",
       "engine_version": "0.0.0",
-      "engine_commit": "dc4aed00fdf8224168a3de829917df9a74b30589",
+      "engine_commit": "7d99af9690483f050302ee856e66e210e80ca6ca",
       "benchmark_client_version": "0.13.0",
       "seed": 42,
       "quality_scope": "Equal artifact; existing bounded Qwen reference gate. These synthetic histories need independent cross-engine output checks; no broad numerical/task-quality equivalence claim.",

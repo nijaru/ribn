@@ -10,7 +10,7 @@ and a [loopback serving diagnostic](#matched-loopback-serving-diagnostic-2026-10
 
 ## Pinned implementations and call contract
 
-- Ribn `6b1d333`, execution unchanged from `59b9f9d`, Rust 1.98.0 release build;
+- Ribn `b31cf9c`, execution unchanged from `7469672`, Rust 1.98.0 release build;
   qualified eight-row groups and scalar tails, synchronous full-history CUDA decoder.
   The immutable probe executable SHA256 was
   `aeb8130a66241d723d0e1badaeb9b4593ff897f0183ec47784b85561ebf6e176`.
@@ -400,7 +400,7 @@ a numerical acceptance budget or promote a new execution variant.
 
 The restored RTX 4090 now has three completed fresh processes for each of four configurations:
 Ribn's qualified eight-row native path, stock Transformers eager, SGLang eager and SGLang
-with a full one-request decode graph. Production Ribn source is `ff7ed2d`; only qualification
+with a full one-request decode graph. Production Ribn source is `1f72800`; only qualification
 tests/documentation changed during capture. All use the pinned BF16 package and exactly the
 same archived inputs/continuations. Each process retains 12 complete quality rows and four
 trials at every timing prefix; trial zero remains recorded but is excluded below.
@@ -499,7 +499,7 @@ serving deficits, **not quality-equivalent ratios**: generated continuations dif
 - Same pinned BF16 package, RTX 4090 and driver as above. All nine package files were
   freshly hash-checked, including the weights. Ribn uses the qualified release CUDA HTTP
   binary SHA256 `4821c97c19bf64ec51a11a00a1bd79ba9008b612e61a94441d401d87729a56a6`,
-  production code `ff7ed2d` (unchanged by qualifier `fd1c5b1`). SGLang uses the unchanged
+  production code `1f72800` (unchanged by qualifier `9439538`). SGLang uses the unchanged
   full hash-locked 0.5.22 environment above; no upstream source, model class or pins changed.
 - AIPerf 0.13.0 runs on desktop loopback, in a separate Python 3.13.11 environment with
   Transformers 5.20.1/tokenizers 0.23.3. Full dependency pins/hashes, installed identities,
@@ -621,7 +621,7 @@ This does not measure the round trip's standalone cost: the replacement still co
 one device operation per layer. It does not rule out amortizing completion across a
 larger device-resident execution unit.
 
-The baseline is `aa75df1`, whose production decoder is unchanged from `ff7ed2d`. The
+The baseline is `127d677`, whose production decoder is unchanged from `1f72800`. The
 candidate reused the raw projection allocation after scaling and RMS normalization had
 completed, uploading the packed token identity there once. A strided kernel then read
 one layer's columns from that identity and the resident normalized projection. It
@@ -687,8 +687,8 @@ The trace carries a collection-completeness warning, so it does not establish a 
 GPU/host time partition or an idle-time budget. No execution variant was implemented
 or promoted in this study.
 
-The RTX 4090 and driver 615.71.10 were unchanged. Native source was `252b140`, with no
-Gemma CUDA or NVIDIA BF16-compute source changes since `58f2fbe`. An isolated Rust 1.98.0
+The RTX 4090 and driver 615.71.10 were unchanged. Native source was `4ed0eef`, with no
+Gemma CUDA or NVIDIA BF16-compute source changes since `549be8f`. An isolated Rust 1.98.0
 build reused the [owned-FP32 control plan](#owned-fp32-host-output-engine-comparison-2026-10-22):
 all 12 common quality rows, seven prefix lengths, four trials per prefix and three forced
 continuations per trial. Trial zero remained warmup. The prepared lane was eight rows,
@@ -782,7 +782,7 @@ show substantially lower prefill latency, but an unexpected GPU PID interrupted 
 last candidate process. The original three-pair gate was not met. No candidate code or
 automatic-selection change was merged in that cohort; eight-row/scalar selection remained.
 
-Both detached source trees start at `a6c47ee`, on the same RTX 4090, driver 615.71.10
+Both detached source trees start at `9c058a1`, on the same RTX 4090, driver 615.71.10
 and pinned E4B package. The private candidate prepares 16- **and eight-row** activation/PLE
 working sets before publication, one maximum-reach attention workspace and per-layer
 rotary factors with capacity 16. It consumes 16-row groups, then eight-row groups, then
@@ -1051,7 +1051,7 @@ retain the same 48 raw prompts, including rejected requests: 1–179 input token
 enabled. Successful prompt usage matches independent tokenization. The canonical
 18-input/four-output-token preflight precedes each server's measured phases.
 
-Both native binaries use source `74e4112`, Rust 1.98.0 and the same release CUDA build.
+Both native binaries use source `206ecf5`, Rust 1.98.0 and the same release CUDA build.
 The private eight-row control changes only `PREFILL_LANES` in CUDA decoder preparation
 from `[8, 16]` to `[8]`; the ordinary sixteen-row CLI is unmodified. Binary SHA256s are
 `d7a17e9f1cb98359ef4f888bbbf3072fda04da2fd4c717391543916bbf61a4f4` and
@@ -1201,7 +1201,7 @@ not a return to four-row prefill. It adds 3,689,472 charged bytes (3.52 MiB), wi
 kernel, precision, logical-policy or graph change. **It fails the numerical gate and
 is not promoted.** The public sixteen-row-prefill/serial-decode path remains unchanged.
 
-The control executable uses public source `6d5035f`; the candidate uses a separate
+The control executable uses public source `227fbde`; the candidate uses a separate
 patched build. They do not compare two paths through the same refactored implementation.
 Both receive the same archived-token-derived histories, full 4096-position caches and
 fixed teacher-forced continuation IDs. These synthetic arithmetic probes are not
@@ -1252,7 +1252,7 @@ that prototype. **Its consumed operand bits match the independent reference, but
 its serial and four-row BF16 outputs are not invariant.** The four-sequence variant
 remains private and unpromoted.
 
-Separate fresh processes load the original `6d5035f` control and private candidate.
+Separate fresh processes load the original `227fbde` control and private candidate.
 The control executes four scalar projections; the candidate executes one projection
 through its prepared four-row decode buffers. All inputs are token 236776, the first
 teacher-forced decode input of each rejected row. Both use the model's existing
@@ -1700,7 +1700,7 @@ no-per-question-loss against the pinned SGLang incumbent**. This is new endpoint
 evidence, not promotion of M4, a throughput comparison or broad quality equivalence.
 
 Four fresh model processes ran serially on the RTX 4090, driver **620.70.06**, Toolkit
-13.3.73 and Rust 1.98.0. Native source is `653d026`, with no execution changes for this
+13.3.73 and Rust 1.98.0. Native source is `a4e52e7`, with no execution changes for this
 collection. All nine package files match the pinned E4B revision above. The existing
 SGLang 0.5.22 environment passes its pinned source/package checks; no dependencies
 were updated. AIPerf remains 0.13.0. Current Rust raw/chat processing passes **256**
@@ -2094,7 +2094,7 @@ Paired diagnostic deadline-pass losses also fail the screen. Keep the original M
 candidate private; do not retry it unchanged, increase exposure artificially or relax
 thresholds. This is a completed negative result, unlike the earlier host-OOM interruption.
 
-The candidate is mechanically rebased onto public `4f04a41`'s host-lookup loader.
+The candidate is mechanically rebased onto public `39018a5`'s host-lookup loader.
 Constructor and host-field access change; kernels, BF16/FP32 policy, device inventory,
 prefill, dispatch and routing do not. Fresh serial/candidate library suites pass
 15/16 tests, with three corpus-dependent vision tests ignored per mode; CUDA release
@@ -2182,7 +2182,7 @@ Closure SHA256:
 Raw profiles, prepared IDs, clocks, traces, memory preconditions, maps, receipts and
 analyses are also retained locally. Earlier failures, partial cohorts, sources,
 binaries and targets remain intact and are not pooled into this population. Public
-Rust is unchanged since `4f04a41`; its workspace/device qualification is reused, not
+Rust is unchanged since `39018a5`; its workspace/device qualification is reused, not
 rerun. Metal and uninstrumented/HTTP performance checks are not run in this scope.
 
 ### Default c4 execution-cost observation (2026-10-30)
@@ -2287,7 +2287,7 @@ candidate remains private at this screen; public CUDA still uses the full-head
 advance fallback. The [subsequent qualification](#state-only-cuda-uninstrumented-and-http-qualification-2026-10-30)
 below completes the remaining gates for integration.
 
-Both sources start from public `6d9b17e` (production Rust `448a3a0`), rather than
+Both sources start from public `11cb286` (production Rust `bfff9b6`), rather than
 reusing the older cost-observation executable. The only candidate/control production
 source differences are in the CUDA decoder and its `GemmaDecode` bridge. A typed
 readout callback shares whole-chunk validation, body execution, model-fault retention
@@ -2400,7 +2400,7 @@ prefill. Final prefill/decode retain headed arithmetic; Metal retains its full-h
 fallback. This is bounded experimental greedy E4B/RTX 4090 qualification, not broader
 hardware/model support or competitive acceptance. M4 remains parked.
 
-The uninstrumented control starts from `c4666a5` (production Rust `448a3a0`). Its
+The uninstrumented control starts from `8bb92cb5` (production Rust `bfff9b6`). Its
 candidate changes only the CUDA decoder and `GemmaDecode` bridge described above.
 Those two production files are byte-identical to the qualified numerical/lifecycle
 candidate. Their 160 complete finite common-history rows and seven real CUDA tests
@@ -2507,7 +2507,7 @@ SHA256 identities:
 ### Post-head-omission native-call wall observation (2026-10-30)
 
 **Attention is the largest observed call category, at 15.24% of c4 phase wall time.**
-It selects the next bounded investigation after public state-only prefill (`5f51148`),
+It selects the next bounded investigation after public state-only prefill (`a7c4209`),
 not a new optimized variant. Down, Gate and Up projections are close behind at
 14.33%, 13.24% and 13.20%; this single observation does not establish a stable ranking
 or attribute costs to GPU occupancy, stalls or host overhead.
@@ -2614,7 +2614,7 @@ frozen 50% majority criterion. Softmax accounts for 36.32% and values 18.94%. Th
 completes the attention-stage investigation selected by the preceding call-wall study;
 it does not establish that attention has no optimization opportunity.
 
-The private source starts from public `1e8f2f8`, with unchanged CUDA kernels, launch
+The private source starts from public `0a1f8ec`, with unchanged CUDA kernels, launch
 arguments/order, BF16 arithmetic and original `Pending` retirement. Four reusable
 same-stream timing events live in the kernel bundle retained by that pending owner,
 including on partial enqueue/drain failure. They delimit scores, softmax and values.
@@ -2716,7 +2716,7 @@ No possible third ratio can raise the median above the larger of two known ratio
 c4 is bounded by 1.049499910 and mixed8 by 1.048758805, both below 1.05. These are
 bounds, not inferred third observations or a replacement two-pair acceptance rule.
 
-The private candidate starts from `bb0ec25` and retains the original score kernel,
+The private candidate starts from `3ee7873` and retains the original score kernel,
 ascending FP32 reductions, BF16 score/weight/output boundaries and `Pending`
 retirement. It combines softmax and value accumulation in one CTA per query/head,
 with at most 4096 shared FP32 exponentials and no added host synchronization or
@@ -3138,7 +3138,7 @@ RTX 4090, toolchain, sealed trace and policies as the
 `[1,106,50]`, cap 64, no warmup, four HTTP request slots and eight connections.
 The candidate changes only the CUDA constructor to `Gemma4CudaModelWide` followed by
 `Gemma4CudaExecutor`; processor, Engine, TextOwner and server remain ordinary paths.
-Both archived binaries use source `5eecf04`; the constructor patch and binary hashes
+Both archived binaries use source `b162f62`; the constructor patch and binary hashes
 are retained separately rather than identifying the dirty candidate by base commit alone.
 
 All four cohorts have **67/128 exact matches**, mean token-F1
@@ -3171,7 +3171,7 @@ replace or retime this population, or waive its matched-work rule after the resu
 This private Rust runner uses the ordinary Engine, Driver, GemmaProcessor and
 TextOwner, with the actual default four preprocessing workers / eight-request batch
 window. It compares the current serial backend with the new model-wide owner—not
-the old per-decoder M4 implementation. Source is `5eecf04`; the archived executable
+the old per-decoder M4 implementation. Source is `b162f62`; the archived executable
 SHA-256 is `0a364527b32998004ba3816065c669426c8420f79be13cf9a487f8acb7289864`.
 A fresh model and one TextOwner span warmup, c1, c4, mixed8 and resident4 per process.
 Each profile counts thread launch through stream EOF, client joins and exact
@@ -3336,7 +3336,7 @@ HTTP performance, SOTA, SGLang parity or batch-invariant numerical behavior.
 
 **Closed: quality and integrity pass; one mixed8 pair still loses a joint deadline
 pass. Ordinary loading remains serial.** This new population uses the deferred-
-submission correction delivered at `63ff5ae`, not the previous executable or timings.
+submission correction delivered at `87db7ba`, not the previous executable or timings.
 The private source also includes the prospective scope-selected ordinary-loader
 branch qualified by the public-entry-point test; that branch is not enabled on main.
 The timing runner still constructs the control and candidate explicitly through the
@@ -3345,8 +3345,8 @@ same Engine/Driver/processor/TextOwner path.
 Receipt: `benchmarks/results/qualification/gemma4-modelwide-serving-performance/20261112T162959Z-submit-deferred/`.
 Protocol SHA-256: `2184c3c06a800968308681b5ce8f6be7a71c8c9ad8d44e6f1b2c6194415bd6e0`.
 Release CUDA executable SHA-256: `717ccef2afa9b2bfa96cea2e4e777f98769cc9263828b3e8654b8597bffb065b`.
-The source archive is base `28bd038` plus the retained exact patch and unchanged
-runner sources; its production executor matches `63ff5ae`. Source/build receipts,
+The source archive is base `aa49eea` plus the retained exact patch and unchanged
+runner sources; its production executor matches `87db7ba`. Source/build receipts,
 parent-sealed rules and tool identities are retained with the executable.
 
 All acceptance rules, quality floors, scorer aliases, inputs, caps, EOS handling,

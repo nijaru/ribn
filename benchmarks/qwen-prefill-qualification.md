@@ -4,7 +4,7 @@ These results cover the existing `qwen35` GGUF path, including the pinned
 Qwen3.8-27B workload. They are not Qwen4 evidence; see the separate
 [Qwen4 qualification plan](qwen4-qualification.md).
 
-Initial qualification: 2026-09-12, `0496f79`, pinned artifact. Production Qwen loading
+Initial qualification: 2026-09-12, `fda7553`, pinned artifact. Production Qwen loading
 now selects an eight-token same-sequence prefill lane independently of request concurrency.
 It batches token-independent operations and multi-row causal attention; convolution/GDN
 recurrence remains ordered per token. Serial remainder stays on the batch-1 path. By
@@ -18,7 +18,7 @@ GDN scan remains opt-in while its full-model numerical gate fails. The
 [64/128-row compact MMQ pilot](#compact-mmq-full-model-pilot-2026-12-01)
 uses a disposable build and does not change these paths.
 See [current source and limits](../docs/architecture.md) and
-[recent device re-execution](runtime-contract.md#device-re-execution-2026-10-16-dc4aed0).
+[recent device re-execution](runtime-contract.md#device-re-execution-2026-10-16-7d99af9).
 
 The dated results below retain their measured implementation and conditions. The initial
 intermediate candidate was 1.71x–1.79x serial at the eight-member cap with no decode
@@ -276,12 +276,12 @@ implementation rather than repeatedly invoking the decode attention kernel. Thes
 are model/backend execution changes; they do not require inventing a new top-level
 scheduler contract.
 
-## Qualification result, 2026-09-12 (head `0496f79`)
+## Qualification result, 2026-09-12 (head `fda7553`)
 
 Session preconditions, recorded before the run:
 
 ```text
-git rev-parse HEAD      0496f792d22ae93c3db465bb781fe19afbf4f5e0
+git rev-parse HEAD      fda7553cfdedd51c0a45c0488aed772ac2a665ab
 artifact sha256         322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482
 rustc / cargo           1.98.0 / 1.98.0
 driver / CUDA UMD       615.71.09 / 13.4
@@ -344,7 +344,7 @@ the integration conditions. Production serving was not changed in this session, 
 serving still executes prompt tokens serially and this path stays opt-in through the
 benchmark flag until that integration is qualified in turn.
 
-## Serving integration result, 2026-09-12 (heads `150bb62`..`4c22e11`)
+## Serving integration result, 2026-09-12 (heads `1da2ec4`..`b6f38b7`)
 
 Case C was carried out. Chunked prefill is now the backend's default prefill strategy
 for this path, and nothing above the backend changed: a prefill segment is still one
@@ -367,11 +367,11 @@ directory.
 
 | gate | test | head | result |
 | --- | --- | --- | --- |
-| single chunk, 4 layers | `same_sequence_prefill_chunk_matches_batch1_hybrid_prefix` | `0496f79` | ok, 164.78 s |
-| single chunk, 64 layers | `same_sequence_prefill_chunk_matches_batch1_full_model` | `3183d44` | ok, 173.89 s |
-| three consecutive chunks | `same_sequence_multi_chunk_prefill_matches_batch1_full_model` | `3183d44` | ok, 174.81 s |
-| serving seam | `serves_chunked_prefill_matching_the_serial_path` | `4c22e11` | ok, 174.18 s |
-| end-to-end runtime | `prepared_qwen_matches_reference_and_preserves_cancelled_peers` | `4c22e11` | ok, 1256.57 s |
+| single chunk, 4 layers | `same_sequence_prefill_chunk_matches_batch1_hybrid_prefix` | `fda7553` | ok, 164.78 s |
+| single chunk, 64 layers | `same_sequence_prefill_chunk_matches_batch1_full_model` | `b35bf12` | ok, 173.89 s |
+| three consecutive chunks | `same_sequence_multi_chunk_prefill_matches_batch1_full_model` | `b35bf12` | ok, 174.81 s |
+| serving seam | `serves_chunked_prefill_matching_the_serial_path` | `b6f38b7` | ok, 174.18 s |
+| end-to-end runtime | `prepared_qwen_matches_reference_and_preserves_cancelled_peers` | `b6f38b7` | ok, 1256.57 s |
 
 The end-to-end gate is the only one that exercises the production loader, `Engine`,
 scheduler, and live cancellation together: a 257-token prompt at concurrency 1/2/8/9
@@ -385,8 +385,8 @@ attempt at that fix raised the layer count instead of the token block.
 ### Serving effect
 
 `qwen_serving_bench` driving the real scheduler and runtime, 257-token prompt, 32
-output tokens, one unchanged release build (`754ab23`, whose serving code is identical
-to `150bb62`):
+output tokens, one unchanged release build (`984f7e2`, whose serving code is identical
+to `1da2ec4`):
 
 | concurrency | prefill | TTFT | elapsed | ITL |
 | --- | --- | --- | --- | --- |
@@ -508,7 +508,7 @@ advances token by token), the long-prompt fidelity item above, and a serving-rel
 prompt-length sweep with a realistic prompt distribution rather than the repeated
 timing fixture (measured in the sweep section at the end of this document).
 
-## Batched GEMV result, 2026-09-13 (head `f68e345`)
+## Batched GEMV result, 2026-09-13 (head `7b10e14`)
 
 Section 6 put 83% of chunked prefill GPU time in the batched quantized-GEMV kernels
 and left the reason inferred from bandwidth and launch geometry. The reason was the
@@ -583,7 +583,7 @@ in both columns come from the activation remapping.
 ### Prefill, decode, and serving effect
 
 `qwen_decode_bench` and `qwen_serving_bench`, pinned artifact, 257-token fixture, one
-release build. Before values are the head `b5475b0` measurements recorded above.
+release build. Before values are the head `60facf6` measurements recorded above.
 
 | measurement | before | after | speedup |
 | --- | --- | --- | --- |
@@ -646,7 +646,7 @@ scan as the open ones.*
 Serial and chunked prefill emitted identical 20-step log-probability tables at this
 head (`diff` of the two runs is empty), so the bit-identical property recorded in the
 serving integration result survived the kernel rewrite. Both tables shifted by at most
-2e-4 nats against the tables recorded at `0496f79` - for example step 14 moves from
+2e-4 nats against the tables recorded at `fda7553` - for example step 14 moves from
 0.2044 to 0.2040 nats and step 18 from 0.0088 to 0.0087 - with the same chosen tokens
 and the same top-5 ranking at every step. The reference comparison above is unaffected:
 ribn still sits 0.08-0.26 nats from llama.cpp and still flips the same near-tie of
@@ -663,7 +663,7 @@ fidelity item and serving prompt-length sweep that remain open above. *Multi-tok
 attention is resolved in the next section; the GDN scan, the long-prompt item, and the
 prompt-length sweep remain open.*
 
-## Multi-row prefill attention, 2026-09-13 (head `b0d2c4e`)
+## Multi-row prefill attention, 2026-09-13 (head `3d82ae6`)
 
 The batched-GEMV section above left multi-token attention as the largest single item
 in the chunked prefill profile at 26.7%, and it was larger than it should be for the
@@ -714,7 +714,7 @@ Through the serving scheduler at a 257-token prompt and 32 output tokens:
 
 Chunking is now worth 3.71x of TTFT at concurrency 1 and 3.70x at concurrency 4,
 against 2.87x and 2.88x before this change. Against the head that opened this track
-(`b5475b0`, chunk-8 TTFT 6.60 s at concurrency 1 and 26.37 s at concurrency 4), the
+(`60facf6`, chunk-8 TTFT 6.60 s at concurrency 1 and 26.37 s at concurrency 4), the
 two kernel changes together are 3.30x at both concurrencies. Inter-token latency is
 unchanged at 33.5 ms and 66.6 ms, and the concurrency-2 printed token streams are
 identical between serial and chunked prefill.
@@ -722,7 +722,7 @@ identical between serial and chunked prefill.
 ### Numerics
 
 The serial path's arithmetic is unchanged, and the 20-step log-probability table it
-emits at this head is byte-identical to the table recorded at `f68e345`. Chunked and
+emits at this head is byte-identical to the table recorded at `7b10e14`. Chunked and
 serial tables are again identical to each other (`diff` of the two runs is empty), so
 the multi-row launch preserves the property rather than approximating it.
 
@@ -755,7 +755,7 @@ Kernel-internal, like the batched-GEMV change: no scheduler, ownership, cancella
 or output-path behavior changed, and the gates see identical logits. Chunked prefill
 remains the default strategy for this path.
 
-## Batched GEMV row blocking, 2026-09-13 (head `f372a60`)
+## Batched GEMV row blocking, 2026-09-13 (head `024c671`)
 
 The multi-row attention section left the eight batched GEMV families at 69% of chunked
 prefill kernel time. Their remaining traffic after the activation-access fix is the
@@ -850,7 +850,7 @@ because the bit-equality assertion it added protects the chunked-versus-serial p
 for every future kernel change. The evidence for this section is in
 `benchmarks/results/legacy-desktop/ribn-prefill-kernels-2026-09-13/` alongside the earlier two.
 
-## Chunk-parallel recurrent scan, 2026-09-13 (head `d1fb55d`)
+## Chunk-parallel recurrent scan, 2026-09-13 (head `f200858`)
 
 The row-blocking section left `gdn_state_update` at 16% of chunked prefill kernel
 time: 278.6 ms in 12,384 launches of 22.5 us, each launch 48 blocks of 128 threads
@@ -953,9 +953,9 @@ to be harmless.
 
 Landed unwired and opt-in, with its device gates green and its adoption blocker recorded
 rather than argued away. The default path is untouched: serial prefill, decode, the
-default chunked lane, and every other gate behave exactly as at `765f565`.
+default chunked lane, and every other gate behave exactly as at `0d9b776`.
 
-## Serving prompt-length sweep, 2026-09-13 (head `ed367d9`)
+## Serving prompt-length sweep, 2026-09-13 (head `4d88923`)
 
 Every serving number recorded above used the same five tokens cycled to the requested
 length, which is a prefill-cost fixture rather than prompt content, and the missing
@@ -1003,7 +1003,7 @@ found a 7.6–17.9× component gain at W64/W128, with measurable output drift.
 This pilot tests what the substitution changes after a full Qwen forward pass.
 It uses an RTX 4090 (driver `620.70.10`, CUDA `13.3.73`), the pinned Qwen
 3.8 27B GGUF (`322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482`),
-Ribn `847a40b`, and stock GGML `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`.
+Ribn `0463c62`, and stock GGML `6050b467c07a95c7b87debd4ddac2f8ba8d9b807`.
 A disposable release build sends selected projection operands through host
 memory to GGML CUDA and returns their outputs to the Ribn stream. The bridge
 isolates numerical changes; its elapsed time does **not** measure a native
@@ -1072,7 +1072,7 @@ pilot are retained in
 
 ## On-stream W64 full-model timing, 2026-12-01
 
-A disposable release build at `b6cfebf` passes the resident encoded weights,
+A disposable release build at `1e1ed20` passes the resident encoded weights,
 activations, output and scratch to the compact kernels on the caller's CUDA
 stream. It uses pinned GGML `6050b467c` activation packing and four CUDA MMQ
 specializations, not a GGML executor, allocator, or second stream. The scratch
@@ -1128,7 +1128,7 @@ The Nsight report is retained on the device host; its SQL export is regenerable.
 ## Compact W64 through the HTTP owner, 2026-12-01
 
 The on-stream adapter now runs through `ribn serve` in a detached build at
-`410497c`. It uses the existing state, preparation, submission and retirement
+`858f314`. It uses the existing state, preparation, submission and retirement
 owners. The W64 lane and its W8 remainder prepare attention scratch through
 4096 positions before readiness, in addition to the fixed MMQ scratch. W64
 keeps serial sampling of the last prompt position and leaves the decode width
@@ -1287,7 +1287,7 @@ receipts are retained at
 
 ### Fixed W64 mixed offers
 
-The detached build at `cfe5016` keeps the 128-token aggregate budget, decode
+The detached build at `b728717` keeps the 128-token aggregate budget, decode
 priority and existing prefill ageing. It defers a prefill row if the remaining
 budget cannot fit its full 64-token range or its shorter final offer. It does
 not extend a submission, change the decode lane, or let a peer split the next
@@ -1341,7 +1341,7 @@ lines, raw ledgers and audits are retained under
 
 ### Fused Q/K normalization in fixed W64
 
-The detached build at `56ee225` keeps fixed W64 offers, the same four compact
+The detached build at `ffe4329` keeps fixed W64 offers, the same four compact
 projection encodings, and ordered convolution and recurrence. Instead of
 copying each Q and K row from convolution scratch and normalizing the two
 buffers in separate launches, one kernel reads strided Q/K heads and writes

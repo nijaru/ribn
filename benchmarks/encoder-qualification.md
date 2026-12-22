@@ -1,7 +1,7 @@
 # BERT encoder device qualification
 
 Date: 2026-09-15
-Status: hardware-qualified at `3fc3b2f` for the fixture geometry, the pool-backed
+Status: hardware-qualified at `11e3c7c` for the fixture geometry, the pool-backed
 runtime wiring (slices 3b.2–3c), the encoder's own retirement cycle behind an injected
 post-enqueue failure, cancellation before and after enqueue, and a lagging consumer
 beside a healthy peer. This fixture does not establish downstream workspace
@@ -176,7 +176,7 @@ Existing envelope and request-validation coverage now exercises the prepared int
 
 These are host preparation/runtime results, not new CUDA numerical, long-context,
 physical-memory or failed-drain qualification. Unchanged kernels' existing tiny fixture
-cases were [rerun on device](runtime-contract.md#device-re-execution-2026-10-16-dc4aed0);
+cases were [rerun on device](runtime-contract.md#device-re-execution-2026-10-16-7d99af9);
 that does not device-qualify the host-tested 4096/4097 boundary. See the
 [qualification history](../docs/qualification-history.md#immediate-bounds-and-lifecycle-repairs)
 for the encoder application gates at that revision.

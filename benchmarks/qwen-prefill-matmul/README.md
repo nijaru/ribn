@@ -3,7 +3,7 @@
 This test asks whether large prompt segments can use fast matrix–matrix
 projections **without expanding the whole model out of GGUF quantization**.
 It is a component screen, not a new executor or an end-to-end comparison.
-The CUDA endpoint at `5b7362f` still defaults to width 8, while llama.cpp
+The CUDA endpoint at `8e4301e` still defaults to width 8, while llama.cpp
 processes many more prompt rows per projection. See the
 [matched trace](../runtime-contract.md#qwen-serial-first-content-attribution-2026-11-30).
 
@@ -73,7 +73,7 @@ shape**, not real model operands:
 
 ## Capture contiguous real inputs
 
-The [capture patch](capture-warp.patch) applies to Ribn `5b7362f`. It reads
+The [capture patch](capture-warp.patch) applies to Ribn `8e4301e`. It reads
 one named projection's original F32 input on the W8 stream before each
 launch. Use a disposable worktree **and a distinct build target directory**.
 Do not time the capture binary.
@@ -84,7 +84,7 @@ for example `blk.0.ffn_down.weight` after checking its quantization.
 ```sh
 root=$PWD
 scratch=$(mktemp -d)
-git worktree add --detach "$scratch/source" 5b7362f
+git worktree add --detach "$scratch/source" 8e4301e
 git -C "$scratch/source" apply "$root/benchmarks/qwen-prefill-matmul/capture-warp.patch"
 activations="$scratch/input.f32"
 ( set -C; : > "$activations" )

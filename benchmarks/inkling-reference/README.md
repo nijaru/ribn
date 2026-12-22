@@ -39,7 +39,7 @@ before attributing differences to chunk arithmetic or state. Raw qualification:
 
 ## Rust CPU numerical gate (2026-11-24)
 
-On Fedora at `fbb8c9a`, the real-artifact GGUF preflight found 704 tensors and
+On Fedora at `018224f`, the real-artifact GGUF preflight found 704 tensors and
 48 state slots and matched all 1,036 oracle token IDs. The CPU forward used F16
 KV and the width-64 checkpoint schedule from `replay.cpp`. The 8- and 32-token
 checkpoints passed (centered logit RMSE 0.13521 and 0.22549). At 1,023 tokens,
@@ -93,7 +93,7 @@ RIBN_INKLING_GGUF="$MODEL" RIBN_INKLING_ORACLE=/tmp/inkling-logits \
 
 ### Complete stock CPU replay (2026-11-29)
 
-On Fedora/i9-13900KF at `ea558e9` plus the reporting change, the pinned model
+On Fedora/i9-13900KF at `319a17f` plus the reporting change, the pinned model
 and all width-64 fixtures passed SHA-256 verification. The report checks the
 shape and finiteness of the reference rows before the model replay. An argmax
 or RMSE miss is recorded without changing the teacher-forced history; the
@@ -114,7 +114,7 @@ same acceptance conditions now fail the test after all ten comparisons.
 
 Argmax matched at all ten positions, but six rows missed the RMSE bound,
 starting before the first key leaves the sliding window. This later build
-includes the F16 rounding fix in `6cbb018`; it is not an isolated A/B of that
+includes the F16 rounding fix in `bd1a03e`; it is not an isolated A/B of that
 fix against the November 24 run. Long-context qualification remains blocked.
 
 ### CPU matvec worker reuse (2026-11-29)

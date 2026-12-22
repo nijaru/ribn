@@ -1,6 +1,6 @@
 # Packed Qwen4: where the reference engines differ
 
-This audit compares Ribn `74ebdd8` with the paths available to the
+This audit compares Ribn `67084f7` with the paths available to the
 [plain chat comparison](qwen4-qualification.md#seppia-chat-comparison)
 on the RTX 4090. The [original Ribn runs](qwen4-qualification.md#grouped-expert-prefill)
 and [updated measurements](#shared-expert-prefill-at-32-rows) used the same client,
@@ -11,7 +11,7 @@ of identical prompt IDs or equivalent model quality.
 
 | Warm process medians | First text, 225 tokens | Time per subsequent token |
 | --- | ---: | ---: |
-| Ribn `74ebdd8`, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
+| Ribn `67084f7`, 32-row chunks | 250.81–250.87 ms | 10.31–10.33 ms |
 | Ribn after shared expert changes, 32-row chunks | 226.25–226.45 ms | 6.97–6.99 ms |
 | Seppia, 32-row chunks, graphs off | 137.00–137.23 ms | 4.48–4.52 ms |
 | Seppia, default chunks, graphs off | 31.58–31.77 ms | 4.51–4.54 ms |
@@ -97,7 +97,7 @@ is a useful alternative to FP8, not proof of dispatch in the raw HTTP run.
 The [packed runner](../crates/ribn-cuda/src/qwen4/runner.rs) originally
 copied 993,280 bytes per emitting row, synchronized, rejected nonfinite
 values and sampled on the host. [Device greedy selection](#device-greedy-selection)
-now transfers only four bytes for eligible rows. A desktop release probe at `74ebdd8` timed just the finite check
+now transfers only four bytes for eligible rows. A desktop release probe at `67084f7` timed just the finite check
 and `SeqStep::sample_host` with default greedy settings and no mask.
 Reuse one 248,320-element FP32 vector generated from seed 1 by wrapping
 `u32` multiply-add `(1664525, 1013904223)` per element, cast each state
@@ -109,7 +109,7 @@ execution. It does not bound those costs or estimate the gain from fusion.
 
 ## Decode attribution
 
-At `74ebdd8`, use the release `replay` example with `cuda,step-trace`,
+At `67084f7`, use the release `replay` example with `cuda,step-trace`,
 one lane, five alternating long/short pairs spaced 1,500 ms apart from
 [matched replay](qwen4-qualification.md#matched-rust-and-http-arrivals).
 Discard the first pair. Audit completions, no overlap and complete traces;
@@ -151,7 +151,7 @@ still excludes width one. These are source observations, not v0.8.0 timings.
 
 ## Decode after Q5 preparation
 
-At `e6b6e2f` repeat the RTX 4090 one-lane count chat four times per
+At `293d410` repeat the RTX 4090 one-lane count chat four times per
 release process in clean, instrumented, instrumented, clean order. Drop
 the first request. Place timing events around `launch!` calls and direct
 routed and shared expert launches, sum elapsed times by label per step,
@@ -183,7 +183,7 @@ buffers or change to serving policy.
 
 ### Warp per short output projection
 
-At `6c1fb44` the output projection shared by attention and GDN still
+At `9a98fd2` the output projection shared by attention and GDN still
 assigned four threads to each output. Use one warp instead, one half-warp
 per 64-group half. Each quartet computes the same integer dot as the
 branch reduction, preserving each chain's 16 ordered FMAs and the pairwise
@@ -197,7 +197,7 @@ kernel timings or a fresh external comparison.
 
 ### Warp per vocabulary score
 
-At `edf7987` each vocabulary score used four threads. Keep the four
+At `9e0b8fa` each vocabulary score used four threads. Keep the four
 interleaved accumulation chains and final lane order, but test two, four
 and eight threads per chain. In the same forward/reverse count screen,
 decode rose from about 125 to 128, 133 and 136 tokens/s respectively.
@@ -218,7 +218,7 @@ ms). Keep the one-lane default.
 
 ### Combined decode result
 
-At `11697ee` the Q4_K expert down projection launched a 16-thread block
+At `bbade9c` the Q4_K expert down projection launched a 16-thread block
 per output. Group eight independent outputs in one 128-thread block, with
 a full participation mask and shuffle width 16. Keep scalar BF16 products
 and sums. In the forward/reverse count screen, medians rose from 137–138
@@ -228,7 +228,7 @@ additional benefit. Compare layer tags and all eight rank outputs before
 reduction for 63 count decode steps × 40 layers: all 82,577,880 bytes
 matched the 16-thread control.
 
-Repeat the four-chat protocol against `e6b6e2f` **before all four changes**.
+Repeat the four-chat protocol against `293d410` **before all four changes**.
 Decode rose from 105.40 / 104.86 to 141.69 / 140.82 tokens/s (about 34%).
 Delivery TTFT moved from 239.50 / 239.76 to 237.15 / 237.49 ms. The
 18-prompt hash, greedy, dense continuation, sparse prefill, wide decoder,
@@ -246,7 +246,7 @@ periodic arrivals do not establish a general capacity or fairness ranking.
 
 ## Shared expert prefill at 32 rows
 
-At `b2391db` profile the 225-token delivery chat with the same launch
+At `df7a046` profile the 225-token delivery chat with the same launch
 events as the decode screen, labeling grouped gate and down kernels
 separately. Run six requests per process and discard the first. Across
 70 non-emitting 32-row steps, median stream time was 35.60 ms. Grouped
@@ -284,7 +284,7 @@ from the preceding runs; this is not evidence of improved fairness.
 
 ## Full-span dense FP8 and expert grouping
 
-At `f12f4c2` compare disposable one-lane RTX 4090 builds on the same
+At `43bf542` compare disposable one-lane RTX 4090 builds on the same
 packed checkpoint. Set `CHUNK` to 32, 64 or 224. For 224, extend the
 routed and MoE allocation limits and specialize the existing 64-row
 transient FP8 path at 224 instead: change the prepared Lt row count,
@@ -381,7 +381,7 @@ remain open.
 
 ## Decode replay on the RTX 4090
 
-At `30fd4cd` separate host submission from completed work before changing
+At `3af60cf` separate host submission from completed work before changing
 execution ownership. These are disposable release builds, not enabled paths.
 
 ### Fixed-position control
@@ -453,7 +453,7 @@ neither replays paired or indexed decode nor reaches 200 tokens/s.
 
 ### Integrated single-lane replay
 
-At `d464807` the [runner](../crates/ribn-cuda/src/qwen4/runner.rs) used one
+At `360caaf` the [runner](../crates/ribn-cuda/src/qwen4/runner.rs) used one
 request-local graph for single-lane dense decode through 256 visible
 keys. Only this binding disables cudarc dependency tracking, before
 allocation on its private stream. Position zero retires the old graph
@@ -462,7 +462,7 @@ The first ineligible step drops the graph. Paired and indexed bindings
 stay eager. Driver storage is separate from the four-byte position
 charged to the decoder workspace.
 
-Repeat the count protocol above against `fe34b5e` in eager, replay,
+Repeat the count protocol above against `86d26cc` in eager, replay,
 replay, eager order. Six requests per process, discard one. Medians:
 
 | Metric | Eager | Replay |
@@ -489,7 +489,7 @@ all 24 train offers at 300 ms met both deadlines.
 
 ### Replay across growing histories
 
-On `d464807`, bracket decoder enqueue with CUDA events and time the
+On `360caaf`, bracket decoder enqueue with CUDA events and time the
 runner through synchronization, finite checking and greedy sampling
 with the host clock. Use the HTTP protocol below. Across two instrumented
 processes, median stream intervals were 5.73–5.74 ms at prior positions
@@ -524,7 +524,7 @@ The wide capture and all four engine tests passed.
 
 ### Parallel dense attention splits
 
-At `6f3475d`, instrument the first thread of block zero in Qwen4 kernels
+At `885a2e0`, instrument the first thread of block zero in Qwen4 kernels
 with CUDA `%globaltimer`. Accumulate start-to-next-start intervals by
 kernel within each step, exclude the vocabulary-to-next-step gap and
 print every eighth sample. Repeat the raw protocol above without 225.
@@ -561,7 +561,7 @@ short-context gap.
 
 ### Branch preparation and single-row mixing
 
-At `1385ac7`, each of 80 layer mixers and the final head launched
+At `cb97d08`, each of 80 layer mixers and the final head launched
 normalization followed by Q8 quantization. Keep the BF16 write for the
 later gate, but let each quartet quantize its 32 rounded values directly.
 The PLE calls still need only BF16 and keep a separate kernel entry.
@@ -586,7 +586,7 @@ checks from the parallel split gate and all four engine tests passed.
 
 ### Single-token weight budget
 
-At `f2a3ce8`, count each **active projection matrix** once per dense
+At `ce623a3`, count each **active projection matrix** once per dense
 single-token step. Use the resident layout, eight distinct routed experts
 per layer and the full vocabulary. This is a logical payload, not measured
 DRAM traffic. It omits embedding/PLE, elementwise weights, convolution,
@@ -626,7 +626,7 @@ evidence, not confirmation of the path taken in any timed run.
 
 ### Joint expert decode
 
-On the RTX 4090 with the pinned UD-IQ4_XS pair, compare `2d8fc7b` and
+On the RTX 4090 with the pinned UD-IQ4_XS pair, compare `b7f03c9` and
 [one-row joint decode](../crates/ribn-cuda/src/qwen4/routed/moe.rs) in
 baseline, joint, joint, baseline order. Use the [count protocol](#integrated-single-lane-replay):
 six requests per fresh process, discard the first. All 24 returned the
@@ -651,7 +651,7 @@ four engine tests passed. These results qualify this packed path only.
 
 ### Aligned IQ4_XS loads and paired Q4_K down
 
-At `17694b5`, repeat the [device timing probe](#parallel-dense-attention-splits)
+At `9ca8324`, repeat the [device timing probe](#parallel-dense-attention-splits)
 with the joint kernels included. Across 16 sampled decode steps from the
 second and last 42-token requests in one process, median start-to-next-start
 totals were 697 µs for joint gate/up, 655 for GDN input, 551 for GDN and
@@ -671,7 +671,7 @@ For Q4_K down, pair the two independent BF16 chains. Form each code by
 inserting the nibble into the mantissa of BF16 128 and subtracting 128
 exactly. Keep the original BF16 additions and fused multiply-adds in each
 lane before the FP32 reduction. Compare both changes together against
-`17694b5` on the same RTX 4090 and UD-IQ4_XS pair, baseline first and last:
+`9ca8324` on the same RTX 4090 and UD-IQ4_XS pair, baseline first and last:
 
 | Schedule | Decode tokens/s | First text ms | Completion ms |
 | --- | ---: | ---: | ---: |
@@ -686,7 +686,7 @@ also passed. Keep both changes.
 
 ### Single-row launch fusion
 
-Compare with `c9882fa` on the RTX 4090 and pinned UD-IQ4_XS pair. In the
+Compare with `77a131d` on the RTX 4090 and pinned UD-IQ4_XS pair. In the
 [count protocol](#integrated-single-lane-replay) screen, run each cumulative
 variant, then reverse. Warm process medians in tokens/s:
 
@@ -720,7 +720,7 @@ measures the combination, not an isolated gain from rate projection.
 
 ### Device greedy selection
 
-At `bb13cc8`, instrument one [count run](#integrated-single-lane-replay).
+At `e7a8fd7`, instrument one [count run](#integrated-single-lane-replay).
 Record CUDA `%globaltimer` in block zero of the vocabulary kernel and a
 one-block marker immediately after it on the same stream. Record stream
 events around the decoder and host timestamps after synchronization,
@@ -741,7 +741,7 @@ lowest-ID ties, signed zero, the last token and nonfinite scores. Five
 decoder and four engine tests passed, including paired greedy and logprob
 rows against serial host selection.
 
-Repeat the count protocol with `bb13cc8` first and last on the RTX 4090,
+Repeat the count protocol with `e7a8fd7` first and last on the RTX 4090,
 pinned UD-IQ4_XS pair and one lane. Warm process medians:
 
 | Selection | Decode tokens/s | First text ms | Completion ms |
@@ -760,7 +760,7 @@ or goodput under load.
 
 Run [chat comparison](qwen4_chat_compare.py) on the RTX 4090 with the
 pinned UD-IQ4_XS pair, no speculation, in fresh process order Ribn
-`f6a3210` (one lane), Seppia v0.7.0 twice (default chunks, graphs on,
+`5510d5e` (one lane), Seppia v0.7.0 twice (default chunks, graphs on,
 FP8 KV, no prompt cache), Ribn. Discard round one of six per process.
 All 96 responses agreed on joined text, prompt and completion counts and
 finish reason. Count streamed in 64 pieces on Ribn and 46 on Seppia;
@@ -789,7 +789,7 @@ goodput, cancellation recovery or answer quality.
 
 ### Delivery prefill attribution
 
-At `925944a` on the same 4090, run only delivery nine times per fresh
+At `01b535a` on the same 4090, run only delivery nine times per fresh
 server, stock / instrumented / stock. All 27 returned `Friday` (225 in,
 one out). Discard request one. Median first text was 111.00 / 117.05 /
 111.28 ms. Use the probe to rank work, not as a stock latency breakdown.
@@ -817,7 +817,7 @@ its 225 rows read the same Q8 bank independently.
 [Seppia's HC dispatch](https://github.com/sfumato-ai/seppia/blob/ea2a4aa69062453cefc7d5fa1efde0d4d4524f96/src/models/qwen4/forward.cpp#L652-L754)
 has a prepared linear fallback, and [llama.cpp MMQ](https://github.com/ggml-org/llama.cpp/blob/80d05b1e6341d6b2c40833417e9b9ce9ea82d3b7/ggml/src/ggml-cuda/mmq.cuh#L68-L100)
 tiles multiple outputs per warp. Neither establishes which kernel ran
-in the matched benchmark. Test a narrower change at `0062d33`: accumulate
+in the matched benchmark. Test a narrower change at `69a3b6b`: accumulate
 four prompt rows per half-warp in unsplit HC down, sharing the bank
 address while retaining the four ordered FMA chains per row. Unroll the
 group loop twice instead of four times and guard partial row tiles.
@@ -830,7 +830,7 @@ not rule out a different packed layout or matrix kernel.
 
 ### Routed gate tile loads
 
-At `5790f3e` repeat the delivery screen with stock, word alignment,
+At `2e6c3c1` repeat the delivery screen with stock, word alignment,
 alignment plus eight-group unrolling, then reverse. Warm medians were
 111.75 / 111.67, 109.45 / 109.77 and 107.31 / 107.44 ms respectively.
 The gate and up banks start word-aligned. IQ4_XS block and Q8 strides
@@ -854,7 +854,7 @@ passed. This is a prefill gain, not a measured decode improvement.
 
 ### Parallel scan preparation
 
-At `a66ed05` moving the triangular solve into shared memory left delivery
+At `7ccd5f6` moving the triangular solve into shared memory left delivery
 near 107 ms. Updating later rows after each pivot saved less than 1 ms.
 Keep the original solve. Instead prepare all active 32-row tiles of a
 layer in one grid. At 225 rows this replaces eight launches with one
@@ -877,7 +877,7 @@ profile predates this change; remeasure before ranking the remaining work.
 
 ### Delivery after parallel scan
 
-Repeat [delivery attribution](#delivery-prefill-attribution) at `5fc1959`.
+Repeat [delivery attribution](#delivery-prefill-attribution) at `97a7608`.
 All 27 requests returned `Friday` with 225 prompt tokens and one completion
 token. Stock / probe / stock warm first-text medians were 95.91 / 93.99 /
 95.83 ms. The probe ran faster than stock this time. Its 90.08 ms median
@@ -900,7 +900,7 @@ Test packed reads against the existing ordered dot, not the rejected
 
 ### Packed Q8 quartet loads
 
-At `4e31fc6` tell the compiler the alignment of the [quartet dot](../crates/ribn-cuda/kernels/qwen4_moe.cuh)
+At `063ee52` tell the compiler the alignment of the [quartet dot](../crates/ribn-cuda/kernels/qwen4_moe.cuh)
 inputs. The packed weight base is word-aligned, but its two-byte scale
 and 34-byte stride guarantee only halfword alignment across groups.
 Activations retain word alignment (four-byte scale, 36-byte stride).
@@ -926,7 +926,7 @@ gain cannot be attributed to HC down alone.
 
 ### Routed Q4_K down projection
 
-At `0b9afdd` align packed and activation reads in direct and tiled
+At `d959ebb` align packed and activation reads in direct and tiled
 prefill down projections. Tensor starts are word-aligned, as are the
 144-byte Q4_K stride, 16-byte payload offset, 36-byte Q8 stride and
 all lane offsets. Unroll the eight groups of one Q4_K block in the
@@ -950,7 +950,7 @@ grouped routes, five decoder tests and four engine tests passed.
 
 ### Long overlap after routed down
 
-At `fb1d57a` repeat the [paired overlap protocol](#matched-chat-and-long-overlap)
+At `93e95bf` repeat the [paired overlap protocol](#matched-chat-and-long-overlap)
 in fresh server order one, two, two, one lanes. Use the same 100 ms
 offset, 1,536-token prompt, 256-row chunks and six warm pairs per server.
 All 24 long submissions landed during count streaming. Count pieces and
@@ -970,7 +970,7 @@ goodput.
 
 ### Sustained mixed arrivals
 
-At `2a4ef05` keep the [long overlap](#long-overlap-after-routed-down)
+At `b27d79a` keep the [long overlap](#long-overlap-after-routed-down)
 server settings and process order (one, two, two, one lanes). Adapt
 [HTTP replay](matched_replay.py) to warm each kind once, then offer
 60 streaming completions per wave. At zero-based indices 2, 7, …, 57
@@ -1011,7 +1011,7 @@ not cancellation during overload.
 
 ### Irregular arrivals and overload cancellation
 
-Repeat [sustained arrivals](#sustained-mixed-arrivals) at `3cb3131`.
+Repeat [sustained arrivals](#sustained-mixed-arrivals) at `3f971a6`.
 For each first lane-count run use Python `Random(17)`, then seed 29
 for the reverse pass. Draw 59 exponential gaps of rate one per seed.
 Scale cumulative times from zero to 59 times the target mean spacing,
@@ -1040,7 +1040,7 @@ page returned and a fresh short request succeeded after drain.
 
 ### Q6 branch mixing and vocabulary reads
 
-At `370460d` use halfword alignment for both Q6_K code planes and word
+At `cbed2f3` use halfword alignment for both Q6_K code planes and word
 alignment for Q8 activations. Q6_K blocks start 210 bytes apart, so
 word offsets cannot guarantee word alignment across blocks. Keep the
 two rounded scales per group and all dot and accumulation orders.
@@ -1064,7 +1064,7 @@ these timings do not isolate either one.
 
 ### Integer MMA for wide HC down
 
-At `9954ae1` replace only the unsplit HC down integer dots. Give each
+At `391b7f0` replace only the unsplit HC down integer dots. Give each
 warp one of the original four FP32 chains: warp c processes Q8 groups
 c, c+4, …, c+252 in order. Start each integer MMA from zero. Share the
 four partials per output in 4 KiB of block-local memory, add left to right
@@ -1094,7 +1094,7 @@ including wide capacity independence, and four engine tests passed.
 
 ### Fused recurrent scan application
 
-Repeat [delivery attribution](#delivery-prefill-attribution) at `98e7d78`.
+Repeat [delivery attribution](#delivery-prefill-attribution) at `f483148`.
 All 27 responses matched. First text was 72.93 / 71.46 / 72.38 ms in
 stock / probe / stock order. In the 67.12 ms median marked span, gate
 tiles took 16.28 ms, scan application 12.36 ms, wide HC down 4.12 ms and
@@ -1122,7 +1122,7 @@ independence and four engine tests passed.
 
 ### Routed gate reuse and packed lookup screen
 
-At `8b4413c` repeat the [four-case protocol](#routed-gate-tile-loads)
+At `412f8f1` repeat the [four-case protocol](#routed-gate-tile-loads)
 in stock, paired, lookup order and reverse. Change only tiled gate/up.
 The paired variant walks both banks in one loop, sharing Q8 fragments
 and scale shuffles but keeping independent ordered accumulators. The
@@ -1146,7 +1146,7 @@ changed the routed tile fill or packed bank layout.
 
 ### Expert tile fill and tails
 
-At `f657002` count live slots by tile size in block zero of the tiled
+At `021b677` count live slots by tile size in block zero of the tiled
 gate kernel. Sum over all 40 layers; each distribution repeated across
 six rounds. Fill excludes direct slots and unused launch blocks. Stock
 sends 42 rows entirely through the direct path, so that row measures
@@ -1180,7 +1180,7 @@ two-route tails direct. No full-logit qualification or dispatch change.
 
 ### Matched refresh and GPU activity
 
-At `87728f4` (production `8b4413c`), repeat the four-case chat comparison
+At `29640de` (production `412f8f1`), repeat the four-case chat comparison
 on the RTX 4090, driver 620.85.02, same UD-IQ4_XS shards, one lane,
 greedy, no drafter. Run Ribn, Seppia v0.7.0, Seppia, Ribn in fresh
 processes. Discard round one of six. Separately run Seppia default,
@@ -1236,7 +1236,7 @@ Do not infer hardware utilization or stalls from these records.
 
 ### In-place routed IQ4 layout
 
-Compare with `3a869bf` on the same 4090 and UD-IQ4_XS pair. During
+Compare with `7128716` on the same 4090 and UD-IQ4_XS pair. During
 [upload](../crates/ribn-cuda/src/qwen4.rs), stage eight output channels
 of each routed gate/up bank in one block, write the 64 eight-byte
 headers first in file order, then interleave code groups across the
@@ -1268,7 +1268,7 @@ engine tests passed.
 ### Register-fed scan products
 
 Repeat the [kernel activity protocol](#matched-refresh-and-gpu-activity)
-on Ribn at `ba24ccc` and with register-fed products. The new IQ4 layout
+on Ribn at `cf1215d` and with register-fed products. The new IQ4 layout
 had reduced tiled gate/up to 7.73 ms, leaving scan application the
 largest single kernel family. Warm 225-token delivery medians, ms:
 
@@ -1306,7 +1306,7 @@ engine tests passed.
 
 ### Shared context, generation and peer latency
 
-At `feb0edc` run `python3 benchmarks/qwen4_workload.py --port PORT`
+At `8f7ccaf` run `python3 benchmarks/qwen4_workload.py --port PORT`
 once per fresh server using the [matched refresh](#matched-refresh-and-gpu-activity)
 settings. Use Ribn / Seppia / Seppia / Ribn, then Ribn with
 `--max-concurrency` 1 / 2 / 2 / 1 and three request slots. Discard
@@ -1354,7 +1354,7 @@ default; neither setting wins on all objectives.
 
 ### Solo replay with two-lane capacity
 
-At `95a65d4`, repeat the [shared-context workload](#shared-context-generation-and-peer-latency)
+At `04e035d`, repeat the [shared-context workload](#shared-context-generation-and-peer-latency)
 with two lanes. Both lanes use one private CUDA stream. Enabling capture
 while retaining cudarc cross-stream dependency tracking failed with
 `CUDA_ERROR_STREAM_CAPTURE_ISOLATION` on the first request. Discard the
@@ -1404,7 +1404,7 @@ miss overhead and eviction under pressure before reserving a pool.
 
 ### Dense checkpoint experiment
 
-At `4e64803`, compare one preallocated device checkpoint at 1,024
+At `dbbc389`, compare one preallocated device checkpoint at 1,024
 tokens with one at 768 in separate decoder processes. This is an
 isolated experiment, **not** an HTTP cache. Use the pinned pair on the
 4090, dense 2,048 context, one private stream, fixed 256-token chunks,
@@ -1460,7 +1460,7 @@ retirement on failure or cancellation.
 
 ### Bounded checkpoint serving
 
-Compare `d760791`, then the candidate with `--prefix-checkpoint` set to
+Compare `66a0bd0`, then the candidate with `--prefix-checkpoint` set to
 768, 1024, 1024, 768, then the candidate with reuse off. Use the pinned
 4090 pair, one dense lane, three request slots, port 18080, fresh
 processes and the [shared-context workload](#shared-context-generation-and-peer-latency).
@@ -1505,7 +1505,7 @@ grouped routes, joint ranks, six decoder and four engine tests passed.
 ### Interleaved files and queued hits
 
 Run [the locality client](qwen4_locality.py) on the pinned 4090 pair
-at `5e507a9`, three request slots, port 18080. Start a fresh process for
+at `02ab823`, three request slots, port 18080. Start a fresh process for
 each configuration in table order, then reverse order. Pass the checkpoint
 width to the client (0 when disabled). All 928 streams including warmups
 passed answer, length, finish and coverage checks. Each process runs four
@@ -1544,7 +1544,7 @@ More entries could help interleaved files, but cannot remove that wait.
 
 ### In-place routed Q4_K layout
 
-Compare against `3a6b420` on the pinned 4090 pair. At upload, stage
+Compare against `5a6223a` on the pinned 4090 pair. At upload, stage
 eight 288-byte down rows in shared memory. Put the sixteen intact
 headers first, then interleave rows by 32-byte code pair. Expert offsets,
 device allocation, direct and tiled arithmetic and BF16 decode order
