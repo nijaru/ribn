@@ -35,9 +35,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    Four-head attention cut 1.74 s to 1.61 s. Split FP16 projections from
    512 rows cut 1.61 s to 1.38 s in a second matched Ribn sweep. GEMMs still
    take 75% of the long prefill trace. [Eight-warp packed dots](../benchmarks/glimmer-serving.md#packed-decode)
-   raised incremental decode from 24.38 to 44.75 tokens/s. Preserve the long
-   numerical gate, common-history replay and endpoint sweep, including the
-   128-interval decode control. Different artifacts do not establish quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
+   raised incremental decode from 24.38 to 44.75 tokens/s. [Launch and
+   attention changes](../benchmarks/glimmer-serving.md#decode-launch-and-attention-costs)
+   reached 50.38 tokens/s after 168 input tokens and 48.37 after 1,800.
+   Preserve the long numerical gate, common-history replay and endpoint
+   sweep with `--long-decode`. Different artifacts do not establish quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
    stream pauses, sustained throughput and peak memory remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)

@@ -89,7 +89,7 @@ only slots 2,048 then 2,049 change in the 13 full-attention layers.
 RoPE uses absolute positions even when local slots wrap.
 
 On RTX 4090, maximum absolute errors (rounded up) were `2.87e-6` for the first
-block, `1.01e-5` for short logits and `1.06e-4` across the three window rows.
+block, `1.01e-5` for short logits and `1.03e-4` across the three window rows.
 All greedy IDs matched. These tests exercise the repeated-prefix shortcut
 and two physical overwrites, not general prefill, resident-weight performance
 or an engine integration.
@@ -197,7 +197,7 @@ cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::tests:
 ```
 
 With [four-head attention](glimmer-serving.md#four-head-attention) on RTX 4090
-the maximum absolute errors were `7.66e-5`, `7.73e-5` and `1.25e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
+the maximum absolute errors were `7.66e-5`, `7.73e-5` and `1.22e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
 The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
@@ -225,7 +225,9 @@ Capture writes 129 rows of 202,048 little-endian F32 logits. Replay
 checks finite values, maximum absolute difference below 1e-3 and greedy
 agreement on every row, feeding back the baseline choice. The
 [eight-warp kernel](glimmer-serving.md#packed-decode) matched all choices
-with worst error 2.021e-5. This verifies a real decode history against the
+with worst error 2.021e-5. With [split attention](glimmer-serving.md#decode-launch-and-attention-costs)
+the same replay matched all choices with worst error 2.319e-5.
+This verifies a real decode history against the
 previous implementation, not an independent oracle or output quality.
 
 ## Resident execution
@@ -235,13 +237,13 @@ With at least 18 GiB free on RTX 4090, substitute
 decoder and output tensors are resident before prefill and after each step.
 Embedding lookup remains on the host. The resident gate requires cuBLAS
 to exercise [split prefill](glimmer-serving.md#split-fp16-prefill).
-Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.01e-4 and
-1.50e-4 (rounded up). Greedy IDs and physical slot checks passed. The
-same decoder resets and compares the first 512 and 513 IDs processed in
-one append against 511 rows of F32 SGEMM followed by packed single-token
-appends. All logits agreed within 1.07e-4 and 7.01e-5 respectively and
-greedy IDs matched. This boundary check supplements the long independent
-oracle. Without a loadable cuBLAS library, resident serving retains
+Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.03e-4 and
+1.53e-4 (rounded up). Greedy IDs and physical slot checks passed. The
+same decoder resets and compares one-shot prefixes against three
+single-token appends after 126 and 510 rows of F32 SGEMM. All greedy IDs
+matched; worst errors were 1.53e-5 across 127–129 keys (split attention)
+and 1.09e-4 across 511–513 rows (split projections). These boundary checks
+supplement the long independent oracle. Without a loadable cuBLAS library, resident serving retains
 packed projections.
 
 Run `glimmer::tests::resident_reload` separately or with `resident_long`

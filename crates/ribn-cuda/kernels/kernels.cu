@@ -326,12 +326,9 @@ extern "C" __global__ void embed_gather(const unsigned char* weight,
 // rms_norm: x [rows, d] f32, w [d] -> out [rows, d] f32
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void rms_norm(const unsigned char* x,
-                                    const unsigned char* w,
-                                    unsigned char* out,
-                                    const unsigned char* meta_ptr) {
+static __device__ __forceinline__ void rms_norm_impl(
+    const unsigned char* x, const unsigned char* w, unsigned char* out, const RmsNormMeta* m) {
   __shared__ float red[256];
-  const RmsNormMeta* m = reinterpret_cast<const RmsNormMeta*>(meta_ptr);
   uint32_t tg_row = blockIdx.x;
   uint32_t tid = threadIdx.x;
   if (tg_row >= m->rows) {
@@ -405,6 +402,19 @@ extern "C" __global__ void rms_norm(const unsigned char* x,
       orow[j] = xr[j] * inv * wv;
     }
   }
+}
+
+extern "C" __global__ void rms_norm(const unsigned char* x,
+                                    const unsigned char* w,
+                                    unsigned char* out,
+                                    const unsigned char* meta_ptr) {
+  rms_norm_impl(x, w, out, reinterpret_cast<const RmsNormMeta*>(meta_ptr));
+}
+
+extern "C" __global__ void glimmer_rms_norm(
+    const unsigned char* x, const unsigned char* w, unsigned char* out, uint32_t width, float eps) {
+  const RmsNormMeta meta{gridDim.x, width, eps, DT_F32};
+  rms_norm_impl(x, w, out, &meta);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,10 +513,8 @@ extern "C" __global__ void add_rms_norm(unsigned char* x,
 // residual_add: x = (x + res) * scale
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void residual_add(unsigned char* x,
-                                        const unsigned char* res,
-                                        const unsigned char* meta_ptr) {
-  const ResidualAddMeta* m = reinterpret_cast<const ResidualAddMeta*>(meta_ptr);
+static __device__ __forceinline__ void residual_add_impl(
+    unsigned char* x, const unsigned char* res, const ResidualAddMeta* m) {
   size_t tid = global_tid();
   if (tid >= m->n) {
     return;
@@ -514,6 +522,18 @@ extern "C" __global__ void residual_add(unsigned char* x,
   float* xp = reinterpret_cast<float*>(x + tid * 4u);
   const float* rp = reinterpret_cast<const float*>(res + tid * 4u);
   xp[0] = (xp[0] + rp[0]) * m->scale;
+}
+
+extern "C" __global__ void residual_add(unsigned char* x,
+                                        const unsigned char* res,
+                                        const unsigned char* meta_ptr) {
+  residual_add_impl(x, res, reinterpret_cast<const ResidualAddMeta*>(meta_ptr));
+}
+
+extern "C" __global__ void glimmer_residual_add(
+    unsigned char* x, const unsigned char* res, uint32_t n) {
+  const ResidualAddMeta meta{n, 1.f};
+  residual_add_impl(x, res, &meta);
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,11 +1383,8 @@ extern "C" __global__ void sdpa_reduce(const float2* maxsums,
 //   split != 0: out[i] = silu(gate[i]) * up[i]                     (cols = n_half)
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void silu_mul(const unsigned char* gate,
-                                    const unsigned char* up,
-                                    unsigned char* out,
-                                    const unsigned char* meta_ptr) {
-  const ActMeta* m = reinterpret_cast<const ActMeta*>(meta_ptr);
+static __device__ __forceinline__ void silu_mul_impl(
+    const unsigned char* gate, const unsigned char* up, unsigned char* out, const ActMeta* m) {
   uint32_t n_half = (m->split != 0u) ? m->cols : (m->cols / 2u);
   size_t tid = global_tid();
   size_t total = static_cast<size_t>(m->rows) * n_half;
@@ -1388,6 +1405,19 @@ extern "C" __global__ void silu_mul(const unsigned char* gate,
   }
   float silu = g / (1.0f + expf(-g));
   reinterpret_cast<float*>(out)[tid] = silu * u;
+}
+
+extern "C" __global__ void silu_mul(const unsigned char* gate,
+                                    const unsigned char* up,
+                                    unsigned char* out,
+                                    const unsigned char* meta_ptr) {
+  silu_mul_impl(gate, up, out, reinterpret_cast<const ActMeta*>(meta_ptr));
+}
+
+extern "C" __global__ void glimmer_silu_mul(
+    const unsigned char* gate, const unsigned char* up, unsigned char* out, uint32_t n) {
+  const ActMeta meta{1, n, 1};
+  silu_mul_impl(gate, up, out, &meta);
 }
 
 // ---------------------------------------------------------------------------

@@ -140,7 +140,8 @@ fn decoder(case: Case, resident: bool) {
     if matches!(case, Case::Long) {
         reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
         if resident {
-            check_split_boundary(&mut decoder);
+            check_split_boundary(&mut decoder, SPLIT_KEYS);
+            check_split_boundary(&mut decoder, SPLIT_ROWS);
         }
     }
     if matches!(case, Case::Text) {
@@ -168,28 +169,36 @@ fn resident_reload() {
     }
 }
 
-fn check_split_boundary(decoder: &mut Decoder) {
+fn check_split_boundary(decoder: &mut Decoder, boundary: usize) {
     decoder.reset().unwrap();
-    let ids: Vec<_> = (0..=SPLIT_ROWS).map(|i| long_id(i) as u32).collect();
-    // Same history, different lowering: SGEMM plus packed continuations versus
-    // split prefill at the threshold and with a partial final tile.
-    decoder.append(&ids[..SPLIT_ROWS - 1]).unwrap();
+    let ids: Vec<_> = (0..=boundary).map(|i| long_id(i) as u32).collect();
+    // Compare one-shot prefill with single-token appends on both sides
+    // of the attention and projection dispatch thresholds.
+    decoder.append(&ids[..boundary - 2]).unwrap();
     let expected = [
-        decoder.append(&ids[SPLIT_ROWS - 1..SPLIT_ROWS]).unwrap(),
-        decoder.append(&ids[SPLIT_ROWS..=SPLIT_ROWS]).unwrap(),
+        decoder.append(&ids[boundary - 2..boundary - 1]).unwrap(),
+        decoder.append(&ids[boundary - 1..boundary]).unwrap(),
+        decoder.append(&ids[boundary..=boundary]).unwrap(),
     ];
     for (extra, reference) in expected.iter().enumerate() {
         decoder.reset().unwrap();
-        let actual = decoder.append(&ids[..SPLIT_ROWS + extra]).unwrap();
+        let rows = boundary - 1 + extra;
+        let actual = decoder.append(&ids[..rows]).unwrap();
         assert_eq!(actual.len(), VOCAB);
         assert_eq!(reference.len(), VOCAB);
+        assert!(
+            actual
+                .iter()
+                .chain(reference)
+                .all(|value| value.is_finite())
+        );
         assert_eq!(reference::greedy(&actual), reference::greedy(reference));
         let worst = actual
             .iter()
             .zip(reference)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
-        eprintln!("{} rows: max abs {worst:e}", SPLIT_ROWS + extra);
+        eprintln!("{rows} rows: max abs {worst:e}");
         assert!(worst < 1e-3);
     }
 }

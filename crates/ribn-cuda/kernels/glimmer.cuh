@@ -121,15 +121,15 @@ extern "C" __global__ void glimmer_append(const float2 *k, const float2 *v,
     cache[dst + 128] = v[src];
 }
 
-// Neighboring query heads share a KV group. Reuse each vector load across
-// four heads; eight warps partition the chronological span within a block.
-extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache,
-                                             const float *gate, float *out,
-                                             unsigned base, unsigned extra,
-                                             unsigned capacity) {
-    constexpr unsigned heads = 4;
+// Prefill shares each KV load across four adjacent heads. For decode,
+// divide a single head's chronological span among independent blocks.
+template<unsigned heads, unsigned splits>
+static __device__ __forceinline__ void glimmer_attend(
+    const float2 *q, const float *cache, const float *gate, float *out,
+    unsigned base, unsigned extra, unsigned capacity) {
+    static_assert((heads == 4 && splits == 1) || (heads == 1 && splits == 8));
     union Workspace {
-        float scores[2050];
+        float scores[(2050 + splits - 1) / splits];
         float4 partial[8][32];
     };
     __shared__ Workspace work[heads];
@@ -137,11 +137,14 @@ extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache
     __shared__ float denom[heads];
     const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const unsigned pos = base + blockIdx.y + (blockIdx.y ? extra : 0);
-    const unsigned count = min(pos + 1, capacity);
-    const unsigned first = pos + 1 - count;
+    const unsigned valid = min(pos + 1, capacity);
+    const unsigned begin = valid * blockIdx.z / splits;
+    const unsigned count = valid * (blockIdx.z + 1) / splits - begin;
+    const unsigned first = pos + 1 - valid + begin;
     const unsigned offset = (blockIdx.y * 32 + blockIdx.x * heads) * 128;
     const unsigned group = (blockIdx.x * heads / 16) * 128;
-    query[tid / 64][tid % 64] = glimmer_rotate(q[offset/2 + tid], pos, tid % 64);
+    if (tid < heads * 64)
+        query[tid / 64][tid % 64] = glimmer_rotate(q[offset/2 + tid], pos, tid % 64);
     __syncthreads();
     float4 rotated[heads];
     #pragma unroll
@@ -172,7 +175,14 @@ extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache
             total += scores[i];
         }
         for (int d = 16; d; d >>= 1) total += __shfl_down_sync(0xffffffff, total, d);
-        if (!lane) denom[warp] = total;
+        if (!lane) {
+            if constexpr (splits == 1) {
+                denom[warp] = total;
+            } else {
+                out[(blockIdx.x * splits + blockIdx.z) * 130 + 128] = peak;
+                out[(blockIdx.x * splits + blockIdx.z) * 130 + 129] = total;
+            }
+        }
     }
     __syncthreads();
     float4 acc[heads] = {};
@@ -197,6 +207,42 @@ extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache
         #pragma unroll
         for (unsigned w = 0; w < 8; ++w)
             value += reinterpret_cast<const float *>(work[j / 128].partial[w])[j % 128];
-        out[offset+j] = (value / denom[j / 128]) / (1.f + expf(-gate[offset+j]));
+        if constexpr (splits == 1)
+            out[offset+j] = (value / denom[j / 128]) / (1.f + expf(-gate[offset+j]));
+        else
+            out[(blockIdx.x * splits + blockIdx.z) * 130 + j] = value;
     }
+}
+
+extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache,
+                                             const float *gate, float *out,
+                                             unsigned base, unsigned extra,
+                                             unsigned capacity) {
+    glimmer_attend<4, 1>(q, cache, gate, out, base, extra, capacity);
+}
+
+extern "C" __global__ void glimmer_attention_parts(const float2 *q, const float *cache,
+                                                   float *parts, unsigned base,
+                                                   unsigned capacity) {
+    glimmer_attend<1, 8>(q, cache, nullptr, parts, base, 0, capacity);
+}
+
+// Each partial contains 128 unnormalized value sums, a peak, and a mass.
+// Shift both sums to the global peak and gate only the completed result.
+extern "C" __global__ void glimmer_attention_merge(const float *parts, const float *gate,
+                                                   float *out) {
+    parts += blockIdx.x * 8 * 130;
+    const unsigned j = threadIdx.x;
+    float peak = parts[128];
+    #pragma unroll
+    for (unsigned s = 1; s < 8; ++s) peak = fmaxf(peak, parts[s * 130 + 128]);
+    float value = 0.f, mass = 0.f;
+    #pragma unroll
+    for (unsigned s = 0; s < 8; ++s) {
+        const float weight = expf(parts[s * 130 + 128] - peak);
+        value += parts[s * 130 + j] * weight;
+        mass += parts[s * 130 + 129] * weight;
+    }
+    const unsigned i = blockIdx.x * 128 + j;
+    out[i] = (value / mass) / (1.f + expf(-gate[i]));
 }

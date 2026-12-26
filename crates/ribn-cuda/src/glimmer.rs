@@ -30,6 +30,7 @@ type Tensor = CudaSlice<f32>;
 const H: usize = 6656;
 const VOCAB: usize = 202_048;
 const SPLIT_ROWS: usize = 512;
+const SPLIT_KEYS: usize = 128;
 
 fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
     LaunchConfig {
@@ -72,7 +73,9 @@ impl Device {
         let cols = packed.len() / stride;
         assert!((1..=VOCAB).contains(&cols));
 
-        let mut y = self.stream.alloc_zeros(rows * cols).map_err(cuda_error)?;
+        // SAFETY: packed dots write every element. Both GEMM paths start
+        // with beta=0, so they initialize the full output without reading it.
+        let mut y = unsafe { self.stream.alloc::<f32>(rows * cols) }.map_err(cuda_error)?;
         // Amortize expansion across prompt rows, never across requests. Exclude
         // the vocabulary head so expanded weights use at most 19968 * H floats.
         if let Some(blas) = &self.blas
@@ -231,20 +234,21 @@ impl Device {
         assert!(x.len().is_multiple_of(width));
         let rows = x.len() / width;
 
-        let meta = self
-            .stream
-            .clone_htod(&[rows as u32, width as u32, eps.to_bits(), 0])
+        // SAFETY: the norm launch below writes all rows before any read.
+        let mut out = unsafe { self.stream.alloc::<f32>(x.len()) }.map_err(cuda_error)?;
+        let kernel = self
+            .module
+            .load_function("glimmer_rms_norm")
             .map_err(cuda_error)?;
-        let mut out = self.stream.alloc_zeros(x.len()).map_err(cuda_error)?;
-        let kernel = self.module.load_function("rms_norm").map_err(cuda_error)?;
-        // SAFETY: RmsNormMeta selects F32 weights and one 256-thread block per complete row.
+        // SAFETY: one 256-thread block per complete row, F32 weights span width.
         unsafe {
             self.stream
                 .launch_builder(&kernel)
                 .arg(x)
                 .arg(weights)
                 .arg(&mut out)
-                .arg(&meta)
+                .arg(&(width as u32))
+                .arg(&eps)
                 .launch(grid(rows, 1, 256))
                 .map_err(cuda_error)?;
         }
@@ -253,21 +257,17 @@ impl Device {
     fn add(&self, x: &mut Tensor, res: &Tensor) -> Result<()> {
         assert_eq!(x.len(), res.len());
         let n = x.len() as u32;
-        let meta = self
-            .stream
-            .clone_htod(&[n, 1_f32.to_bits()])
-            .map_err(cuda_error)?;
         let kernel = self
             .module
-            .load_function("residual_add")
+            .load_function("glimmer_residual_add")
             .map_err(cuda_error)?;
-        // SAFETY: ResidualAddMeta describes equal, non-aliasing F32 allocations.
+        // SAFETY: n covers both equal, non-aliasing F32 allocations.
         unsafe {
             self.stream
                 .launch_builder(&kernel)
                 .arg(x)
                 .arg(res)
-                .arg(&meta)
+                .arg(&n)
                 .launch(LaunchConfig::for_num_elems(n))
                 .map_err(cuda_error)?;
         }
@@ -276,17 +276,20 @@ impl Device {
     fn silu(&self, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
         assert_eq!(gate.len(), up.len());
         let n = gate.len() as u32;
-        let meta = self.stream.clone_htod(&[1, n, 1]).map_err(cuda_error)?;
-        let mut out = self.stream.alloc_zeros(up.len()).map_err(cuda_error)?;
-        let kernel = self.module.load_function("silu_mul").map_err(cuda_error)?;
-        // SAFETY: ActMeta uses split inputs with n elements each, independent output.
+        // SAFETY: the activation launch writes all n output elements.
+        let mut out = unsafe { self.stream.alloc::<f32>(up.len()) }.map_err(cuda_error)?;
+        let kernel = self
+            .module
+            .load_function("glimmer_silu_mul")
+            .map_err(cuda_error)?;
+        // SAFETY: both inputs and the independent output span n floats.
         unsafe {
             self.stream
                 .launch_builder(&kernel)
                 .arg(gate)
                 .arg(up)
                 .arg(&mut out)
-                .arg(&meta)
+                .arg(&n)
                 .launch(LaunchConfig::for_num_elems(n))
                 .map_err(cuda_error)?;
         }
@@ -316,16 +319,12 @@ impl Device {
             .module
             .load_function("glimmer_append")
             .map_err(cuda_error)?;
-        let attend = self
-            .module
-            .load_function("glimmer_attention")
-            .map_err(cuda_error)?;
-        let mut out = self.stream.alloc_zeros(q.len()).map_err(cuda_error)?;
+        // SAFETY: attention writes every head of each query before returning.
+        let mut out = unsafe { self.stream.alloc::<f32>(q.len()) }.map_err(cuda_error)?;
         // SAFETY: checked steps never wrap within a multi-row append. Each slot holds
-        // two 256-float vectors. The next launch reads at most 2050 initialized
-        // slots. Eight blocks each rotate four 128-wide heads (one pair per
-        // thread), without crossing a 16-head KV group. All KV offsets are
-        // multiples of 128 floats in a CUDA allocation, aligned for float4.
+        // two 256-float vectors. Both attention variants read at most 2050
+        // initialized slots, covering 32 heads of 128 values per query. All KV
+        // offsets are multiples of 128 floats in a CUDA allocation, aligned for float4.
         unsafe {
             self.stream
                 .launch_builder(&append)
@@ -336,6 +335,43 @@ impl Device {
                 .arg(&(extra as u32))
                 .arg(&(cap as u32))
                 .launch(grid(rows + extra, 1, 128))
+                .map_err(cuda_error)?;
+            if rows == 1 && base + 1 >= SPLIT_KEYS {
+                // SAFETY: each head has at least 128 keys, so none of its eight
+                // partitions is empty. Each writes 128 values and two scalars
+                // before the same-stream merge reads them and gates 128 outputs.
+                let split = self
+                    .module
+                    .load_function("glimmer_attention_parts")
+                    .map_err(cuda_error)?;
+                let merge = self
+                    .module
+                    .load_function("glimmer_attention_merge")
+                    .map_err(cuda_error)?;
+                let mut parts = self.stream.alloc::<f32>(32 * 8 * 130).map_err(cuda_error)?;
+                let mut config = grid(32, 1, 256);
+                config.grid_dim.2 = 8;
+                self.stream
+                    .launch_builder(&split)
+                    .arg(q)
+                    .arg(&*cache)
+                    .arg(&mut parts)
+                    .arg(&(base as u32))
+                    .arg(&(cap as u32))
+                    .launch(config)
+                    .map_err(cuda_error)?;
+                self.stream
+                    .launch_builder(&merge)
+                    .arg(&parts)
+                    .arg(gate)
+                    .arg(&mut out)
+                    .launch(grid(32, 1, 128))
+                    .map_err(cuda_error)?;
+                return Ok(out);
+            }
+            let attend = self
+                .module
+                .load_function("glimmer_attention")
                 .map_err(cuda_error)?;
             self.stream
                 .launch_builder(&attend)

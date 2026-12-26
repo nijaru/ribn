@@ -234,6 +234,45 @@ back KV between steps to check overwrites; those copies are outside
 these spans. These long-context device spans are not HTTP throughput.
 Raw receipts: `benchmarks/results/qualification/glimmer-dot-7446be1b/`.
 
+## Decode launch and attention costs
+
+On 2026-12-26 run the Ribn client with `--long-decode` against `6d2841fd`
+and the optimized build on the same RTX 4090. The flag adds 1,632 copies
+of the padding token to the original counting prompt, for 1,800 prompt
+tokens on this date. Warm both caps, then append a 1/129-token pair to
+each of the three measurement rounds. Use the same incremental decode
+formula as at 168 prompt tokens.
+
+| Median, three repeats | Before | After |
+| --- | ---: | ---: |
+| 168 + 1, ms | 415.9 | 412.9 |
+| 168 + 129, ms | 3275.1 | 2954.3 |
+| 1064 + 1, ms | 1384.4 | 1365.8 |
+| 1800 + 1, ms | 2309.5 | 2269.7 |
+| 1800 + 129, ms | 6092.4 | 4918.3 |
+| Incremental decode at 168, tokens/s | 44.76 [44.75–44.77] | 50.38 [50.32–50.39] |
+| Incremental decode at 1800, tokens/s | 33.85 [33.83–33.86] | 48.37 [48.33–48.41] |
+
+Both answer checks returned `7` in 53 tokens. All timed requests reached
+their caps. This tests one lane, not queueing or sustained load.
+
+Separate three-repeat short sweeps isolated the changes in sequence:
+44.73 tokens/s baseline, 46.14 with scalar launch arguments for RMS norm,
+residual add and SiLU, 48.54 after skipping zero fills on fully written
+outputs, and 50.32 after splitting attention. The generic backend retains
+the metadata-pointer ABI. Glimmer no longer uploads 469 small metadata
+buffers per step (468 in the 52 blocks and one for the final norm).
+
+From 128 keys, a single-row append divides each query head into eight
+chronological ranges, then merges partial weighted sums and softmax
+masses at a common peak before applying the gate. Scratch is 130 KiB
+per attention call, independent of context length. Shorter histories
+and multi-row prefill still use the four-head path. In separate CUPTI
+captures of the two post-window steps, mean attention time including
+merge fell from 9.13 ms to 1.12 ms. The first-norm-through-head span
+fell from 30.17 ms to 20.04 ms. See [numerical checks](glimmer-reference.md#resident-execution)
+and `benchmarks/results/qualification/glimmer-step-6d2841fd/`.
+
 ## Reproduce
 
 Use the pinned local weights. Run each server separately and wait for
