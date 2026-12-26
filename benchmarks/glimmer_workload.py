@@ -1,0 +1,180 @@
+"""Fixed-offset Glimmer chat arrivals on an isolated step-trace build."""
+
+import json
+import os
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+from itertools import pairwise
+from tempfile import TemporaryFile
+from time import monotonic, sleep
+
+from glimmer_endpoint import serve
+from glimmer_serving import CHECK
+
+COUNT = (
+    "context " * 896
+    + "Write every integer from 1 through 20 in order, separated by commas."
+)
+
+
+def receive(response, sent):
+    # Ribn emits one data line per SSE event. Never serialize response text.
+    request = finish = usage = None
+    arrivals, pieces = [], []
+    done = False
+    for line in response:
+        if not line.strip() or line.startswith(b":"):
+            continue
+        now = (monotonic() - sent) * 1000
+        assert not done and line.startswith(b"data:")
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            assert usage is not None
+            done = True
+            continue
+        event = json.loads(data)
+        assert "error" not in event and usage is None
+        assert ("usage" in event) == (finish is not None)
+        if request is None:
+            assert event["id"].startswith("chatcmpl-")
+            request = int(event["id"].removeprefix("chatcmpl-"))
+            (role,) = event["choices"]
+            assert (
+                role["delta"] == {"role": "assistant"} and role["finish_reason"] is None
+            )
+        else:
+            assert event["id"] == f"chatcmpl-{request}"
+            if finish is not None:
+                assert event["choices"] == []
+                usage = event["usage"]
+                continue
+            (choice,) = event["choices"]
+            finish = choice["finish_reason"]
+            delta = choice["delta"]
+            if finish is not None:
+                assert delta == {}
+            else:
+                assert set(delta) == {"content"}
+                if delta["content"]:
+                    arrivals.append(now)
+                    pieces.append(delta["content"])
+    assert done and arrivals and finish and usage
+    return request, usage, finish, arrivals, "".join(pieces)
+
+
+def measure(port, origin, offset, name):
+    count = name == "count"
+    body = json.dumps(
+        {
+            "model": "glimmer",
+            "temperature": 0,
+            "reasoning_effort": "low",
+            "messages": [
+                {"role": "system", "content": "Current date: 2026-12-26."},
+                {
+                    "role": "user",
+                    "content": COUNT if count else CHECK,
+                },
+            ],
+            "max_tokens": 384 if count else 128,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+    )
+    with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
+        sleep(max(0, origin + offset / 1000 - monotonic()))
+        sent = monotonic()
+        conn.request(
+            "POST", "/v1/chat/completions", body, {"Content-Type": "application/json"}
+        )
+        with conn.getresponse() as response:
+            assert response.status == 200, response.status
+            assert response.headers.get_content_type() == "text/event-stream"
+            request, usage, finish, arrivals, text = receive(response, sent)
+        elapsed = (monotonic() - sent) * 1000
+    prompt, generated = (1064, 278) if count else (160, 53)
+    assert usage["prompt_tokens"] == prompt and usage["completion_tokens"] == generated
+    assert usage["total_tokens"] == prompt + generated
+    assert usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) == 0
+    expected = ", ".join(map(str, range(1, 21))) if count else "7"
+    assert finish == "stop" and text == expected
+    return {
+        "name": name,
+        "request": request,
+        "scheduled_ms": offset,
+        "sent_ms": (sent - origin) * 1000,
+        "prompt": prompt,
+        "generated": generated,
+        "finish": finish,
+        "visible_frames": len(arrivals),
+        "visible_ttft_ms": arrivals[0],
+        "last_visible_ms": arrivals[-1],
+        "max_gap_ms": max((b - a for a, b in pairwise(arrivals)), default=None),
+        "elapsed_ms": elapsed,
+    }
+
+
+def workload(port):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for repeat in range(4):
+            for name in ("count", "digit"):
+                yield dict(
+                    phase="warm" if not repeat else "serial",
+                    repeat=repeat,
+                    **measure(port, monotonic(), 0, name),
+                )
+            if not repeat:
+                continue
+            origin = monotonic() + 0.05
+            jobs = [
+                pool.submit(measure, port, origin, offset, name)
+                for offset, name in [(0, "count"), (500, "early"), (6300, "late")]
+            ]
+            active, early, late = [job.result() for job in jobs]
+            for row in (active, early, late):
+                assert 0 <= row["sent_ms"] - row["scheduled_ms"] < 10, "late dispatch"
+            assert (
+                active["visible_ttft_ms"]
+                < late["sent_ms"] - active["sent_ms"]
+                < active["last_visible_ms"]
+            )
+            for row in (active, early, late):
+                yield dict(phase="mixed", repeat=repeat, **row)
+
+
+def join_trace(rows, trace):
+    assert not trace["truncated"]
+    early = {r["repeat"]: r["sent_ms"] for r in rows if r["name"] == "early"}
+    steps = defaultdict(list)
+    for entry in trace["entries"]:
+        steps[entry["request"]].append(entry)
+    for row in rows:
+        calls = steps.pop(row["request"])
+        assert sum(call["emit"] for call in calls) == row["generated"]
+        step = calls[0]
+        assert step["rows"] == row["prompt"] and step["emit"]
+        row["submit_to_first_runner_ms"] = step["age_us"] / 1000
+        row["first_runner_ms"] = step["runner_us"] / 1000
+        if row["phase"] == "mixed" and row["name"] == "count":
+            # Bound runner entry from above by charging all non-runner time
+            # to startup. No synchronization of client/server clocks needed.
+            slack = row["elapsed_ms"] - sum(c["runner_us"] for c in calls) / 1000
+            offset = early[row["repeat"]] - row["sent_ms"]
+            assert 0 <= slack < offset < row["first_runner_ms"]
+    assert not steps
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("run without -O to enforce workload checks")
+    with TemporaryFile() as output:
+        with serve(
+            "target/release/ribn", os.environ["RIBN_GLIMMER_GGUF"], stdout=output
+        ) as (port, _):
+            rows = list(workload(port))
+        output.seek(0)
+        join_trace(rows, json.load(output))
+    for row in rows:
+        print(json.dumps(row))

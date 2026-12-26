@@ -12,6 +12,7 @@ name = "ribn"
 path = "src/main.rs"
 
 [features]
+step-trace = ["ribn-engine/step-trace"]
 cuda = ["dep:ribn-cuda", "ribn-cuda/cuda", "ribn-engine/cuda"]
 
 [dependencies]

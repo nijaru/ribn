@@ -1,7 +1,9 @@
 # Glimmer: single-lane chat baseline
 
-[Resident SGEMM](#resident-sgemm) reduced the 1,064+1 median from 22.14 s
-to 1.73 s. The original measurements below are the packed-dot baseline.
+[Resident prefill](#reuse-split-activations) reduced the 1,064+1 median
+from 22.14 s to 1.35 s. In the [mixed chat test](#mixed-chat-arrivals),
+a short answer took 1.41 s alone and 7.93 s behind a longer generation.
+The original measurements below are the packed-dot baseline.
 
 On one RTX 4090, a warm one-token
 request with a 1,064-token prompt took 22.14 s in Ribn versus 150 ms in
@@ -335,5 +337,59 @@ target/release/ribn serve "$RIBN_GLIMMER_GGUF" --model-name glimmer --bind 127.0
 In a second terminal run `python3 benchmarks/glimmer_serving.py ENGINE --port 18080`
 with `ninfer`, `dflash` or `ribn`. Save JSONL separately. The existing
 [AIPerf runner](README.md#audited-endpoint-runner) requires raw completions,
-which this NInfer server does not expose. Mixed arrivals, client-visible
-stream timing, quality and a same-artifact control remain separate gates.
+which this NInfer server does not expose. Quality and a same-artifact
+control remain separate gates.
+
+## Mixed chat arrivals
+
+On 2026-12-26, use the resident RTX 4090 configuration above with the
+`dbf1e509` decoder. The [client](glimmer_workload.py) owns a fresh
+loopback server. Build with the benchmark-only feature: after successful
+drain, `ribn serve` writes the engine's bounded step trace to stdout as
+JSON (up to 4,096 sequence entries, no prompt or generated token IDs).
+The client joins SSE IDs to that trace and rejects truncation.
+
+```sh
+cargo build --release --locked -p ribn-cli --features cuda,step-trace
+python3 benchmarks/glimmer_workload.py > mixed.jsonl
+```
+
+Use fixed-date greedy chat with low reasoning effort. Warm both prompts,
+then run three rounds of serial controls followed by a burst on independent
+connections. At 0 ms ask for 1 through 20 after 896 padding tokens. At
+500 and 6,300 ms ask for just `7`. The first peer starts during prefill
+and the second during visible counting. Reject dispatch skew of 10 ms
+or more and missed overlaps. Here all starts were within 0.24 ms.
+All 17 requests including warmup returned exact answers, stop, usage and
+`[DONE]`. No retries. A failed check invalidates the run. The original
+count-to-200 task gave no visible text at 256 generated tokens, so it
+cannot serve as this stream control.
+
+Medians in ms, with observed ranges for first visible content. Client
+times start just before the POST, not at the scheduled offset. End includes
+stream EOF. The first runner call covers the entire prompt and first sample.
+
+| Request (prompt + generated) | Submit to first runner | First call | First visible content | End |
+| --- | ---: | ---: | ---: | ---: |
+| Serial count (1064 + 278) | 0.5 | 1355 | 5820 [5818–5821] | 7007 |
+| Serial digit (160 + 53) | 0.5 | 398 | 1413 [1411–1413] | 1433 |
+| Mixed count | 1.0 | 1366 | 5833 [5833–5834] | 7020 |
+| Early digit | 6520 | 398 | 7930 [7930–7932] | 7950 |
+| Late digit | 2150 | 397 | 3561 [3560–3564] | 3581 |
+
+The early peer spent 6.52 s **before** its first runner call. This
+includes preparation, worker backlog and scheduling, not just time in
+the scheduler queue. Its own first call took essentially the same time
+as the serial digit's. Even alone, the count took another 4.46 s after
+the first sample to show text. Improving prefill alone cannot eliminate
+either delay.
+
+The count produced 58 nonempty content frames. The largest consecutive
+gap across mixed runs was 20.55 ms versus 20.55 ms serial (rounded).
+The digit produced one frame, so its gap is undefined. Role, empty deltas,
+finish and usage are not answer text; frame counts are not generated
+token counts. The active stream stayed smooth because the peers waited
+for the single lane. This small burst does not qualify sustained load,
+cancellation, a different scheduling policy or comparison with NInfer.
+
+Receipts: `benchmarks/results/qualification/glimmer-mix-dbf1e509/final.jsonl`.

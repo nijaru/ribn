@@ -630,6 +630,8 @@ fn serve_engine(
         });
         let bind = resolve_bind(&args.bind).await?;
         eprintln!("ribn: serving model {model_name} on {bind}");
+        #[cfg(feature = "step-trace")]
+        let trace_state = Arc::clone(&state);
         ribn_server::serve_tcp(
             state,
             bind,
@@ -637,7 +639,19 @@ fn serve_engine(
             std::time::Duration::from_secs(args.connection_deadline_secs.unwrap_or(300)),
         )
         .await
-        .map_err(|err| CliError(err.to_string()))
+        .map_err(|err| CliError(err.to_string()))?;
+        #[cfg(feature = "step-trace")]
+        {
+            use std::io::Write;
+            let trace = trace_state
+                .engine
+                .step_trace()
+                .ok_or_else(|| CliError("missing step trace after drain".into()))?;
+            let mut out = std::io::stdout().lock();
+            serde_json::to_writer(&mut out, trace).map_err(|err| CliError(err.to_string()))?;
+            out.flush().map_err(|err| CliError(err.to_string()))?;
+        }
+        Ok(())
     })
 }
 

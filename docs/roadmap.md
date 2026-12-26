@@ -41,8 +41,13 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    [Shared activation splits](../benchmarks/glimmer-serving.md#reuse-split-activations)
    saved about 1% at 1,064 and 1,800 rows. Dropping either FFN correction
    failed logit parity. Preserve the long numerical gate, common-history replay and endpoint
-   sweep with `--long-decode`. Different artifacts do not establish quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
-   stream pauses, sustained throughput and peak memory remain open.
+   sweep with `--long-decode`. Different artifacts do not establish quality parity.
+4. In a [mixed Glimmer burst](../benchmarks/glimmer-serving.md#mixed-chat-arrivals)
+   the early peer spent 6.52 s before first execution. Its visible answer
+   took 7.93 s versus 1.41 s alone. The active stream's largest gap stayed
+   near 21 ms. Preserve both measurements when evaluating concurrency.
+   Matched Rust replay, cancellation under contention, sustained throughput,
+   peak memory, multi-turn tool use and alternating cache reuse remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

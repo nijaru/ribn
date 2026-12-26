@@ -6,7 +6,7 @@ import os
 import socket
 import subprocess
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 
 PROMPT = "The capital of France is"
@@ -103,6 +103,50 @@ def sse(data):
     return [json.loads(chunk) for chunk in chunks]
 
 
+@contextmanager
+def serve(binary, model, *, stdout=None):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with subprocess.Popen(
+        [
+            binary,
+            "serve",
+            model,
+            "--bind",
+            f"127.0.0.1:{port}",
+            "--model-name",
+            "glimmer",
+            "--connection-deadline-secs",
+            "1200",
+        ],
+        stdout=stdout,
+    ) as server:
+        try:
+            deadline = time.monotonic() + 120
+            while True:
+                assert server.poll() is None and time.monotonic() < deadline, (
+                    "server startup failed"
+                )
+                try:
+                    with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
+                        conn.request("GET", "/readyz")
+                        with conn.getresponse() as response:
+                            assert response.status == 200
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.2)
+            yield port, server.pid
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                raise
+        assert server.returncode == 0, server.returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
@@ -141,58 +185,21 @@ def main():
             result
         )
         print(result, flush=True)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    with subprocess.Popen(
-        [
-            binary,
-            "serve",
-            model,
-            "--bind",
-            f"127.0.0.1:{port}",
-            "--model-name",
-            "glimmer",
-            "--connection-deadline-secs",
-            "1200",
-        ]
-    ) as server:
-        try:
-            deadline = time.monotonic() + 120
-            while True:
-                assert server.poll() is None and time.monotonic() < deadline, (
-                    "server startup failed"
-                )
-                try:
-                    with closing(HTTPConnection("127.0.0.1", port, timeout=3)) as conn:
-                        conn.request("GET", "/readyz")
-                        with conn.getresponse() as response:
-                            assert response.status == 200
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(0.2)
-            if args.timing:
-                rows = subprocess.check_output(
-                    [
-                        "nvidia-smi",
-                        "--query-compute-apps=pid,used_memory",
-                        "--format=csv,noheader,nounits",
-                    ],
-                    text=True,
-                )
-                for row in rows.splitlines():
-                    pid, memory = row.split(",")
-                    if int(pid) == server.pid:
-                        print(f"ready GPU memory: {memory.strip()} MiB", flush=True)
-            check_http(port, chat, args.timing)
-        finally:
-            server.terminate()
-            try:
-                server.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                raise
-        assert server.returncode == 0, server.returncode
+    with serve(binary, model) as (port, pid):
+        if args.timing:
+            rows = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+            )
+            for row in rows.splitlines():
+                gpu_pid, memory = row.split(",")
+                if int(gpu_pid) == pid:
+                    print(f"ready GPU memory: {memory.strip()} MiB", flush=True)
+        check_http(port, chat, args.timing)
     print("Glimmer endpoint checks passed")
 
 
