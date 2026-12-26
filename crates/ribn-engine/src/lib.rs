@@ -20,6 +20,10 @@ mod trace;
 pub use trace::StepTrace;
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
+mod glimmer;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
+pub use glimmer::GlimmerOptions;
+#[cfg(all(target_os = "linux", feature = "cuda"))]
 mod qwen4;
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 pub use qwen4::Qwen4Options;

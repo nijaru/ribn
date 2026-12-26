@@ -246,6 +246,16 @@ fn parse_serve(args: &[String]) -> std::result::Result<ServeArgs, CliError> {
     {
         return Err(CliError("packed Qwen4 supports concurrency 1 or 2 and context 2048 or 2112; omit step, prefill and FP8 overrides".into()));
     }
+    if parsed.ple_shard.is_none()
+        && std::path::Path::new(&parsed.model).is_file()
+        && (parsed.quantize_fp8
+            || parsed.max_concurrency.unwrap_or(1) != 1
+            || parsed.max_model_len.unwrap_or(2048) != 2048
+            || parsed.max_tokens_per_step.is_some()
+            || parsed.prefill_cap_when_decoding.is_some())
+    {
+        return Err(CliError("packed Glimmer requires concurrency 1 and context 2048; omit step, prefill and FP8 overrides".into()));
+    }
     let (host, port) = parsed
         .bind
         .split_once(':')
@@ -546,6 +556,23 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
         #[cfg(all(target_os = "linux", feature = "cuda"))]
         return serve_qwen4(args, ple);
     }
+    if std::path::Path::new(&args.model).is_file() {
+        #[cfg(target_os = "macos")]
+        return Err(CliError("packed Glimmer requires Linux CUDA".into()));
+        #[cfg(target_os = "linux")]
+        {
+            let mut options = ribn_engine::GlimmerOptions::default();
+            if let Some(name) = &args.model_name {
+                options.model_name.clone_from(name);
+            }
+            options.max_requests = args.max_requests.unwrap_or(options.max_requests);
+            options.max_output_tokens = args.max_output_tokens;
+            let model_name = options.model_name.clone();
+            let engine = options.load(&args.model)?;
+            // Streaming every layer can exhaust the connection deadline at 64 tokens.
+            return serve_engine(args, engine, model_name, false, 8);
+        }
+    }
     let options = ribn_engine::Gemma4Options {
         model_name: args.model_name.clone(),
         max_requests: args.max_requests,
@@ -558,8 +585,7 @@ fn serve_impl(args: &ServeArgs) -> std::result::Result<(), CliError> {
     };
     let model_name = options.model_id(std::path::Path::new(&args.model));
     let engine = options.load(&args.model)?;
-    let tokenizer = engine.tokenizer();
-    serve_engine(args, engine, tokenizer, model_name, true)
+    serve_engine(args, engine, model_name, true, 64)
 }
 
 #[cfg(all(target_os = "linux", feature = "cuda"))]
@@ -575,17 +601,16 @@ fn serve_qwen4(args: &ServeArgs, ple: &str) -> std::result::Result<(), CliError>
     options.max_output_tokens = args.max_output_tokens;
     let model_name = options.model_name.clone();
     let engine = options.load(&args.model, ple)?;
-    let tokenizer = engine.tokenizer();
-    serve_engine(args, engine, tokenizer, model_name, false)
+    serve_engine(args, engine, model_name, false, 64)
 }
 
 #[cfg(any(target_os = "macos", all(target_os = "linux", feature = "cuda")))]
 fn serve_engine(
     args: &ServeArgs,
     engine: ribn_engine::ServingEngine,
-    tokenizer: std::sync::Arc<dyn ribn_core::TokenizerBridge>,
     model_name: String,
     message_routes: bool,
+    default_tokens: u32,
 ) -> std::result::Result<(), CliError> {
     use std::sync::Arc;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -595,10 +620,13 @@ fn serve_engine(
     runtime.block_on(async move {
         let state = Arc::new(ribn_server::AppState {
             message_routes,
+            tokenizer: engine.tokenizer(),
             engine,
-            tokenizer,
             model_name: model_name.clone(),
-            default_max_tokens: args.max_output_tokens.unwrap_or(64).min(64),
+            default_max_tokens: args
+                .max_output_tokens
+                .unwrap_or(default_tokens)
+                .min(default_tokens),
         });
         let bind = resolve_bind(&args.bind).await?;
         eprintln!("ribn: serving model {model_name} on {bind}");
@@ -626,13 +654,14 @@ fn main() -> ExitCode {
         CliCommand::Help => {
             println!(
                 "Usage: ribn <generate|serve|verify|doctor>
-  generate Local Gemma 4 directory or Qwen4 pair (Linux CUDA only for Qwen4)
+  generate Gemma 4 directory, Glimmer GGUF or Qwen4 pair (GGUF: Linux CUDA)
   verify   Fixed synthetic host checks (not a benchmark)
   doctor   Host inventory, not device qualification
-  serve    Gemma 4 directory or packed Qwen4 GGUF pair (Linux CUDA only for Qwen4)
+  serve    Gemma 4 directory, Glimmer GGUF or Qwen4 pair (GGUF: Linux CUDA)
 
 ribn generate MODEL [--ple-shard SECOND] --prompt TEXT [--max-tokens N] [--json]
-  Literal greedy text, 64 new tokens by default. Context: Gemma 8192, Qwen4 2048.
+  Literal greedy text, 64 new tokens by default. Context: Gemma 8192, GGUF 2048.
+  Glimmer streams weights (slow, one lane, literal completions only).
   --json reports token IDs, text, counts and finish reason instead of streaming.
 
 ribn serve PATH [options]  (or --model PATH)
@@ -642,9 +671,9 @@ ribn serve PATH [options]  (or --model PATH)
   --max-connections N           HTTP connections (256)
   --connection-deadline-secs N  Absolute connection lifetime (300)
   --max-requests N              Admitted through delivery (256)
-  --max-concurrency N           Running sequences (Gemma: 4; Qwen4: 1, maximum 2)
+  --max-concurrency N           Running sequences (Gemma: 4; Qwen4: 1, maximum 2; Glimmer: 1)
   --prefix-checkpoint N         Share one prefix within a trusted dense Qwen4 server (1 lane; 768 or 1024; default off)
-  --max-model-len N             Prompt plus generation (8192)
+  --max-model-len N             Prompt plus generation (Gemma: 8192; GGUF: 2048)
   --max-output-tokens N         Optional generation ceiling
   --max-tokens-per-step N       Combined token budget (1024)
   --prefill-cap-when-decoding N Optional mixed-step prefill limit

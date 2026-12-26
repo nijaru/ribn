@@ -16,7 +16,7 @@ pub(super) fn parse(args: &[String]) -> Result<Args, CliError> {
         .filter(|s| !s.is_empty() && !s.starts_with('-'))
     else {
         return Err(CliError(
-            "generate requires a Gemma directory or first Qwen4 GGUF path".into(),
+            "generate requires a Gemma directory, Glimmer GGUF or first Qwen4 shard".into(),
         ));
     };
     let (mut ple, mut prompt, mut max_tokens, mut json) = (None, None, None, false);
@@ -49,7 +49,7 @@ pub(super) fn parse(args: &[String]) -> Result<Args, CliError> {
     if max_tokens == 0 {
         return Err(CliError("--max-tokens must be positive".into()));
     }
-    if ple.is_some() && max_tokens >= 2048 {
+    if (ple.is_some() || std::path::Path::new(model).is_file()) && max_tokens >= 2048 {
         return Err(CliError(
             "--max-tokens must be 1..=2047 (2048 including prompt)".into(),
         ));
@@ -86,6 +86,11 @@ pub(super) fn run(args: Args) -> Result<(), CliError> {
         )));
         #[cfg(target_os = "linux")]
         ribn_engine::Qwen4Options::default().load(&args.model, ple)?
+    } else if std::path::Path::new(&args.model).is_file() {
+        #[cfg(target_os = "macos")]
+        return Err(CliError("packed Glimmer requires Linux CUDA".into()));
+        #[cfg(target_os = "linux")]
+        ribn_engine::GlimmerOptions::default().load(&args.model)?
     } else {
         ribn_engine::Gemma4Options::default().load(&args.model)?
     };

@@ -39,6 +39,32 @@ impl Checkpoint {
         Ok((checkpoint, Vocabulary::from_header(&header)?))
     }
 
+    /// Authenticate the complete pinned artifact on the execution handle.
+    /// The file must remain immutable for the lifetime of the decoder.
+    pub fn verified(path: impl AsRef<Path>) -> Result<(Self, Vocabulary)> {
+        use sha2::{Digest, Sha256};
+        const SHA256: [u8; 32] = [
+            0x63, 0x8b, 0xff, 0x03, 0xd0, 0x1a, 0x73, 0xb9, 0xa6, 0xef, 0xb8, 0x69, 0xf8, 0x04,
+            0x4e, 0x62, 0x9f, 0x42, 0x66, 0x4e, 0x94, 0x7d, 0x1f, 0xc4, 0x19, 0x56, 0xcd, 0xc1,
+            0x92, 0xd5, 0x84, 0xfa,
+        ];
+        let (mut model, vocab) = Self::open_with_vocabulary(path)?;
+        model.file.rewind()?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0; 1 << 20];
+        loop {
+            let n = model.file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        if hash.finalize().as_slice() != SHA256 {
+            return Err(RibnError::TensorFormat("wrong Glimmer GGUF SHA-256".into()));
+        }
+        Ok((model, vocab))
+    }
+
     fn load(path: impl AsRef<Path>) -> Result<(Self, Vec<u8>)> {
         let mut file = File::open(path)?;
         if file.metadata()?.len() != SIZE {

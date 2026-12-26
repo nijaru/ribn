@@ -84,6 +84,15 @@ expected split directory and file length, not payload identity. Decoding
 uses caller-owned packed and FP32 row buffers. Neither path changes Gemma
 placement or implements expert spill or GPU lookup kernels.
 
+The [Glimmer runner](../crates/ribn-cuda/src/glimmer/runner.rs) leases its
+single, non-shareable KV allocation as one recurrent grant. The arena
+charges all 52 layers including the two extra full-attention positions.
+Serving limits prompt plus output to 2,048 tokens. A continuation requires
+the same request ID, exact next position and complete ordered grant.
+Position zero resets the visible history, not the physical allocation.
+The runner synchronizes before returning logits for host sampling.
+Weights and temporary device allocations are outside the KV grant.
+
 For the pinned Qwen4 GGUF, the [base decoder upload](../crates/ribn-cuda/src/qwen4.rs)
 checks the peak upload payload against a caller-supplied weight allowance
 before allocation. The model filters out the host embedding and prediction

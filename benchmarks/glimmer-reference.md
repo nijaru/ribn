@@ -3,7 +3,7 @@
 Use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` from Unsloth revision
 `2dd5a0f81302c37277e463196ef0f0fe71d331ee`, SHA-256
 `638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa`.
-The Rust loader checks the header and layout, not this payload digest.
+Direct numerical tests check the header and layout. The engine also verifies the full payload digest.
 
 ```sh
 export RIBN_GLIMMER_GGUF=/path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
@@ -131,6 +131,26 @@ A lane holds at most 2,050 positions. Append multiple rows only through
 position 2,047 inclusive; subsequent appends must be single tokens. Reset
 retains allocations but starts attention at position zero. A failed device
 submission invalidates the lane; discard the decoder rather than resetting it.
+
+## Shared engine and raw completions
+
+On an idle Linux CUDA device with `RIBN_GLIMMER_GGUF` set:
+
+```sh
+cargo test --release --locked -p ribn-engine --features cuda --lib glimmer::tests::literal_generation \
+  -- --exact --ignored --nocapture
+cargo build --release --locked -p ribn-cli --features cuda
+python3 benchmarks/glimmer_endpoint.py
+```
+
+On RTX 4090 the engine rejected an overlength request and unsupported
+chat, cancelled a dropped stream after its first token, then emitted
+`[13796, 26, 589]` for the six-token prompt above. Drain recovered all
+arena pages. The [endpoint check](glimmer_endpoint.py) matched CLI JSON,
+non-streaming HTTP text and SSE from explicit IDs (` Paris. The`, length
+stop, six input and three output tokens). Invalid IDs returned 400 and
+unregistered message routes returned 404. This is a single-lane correctness
+check, not a resident-weight or latency result.
 
 ## Distinct-token prefill and continuation
 

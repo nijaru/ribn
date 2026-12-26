@@ -14,6 +14,29 @@ fn serve_help_distinguishes_admission_from_running_capacity() {
 }
 
 #[test]
+fn single_file_rejects_unsupported_serving_controls_before_loading() {
+    // An existing regular file selects the single-GGUF loader, not a model directory.
+    for flags in [
+        &["--max-concurrency", "2"][..],
+        &["--max-model-len", "2112"],
+        &["--quantize-fp8"],
+        &["--max-tokens-per-step", "128"],
+        &["--prefill-cap-when-decoding", "128"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ribn"))
+            .args(["serve", env!("CARGO_BIN_EXE_ribn")])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flags:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Glimmer"),
+            "{flags:?}"
+        );
+    }
+}
+
+#[test]
 fn verify_runs_fixed_host_checks() {
     let output = Command::new(env!("CARGO_BIN_EXE_ribn"))
         .arg("verify")

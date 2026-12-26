@@ -10,7 +10,9 @@ stage, not yet a library you can depend on.
 - **Generate text on one GPU.** The CLI and HTTP server share an engine.
   Run Gemma 4 from local SafeTensors on CUDA or Metal, or
   [packed Qwen4](docs/serving.md#packed-qwen4) on Linux with CUDA.
-  The server supports raw completions and single-turn text chat.
+  Both support raw completions and single-turn text chat.
+  [Muse Glimmer](docs/serving.md#packed-glimmer) supports raw completions
+  on Linux CUDA with slow, streamed weights.
 
 ## Try it
 
@@ -75,7 +77,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 
 The [serving guide](docs/serving.md) covers streaming, API limits and memory
 settings. Ribn does not download models or expose a public network endpoint.
-GGUF support is limited to the pinned Qwen4-35B-A3B UD-IQ4_XS pair.
+GGUF support is limited to the pinned Qwen4 UD-IQ4_XS pair and Glimmer UD-Q4_K_XL file.
 
 See the [source map](docs/architecture.md), [verification guide](docs/README.md)
 and [roadmap](docs/roadmap.md) for implementation status and performance evidence.

@@ -1,6 +1,6 @@
 # Serving text
 
-For packed Qwen4, see [below](#packed-qwen4). For Gemma, follow these steps.
+For GGUF, see [Glimmer](#packed-glimmer) or [Qwen4](#packed-qwen4). For Gemma, follow these steps.
 
 Use the [build and request example](../README.md#try-it) or run
 `ribn serve --help`. Supply one checkpoint directory positionally or with
@@ -43,6 +43,34 @@ without adding a newline. Ctrl-C during generation cancels and drains.
 the prompt and output together must fit 2048 for Qwen4. Use HTTP for chat or indexed
 history. A missing or unsupported flag exits 2; a loading or
 generation error exits 1.
+
+## Packed Glimmer
+
+On Linux CUDA, pass the single [pinned Unsloth UD-Q4_K_XL file](../benchmarks/glimmer-reference.md)
+without `--ple-shard`. This correctness path streams most weights on every
+step. Expect seconds per token. Start with short requests.
+
+```sh
+target/release/ribn generate "$RIBN_GLIMMER_GGUF" --prompt 'The capital of France is' --max-tokens 3 --json
+target/release/ribn serve "$RIBN_GLIMMER_GGUF" --model-name glimmer
+```
+
+From another terminal:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"glimmer","prompt":"The capital of France is","temperature":0,"max_tokens":3}'
+```
+
+The default model ID is `muse-glimmer-1.5-30b`. The engine verifies SHA-256
+on startup; keep the file immutable while loaded. In Rust use
+`ribn_engine::GlimmerOptions::default().load(path)?` outside the async executor.
+One sequence runs at a time. Prompt and output together must fit 2,048
+tokens. HTTP defaults to eight new tokens, subject to the output cap.
+String prompts get BOS; explicit token arrays are used as supplied.
+Only raw completions are registered for generation. No chat, Responses,
+Messages, schema decoding or prefix sharing.
 
 ## Packed Qwen4
 

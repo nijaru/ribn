@@ -53,6 +53,11 @@ CPU comparisons. A specialized path can lower the same logical step without
 making the scheduler choose kernels. It must preserve sequence identity,
 state ownership, numerical quality and terminal behavior.
 
+The [Glimmer engine loader](../crates/ribn-engine/src/glimmer.rs) verifies
+a single GGUF and starts a [one-lane CUDA runner](../crates/ribn-cuda/src/glimmer/runner.rs).
+It streams weights and uses shared host sampling. Both frontends accept
+literal completions; no message format is registered.
+
 The [packed Qwen4 runner](../crates/ribn-cuda/src/qwen4/runner.rs) is one
 such specialization. The execution thread binds a decoder borrowing the
 resident weight allocation. The [engine gate](../benchmarks/qwen4-qualification.md#single-lane-serving-engine)
