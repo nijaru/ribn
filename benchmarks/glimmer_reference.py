@@ -32,12 +32,23 @@ def main():
         action="store_true",
         help="also recompute two greedy steps after a repeated prefix",
     )
+    parser.add_argument(
+        "--long",
+        action="store_true",
+        help="only export the last three logits rows for 2050 distinct token IDs",
+    )
     args = parser.parse_args()
+    if args.long and (args.window or not args.full):
+        parser.error("--long requires --full and excludes --window")
     if args.window and not args.full:
         parser.error("--window requires --full")
     reader = gguf.GGUFReader(args.model)
     tensors = {t.name: t for t in reader.tensors}
-    ids = [1, 42, 12345, 42]
+    ids = (
+        [(i * 7919 + 17) % 100000 for i in range(2050)]
+        if args.long
+        else [1, 42, 12345, 42]
+    )
 
     def rows(name, index):
         t = tensors[name + ".weight"]
@@ -80,14 +91,15 @@ def main():
             counts = [extra + 1] + [1] * (len(ids) - 1)
             k = rotate(k.repeat(counts, axis=0), np.arange(len(ids) + extra))
             v = v.repeat(counts, axis=0)
-            scores = (
-                np.einsum("thd,shd->hts", q, k.repeat(16, axis=1)) / np.sqrt(128) + mask
-            )
-            prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
-            prob /= prob.sum(axis=-1, keepdims=True)
-            attn = np.einsum("hts,shd->thd", prob, v.repeat(16, axis=1)).reshape(
-                len(ids), -1
-            )
+            # Work one head at a time to bound score storage for long prompts.
+            attn = np.empty_like(q)
+            for head in range(32):
+                group = head // 16
+                scores = q[:, head] @ k[:, group].T / np.sqrt(128) + mask
+                prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
+                prob /= prob.sum(axis=-1, keepdims=True)
+                attn[:, head] = prob @ v[:, group]
+            attn = attn.reshape(len(ids), -1)
             gated = attn / (1 + np.exp(-linear(p + "attn_gate", h)))
             x += norm(p + "post_attention_norm", linear(p + "attn_output", gated), 1e-8)
             h = norm(p + "ffn_norm", x)
@@ -96,16 +108,18 @@ def main():
                 p + "ffn_down", linear(p + "ffn_up", h) * g / (1 + np.exp(-g))
             )
             x += norm(p + "post_ffw_norm", down, 1e-8)
-            if layer == 0 and not extra:
+            if args.long:
+                print(f"layer {layer} complete", flush=True)
+            elif layer == 0 and not extra:
                 x.astype("<f4").tofile(args.output / "block0.f32")
         if args.full:
-            logits = linear("output", norm("output_norm", x))
+            logits = linear("output", norm("output_norm", x[-3:] if args.long else x))
             scale = reader.fields["muse-glimmer.logit_scale"].contents()
             return (20 * np.tanh(logits * scale / 20)).astype("<f4")
 
     logits = forward(0)
     if args.full:
-        logits.tofile(args.output / "logits.f32")
+        logits.tofile(args.output / ("long.f32" if args.long else "logits.f32"))
     if args.window:
         for step in range(3):
             logits = forward(2044)

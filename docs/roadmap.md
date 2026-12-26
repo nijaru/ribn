@@ -18,9 +18,10 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    52-layer logits on four tokens, then two cached greedy steps across the
    2,048-token window with a repeated prefix. This is test code, not a serving executor.
 2. [CUDA decoder blocks with streamed weights](../benchmarks/glimmer-reference.md#cuda-decoder-blocks-with-streamed-weights)
-   pass both comparisons and the first two local cache overwrites. Qualify
-   resident execution when memory permits, and check a nonrepeating long
-   prompt independently of the repeated-prefix shortcut. Verify
+   pass both comparisons and the first two local cache overwrites, including
+   [distinct-token prefill](../benchmarks/glimmer-reference.md#distinct-token-prefill-and-continuation)
+   with two teacher-forced steps. Run `glimmer::resident_long` when memory
+   permits; streamed results establish neither residency nor throughput. Verify
    greedy continuation and tokenizer parity through the shared engine, CLI and HTTP.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
    cache reuse across alternating conversations, queued TTFT, stream pauses,

@@ -1,7 +1,7 @@
-//! Stream packed weights for numerical qualification, not timing or serving.
+//! Packed decoder numerical qualification, not timing or serving.
 use cudarc::driver::{CudaContext, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use ribn_models::arch::glimmer::{Checkpoint, reference};
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 type Tensor = CudaSlice<f32>;
 const H: usize = 6656;
@@ -36,23 +36,23 @@ impl Device {
             .map(<[f32]>::to_vec)
             .collect()
     }
-    fn project(&self, packed: &[u8], x: &Tensor, width: usize) -> Tensor {
+    fn project(&self, packed: &CudaSlice<u8>, x: &Tensor, width: usize) -> Tensor {
         assert!(matches!(width, 4096 | H | 19968));
         let rows = x.len() / width;
-        assert!(matches!(rows, 1 | 4) && x.len() == rows * width);
+        assert!((1..=2048).contains(&rows) && x.len() == rows * width);
         let blocks = width / 256;
         let stride = blocks * 144;
         assert!(packed.len().is_multiple_of(stride));
         let cols = packed.len() / stride;
         assert!((1..=VOCAB).contains(&cols));
-        let w = self.stream.clone_htod(packed).unwrap();
+
         let mut y = self.stream.alloc_zeros(rows * cols).unwrap();
         let kernel = self.module.load_function("glimmer_q4k").unwrap();
         // SAFETY: one warp per output dot over complete 256-element blocks.
         unsafe {
             self.stream
                 .launch_builder(&kernel)
-                .arg(&w)
+                .arg(packed)
                 .arg(x)
                 .arg(&mut y)
                 .arg(&(blocks as u32))
@@ -65,15 +65,16 @@ impl Device {
         let width = rows[0].len();
         assert!(rows.iter().all(|r| r.len() == width));
         let x = self.stream.clone_htod(&rows.concat()).unwrap();
-        let y = self.project(packed, &x, width);
+        let weights = self.stream.clone_htod(packed).unwrap();
+        let y = self.project(&weights, &x, width);
         self.read(&y, y.len() / rows.len())
     }
-    fn norm(&self, x: &Tensor, weights: &[u8], eps: f32) -> Tensor {
+    fn norm(&self, x: &Tensor, weights: &CudaSlice<u8>, eps: f32) -> Tensor {
         let width = weights.len() / 4;
         assert!(matches!(width, H | 128) && weights.len() == width * 4);
         assert!(x.len().is_multiple_of(width));
         let rows = x.len() / width;
-        let w = self.stream.clone_htod(weights).unwrap();
+
         let meta = self
             .stream
             .clone_htod(&[rows as u32, width as u32, eps.to_bits(), 0])
@@ -85,7 +86,7 @@ impl Device {
             self.stream
                 .launch_builder(&kernel)
                 .arg(x)
-                .arg(&w)
+                .arg(weights)
                 .arg(&mut out)
                 .arg(&meta)
                 .launch(grid(rows, 1, 256))
@@ -140,10 +141,10 @@ impl Device {
         let Step { base, extra, rows } = step;
         let cap = cache.len() / 512;
         assert!(matches!(cap, 2048 | 2050) && cache.len() == cap * 512);
-        assert!(matches!(
-            (base, extra, rows),
-            (0, 0 | 2044, 4) | (2048 | 2049, 0, 1)
-        ));
+        assert!(rows > 0 && base + extra + rows <= 2050);
+        // Do not overwrite any key still needed by an earlier query in this launch.
+        assert!(base + extra + rows <= 2048 || rows == 1);
+        assert!(extra == 0 || base == 0);
         assert_eq!(q.len(), rows * 4096);
         assert_eq!(gate.len(), q.len());
         assert_eq!(k.len(), rows * 256);
@@ -208,10 +209,84 @@ fn check_append(before: &[f32], after: &[f32], slot: usize) {
     assert_eq!(changed, [slot]);
 }
 
-fn decoder(window: bool) {
+// Cache complete layers only. The shared-device gate retains one layer to
+// exercise reuse without needing to unload another service's weights.
+#[derive(Default)]
+struct Weights {
+    tensors: BTreeMap<String, Arc<CudaSlice<u8>>>,
+}
+impl Weights {
+    fn get(
+        &mut self,
+        gpu: &Device,
+        source: &mut Checkpoint,
+        name: String,
+        keep: bool,
+    ) -> Arc<CudaSlice<u8>> {
+        if let Some(tensor) = self.tensors.get(&name) {
+            return Arc::clone(tensor);
+        }
+        let bytes = source.read_weight(&name).unwrap();
+        let tensor = Arc::new(gpu.stream.clone_htod(&bytes).unwrap());
+        if keep {
+            self.tensors.insert(name, Arc::clone(&tensor));
+        }
+        tensor
+    }
+}
+
+fn block(
+    gpu: &Device,
+    step: Step,
+    layer: usize,
+    cache: &mut Tensor,
+    x: &mut Tensor,
+    mut weight: impl FnMut(&str) -> Arc<CudaSlice<u8>>,
+) {
+    let normalized = gpu.norm(x, &weight("attn_norm"), 1e-5);
+    let q = gpu.project(&weight("attn_q"), &normalized, H);
+    let k = gpu.project(&weight("attn_k"), &normalized, H);
+    let values = gpu.project(&weight("attn_v"), &normalized, H);
+    let gate = gpu.project(&weight("attn_gate"), &normalized, H);
+    let query = gpu.norm(&q, &weight("attn_q_norm"), 1e-5);
+    let key = gpu.norm(&k, &weight("attn_k_norm"), 1e-5);
+    let before = (step.base != 0).then(|| gpu.stream.clone_dtoh(cache).unwrap());
+    let attn = gpu.attention(step, cache, &query, &key, &values, &gate);
+    if let Some(before) = before {
+        let after = gpu.stream.clone_dtoh(cache).unwrap();
+        let slot = if layer % 4 == 3 {
+            step.base
+        } else {
+            step.base - 2048
+        };
+        check_append(&before, &after, slot);
+    }
+    let out = gpu.project(&weight("attn_output"), &attn, 4096);
+    gpu.add(x, &gpu.norm(&out, &weight("post_attention_norm"), 1e-8));
+    let normalized = gpu.norm(x, &weight("ffn_norm"), 1e-5);
+    let gate = gpu.project(&weight("ffn_gate"), &normalized, H);
+    let up = gpu.project(&weight("ffn_up"), &normalized, H);
+    let down = gpu.project(&weight("ffn_down"), &gpu.silu(&gate, &up), 19968);
+    gpu.add(x, &gpu.norm(&down, &weight("post_ffw_norm"), 1e-8));
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Short,
+    Repeated,
+    Long,
+}
+
+fn decoder(case: Case, resident: bool) {
     let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
     let mut weights = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
     let gpu = Device::new();
+    if resident {
+        assert!(
+            gpu.stream.context().mem_get_info().unwrap().0 >= 18 << 30,
+            "resident gate requires 18 GiB free"
+        );
+    }
     let mut history: Vec<Tensor> = (0..52)
         .map(|i| {
             gpu.stream
@@ -219,10 +294,22 @@ fn decoder(window: bool) {
                 .unwrap()
         })
         .collect();
-    let mut ids = reference::IDS.to_vec();
+    let mut retained = Weights::default();
+    let window = !matches!(case, Case::Short);
+    let long = matches!(case, Case::Long);
+    let mut ids = if long {
+        (0..2048).map(long_id).collect()
+    } else {
+        reference::IDS.to_vec()
+    };
     let mut base = 0;
+    let mut teacher_forced = Vec::new();
     for turn in 0..=if window { 2 } else { 0 } {
-        let extra = if window && turn == 0 { 2044 } else { 0 };
+        let extra = if matches!(case, Case::Repeated) && turn == 0 {
+            2044
+        } else {
+            0
+        };
         let step = Step {
             base,
             extra,
@@ -231,54 +318,41 @@ fn decoder(window: bool) {
         let input = reference::embeddings(&mut weights, &ids).concat();
         let mut x = gpu.stream.clone_htod(&input).unwrap();
         for (layer, cache) in history.iter_mut().enumerate() {
-            let mut weight = |name: &str| {
-                weights
-                    .read_weight(&format!("blk.{layer}.{name}.weight"))
-                    .unwrap()
+            let weight = |name: &str| {
+                retained.get(
+                    &gpu,
+                    &mut weights,
+                    format!("blk.{layer}.{name}.weight"),
+                    resident || layer == 0,
+                )
             };
-            let normalized = gpu.norm(&x, &weight("attn_norm"), 1e-5);
-            let q = gpu.project(&weight("attn_q"), &normalized, H);
-            let k = gpu.project(&weight("attn_k"), &normalized, H);
-            let values = gpu.project(&weight("attn_v"), &normalized, H);
-            let gate = gpu.project(&weight("attn_gate"), &normalized, H);
-            let query = gpu.norm(&q, &weight("attn_q_norm"), 1e-5);
-            let key = gpu.norm(&k, &weight("attn_k_norm"), 1e-5);
-            let before = (turn != 0).then(|| gpu.stream.clone_dtoh(cache).unwrap());
-            let attn = gpu.attention(step, cache, &query, &key, &values, &gate);
-            if let Some(before) = before {
-                let after = gpu.stream.clone_dtoh(cache).unwrap();
-                let slot = if layer % 4 == 3 { base } else { turn - 1 };
-                check_append(&before, &after, slot);
-            }
-            let out = gpu.project(&weight("attn_output"), &attn, 4096);
-            gpu.add(
-                &mut x,
-                &gpu.norm(&out, &weight("post_attention_norm"), 1e-8),
-            );
-            let normalized = gpu.norm(&x, &weight("ffn_norm"), 1e-5);
-            let gate = gpu.project(&weight("ffn_gate"), &normalized, H);
-            let up = gpu.project(&weight("ffn_up"), &normalized, H);
-            let down = gpu.project(&weight("ffn_down"), &gpu.silu(&gate, &up), 19968);
-            gpu.add(&mut x, &gpu.norm(&down, &weight("post_ffw_norm"), 1e-8));
+            block(&gpu, step, layer, cache, &mut x, weight);
             if layer == 0 && !window {
                 reference::compare(&dir.join("block0.f32"), &gpu.read(&x, H), H, 1e-4);
             }
         }
-        let normalized = gpu.norm(
-            &x,
-            &weights.read_weight("output_norm.weight").unwrap(),
-            1e-5,
-        );
-        let logits = gpu.project(
-            &weights.read_weight("output.weight").unwrap(),
-            &normalized,
-            H,
-        );
+        // Avoid materializing a full prompt by vocabulary tensor.
+        let last;
+        let output_input = if window {
+            last = gpu.stream.clone_dtod(&x.slice(x.len() - H..)).unwrap();
+            &last
+        } else {
+            &x
+        };
+        let mut output_weight =
+            |name: &str| retained.get(&gpu, &mut weights, name.to_owned(), resident);
+        let normalized = gpu.norm(output_input, &output_weight("output_norm.weight"), 1e-5);
+        let logits = gpu.project(&output_weight("output.weight"), &normalized, H);
+        assert_eq!(retained.tensors.len(), if resident { 730 } else { 14 });
         let mut rows = gpu.read(&logits, VOCAB);
         for val in rows.iter_mut().flatten() {
             *val = 20. * (*val * 0.196_116_13 / 20.).tanh();
         }
-        if window {
+        if long {
+            teacher_forced.push(rows.pop().unwrap());
+            base += ids.len();
+            ids = vec![long_id(base)];
+        } else if window {
             let row = rows.last().unwrap();
             reference::compare(
                 &dir.join(format!("window{turn}.f32")),
@@ -291,6 +365,9 @@ fn decoder(window: bool) {
         } else {
             reference::compare(&dir.join("logits.f32"), &rows, VOCAB, 1e-3);
         }
+    }
+    if long {
+        reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
     }
 }
 
@@ -309,10 +386,26 @@ fn cached_window() {
 #[test]
 #[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full"]
 fn device_blocks() {
-    decoder(false);
+    decoder(Case::Short, false);
 }
 #[test]
 #[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --window"]
 fn device_window() {
-    decoder(true);
+    decoder(Case::Repeated, false);
+}
+
+fn long_id(pos: usize) -> usize {
+    (pos * 7919 + 17) % 100_000
+}
+
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --long"]
+fn device_long() {
+    decoder(Case::Long, false);
+}
+
+#[test]
+#[ignore = "requires 18 GiB free on idle CUDA GPU and glimmer_reference.py --full --long"]
+fn resident_long() {
+    decoder(Case::Long, true);
 }

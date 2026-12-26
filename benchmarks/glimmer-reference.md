@@ -62,7 +62,7 @@ With the same environment and oracle files, run on an idle Linux CUDA device:
 
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
-  -- --ignored --test-threads=1 --nocapture
+  -- --ignored --skip long --test-threads=1 --nocapture
 ```
 
 The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer.rs) (`short_prompt`
@@ -92,3 +92,30 @@ block, `1.44e-5` for short logits and `1.05e-4` across the three window rows.
 All greedy IDs matched. These tests exercise the repeated-prefix shortcut
 and two physical overwrites, not general prefill, resident-weight performance
 or an engine integration.
+
+## Distinct-token prefill and continuation
+
+The long gate uses token ID `(7919 * position + 17) % 100000` at positions
+0 through 2,049. NumPy computes the full causal sequence in F64, one query
+head at a time to limit score storage. CUDA processes 2,048 prompt rows
+without prefix expansion, then appends two teacher-forced tokens separately.
+The test checks all 202,048 logits and the greedy ID at positions 2,047,
+2,048 and 2,049, plus the physical slot changes described above. The greedy
+IDs are checked, not fed back.
+
+```sh
+OPENBLAS_NUM_THREADS=12 uv run --python 3.13 benchmarks/glimmer_reference.py \
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --long
+cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::device_long \
+  -- --exact --ignored --nocapture
+```
+
+On RTX 4090 the maximum absolute errors were `7.94e-5`, `7.44e-5` and
+`1.22e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
+The streamed decoder tests retain layer zero's 14 tensors across steps and
+upload the remaining layers and output weights on demand. Only the last
+prompt row reaches the vocabulary projection in the window and long cases.
+
+With at least 18 GiB free, substitute `glimmer::resident_long` to retain
+all 730 decoder and output tensors after prefill. Embedding lookup remains
+on the host. This separate test is not qualified by the streamed result.
