@@ -14,13 +14,13 @@ Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
 shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 1. The pinned Unsloth UD-Q4_K_XL GGUF passes all 731 layout checks and the
-   [four-token CPU comparison](../benchmarks/glimmer-reference.md) at the first
-   block and final logits through 52 layers. Window selection has a synthetic
-   boundary test only. This is test code, not a serving executor.
-2. Check real continuation across the 2,048-token window with every fourth
-   layer retaining full attention. Compare the execution backend against the
-   same-artifact reference, then verify greedy continuation and tokenizer
-   parity through the shared engine, CLI and HTTP.
+   [CPU comparisons](../benchmarks/glimmer-reference.md): first block and
+   52-layer logits on four tokens, then two cached greedy steps across the
+   2,048-token window with a repeated prefix. This is test code, not a serving executor.
+2. Compare CUDA execution against the same-artifact reference, including
+   continuation with every fourth layer retaining full attention. Check a
+   nonrepeating long prompt and physical cache eviction separately. Verify
+   greedy continuation and tokenizer parity through the shared engine, CLI and HTTP.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
    cache reuse across alternating conversations, queued TTFT, stream pauses,
    throughput and memory. Separate ordinary decoding from DFlash and compare

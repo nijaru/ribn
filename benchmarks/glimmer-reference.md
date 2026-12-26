@@ -1,4 +1,4 @@
-# Glimmer text decoder: short CPU reference
+# Glimmer text decoder: CPU reference
 
 Use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` from Unsloth revision
 `2dd5a0f81302c37277e463196ef0f0fe71d331ee`, SHA-256
@@ -10,7 +10,7 @@ export RIBN_GLIMMER_GGUF=/path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
 export RIBN_GLIMMER_REFERENCE=$(mktemp -d)
 sha256sum "$RIBN_GLIMMER_GGUF"
 OPENBLAS_NUM_THREADS=2 uv run --python 3.13 benchmarks/glimmer_reference.py \
-  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --window
 cargo test --release --locked -p ribn-models --lib glimmer:: -- --include-ignored --nocapture
 ```
 
@@ -31,6 +31,27 @@ with a larger budget after 52 blocks. Linux x86-64 CPU results:
 | First block residual | 6,656 | 2.87e-6 (rounded up) | 1e-4 |
 | Final scaled, softcapped logits | 202,048 | 7.63e-6 (rounded up) | 1e-3 |
 
-A separate synthetic test exercises the first excluded key and value at
-position 2,048. No long-prompt logit comparison, incremental cache, tokenizer,
-GPU execution, serving or speculative decoding is qualified here.
+## Cached continuation across the window
+
+The prompt is 2,045 copies of ID `1` followed by `[42, 12345, 42]`.
+For the constant prefix, causal attention over identical values returns
+that value regardless of the scores. By induction, one hidden row per layer
+suffices for the prefix in exact arithmetic. Both implementations exploit
+this shortcut but expand all keys before applying position-specific RoPE.
+This is not a 2,048-row dense prefill test.
+
+Rust keeps the 52 layers' keys and values between calls and restricts reads
+to the last 2,048 positions except on every fourth layer. NumPy recomputes
+the history with a mask derived from GGUF metadata. Compare all 202,048
+logits with the same `1e-3` absolute limit and require equal greedy IDs
+before feeding back each of the first two predictions.
+
+| Zero-based position | Greedy ID | Max absolute error (rounded up) |
+| ---: | ---: | ---: |
+| 2,047 | 220 | 6.97e-5 |
+| 2,048 | 28 | 1.05e-4 |
+| 2,049 | 26 | 9.68e-5 |
+
+A separate synthetic test isolates the first excluded key and value.
+These tests do not qualify arbitrary long prompts, physical cache eviction,
+tokenization, GPU execution, serving or speculative decoding.

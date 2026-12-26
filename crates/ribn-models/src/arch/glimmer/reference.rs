@@ -57,12 +57,17 @@ fn combine(a: &mut Rows, b: Rows, op: impl Fn(f32, f32) -> f32) {
     }
 }
 
+#[derive(Default)]
+struct History {
+    keys: Rows,
+    values: Rows,
+}
 impl Checkpoint {
-    fn embeddings(&mut self) -> Rows {
+    fn embeddings(&mut self, ids: &[usize]) -> Rows {
         use std::io::{Read, Seek, SeekFrom};
         let start = self.entries["token_embd.weight"].start;
         let mut buf = vec![0; H / 256 * 144];
-        IDS.iter()
+        ids.iter()
             .map(|id| {
                 self.file
                     .seek(SeekFrom::Start(start + (id * buf.len()) as u64))
@@ -79,18 +84,22 @@ impl Checkpoint {
     fn project(&mut self, name: &str, input: &Rows) -> Rows {
         let bytes = self.read_weight(&format!("{name}.weight")).unwrap();
         let width = input[0].len();
-        let columns: Vec<[f32; IDS.len()]> = bytes
-            .par_chunks_exact(width / 256 * 144)
-            .map_init(
+        let stride = width / 256 * 144;
+        let mut columns = vec![0.; bytes.len() / stride * input.len()];
+        columns
+            .par_chunks_mut(input.len())
+            .zip_eq(bytes.par_chunks_exact(stride))
+            .for_each_init(
                 || vec![0.; width],
-                |w, row| {
+                |w, (col, row)| {
                     unpack(row, w);
-                    std::array::from_fn(|i| dot(w, &input[i]))
+                    for (out, x) in col.iter_mut().zip(input) {
+                        *out = dot(w, x);
+                    }
                 },
-            )
-            .collect();
-        (0..IDS.len())
-            .map(|i| columns.iter().map(|c| c[i]).collect())
+            );
+        (0..input.len())
+            .map(|i| columns[i..].iter().step_by(input.len()).copied().collect())
             .collect()
     }
 
@@ -110,7 +119,7 @@ impl Checkpoint {
         }
     }
 
-    fn block(&mut self, layer: usize, mut x: Rows) -> Rows {
+    fn block(&mut self, layer: usize, mut x: Rows, cache: &mut History, extra: usize) -> Rows {
         let weight = |name: &str| format!("blk.{layer}.{name}");
         let mut h = x.clone();
         self.normalize(&weight("attn_norm"), &mut h, 1e-5);
@@ -119,10 +128,23 @@ impl Checkpoint {
         let values = self.project(&weight("attn_v"), &h);
         self.normalize(&weight("attn_q_norm"), &mut q, 1e-5);
         self.normalize(&weight("attn_k_norm"), &mut k, 1e-5);
-        rotate(&mut q);
-        rotate(&mut k);
-        for (pos, row) in q.iter_mut().enumerate() {
-            attend(layer, pos, row, &k, &values);
+        // Identical prefix values imply identical hidden rows, but RoPE still
+        // needs a distinct absolute position for each cached key.
+        let base = cache.keys.len();
+        assert!(extra == 0 || base == 0);
+        cache.keys.extend(std::iter::repeat_n(k[0].clone(), extra));
+        cache
+            .values
+            .extend(std::iter::repeat_n(values[0].clone(), extra));
+        cache.keys.extend(k);
+        cache.values.extend(values);
+        for (pos, key) in cache.keys.iter_mut().enumerate().skip(base) {
+            rotate(key, pos);
+        }
+        for (i, row) in q.iter_mut().enumerate() {
+            let pos = base + if i == 0 { 0 } else { extra + i };
+            rotate(row, pos);
+            attend(layer, pos, row, &cache.keys, &cache.values);
         }
         combine(&mut q, self.project(&weight("attn_gate"), &h), |a, g| {
             a / (1. + (-g).exp())
@@ -194,32 +216,38 @@ fn window_includes_current_token_and_skips_every_fourth_layer() {
     }
 }
 
-fn rotate(x: &mut Rows) {
-    for (pos, row) in x.iter_mut().enumerate() {
-        for head in row.as_chunks_mut::<D>().0 {
-            for (j, pair) in head.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let angle = pos as f32 * 500_000_f32.powf(-(j as f32) / 64.);
-                let (s, c) = angle.sin_cos();
-                (pair[0], pair[1]) = (pair[0] * c - pair[1] * s, pair[0] * s + pair[1] * c);
-            }
+fn rotate(row: &mut [f32], pos: usize) {
+    for head in row.as_chunks_mut::<D>().0 {
+        for (j, pair) in head.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let angle = pos as f32 * 500_000_f32.powf(-(j as f32) / 64.);
+            let (s, c) = angle.sin_cos();
+            (pair[0], pair[1]) = (pair[0] * c - pair[1] * s, pair[0] * s + pair[1] * c);
         }
     }
 }
 
-fn compare(path: &Path, actual: &Rows, width: usize, tolerance: f32) {
+fn compare(path: &Path, actual: &[Vec<f32>], width: usize, tolerance: f32) {
     let bytes = std::fs::read(path).unwrap();
-    assert_eq!(actual.len(), IDS.len());
-    assert_eq!(bytes.len(), IDS.len() * width * 4);
+    assert_ne!(actual.len(), 0);
+    assert_eq!(bytes.len(), actual.len() * width * 4);
     for (i, (row, expected)) in actual.iter().zip(bytes.chunks_exact(width * 4)).enumerate() {
         assert_eq!(row.len(), width);
         let mut worst = 0_f32;
-        for (&a, b) in row.iter().zip(expected.as_chunks::<4>().0.iter()) {
-            let b = f32::from_le_bytes(*b);
+        let expected: Vec<_> = expected
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        for (&a, &b) in row.iter().zip(&expected) {
             assert!(a.is_finite() && b.is_finite());
             worst = worst.max((a - b).abs());
         }
         eprintln!("{} position {i}: max abs {worst:e}", path.display());
         assert!(worst <= tolerance);
+        if width == super::VOCAB {
+            assert_eq!(greedy(row), greedy(&expected));
+        }
     }
 }
 
@@ -228,16 +256,58 @@ fn compare(path: &Path, actual: &Rows, width: usize, tolerance: f32) {
 fn short_prompt() {
     let dir = std::path::PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
     let mut model = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
-    let mut x = model.embeddings();
-    x = model.block(0, x);
-    compare(&dir.join("block0.f32"), &x, H, 1e-4);
-    for i in 1..52 {
-        x = model.block(i, x);
+    let mut history = std::array::from_fn(|_| History::default());
+    let logits = forward(&mut model, &IDS, &mut history, 0, Some(&dir));
+    compare(&dir.join("logits.f32"), &logits, super::VOCAB, 1e-3);
+}
+
+fn forward(
+    model: &mut Checkpoint,
+    ids: &[usize],
+    history: &mut [History; 52],
+    extra: usize,
+    reference: Option<&Path>,
+) -> Rows {
+    let mut x = model.embeddings(ids);
+    for (layer, cache) in history.iter_mut().enumerate() {
+        x = model.block(layer, x, cache, extra);
+        if layer == 0
+            && let Some(dir) = reference
+        {
+            compare(&dir.join("block0.f32"), &x, H, 1e-4);
+        }
     }
     model.normalize("output_norm", &mut x, 1e-5);
     let mut logits = model.project("output", &x);
     for v in logits.iter_mut().flatten() {
         *v = 20. * (*v * 0.196_116_13 / 20.).tanh();
     }
-    compare(&dir.join("logits.f32"), &logits, super::VOCAB, 1e-3);
+    logits
+}
+
+fn greedy(row: &[f32]) -> usize {
+    row.iter()
+        .enumerate()
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })
+        .unwrap()
+        .0
+}
+
+#[test]
+#[ignore = "requires glimmer_reference.py --full --window"]
+fn cached_window() {
+    let dir = std::path::PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
+    let mut model = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+    let mut history = std::array::from_fn(|_| History::default());
+    let mut logits = forward(&mut model, &IDS, &mut history, 2044, None);
+    for step in 0..3 {
+        let path = dir.join(format!("window{step}.f32"));
+        let row = logits.last().unwrap();
+        compare(&path, std::slice::from_ref(row), super::VOCAB, 1e-3);
+        let token = greedy(row);
+        eprintln!("position {} greedy {token}", 2047 + step);
+        if step < 2 {
+            logits = forward(&mut model, &[token], &mut history, 0, None);
+        }
+    }
 }

@@ -15,9 +15,9 @@ def rms(x, eps=1e-5):
     return x / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + eps)
 
 
-def rotate(x):
+def rotate(x, positions):
     # Conversion interleaves rotary pairs in the GGUF projections.
-    phase = np.arange(len(x))[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
+    phase = positions[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
     z = (x[..., ::2] + 1j * x[..., 1::2]) * np.exp(1j * phase)
     return np.stack([z.real, z.imag], axis=-1).reshape(x.shape)
 
@@ -27,7 +27,14 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument(
+        "--window",
+        action="store_true",
+        help="also recompute two greedy steps after a repeated prefix",
+    )
     args = parser.parse_args()
+    if args.window and not args.full:
+        parser.error("--window requires --full")
     reader = gguf.GGUFReader(args.model)
     tensors = {t.name: t for t in reader.tensors}
     ids = [1, 42, 12345, 42]
@@ -46,38 +53,64 @@ def main():
     def norm(name, x, eps=1e-5):
         return rms(x, eps) * tensors[name + ".weight"].data
 
-    x = rms(rows("token_embd", ids))
-    mask = np.triu(np.full((len(ids), len(ids)), -np.inf), 1)
-    for layer in range(52 if args.full else 1):
-        p = f"blk.{layer}."
-        h = norm(p + "attn_norm", x)
-        q = rotate(
-            norm(p + "attn_q_norm", linear(p + "attn_q", h).reshape(-1, 32, 128))
-        )
-        k = rotate(norm(p + "attn_k_norm", linear(p + "attn_k", h).reshape(-1, 2, 128)))
-        v = linear(p + "attn_v", h).reshape(-1, 2, 128)
-        scores = (
-            np.einsum("thd,shd->hts", q, k.repeat(16, axis=1)) / np.sqrt(128) + mask
-        )
-        prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
-        prob /= prob.sum(axis=-1, keepdims=True)
-        attn = np.einsum("hts,shd->thd", prob, v.repeat(16, axis=1)).reshape(
-            len(ids), -1
-        )
-        gated = attn / (1 + np.exp(-linear(p + "attn_gate", h)))
-        x += norm(p + "post_attention_norm", linear(p + "attn_output", gated), 1e-8)
-        h = norm(p + "ffn_norm", x)
-        g = linear(p + "ffn_gate", h)
-        down = linear(p + "ffn_down", linear(p + "ffn_up", h) * g / (1 + np.exp(-g)))
-        x += norm(p + "post_ffw_norm", down, 1e-8)
-        if layer == 0:
-            x.astype("<f4").tofile(args.output / "block0.f32")
+    def forward(extra):
+        x = rms(rows("token_embd", ids))
+        positions = np.arange(len(ids)) + extra
+        positions[0] = 0
+        distance = positions[:, None] - np.arange(len(ids) + extra)
+        local = reader.fields[
+            "muse-glimmer.attention.sliding_window_pattern"
+        ].contents()
+        window = reader.fields["muse-glimmer.attention.sliding_window"].contents()
+        for layer in range(52 if args.full else 1):
+            mask = np.where(
+                (distance < 0) | (local[layer] & (distance >= window)), -np.inf, 0.0
+            )
+            p = f"blk.{layer}."
+            h = norm(p + "attn_norm", x)
+            q = rotate(
+                norm(p + "attn_q_norm", linear(p + "attn_q", h).reshape(-1, 32, 128)),
+                positions,
+            )
+            k = norm(p + "attn_k_norm", linear(p + "attn_k", h).reshape(-1, 2, 128))
+            v = linear(p + "attn_v", h).reshape(-1, 2, 128)
+            # A constant prefix has identical values at every position: each
+            # attention row returns that value regardless of its normalized scores.
+            # Expand keys before RoPE so every position gets its own rotation.
+            counts = [extra + 1] + [1] * (len(ids) - 1)
+            k = rotate(k.repeat(counts, axis=0), np.arange(len(ids) + extra))
+            v = v.repeat(counts, axis=0)
+            scores = (
+                np.einsum("thd,shd->hts", q, k.repeat(16, axis=1)) / np.sqrt(128) + mask
+            )
+            prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
+            prob /= prob.sum(axis=-1, keepdims=True)
+            attn = np.einsum("hts,shd->thd", prob, v.repeat(16, axis=1)).reshape(
+                len(ids), -1
+            )
+            gated = attn / (1 + np.exp(-linear(p + "attn_gate", h)))
+            x += norm(p + "post_attention_norm", linear(p + "attn_output", gated), 1e-8)
+            h = norm(p + "ffn_norm", x)
+            g = linear(p + "ffn_gate", h)
+            down = linear(
+                p + "ffn_down", linear(p + "ffn_up", h) * g / (1 + np.exp(-g))
+            )
+            x += norm(p + "post_ffw_norm", down, 1e-8)
+            if layer == 0 and not extra:
+                x.astype("<f4").tofile(args.output / "block0.f32")
+        if args.full:
+            logits = linear("output", norm("output_norm", x))
+            scale = reader.fields["muse-glimmer.logit_scale"].contents()
+            return (20 * np.tanh(logits * scale / 20)).astype("<f4")
+
+    logits = forward(0)
     if args.full:
-        logits = linear("output", norm("output_norm", x))
-        scale = reader.fields["muse-glimmer.logit_scale"].contents()
-        (20 * np.tanh(logits * scale / 20)).astype("<f4").tofile(
-            args.output / "logits.f32"
-        )
+        logits.tofile(args.output / "logits.f32")
+    if args.window:
+        for step in range(3):
+            logits = forward(2044)
+            logits[-1].tofile(args.output / f"window{step}.f32")
+            ids.append(int(logits[-1].argmax()))
 
 
 if __name__ == "__main__":
