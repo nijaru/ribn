@@ -24,6 +24,36 @@ extern "C" __global__ void glimmer_q4k_expand(const unsigned char *weights, floa
         out[i * 256 + g * 32 + lane] = values[g];
 }
 
+// Split a float into two half components. Scale the rounding residual to
+// retain small values; the cross-product GEMM removes this exact power of two.
+static __device__ __forceinline__ void glimmer_split(float x, half &hi, half &lo) {
+    hi = __float2half_rn(x);
+    lo = __float2half_rn((x - __half2float(hi)) * 2048.f);
+}
+
+// Concatenate [high, low] within each weight row.
+extern "C" __global__ void glimmer_q4k_split(const unsigned char *weights,
+                                             half *out, unsigned width) {
+    const unsigned i = blockIdx.x * 8 + threadIdx.x / 32;
+    const unsigned lane = threadIdx.x % 32;
+    float values[8];
+    glimmer_unpack(weights + i * 144, lane, values);
+    out += i * 256 + (i * 256 / width) * width + lane;
+    #pragma unroll
+    for (unsigned g = 0; g < 8; ++g)
+        glimmer_split(values[g], out[g * 32], out[width + g * 32]);
+}
+
+// Reverse the component order for activations so one dot computes both
+// cross terms. Each block covers exactly 256 elements of a single row.
+extern "C" __global__ void glimmer_split_input(const float *input, half *out, unsigned width) {
+    const unsigned i = blockIdx.x * 256 + threadIdx.x;
+    out += i + (i / width) * width;
+    // Give unnormalized FFN intermediates five additional exponent bits
+    // of headroom. Both GEMM epilogues undo this power-of-two scaling.
+    glimmer_split(input[i] * (1.f / 32.f), out[width], out[0]);
+}
+
 // A warp computes one (token, output) dot.
 extern "C" __global__ void glimmer_q4k(const unsigned char *weights,
                                        const float *input, float *output,

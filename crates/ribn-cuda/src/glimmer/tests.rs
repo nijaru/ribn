@@ -139,6 +139,9 @@ fn decoder(case: Case, resident: bool) {
     }
     if matches!(case, Case::Long) {
         reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
+        if resident {
+            check_split_boundary(&mut decoder);
+        }
     }
     if matches!(case, Case::Text) {
         let pos = decoder.position;
@@ -162,6 +165,32 @@ fn resident_reload() {
         let (weights, _) = input(Case::Long);
         let decoder = Decoder::load(weights, None).unwrap();
         assert_eq!(decoder.retained.tensors.len(), 730);
+    }
+}
+
+fn check_split_boundary(decoder: &mut Decoder) {
+    decoder.reset().unwrap();
+    let ids: Vec<_> = (0..=SPLIT_ROWS).map(|i| long_id(i) as u32).collect();
+    // Same history, different lowering: SGEMM plus packed continuations versus
+    // split prefill at the threshold and with a partial final tile.
+    decoder.append(&ids[..SPLIT_ROWS - 1]).unwrap();
+    let expected = [
+        decoder.append(&ids[SPLIT_ROWS - 1..SPLIT_ROWS]).unwrap(),
+        decoder.append(&ids[SPLIT_ROWS..=SPLIT_ROWS]).unwrap(),
+    ];
+    for (extra, reference) in expected.iter().enumerate() {
+        decoder.reset().unwrap();
+        let actual = decoder.append(&ids[..SPLIT_ROWS + extra]).unwrap();
+        assert_eq!(actual.len(), VOCAB);
+        assert_eq!(reference.len(), VOCAB);
+        assert_eq!(reference::greedy(&actual), reference::greedy(reference));
+        let worst = actual
+            .iter()
+            .zip(reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!("{} rows: max abs {worst:e}", SPLIT_ROWS + extra);
+        assert!(worst < 1e-3);
     }
 }
 

@@ -153,6 +153,54 @@ on the two long continuation steps (mean attention 6.3 and 7.8 ms vs
 justify a second decode kernel. Raw captures and endpoint receipts:
 `benchmarks/results/qualification/glimmer-attention-0f3a7c6b/`.
 
+## Split FP16 prefill
+
+On 2026-12-26 compare `c80c2c09` (four-head attention, F32 SGEMM)
+against split projections on the same resident RTX 4090. Below 512 rows
+keep SGEMM from 32 rows and packed dots below that. Streamed weights and
+the vocabulary head stay packed. This is a numerical approximation, not
+a new checkpoint or an FP16 KV cache.
+
+Each expanded weight and activation has a high FP16 component and a
+rounded FP16 residual scaled by 2048. Scale activations by 1/32 before
+splitting for range. One doubled-width dot computes both cross terms;
+another adds the high × high term. The F32 epilogues undo the scales
+with factors 1/64 and 32 respectively. This omits the residual × residual
+term. Expanded weight storage stays at most 507 MiB; the new input
+scratch is at most 156 MiB (2048 × 19968 × 4 bytes). These are individual
+buffer bounds, not peak memory. See the [logit gates](glimmer-reference.md#resident-execution).
+
+| Chat median, three repeats | F32 | Split from 512 |
+| --- | ---: | ---: |
+| 168 + 1, ms | 418.0 | 416.7 |
+| 552 + 1, ms | 894.1 | 801.0 |
+| 1064 + 1, ms | 1611.0 | 1383.0 |
+| 168 + 129, ms | 5666.1 | 5667.2 |
+| Marginal prefill, tokens/s | 751.0 | 927.5 |
+| Incremental decode, tokens/s | 24.39 | 24.38 |
+
+The 1064+1 ranges were 1610.7–1611.2 and 1382.8–1386.8 ms. Both
+single-digit checks stopped with `7`; all timed requests hit their caps.
+Marginal prefill now crosses a dispatch boundary. It is not the throughput
+of a single GEMM. The separate 2048-row CUPTI span was 2524.7 ms, with
+1892.1 ms in GEMMs, 129.7 ms in weight conversion, 57.6 ms in input
+conversion and 249.5 ms in attention.
+
+An exploratory split path at 32 rows took 324 ms versus the earlier
+272 ms SGEMM control. To check the conservative 512-row cutoff, send the
+long fixture's explicit ID prefixes to raw completions with one greedy
+output, cycling through these lengths once to warm and three times to
+measure. Median milliseconds:
+
+| Prompt | 511 | 512 | 513 | 1024 | 1536 | 2047 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| F32 | 834.7 | 833.9 | 880.7 | 1439.6 | 2177.6 | 2862.9 |
+| Split from 512 | 836.8 | 692.1 | 789.9 | 1271.9 | 1886.7 | 2516.3 |
+
+These are single-lane results, not a claim about other GPUs, quality
+parity or the optimal crossover. Raw receipts and capture:
+`benchmarks/results/qualification/glimmer-split-c80c2c09/`.
+
 ## Reproduce
 
 Use the pinned local weights. Run each server separately and wait for

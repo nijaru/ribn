@@ -207,11 +207,21 @@ With at least 18 GiB free on RTX 4090, substitute
 `glimmer::tests::resident_long` in the long gate. The test checks all 730
 decoder and output tensors are resident before prefill and after each step.
 Embedding lookup remains on the host. The resident gate requires cuBLAS
-to exercise [F32 SGEMM prefill](glimmer-serving.md#resident-sgemm). Maximum
-absolute errors at positions 2047–2049 were 7.92e-5, 8.02e-5 and 1.29e-4
-(rounded up). Greedy IDs and physical slot checks passed. The streamed
-rerun reproduced the errors above. Without a loadable cuBLAS library,
-resident serving retains packed projections.
+to exercise [split prefill](glimmer-serving.md#split-fp16-prefill).
+Maximum absolute errors at positions 2047–2049 were 1.48e-4, 1.05e-4 and
+1.51e-4 (rounded up). Greedy IDs and physical slot checks passed. The
+same decoder resets and compares the first 512 and 513 IDs processed in
+one append against 511 rows of F32 SGEMM followed by packed single-token
+appends. All logits agreed within 1.08e-4 and 7.44e-5 respectively and
+greedy IDs matched. This boundary check supplements the long independent
+oracle. Without a loadable cuBLAS library, resident serving retains
+packed projections.
+
+Run `glimmer::tests::resident_reload` separately or with `resident_long`
+using `--test-threads=1`. It requires two successive automatic loads to
+retain all 730 tensors. Before synchronizing at placement selection,
+a second load could see only 9,230 MiB free; synchronizing the default
+stream recovered 23,694 MiB on the same device.
 
 The engine selects this placement at startup when at least 18 GiB is free.
 The engine cancellation and drain test, CLI JSON, raw HTTP, truncated SSE
