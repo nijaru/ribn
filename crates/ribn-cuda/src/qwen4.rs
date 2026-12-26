@@ -183,12 +183,17 @@ mod tests {
     fn check_down(src: &[u8], packed: &[u8]) {
         assert_eq!(src.len(), packed.len());
         assert!(src.len().is_multiple_of(2304));
-        for (raw, tile) in src.chunks_exact(2304).zip(packed.chunks_exact(2304)) {
-            for (i, block) in raw.chunks_exact(144).enumerate() {
+        for (raw, tile) in src
+            .as_chunks::<2304>()
+            .0
+            .iter()
+            .zip(packed.as_chunks::<2304>().0)
+        {
+            for (i, block) in raw.as_chunks::<144>().0.iter().enumerate() {
                 let channel = i / 2;
                 let header = (i % 2 * 8 + channel) * 16;
                 assert_eq!(&block[..16], &tile[header..header + 16]);
-                for (pair, codes) in block[16..].chunks_exact(32).enumerate() {
+                for (pair, codes) in block[16..].as_chunks::<32>().0.iter().enumerate() {
                     let start = 256 + ((i % 2 * 4 + pair) * 8 + channel) * 32;
                     assert_eq!(codes, &tile[start..start + 32]);
                 }
