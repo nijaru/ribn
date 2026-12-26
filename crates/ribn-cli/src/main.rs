@@ -461,12 +461,30 @@ fn run_doctor() {
     println!("cpu_cores: {cores}");
 
     // Inventory only: nvidia-smi cannot establish runtime or kernel support.
-    match Command::new("nvidia-smi").arg("--query-gpu=name").output() {
+    if cfg!(all(target_os = "linux", feature = "cuda")) {
+        println!("cuda: compiled in; runtime not probed");
+    } else {
+        println!("cuda: unavailable in this build (requires Linux and --features cuda)");
+    }
+    match Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=name,driver_version,memory.total,memory.free",
+            "--format=csv",
+        ])
+        .output()
+    {
         Ok(output) if output.status.success() => {
-            let names = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            println!("nvidia-smi: detected ({names})");
+            println!(
+                "nvidia-smi:\n{}",
+                String::from_utf8_lossy(&output.stdout).trim()
+            );
         }
-        _ => println!("cuda: not detected (nvidia-smi unavailable)"),
+        Ok(output) => println!(
+            "nvidia-smi: query failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(err) => println!("nvidia-smi: unavailable ({err})"),
     }
 
     if std::env::consts::OS == "macos" {
