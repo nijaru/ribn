@@ -272,14 +272,31 @@ fn block(
 
 #[derive(Clone, Copy)]
 enum Case {
+    Text,
     Short,
     Repeated,
     Long,
 }
 
+fn input(case: Case) -> (Checkpoint, Vec<usize>) {
+    use ribn_core::TokenizerBridge;
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    if matches!(case, Case::Text) {
+        let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
+        let ids = vocab.encode("The capital of France is", true).unwrap();
+        return (weights, ids.into_iter().map(|id| id as usize).collect());
+    }
+    let ids = if matches!(case, Case::Long) {
+        (0..2048).map(long_id).collect()
+    } else {
+        reference::IDS.to_vec()
+    };
+    (Checkpoint::open(path).unwrap(), ids)
+}
+
 fn decoder(case: Case, resident: bool) {
     let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
-    let mut weights = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+    let (mut weights, mut ids) = input(case);
     let gpu = Device::new();
     if resident {
         assert!(
@@ -295,13 +312,8 @@ fn decoder(case: Case, resident: bool) {
         })
         .collect();
     let mut retained = Weights::default();
-    let window = !matches!(case, Case::Short);
+    let window = matches!(case, Case::Repeated | Case::Long);
     let long = matches!(case, Case::Long);
-    let mut ids = if long {
-        (0..2048).map(long_id).collect()
-    } else {
-        reference::IDS.to_vec()
-    };
     let mut base = 0;
     let mut teacher_forced = Vec::new();
     for turn in 0..=if window { 2 } else { 0 } {
@@ -327,7 +339,7 @@ fn decoder(case: Case, resident: bool) {
                 )
             };
             block(&gpu, step, layer, cache, &mut x, weight);
-            if layer == 0 && !window {
+            if layer == 0 && matches!(case, Case::Short) {
                 reference::compare(&dir.join("block0.f32"), &gpu.read(&x, H), H, 1e-4);
             }
         }
@@ -363,7 +375,12 @@ fn decoder(case: Case, resident: bool) {
             base += extra + ids.len();
             ids = vec![reference::greedy(row)];
         } else {
-            reference::compare(&dir.join("logits.f32"), &rows, VOCAB, 1e-3);
+            let file = if matches!(case, Case::Text) {
+                "text.f32"
+            } else {
+                "logits.f32"
+            };
+            reference::compare(&dir.join(file), &rows, VOCAB, 1e-3);
         }
     }
     if long {
@@ -392,6 +409,12 @@ fn device_blocks() {
 #[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --window"]
 fn device_window() {
     decoder(Case::Repeated, false);
+}
+
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --text"]
+fn device_text() {
+    decoder(Case::Text, false);
 }
 
 fn long_id(pos: usize) -> usize {

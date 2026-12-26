@@ -20,6 +20,63 @@ pub(super) fn scale_min(b: &[u8], g: usize) -> (u8, u8) {
     }
 }
 
+pub(super) fn alphabet() -> [Option<u8>; 512] {
+    let mut map = [None; 512];
+    let mut next = 256;
+    for byte in u8::MIN..=u8::MAX {
+        let code = match byte {
+            33..=126 | 161..=172 | 174..=255 => usize::from(byte),
+            _ => {
+                next += 1;
+                next - 1
+            }
+        };
+        map[code] = Some(byte);
+    }
+    map
+}
+
+/// Only for authenticated headers where ordinary token IDs are byte-pair ranks.
+/// Offsets start at the first length-prefixed string and the first i32 type.
+pub(super) fn byte_bpe(
+    mut tokens: &[u8],
+    mut types: &[u8],
+    vocab: u32,
+    pattern: &str,
+) -> Result<tiktoken_rs::CoreBPE> {
+    let map = alphabet();
+    let mut ranks = Vec::with_capacity(vocab as usize);
+    let mut controls = Vec::new();
+    for id in 0..vocab {
+        let len = u64::from_le_bytes(take(&mut tokens)) as usize;
+        let piece = std::str::from_utf8(tokens.split_off(..len).unwrap()).unwrap();
+        match i32::from_le_bytes(take(&mut types)) {
+            1 => {
+                let bytes = piece
+                    .chars()
+                    .map(|c| {
+                        map.get(c as usize).copied().flatten().ok_or_else(|| {
+                            RibnError::TensorFormat("invalid GGUF byte alphabet".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                // In the pinned GGUF ordinary token IDs are the original
+                // tiktoken ranks, not positions in the converted merge list.
+                ranks.push((bytes, id));
+            }
+            3 => controls.push((piece.to_owned(), id)),
+            5 => {} // GGUF padding names are not processor tokens.
+            _ => return Err(RibnError::TensorFormat("invalid GGUF token type".into())),
+        }
+    }
+    tiktoken_rs::CoreBPE::new(
+        ranks.into_iter().collect(),
+        controls.into_iter().collect(),
+        pattern,
+    )
+    .map_err(|err| RibnError::TensorFormat(format!("GGUF tokenizer: {err}")))
+}
+
 pub(super) struct Entry {
     pub(super) kind: u32,
     pub(super) shape: Vec<usize>,

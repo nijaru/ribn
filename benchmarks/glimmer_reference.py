@@ -37,7 +37,12 @@ def main():
         action="store_true",
         help="only export the last three logits rows for 2050 distinct token IDs",
     )
+    parser.add_argument(
+        "--text", action="store_true", help="literal text fixture from llama-tokenize"
+    )
     args = parser.parse_args()
+    if args.text and (args.long or args.window or not args.full):
+        parser.error("--text requires --full and excludes --long and --window")
     if args.long and (args.window or not args.full):
         parser.error("--long requires --full and excludes --window")
     if args.window and not args.full:
@@ -49,6 +54,10 @@ def main():
         if args.long
         else [1, 42, 12345, 42]
     )
+
+    if args.text:
+        # The capital of France is (with BOS; see glimmer-reference.md).
+        ids = [200000, 954, 7963, 323, 11698, 373]
 
     def rows(name, index):
         t = tensors[name + ".weight"]
@@ -110,7 +119,7 @@ def main():
             x += norm(p + "post_ffw_norm", down, 1e-8)
             if args.long:
                 print(f"layer {layer} complete", flush=True)
-            elif layer == 0 and not extra:
+            elif layer == 0 and not extra and not args.text:
                 x.astype("<f4").tofile(args.output / "block0.f32")
         if args.full:
             logits = linear("output", norm("output_norm", x[-3:] if args.long else x))
@@ -118,7 +127,9 @@ def main():
             return (20 * np.tanh(logits * scale / 20)).astype("<f4")
 
     logits = forward(0)
-    if args.full:
+    if args.text:
+        logits.tofile(args.output / "text.f32")
+    elif args.full:
         logits.tofile(args.output / ("long.f32" if args.long else "logits.f32"))
     if args.window:
         for step in range(3):

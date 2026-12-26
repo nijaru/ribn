@@ -8,6 +8,9 @@ use std::{
     path::Path,
 };
 
+mod tokenizer;
+pub use tokenizer::Vocabulary;
+
 const SIZE: u64 = 15_686_273_120;
 const HEADER: usize = 13_123_680;
 const DIGEST: [u8; 32] = [
@@ -26,6 +29,16 @@ pub struct Checkpoint {
 impl Checkpoint {
     /// Validate the layout, not the contents of the tensor payload.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::load(path).map(|(checkpoint, _)| checkpoint)
+    }
+
+    /// Load the vocabulary from the same validated header as the text weights.
+    pub fn open_with_vocabulary(path: impl AsRef<Path>) -> Result<(Self, Vocabulary)> {
+        let (checkpoint, header) = Self::load(path)?;
+        Ok((checkpoint, Vocabulary::from_header(&header)?))
+    }
+
+    fn load(path: impl AsRef<Path>) -> Result<(Self, Vec<u8>)> {
         let mut file = File::open(path)?;
         if file.metadata()?.len() != SIZE {
             return Err(RibnError::TensorFormat(
@@ -76,7 +89,7 @@ impl Checkpoint {
                 check(&format!("blk.{i}.{name}.weight"), shape)?;
             }
         }
-        Ok(Self { file, entries })
+        Ok((Self { file, entries }, header))
     }
 
     /// Read one packed matrix or F32 norm without staging the full model.

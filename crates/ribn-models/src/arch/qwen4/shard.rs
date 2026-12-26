@@ -36,7 +36,7 @@ pub(super) enum Kind {
     Bf16 = 30,
 }
 
-use super::super::gguf::{self, Entry, take};
+use super::super::gguf::{self, Entry};
 
 pub struct Shard {
     file: File,

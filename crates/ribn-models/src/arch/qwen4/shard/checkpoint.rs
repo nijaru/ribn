@@ -1,6 +1,6 @@
 //! Serving identity and literal text processing for the pinned pair.
 use super::{
-    Digest, File, HEADER, Path, Read, Result, RibnError, SIZE, Seek, Sha256, Shard, directory, take,
+    Digest, File, HEADER, Path, Read, Result, RibnError, SIZE, Seek, Sha256, Shard, directory,
 };
 use ribn_core::{HostTable, TokenizerBridge};
 
@@ -84,60 +84,15 @@ const PATTERN: &str = concat!(
 /// Raw prompts are literal text. Structural markers require explicit token IDs.
 pub struct Vocabulary(tiktoken_rs::CoreBPE);
 
-fn alphabet() -> [Option<u8>; 512] {
-    let mut map = [None; 512];
-    let mut next = 256;
-    for byte in u8::MIN..=u8::MAX {
-        let code = match byte {
-            33..=126 | 161..=172 | 174..=255 => usize::from(byte),
-            _ => {
-                next += 1;
-                next - 1
-            }
-        };
-        map[code] = Some(byte);
-    }
-    map
-}
-
 impl Vocabulary {
-    // Offsets are constants of the authenticated directory, never inferred
-    // from a different GGUF. 248044 is a PLE delimiter, not generation EOS.
     fn from_header(header: &[u8]) -> Result<Self> {
-        let mut tokens = &header[2953 + 16..];
-        let mut types = &header[4_856_360 + 16..];
-        let map = alphabet();
-        let mut ranks = Vec::with_capacity(ORDINARY as usize);
-        let mut controls = Vec::new();
-        for id in 0..VOCAB {
-            let len = u64::from_le_bytes(take(&mut tokens)) as usize;
-            let piece = std::str::from_utf8(tokens.split_off(..len).unwrap()).unwrap();
-            match i32::from_le_bytes(take(&mut types)) {
-                1 => {
-                    let bytes = piece
-                        .chars()
-                        .map(|c| {
-                            map.get(c as usize).copied().flatten().ok_or_else(|| {
-                                RibnError::TensorFormat("invalid Qwen4 byte alphabet".into())
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    // In the pinned GGUF ordinary token IDs are the original
-                    // tiktoken ranks, not positions in the converted merge list.
-                    ranks.push((bytes, id));
-                }
-                3 => controls.push((piece.to_owned(), id)),
-                5 => {} // GGUF padding names are not processor tokens.
-                _ => return Err(RibnError::TensorFormat("invalid Qwen4 token type".into())),
-            }
-        }
-        tiktoken_rs::CoreBPE::new(
-            ranks.into_iter().collect(),
-            controls.into_iter().collect(),
+        super::gguf::byte_bpe(
+            &header[2953 + 16..],
+            &header[4_856_360 + 16..],
+            VOCAB,
             PATTERN,
         )
         .map(Self)
-        .map_err(|err| RibnError::TensorFormat(format!("Qwen4 tokenizer: {err}")))
     }
 }
 
@@ -308,7 +263,7 @@ mod tests {
 
     #[test]
     fn byte_alphabet_is_bijective() {
-        let map = alphabet();
+        let map = super::super::gguf::alphabet();
         let mut values: Vec<_> = map.into_iter().flatten().collect();
         values.sort_unstable();
         assert_eq!(values, (0..=255).collect::<Vec<u8>>());

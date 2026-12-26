@@ -62,7 +62,7 @@ With the same environment and oracle files, run on an idle Linux CUDA device:
 
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
-  -- --ignored --skip long --test-threads=1 --nocapture
+  -- --ignored --skip long --skip device_text --test-threads=1 --nocapture
 ```
 
 The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer.rs) (`short_prompt`
@@ -92,6 +92,33 @@ block, `1.44e-5` for short logits and `1.05e-4` across the three window rows.
 All greedy IDs matched. These tests exercise the repeated-prefix shortcut
 and two physical overwrites, not general prefill, resident-weight performance
 or an engine integration.
+
+## Literal text to CUDA logits
+
+`Checkpoint::open_with_vocabulary` uses the digest-checked GGUF token table
+and GPT-4o splitting. Literal encoding optionally prepends BOS (200000);
+EOS (200001) and EOT (200008) stop generation. This does not implement chat.
+
+```sh
+cargo test --release --locked -p ribn-models --lib glimmer::tokenizer -- --ignored
+OPENBLAS_NUM_THREADS=2 uv run --python 3.13 benchmarks/glimmer_reference.py \
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --text
+cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::device_text \
+  -- --exact --ignored --nocapture
+```
+
+For the ordinary-text fixtures use `llama-tokenize` at `5595b906da7fe0e9b60bdfa70ad657db6ca9e230`
+with `-m "$RIBN_GLIMMER_GGUF" --ids --stdin --no-escape --no-parse-special`.
+The rank digest covers all 200,000 ordinary pieces decoded from the GGUF
+byte alphabet, each prefixed with its little-endian u64 byte count. Test the
+2,048 control spellings separately: Ribn encodes them as ordinary text even
+where llama.cpp recognizes a whole control piece despite `--no-parse-special`.
+
+For `The capital of France is` (no trailing newline), llama.cpp returned
+`[200000, 954, 7963, 323, 11698, 373]`. NumPy uses these fixed IDs; the CUDA
+test encodes the string through Ribn. All six greedy IDs matched and the
+maximum absolute logit error was below `8.83e-6` on RTX 4090. This tests the
+streamed decoder directly, not CLI or HTTP routing.
 
 ## Distinct-token prefill and continuation
 
