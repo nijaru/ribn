@@ -68,6 +68,11 @@ fn decoder(case: Case, resident: bool) {
     };
     let mut decoder = Decoder::new(weights, placement).unwrap();
     assert_eq!(
+        decoder.gpu.blas.is_some(),
+        resident,
+        "resident gate requires cuBLAS"
+    );
+    assert_eq!(
         decoder.retained.tensors.len(),
         if resident { 730 } else { 14 }
     );
@@ -201,7 +206,7 @@ fn device_long() {
 }
 
 #[test]
-#[ignore = "requires 18 GiB free on idle CUDA GPU and glimmer_reference.py --full --long"]
+#[ignore = "requires cuBLAS, 18 GiB free on idle CUDA GPU and glimmer_reference.py --full --long"]
 fn resident_long() {
     decoder(Case::Long, true);
 }

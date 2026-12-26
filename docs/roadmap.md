@@ -29,11 +29,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    passes prompt ID and recipient-filtered HTTP checks. History and tools
    remain unqualified. The short warm HTTP check is not a competitive baseline.
 3. The [single-lane Glimmer baseline](../benchmarks/glimmer-serving.md)
-   against ordinary and speculative NInfer prioritizes prefill: 22.14 s for
-   1,064 input tokens and one generated token on RTX 4090. Attribute time
-   across projections, attention and launch overhead before changing kernels.
-   Require numerical gates and repeat the same endpoint sweep, including
-   the 128-interval decode control. Different artifacts do not establish
+   against ordinary and speculative NInfer prioritizes prefill. Packed
+   projections took 98% of the long prefill trace. Resident F32 SGEMM cut
+   1,064+1 from 22.14 s to 1.73 s on RTX 4090; ordinary NInfer took 150 ms.
+   SGEMM and attention now dominate. Preserve the long numerical gate and
+   repeat the endpoint sweep, including the 128-interval decode control. Different artifacts do not establish
    quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
    stream pauses, sustained throughput and peak memory remain open.
 

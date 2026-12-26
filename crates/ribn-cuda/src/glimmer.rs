@@ -1,4 +1,8 @@
 //! Synchronous, single-sequence packed Glimmer decoder for Linux CUDA.
+use cudarc::cublas::{
+    CudaBlas, Gemm, GemmConfig,
+    sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
+};
 use cudarc::driver::{
     CudaContext, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
 };
@@ -28,6 +32,7 @@ fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
 }
 
 struct Device {
+    blas: Option<CudaBlas>,
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
 }
@@ -35,6 +40,7 @@ impl Device {
     fn new() -> Result<Self> {
         let ctx = CudaContext::new(0).map_err(cuda_error)?;
         Ok(Self {
+            blas: None,
             stream: ctx.default_stream(),
             module: ctx.load_module(crate::kernels()?).map_err(cuda_error)?,
         })
@@ -59,6 +65,50 @@ impl Device {
         assert!((1..=VOCAB).contains(&cols));
 
         let mut y = self.stream.alloc_zeros(rows * cols).map_err(cuda_error)?;
+        // Amortize expansion across prompt rows, never across requests. Exclude
+        // the vocabulary head so temporary storage is at most 19968 * H floats.
+        if let Some(blas) = &self.blas
+            && rows >= 32
+            && width * cols <= H * 19968
+            && (blocks * cols).is_multiple_of(8)
+        {
+            let kernel = self
+                .module
+                .load_function("glimmer_q4k_expand")
+                .map_err(cuda_error)?;
+            let [outputs, tokens, inputs] = [cols, rows, width].map(|d| i32::try_from(d).unwrap());
+            // SAFETY: eight warps expand eight complete 144-byte blocks per CTA,
+            // initializing the entire scratch before SGEMM on the same stream.
+            // Column-major W^T [m,k] times X [k,n] writes row-major [rows,cols].
+            unsafe {
+                let mut w = self.stream.alloc::<f32>(width * cols).map_err(cuda_error)?;
+                self.stream
+                    .launch_builder(&kernel)
+                    .arg(packed)
+                    .arg(&mut w)
+                    .launch(grid(blocks * cols / 8, 1, 256))
+                    .map_err(cuda_error)?;
+                blas.gemm(
+                    GemmConfig {
+                        transa: CUBLAS_OP_T,
+                        transb: CUBLAS_OP_N,
+                        m: outputs,
+                        n: tokens,
+                        k: inputs,
+                        alpha: 1.,
+                        lda: inputs,
+                        ldb: inputs,
+                        beta: 0.,
+                        ldc: outputs,
+                    },
+                    &w,
+                    x,
+                    &mut y,
+                )
+                .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
+            }
+            return Ok(y);
+        }
         let kernel = self
             .module
             .load_function("glimmer_q4k")
@@ -290,7 +340,7 @@ impl Decoder {
     }
 
     fn load(mut source: Checkpoint, requested: Option<Placement>) -> Result<Self> {
-        let gpu = Device::new()?;
+        let mut gpu = Device::new()?;
         let fits = gpu.stream.context().mem_get_info().map_err(cuda_error)?.0 >= 18 << 30;
         let placement = requested.unwrap_or(if fits {
             Placement::Resident
@@ -301,6 +351,14 @@ impl Decoder {
             return Err(RibnError::OutOfMemory(
                 "resident Glimmer requires 18 GiB free".into(),
             ));
+        }
+        // Keep the streamed path independent of the dense workspace and cuBLAS.
+        // SAFETY: the probe only checks whether the dynamic library can be loaded.
+        if placement == Placement::Resident && unsafe { cudarc::cublas::sys::is_culib_present() } {
+            gpu.blas = Some(
+                CudaBlas::new(gpu.stream.clone())
+                    .map_err(|e| RibnError::Execution(format!("Glimmer cuBLAS: {e:?}")))?,
+            );
         }
         let history = (0..52)
             .map(|i| {

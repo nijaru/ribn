@@ -1,6 +1,9 @@
 # Glimmer: single-lane chat baseline
 
-Prefill is the first performance target. On one RTX 4090, a warm one-token
+[Resident SGEMM](#resident-sgemm) reduced the 1,064+1 median from 22.14 s
+to 1.73 s. The original measurements below are the packed-dot baseline.
+
+On one RTX 4090, a warm one-token
 request with a 1,064-token prompt took 22.14 s in Ribn versus 150 ms in
 ordinary NInfer. For scale, generating 128 more tokens after the short
 prompt took Ribn about 5.34 s.
@@ -72,6 +75,52 @@ steady-state load test. As a cross-check, NInfer's median `predicted_ms`
 for the 128 decode intervals was 2111.85 ms ordinary and 393.70 ms with
 DFlash (60.61 and 325.12 tokens/s). DFlash accepted 109 of 270 proposed
 tokens per timed continuation. No contention, queueing or SLO claims.
+
+## Resident SGEMM
+
+On the same RTX 4090 and date, repeat the Ribn client above with cuBLAS
+available. For resident prompts of at least 32 rows the decoder expands
+one packed matrix at a time to F32 and reuses it across tokens with SGEMM.
+The largest expansion is 19,968 × 6,656 floats (507 MiB), not a second
+resident model. Ready process memory was 14,862 MiB, not a peak measurement.
+Streamed placement, small prompts and the last-row vocabulary projection
+retain packed dots. The 32-row threshold is conservative, not a measured
+optimum: raw one-output requests with the long fixture's token sequence at
+31/32/33 rows took median 632/272/276 ms after one warmup each (three repeats).
+
+| Prompt + output | Median ms [min–max] |
+| --- | ---: |
+| 168 + 1 | 420.2 [418.7–420.4] |
+| 552 + 1 | 922.5 [921.8–924.8] |
+| 1064 + 1 | 1734.9 [1732.7–1736.7] |
+| 168 + 129 | 5740.2 [5736.9–5740.8] |
+
+The single-digit check still stopped at 53 tokens with answer `7`.
+All timed requests hit their caps. Paired marginal prefill was 681.5
+[680.7–681.9] tokens/s and incremental decode 24.06 [24.06–24.07].
+This is a 12.8× reduction in 1,064+1 latency versus the packed baseline;
+decode is effectively unchanged. Ordinary NInfer remains substantially faster.
+
+Separate CUPTI 13.5.76 activity captures of the [resident long gate](glimmer-reference.md#resident-execution)
+span first RMS norm start through vocabulary projection end on the 2,048-row
+prefill. Sum nonoverlapping concurrent-kernel and memcpy records; subtract
+their total from elapsed time for uncovered intervals. Driver calls overlap
+device work and must not be added to those intervals. Excludes weight load,
+embedding upload, final readback and the two teacher-forced steps.
+
+| GPU timeline, ms | Packed dots | Resident SGEMM |
+| --- | ---: | ---: |
+| Decoder projections + vocabulary head | 42079.8 | 2380.2 |
+| Attention | 711.5 | 774.5 |
+| Other kernels and copies | 77.7 | 78.7 |
+| Uncovered intervals | 41.4 | 95.6 |
+| Elapsed | 42910.5 | 3329.0 |
+
+The original 417 projections took 98.1% of elapsed time. Afterward 416
+expansions took 130.9 ms, 416 SGEMMs 2247.7 ms and the packed head 1.6 ms.
+These are single instrumented traces, not hardware counter measurements;
+uncovered time is not necessarily launch overhead. Raw traces, collector
+and endpoint receipts: `benchmarks/results/qualification/glimmer-trace-d465a205/`.
 
 ## Reproduce
 

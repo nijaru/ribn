@@ -206,8 +206,12 @@ prompt row reaches the vocabulary projection in the window and long cases.
 With at least 18 GiB free on RTX 4090, substitute
 `glimmer::tests::resident_long` in the long gate. The test checks all 730
 decoder and output tensors are resident before prefill and after each step.
-Embedding lookup remains on the host. All three maximum absolute errors
-matched the streamed results above; greedy IDs and physical slot checks passed.
+Embedding lookup remains on the host. The resident gate requires cuBLAS
+to exercise [F32 SGEMM prefill](glimmer-serving.md#resident-sgemm). Maximum
+absolute errors at positions 2047–2049 were 8.95e-5, 7.63e-5 and 1.35e-4
+(rounded up). Greedy IDs and physical slot checks passed. The streamed
+rerun reproduced the errors above. Without a loadable cuBLAS library,
+resident serving retains packed projections.
 
 The engine selects this placement at startup when at least 18 GiB is free.
 The engine cancellation and drain test, CLI JSON, raw HTTP, truncated SSE
