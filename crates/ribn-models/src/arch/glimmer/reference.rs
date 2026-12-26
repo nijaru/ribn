@@ -6,9 +6,29 @@ use rayon::prelude::*;
 use ribn_core::dtype::fp16_to_f32;
 use std::path::Path;
 
-const IDS: [usize; 4] = [1, 42, 12345, 42];
+pub const IDS: [usize; 4] = [1, 42, 12345, 42];
 const D: usize = 128;
 type Rows = Vec<Vec<f32>>;
+
+pub fn embeddings(weights: &mut Checkpoint, ids: &[usize]) -> Rows {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = weights.entries["token_embd.weight"].start;
+    let mut buf = vec![0; H / 256 * 144];
+    ids.iter()
+        .map(|id| {
+            assert!(*id < super::VOCAB);
+            weights
+                .file
+                .seek(SeekFrom::Start(start + (id * buf.len()) as u64))
+                .unwrap();
+            weights.file.read_exact(&mut buf).unwrap();
+            let mut x = vec![0.; H];
+            unpack(&buf, &mut x);
+            rms(&mut x, &vec![1.; H], 1e-5);
+            x
+        })
+        .collect()
+}
 
 fn unpack(bytes: &[u8], dst: &mut [f32]) {
     assert_eq!(bytes.len() * 256, dst.len() * 144);
@@ -77,25 +97,6 @@ impl<'a> Reference<'a> {
             projection,
         }
     }
-    fn embeddings(&mut self, ids: &[usize]) -> Rows {
-        use std::io::{Read, Seek, SeekFrom};
-        let start = self.weights.entries["token_embd.weight"].start;
-        let mut buf = vec![0; H / 256 * 144];
-        ids.iter()
-            .map(|id| {
-                self.weights
-                    .file
-                    .seek(SeekFrom::Start(start + (id * buf.len()) as u64))
-                    .unwrap();
-                self.weights.file.read_exact(&mut buf).unwrap();
-                let mut x = vec![0.; H];
-                unpack(&buf, &mut x);
-                rms(&mut x, &vec![1.; H], 1e-5);
-                x
-            })
-            .collect()
-    }
-
     fn project(&mut self, name: &str, input: &Rows) -> Rows {
         let bytes = self.weights.read_weight(&format!("{name}.weight")).unwrap();
         (self.projection)(&bytes, input)
@@ -247,7 +248,7 @@ fn rotate(row: &mut [f32], pos: usize) {
     }
 }
 
-fn compare(path: &Path, actual: &[Vec<f32>], width: usize, tolerance: f32) {
+pub fn compare(path: &Path, actual: &[Vec<f32>], width: usize, tolerance: f32) {
     let bytes = std::fs::read(path).unwrap();
     assert_ne!(actual.len(), 0);
     assert_eq!(bytes.len(), actual.len() * width * 4);
@@ -294,7 +295,7 @@ fn forward(
     extra: usize,
     reference: Option<&Path>,
 ) -> Rows {
-    let mut x = model.embeddings(ids);
+    let mut x = embeddings(&mut model.weights, ids);
     for (layer, cache) in history.iter_mut().enumerate() {
         x = model.block(layer, x, cache, extra);
         if layer == 0
@@ -311,7 +312,8 @@ fn forward(
     logits
 }
 
-fn greedy(row: &[f32]) -> usize {
+#[must_use]
+pub fn greedy(row: &[f32]) -> usize {
     row.iter()
         .enumerate()
         .reduce(|a, b| if b.1 > a.1 { b } else { a })

@@ -65,7 +65,8 @@ cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
   -- --ignored --test-threads=1 --nocapture
 ```
 
-The [CUDA test](../crates/ribn-cuda/src/glimmer.rs) streams one packed matrix
+The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer.rs) (`short_prompt`
+and `cached_window`) stream one packed matrix
 at a time. A warp computes one output dot directly from GGUF Q4_K blocks
 and F32 inputs. All eight projections per layer and the vocabulary projection
 run on the GPU. Embeddings, norms, rotary transforms, attention, cache, gating,
@@ -75,3 +76,19 @@ On RTX 4090, maximum absolute errors (rounded up) were `4.77e-6` for the first
 block, `2.01e-5` for short logits and `1.03e-4` for the three window rows.
 All greedy IDs matched. This verifies the packed projection arithmetic, not
 resident weights, device attention or end-to-end inference speed.
+
+## CUDA decoder blocks with streamed weights
+
+The same command also runs `device_blocks` and `device_window`. All 52
+blocks, final normalization and output projection run on CUDA. The host
+supplies normalized embeddings and weights, then scales and softcaps logits
+and selects greedy IDs. The window test checks device memory before and
+after each append: only slots 0 then 1 change in the 39 local layers;
+only slots 2,048 then 2,049 change in the 13 full-attention layers.
+RoPE uses absolute positions even when local slots wrap.
+
+On RTX 4090, maximum absolute errors (rounded up) were `6.20e-6` for the first
+block, `1.44e-5` for short logits and `1.05e-4` across the three window rows.
+All greedy IDs matched. These tests exercise the repeated-prefix shortcut
+and two physical overwrites, not general prefill, resident-weight performance
+or an engine integration.
