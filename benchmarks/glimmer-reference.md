@@ -88,7 +88,7 @@ only slots 2,048 then 2,049 change in the 13 full-attention layers.
 RoPE uses absolute positions even when local slots wrap.
 
 On RTX 4090, maximum absolute errors (rounded up) were `6.20e-6` for the first
-block, `1.44e-5` for short logits and `1.05e-4` across the three window rows.
+block, `1.39e-5` for short logits and `1.11e-4` across the three window rows.
 All greedy IDs matched. These tests exercise the repeated-prefix shortcut
 and two physical overwrites, not general prefill, resident-weight performance
 or an engine integration.
@@ -195,8 +195,8 @@ cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::tests:
   -- --exact --ignored --nocapture
 ```
 
-On RTX 4090 the maximum absolute errors were `7.94e-5`, `7.44e-5` and
-`1.22e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
+With [four-head attention](glimmer-serving.md#four-head-attention) on RTX 4090
+the maximum absolute errors were `7.40e-5`, `8.02e-5` and `1.20e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
 The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
@@ -208,7 +208,7 @@ With at least 18 GiB free on RTX 4090, substitute
 decoder and output tensors are resident before prefill and after each step.
 Embedding lookup remains on the host. The resident gate requires cuBLAS
 to exercise [F32 SGEMM prefill](glimmer-serving.md#resident-sgemm). Maximum
-absolute errors at positions 2047–2049 were 8.95e-5, 7.63e-5 and 1.35e-4
+absolute errors at positions 2047–2049 were 7.92e-5, 8.02e-5 and 1.29e-4
 (rounded up). Greedy IDs and physical slot checks passed. The streamed
 rerun reproduced the errors above. Without a loadable cuBLAS library,
 resident serving retains packed projections.

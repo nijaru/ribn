@@ -32,7 +32,8 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    against ordinary and speculative NInfer prioritizes prefill. Packed
    projections took 98% of the long prefill trace. Resident F32 SGEMM cut
    1,064+1 from 22.14 s to 1.73 s on RTX 4090; ordinary NInfer took 150 ms.
-   SGEMM and attention now dominate. Preserve the long numerical gate and
+   A separate four-head attention sweep cut 1.74 s to 1.61 s. SGEMM now
+   takes 80% of the long prefill trace. Preserve the long numerical gate and
    repeat the endpoint sweep, including the 128-interval decode control. Different artifacts do not establish
    quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
    stream pauses, sustained throughput and peak memory remain open.

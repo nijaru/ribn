@@ -223,8 +223,10 @@ impl Device {
             .map_err(cuda_error)?;
         let mut out = self.stream.alloc_zeros(q.len()).map_err(cuda_error)?;
         // SAFETY: checked steps never wrap within a multi-row append. Each slot holds
-        // two 256-float vectors. The next launch on this stream reads at most 2050
-        // initialized slots and writes 32 disjoint 128-wide heads per query.
+        // two 256-float vectors. The next launch reads at most 2050 initialized
+        // slots. Eight blocks each rotate four 128-wide heads (one pair per
+        // thread), without crossing a 16-head KV group. All KV offsets are
+        // multiples of 128 floats in a CUDA allocation, aligned for float4.
         unsafe {
             self.stream
                 .launch_builder(&append)
@@ -245,7 +247,7 @@ impl Device {
                 .arg(&(base as u32))
                 .arg(&(extra as u32))
                 .arg(&(cap as u32))
-                .launch(grid(32, rows, 256))
+                .launch(grid(8, rows, 256))
                 .map_err(cuda_error)?;
         }
         Ok(out)

@@ -65,46 +65,82 @@ extern "C" __global__ void glimmer_append(const float2 *k, const float2 *v,
     cache[dst + 128] = v[src];
 }
 
-// One block per query head. Eight warps score independent keys, then each
-// thread accumulates a value component in chronological order.
+// Neighboring query heads share a KV group. Reuse each vector load across
+// four heads; eight warps partition the chronological span within a block.
 extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache,
                                              const float *gate, float *out,
                                              unsigned base, unsigned extra,
                                              unsigned capacity) {
-    __shared__ float scores[2050];
-    __shared__ float2 query[64];
-    __shared__ float denom;
-    const unsigned tid = threadIdx.x, lane = tid % 32;
+    constexpr unsigned heads = 4;
+    union Workspace {
+        float scores[2050];
+        float4 partial[8][32];
+    };
+    __shared__ Workspace work[heads];
+    __shared__ float2 query[heads][64];
+    __shared__ float denom[heads];
+    const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const unsigned pos = base + blockIdx.y + (blockIdx.y ? extra : 0);
     const unsigned count = min(pos + 1, capacity);
     const unsigned first = pos + 1 - count;
-    const unsigned offset = (blockIdx.y * 32 + blockIdx.x) * 128;
-    const unsigned group = (blockIdx.x / 16) * 128;
-    if (tid < 64) query[tid] = glimmer_rotate(q[offset/2 + tid], pos, tid);
+    const unsigned offset = (blockIdx.y * 32 + blockIdx.x * heads) * 128;
+    const unsigned group = (blockIdx.x * heads / 16) * 128;
+    query[tid / 64][tid % 64] = glimmer_rotate(q[offset/2 + tid], pos, tid % 64);
     __syncthreads();
-    for (unsigned i = tid/32; i < count; i += 8) {
-        const float2 *key = reinterpret_cast<const float2 *>(cache + ((first+i)%capacity)*512 + group);
-        float dot = 0.f;
-        for (unsigned j = lane; j < 64; j += 32)
-            dot += query[j].x * key[j].x + query[j].y * key[j].y;
-        for (int d = 16; d; d >>= 1) dot += __shfl_down_sync(0xffffffff, dot, d);
-        if (!lane) scores[i] = dot * rsqrtf(128.f);
+    float4 rotated[heads];
+    #pragma unroll
+    for (unsigned h = 0; h < heads; ++h) {
+        const float2 lo = query[h][2 * lane], hi = query[h][2 * lane + 1];
+        rotated[h] = make_float4(lo.x, lo.y, hi.x, hi.y);
+    }
+    for (unsigned i = warp; i < count; i += 8) {
+        const unsigned slot = first + i < capacity ? first + i : first + i - capacity;
+        const float4 key = reinterpret_cast<const float4 *>(cache + slot * 512 + group)[lane];
+        #pragma unroll
+        for (unsigned h = 0; h < heads; ++h) {
+            const float4 r = rotated[h];
+            float dot = r.x * key.x + r.y * key.y + r.z * key.z + r.w * key.w;
+            for (int d = 16; d; d >>= 1) dot += __shfl_down_sync(0xffffffff, dot, d);
+            if (!lane) work[h].scores[i] = dot * rsqrtf(128.f);
+        }
     }
     __syncthreads();
-    if (!tid) {
-        float peak = scores[0], total = 0.f;
-        for (unsigned i = 1; i < count; ++i) peak = fmaxf(peak, scores[i]);
-        for (unsigned i = 0; i < count; ++i) {
+    if (warp < heads) {
+        float *scores = work[warp].scores;
+        float peak = scores[0];
+        for (unsigned i = lane; i < count; i += 32) peak = fmaxf(peak, scores[i]);
+        for (int d = 16; d; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, d));
+        float total = 0.f;
+        for (unsigned i = lane; i < count; i += 32) {
             scores[i] = expf(scores[i] - peak);
             total += scores[i];
         }
-        denom = total;
+        for (int d = 16; d; d >>= 1) total += __shfl_down_sync(0xffffffff, total, d);
+        if (!lane) denom[warp] = total;
     }
     __syncthreads();
-    if (tid < 128) {
+    float4 acc[heads] = {};
+    for (unsigned i = warp; i < count; i += 8) {
+        const unsigned slot = first + i < capacity ? first + i : first + i - capacity;
+        const float4 v = reinterpret_cast<const float4 *>(cache + slot * 512 + 256 + group)[lane];
+        #pragma unroll
+        for (unsigned h = 0; h < heads; ++h) {
+            const float p = work[h].scores[i];
+            acc[h].x += p * v.x;
+            acc[h].y += p * v.y;
+            acc[h].z += p * v.z;
+            acc[h].w += p * v.w;
+        }
+    }
+    __syncthreads(); // All score reads must finish before reusing the workspace.
+    #pragma unroll
+    for (unsigned h = 0; h < heads; ++h) work[h].partial[warp][lane] = acc[h];
+    __syncthreads();
+    for (unsigned j = tid; j < heads * 128; j += 256) {
         float value = 0.f;
-        for (unsigned i = 0; i < count; ++i)
-            value += scores[i] * cache[((first+i)%capacity)*512 + 256 + group + tid];
-        out[offset+tid] = (value / denom) / (1.f + expf(-gate[offset+tid]));
+        #pragma unroll
+        for (unsigned w = 0; w < 8; ++w)
+            value += reinterpret_cast<const float *>(work[j / 128].partial[w])[j % 128];
+        out[offset+j] = (value / denom[j / 128]) / (1.f + expf(-gate[offset+j]));
     }
 }

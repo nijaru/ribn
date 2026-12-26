@@ -122,6 +122,37 @@ These are single instrumented traces, not hardware counter measurements;
 uncovered time is not necessarily launch overhead. Raw traces, collector
 and endpoint receipts: `benchmarks/results/qualification/glimmer-trace-d465a205/`.
 
+## Four-head attention
+
+On 2026-12-26, reran the same Ribn sweep on the RTX 4090 before
+(`0f3a7c6b`) and after grouping four query heads per block within each
+16-head KV group. Each warp reads a key or value once for all four heads.
+The softmax and weighted-value sum also use parallel reductions. Both
+runs used the same new date; the previous day's NInfer digests do not
+qualify this pair against NInfer.
+
+| Metric (three-round median) | One head | Four heads |
+| --- | ---: | ---: |
+| 168 + 1, ms | 420.7 | 418.6 |
+| 552 + 1, ms | 923.5 | 895.3 |
+| 1064 + 1, ms | 1735.1 | 1612.5 |
+| 168 + 129, ms | 5753.0 | 5672.2 |
+| Marginal prefill, tokens/s | 681.7 | 750.6 |
+| Incremental decode, tokens/s | 24.00 | 24.37 |
+
+The 1,064+1 ranges were 1731.0–1739.3 and 1612.1–1612.7 ms. Both answer
+checks returned `7` in 53 tokens and all measured requests reached their
+caps. Treat the small short-prompt and decode differences as controls.
+
+Using the same CUPTI long gate as above, four-head attention took 277.5 ms
+of 2828.7 ms, down from 774.5 ms. SGEMM now takes 2268.9 ms. Parallel
+reductions alone (771.4 ms) and adding vectorized key loads and unrolling
+(661.7 ms) did less for prefill. Those single-head variants were faster
+on the two long continuation steps (mean attention 6.3 and 7.8 ms vs
+9.1 ms grouped and 14.2 ms original), but that narrow result does not
+justify a second decode kernel. Raw captures and endpoint receipts:
+`benchmarks/results/qualification/glimmer-attention-0f3a7c6b/`.
+
 ## Reproduce
 
 Use the pinned local weights. Run each server separately and wait for
