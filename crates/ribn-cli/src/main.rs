@@ -661,7 +661,7 @@ fn main() -> ExitCode {
 
 ribn generate MODEL [--ple-shard SECOND] --prompt TEXT [--max-tokens N] [--json]
   Literal greedy text, 64 new tokens by default. Context: Gemma 8192, GGUF 2048.
-  Glimmer streams weights (slow, one lane); generate always uses literal text.
+  Glimmer preloads weights with 18 GiB free, otherwise streams them (slow).
   --json reports token IDs, text, counts and finish reason instead of streaming.
 
 ribn serve PATH [options]  (or --model PATH)

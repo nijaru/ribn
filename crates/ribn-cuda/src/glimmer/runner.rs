@@ -1,5 +1,5 @@
 //! One non-shareable KV lane, leased as a whole by the scheduler.
-use super::{CONTEXT, Decoder, Placement, VOCAB, WINDOW};
+use super::{CONTEXT, Decoder, VOCAB, WINDOW};
 use ribn_core::{
     FenceId, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PageId, Result, RibnError,
     SchedulerConfig, SeqStep, StateLayout, StateSlotSpec, StepOutput, StepPlan, TokenizerBridge,
@@ -27,7 +27,7 @@ impl Runner {
             WINDOW as u32,
         )?;
         Ok(Self {
-            decoder: Decoder::new(source, Placement::Streamed)?,
+            decoder: Decoder::load(source, None)?,
             layout,
             owner: None,
         })

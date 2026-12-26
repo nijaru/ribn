@@ -67,6 +67,10 @@ fn decoder(case: Case, resident: bool) {
         Placement::Streamed
     };
     let mut decoder = Decoder::new(weights, placement).unwrap();
+    assert_eq!(
+        decoder.retained.tensors.len(),
+        if resident { 730 } else { 14 }
+    );
     let mut teacher_forced = Vec::new();
     let turns = if matches!(case, Case::Short) { 1 } else { 3 };
     for turn in 0..turns {

@@ -20,14 +20,14 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 2. [CUDA decoder blocks with streamed weights](../benchmarks/glimmer-reference.md#cuda-decoder-blocks-with-streamed-weights)
    pass both comparisons and the first two local cache overwrites, including
    [distinct-token prefill](../benchmarks/glimmer-reference.md#distinct-token-prefill-and-continuation)
-   with two teacher-forced steps. Run `glimmer::tests::resident_long` when memory
-   permits; streamed results establish neither residency nor throughput.
+   with two teacher-forced steps. [Resident execution](../benchmarks/glimmer-reference.md#resident-execution)
+   passes the same gate and is selected with at least 18 GiB free.
    [Literal text to CUDA logits](../benchmarks/glimmer-reference.md#literal-text-to-cuda-logits)
    and two greedy continuations pass on a reusable single-sequence decoder.
    [Shared engine, CLI and raw HTTP completions](../benchmarks/glimmer-reference.md#shared-engine-and-raw-completions)
-   match the greedy fixture with streamed weights. [Single-turn chat](../benchmarks/glimmer-reference.md#single-turn-structural-chat)
+   match the greedy fixture in both placements. [Single-turn chat](../benchmarks/glimmer-reference.md#single-turn-structural-chat)
    passes prompt ID and recipient-filtered HTTP checks. History and tools
-   remain unqualified. Measure resident execution before making latency claims.
+   remain unqualified. The short warm HTTP check is not a competitive baseline.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
    cache reuse across alternating conversations, queued TTFT, stream pauses,
    throughput and memory. Separate ordinary decoding from DFlash and compare

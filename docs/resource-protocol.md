@@ -97,6 +97,11 @@ the same request ID, exact next position and complete ordered grant.
 Position zero resets the visible history, not the physical allocation.
 The runner synchronizes before returning logits for host sampling.
 Weights and temporary device allocations are outside the KV grant.
+At startup the runner checks free device memory once before allocating KV.
+With at least 18 GiB free it loads all decoder and output weights; otherwise
+it loads only layer zero and stages other weights on demand. The stream
+synchronizes before readiness. This threshold is not a memory reservation:
+a failed upload aborts startup rather than retrying with a partial set.
 
 For the pinned Qwen4 GGUF, the [base decoder upload](../crates/ribn-cuda/src/qwen4.rs)
 checks the peak upload payload against a caller-supplied weight allowance

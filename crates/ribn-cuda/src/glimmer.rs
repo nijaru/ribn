@@ -209,27 +209,30 @@ struct Step {
     rows: usize,
 }
 
-#[derive(Default)]
 struct Weights {
     tensors: BTreeMap<String, Arc<CudaSlice<u8>>>,
 }
 impl Weights {
-    fn get(
-        &mut self,
-        gpu: &Device,
-        source: &mut Checkpoint,
-        name: String,
-        keep: bool,
-    ) -> Result<Arc<CudaSlice<u8>>> {
-        if let Some(tensor) = self.tensors.get(&name) {
+    fn load(gpu: &Device, source: &mut Checkpoint, placement: Placement) -> Result<Self> {
+        let mut tensors = BTreeMap::new();
+        for name in source.decoder_weights() {
+            if placement == Placement::Streamed && !name.starts_with("blk.0.") {
+                continue;
+            }
+            let bytes = source.read_weight(&name)?;
+            let tensor = gpu.stream.clone_htod(&bytes).map_err(cuda_error)?;
+            tensors.insert(name, Arc::new(tensor));
+        }
+        gpu.stream.synchronize().map_err(cuda_error)?;
+        Ok(Self { tensors })
+    }
+
+    fn get(&self, gpu: &Device, source: &mut Checkpoint, name: &str) -> Result<Arc<CudaSlice<u8>>> {
+        if let Some(tensor) = self.tensors.get(name) {
             return Ok(Arc::clone(tensor));
         }
-        let bytes = source.read_weight(&name)?;
-        let tensor = Arc::new(gpu.stream.clone_htod(&bytes).map_err(cuda_error)?);
-        if keep {
-            self.tensors.insert(name, Arc::clone(&tensor));
-        }
-        Ok(tensor)
+        let bytes = source.read_weight(name)?;
+        Ok(Arc::new(gpu.stream.clone_htod(&bytes).map_err(cuda_error)?))
     }
 }
 
@@ -265,7 +268,7 @@ pub const CONTEXT: usize = 2050;
 pub enum Placement {
     /// Retain layer zero and stage subsequent matrices individually.
     Streamed,
-    /// Keep each weight after first use. Token embeddings remain on the host.
+    /// Upload all decoder and output weights before the first step.
     Resident,
 }
 
@@ -275,7 +278,6 @@ pub struct Decoder {
     gpu: Device,
     source: Checkpoint,
     retained: Weights,
-    placement: Placement,
     history: Vec<Tensor>,
     position: Option<usize>,
     #[cfg(test)]
@@ -284,10 +286,18 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(source: Checkpoint, placement: Placement) -> Result<Self> {
+        Self::load(source, Some(placement))
+    }
+
+    fn load(mut source: Checkpoint, requested: Option<Placement>) -> Result<Self> {
         let gpu = Device::new()?;
-        if placement == Placement::Resident
-            && gpu.stream.context().mem_get_info().map_err(cuda_error)?.0 < 18 << 30
-        {
+        let fits = gpu.stream.context().mem_get_info().map_err(cuda_error)?.0 >= 18 << 30;
+        let placement = requested.unwrap_or(if fits {
+            Placement::Resident
+        } else {
+            Placement::Streamed
+        });
+        if placement == Placement::Resident && !fits {
             return Err(RibnError::OutOfMemory(
                 "resident Glimmer requires 18 GiB free".into(),
             ));
@@ -299,11 +309,11 @@ impl Decoder {
                     .map_err(cuda_error)
             })
             .collect::<Result<_>>()?;
+        let retained = Weights::load(&gpu, &mut source, placement)?;
         Ok(Self {
             gpu,
             source,
-            retained: Weights::default(),
-            placement,
+            retained,
             history,
             position: Some(0),
             #[cfg(test)]
@@ -331,16 +341,11 @@ impl Decoder {
         let input = self.source.embeddings(ids)?;
         self.position = None;
         let gpu = &self.gpu;
-        let resident = self.placement == Placement::Resident;
         let mut x = gpu.stream.clone_htod(&input).map_err(cuda_error)?;
         for (layer, cache) in self.history.iter_mut().enumerate() {
             block(gpu, step, cache, &mut x, |name| {
-                self.retained.get(
-                    gpu,
-                    &mut self.source,
-                    format!("blk.{layer}.{name}.weight"),
-                    resident || layer == 0,
-                )
+                self.retained
+                    .get(gpu, &mut self.source, &format!("blk.{layer}.{name}.weight"))
             })?;
             #[cfg(test)]
             if layer == 0 && self.first_block.is_some() {
@@ -353,10 +358,7 @@ impl Decoder {
                 .clone_dtod(&x.slice(x.len() - H..))
                 .map_err(cuda_error)?;
         }
-        let mut output = |name: &str| {
-            self.retained
-                .get(gpu, &mut self.source, name.to_owned(), resident)
-        };
+        let mut output = |name: &str| self.retained.get(gpu, &mut self.source, name);
         let normalized = gpu.norm(&x, &*output("output_norm.weight")?, 1e-5)?;
         let logits = gpu.project(&*output("output.weight")?, &normalized, H)?;
         let mut rows = gpu.read(&logits, VOCAB)?;

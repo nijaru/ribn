@@ -19,7 +19,7 @@ def check_usage(usage):
     assert usage["completion_tokens"] == 3, usage
 
 
-def check_http(port, chat):
+def check_http(port, chat, timing):
     def post(path, payload, status=200):
         with closing(HTTPConnection("127.0.0.1", port, timeout=1200)) as conn:
             conn.request(
@@ -75,10 +75,15 @@ def check_http(port, chat):
     assert finish["delta"] == {} and finish["finish_reason"] == "length"
     args = {"model": "glimmer", "max_tokens": 3, "temperature": 0}
     post("completions", dict(args, prompt=[202048]), 400)
-    result = json.loads(post("completions", dict(args, prompt=PROMPT)))
-    check_usage(result["usage"])
-    (choice,) = result["choices"]
-    assert choice["finish_reason"] == "length" and choice["text"] == TEXT, choice
+    for trial in range(4 if timing else 1):
+        start = time.perf_counter()
+        result = json.loads(post("completions", dict(args, prompt=PROMPT)))
+        elapsed = time.perf_counter() - start
+        check_usage(result["usage"])
+        (choice,) = result["choices"]
+        assert choice["finish_reason"] == "length" and choice["text"] == TEXT, choice
+        if trial:
+            print(f"warm completion {trial}: {elapsed * 1000:.2f} ms", flush=True)
     data = post(
         "completions",
         dict(args, prompt=IDS, stream=True, stream_options={"include_usage": True}),
@@ -100,12 +105,19 @@ def sse(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--timing",
+        action="store_true",
+        help="time three warm six-input, three-output loopback requests",
+    )
+    modes.add_argument(
         "--chat",
         action="store_true",
         help="check structural chat instead of literal completions",
     )
-    chat = parser.parse_args().chat
+    args = parser.parse_args()
+    chat = args.chat
     binary = "target/release/ribn"
     model = os.environ["RIBN_GLIMMER_GGUF"]
     if not chat:
@@ -159,7 +171,20 @@ def main():
                     break
                 except ConnectionRefusedError:
                     time.sleep(0.2)
-            check_http(port, chat)
+            if args.timing:
+                rows = subprocess.check_output(
+                    [
+                        "nvidia-smi",
+                        "--query-compute-apps=pid,used_memory",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    text=True,
+                )
+                for row in rows.splitlines():
+                    pid, memory = row.split(",")
+                    if int(pid) == server.pid:
+                        print(f"ready GPU memory: {memory.strip()} MiB", flush=True)
+            check_http(port, chat, args.timing)
         finally:
             server.terminate()
             try:

@@ -201,6 +201,28 @@ The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
 
-With at least 18 GiB free, substitute `glimmer::tests::resident_long` to retain
-all 730 decoder and output tensors after prefill. Embedding lookup remains
-on the host. This separate test is not qualified by the streamed result.
+## Resident execution
+
+With at least 18 GiB free on RTX 4090, substitute
+`glimmer::tests::resident_long` in the long gate. The test checks all 730
+decoder and output tensors are resident before prefill and after each step.
+Embedding lookup remains on the host. All three maximum absolute errors
+matched the streamed results above; greedy IDs and physical slot checks passed.
+
+The engine selects this placement at startup when at least 18 GiB is free.
+The engine cancellation and drain test, CLI JSON, raw HTTP, truncated SSE
+and 53-token chat checks passed on the resident path. To repeat the short
+timing check with the release binary, run:
+
+```sh
+python3 benchmarks/glimmer_endpoint.py --timing
+```
+
+On an otherwise idle RTX 4090, `nvidia-smi` reported 14,850 MiB for the
+server at readiness. After one untimed matching request, three serial
+loopback completions took 216.00, 216.42 and 216.83 ms. Each measured a new
+HTTP connection through JSON decoding, with six input tokens, three greedy
+output tokens and the text and usage checks above. Startup is excluded.
+The low-memory path also passed the fixture (866 MiB at readiness); other
+GPU traffic overlapped that run, so its timings are not a matched baseline.
+These short requests measure neither sustained decode nor competitive speed.

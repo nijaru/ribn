@@ -47,8 +47,10 @@ generation error exits 1.
 ## Packed Glimmer
 
 On Linux CUDA, pass the single [pinned Unsloth UD-Q4_K_XL file](../benchmarks/glimmer-reference.md)
-without `--ple-shard`. This correctness path streams most weights on every
-step. Expect seconds per token. Start with short requests.
+without `--ple-shard`. With at least **18 GiB free** on the GPU at load time,
+the engine preloads all decoder and output tensors before reporting ready.
+Otherwise it streams most weights on every step, which can take seconds per
+token. Placement stays fixed until reload. Embeddings stay on the host.
 
 ```sh
 target/release/ribn generate "$RIBN_GLIMMER_GGUF" --prompt 'The capital of France is' --max-tokens 3 --json

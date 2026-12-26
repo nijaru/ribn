@@ -55,7 +55,7 @@ state ownership, numerical quality and terminal behavior.
 
 The [Glimmer engine loader](../crates/ribn-engine/src/glimmer.rs) verifies
 a single GGUF and starts a [one-lane CUDA runner](../crates/ribn-cuda/src/glimmer/runner.rs).
-It streams weights and uses shared host sampling. Both frontends accept
+It chooses resident or streamed weights at startup and uses shared host sampling. Both frontends accept
 literal completions. For Chat Completions, the [Glimmer processor](../crates/ribn-models/src/arch/glimmer/chat.rs)
 builds structural IDs and a per-request recipient filter. The request stream
 delivers only the assistant's user-directed answer, so HTTP streaming and

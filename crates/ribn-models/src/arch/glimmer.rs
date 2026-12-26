@@ -144,6 +144,19 @@ impl Checkpoint {
         Ok(result)
     }
 
+    /// Decoder and output tensors in file order. Token embedding rows are
+    /// read separately on the host.
+    #[must_use]
+    pub fn decoder_weights(&self) -> Vec<String> {
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(name, _)| name.as_str() != "token_embd.weight")
+            .collect();
+        entries.sort_unstable_by_key(|(_, entry)| entry.start);
+        entries.into_iter().map(|(name, _)| name.clone()).collect()
+    }
+
     /// Read one packed matrix or F32 norm without staging the full model.
     pub fn read_weight(&mut self, name: &str) -> Result<Vec<u8>> {
         let entry = self

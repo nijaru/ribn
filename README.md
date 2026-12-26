@@ -12,7 +12,8 @@ stage, not yet a library you can depend on.
   [packed Qwen4](docs/serving.md#packed-qwen4) on Linux with CUDA.
   Both support raw completions and single-turn text chat.
   [Muse Glimmer](docs/serving.md#packed-glimmer) supports both on Linux
-  CUDA with slow, streamed weights. Allow extra tokens for chat framing.
+  CUDA. It preloads weights with 18 GiB free and streams them otherwise.
+  Allow extra tokens for chat framing.
 
 ## Try it
 

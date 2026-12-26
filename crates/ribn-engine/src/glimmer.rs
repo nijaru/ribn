@@ -4,7 +4,7 @@ use ribn_cuda::glimmer::Runner;
 use ribn_models::arch::glimmer::Checkpoint;
 use std::{path::Path, sync::Arc};
 
-/// Single-lane text generation with streamed UD-Q4_K_XL weights.
+/// Single-lane UD-Q4_K_XL generation. Preload weights with 18 GiB free; otherwise stream.
 pub struct GlimmerOptions {
     pub model_name: String,
     pub max_requests: usize,
