@@ -393,3 +393,60 @@ for the single lane. This small burst does not qualify sustained load,
 cancellation, a different scheduling policy or comparison with NInfer.
 
 Receipts: `benchmarks/results/qualification/glimmer-mix-dbf1e509/final.jsonl`.
+This initial run used the default request limit. The client now sets
+three slots for the matched replay below.
+
+## Direct chat replay and cancellation
+
+On the same RTX 4090, replay the burst through Rust
+[`submit_chat`](../crates/ribn-engine/examples/glimmer_replay.rs) and
+loopback SSE with **three admitted requests and one execution lane**.
+Run each separately with the pinned GGUF and enough free memory for
+resident placement. The driver supplies both clients the same messages,
+limits, greedy settings, answer checks and schedule. The Rust client
+uses a current-thread Tokio runtime. Both use the engine's chat filter.
+
+```sh
+cargo build --release --locked -p ribn-engine --features cuda,step-trace --example glimmer_replay
+cargo build --release --locked -p ribn-cli --features cuda,step-trace
+python3 benchmarks/glimmer_workload.py > http.jsonl
+python3 benchmarks/glimmer_workload.py --rust > rust.jsonl
+```
+
+HTTP then Rust, fresh processes, three measured rounds each on 2026-12-26.
+All 17 requests per client including warmup matched the expected answers,
+finish and usage. Dispatch skew stayed below 2 ms. Medians in ms:
+
+| Request | Submit to runner, HTTP / Rust | First visible, HTTP / Rust | End, HTTP / Rust |
+| --- | ---: | ---: | ---: |
+| Serial count | 1.2 / 0.5 | 5828 / 5820 | 7012 / 7008 |
+| Serial digit | 0.7 / 0.7 | 1416 / 1416 | 1436 / 1436 |
+| Mixed count | 1.0 / 0.9 | 5829 / 5831 | 7015 / 7019 |
+| Early digit | 6515 / 6520 | 7925 / 7931 | 7945 / 7951 |
+| Late digit | 2144 / 2150 | 3555 / 3561 | 3575 / 3582 |
+
+Early first text ranged from 7915–7926 ms over HTTP and 7927–7938 ms
+directly. The largest mixed count gap was under 21 ms in both. The
+multi-second delay persists without HTTP: a peer waits for earlier
+generation on the one lane. Do not subtract the columns to estimate
+adapter cost. These are separate runs; Rust times submission through
+`Finished`, HTTP times the POST through EOF.
+
+The Rust run then starts another count. After first text it queues two
+digits, observes one running and two waiting, and checks that a fourth
+request is refused. Dropping one queued stream restores a slot while the
+count runs. Dropping the count restores another while both peers still
+hold permits. Each freed slot accepts a replacement. The drained trace
+shows **zero** calls for the abandoned queued request and 227 calls for
+the count versus 226 samples just before drop. The sample count uses
+the engine's inter-token counter delta plus the first token: only the
+count can run in that interval. The gate allows one outstanding step;
+dropping a stream does not interrupt a synchronous kernel.
+
+All three surviving digit streams returned exactly `7` with 160 + 53
+tokens. Drain reported 20 completions, two cancellations and all 3,329
+pages free with none pending. This checks Rust stream abandonment, not
+HTTP transport disconnects, stalled consumers or a cancellation latency SLO.
+
+Receipts: `benchmarks/results/qualification/glimmer-replay-b817dcd2/`
+(`http.jsonl`, `final.jsonl`).

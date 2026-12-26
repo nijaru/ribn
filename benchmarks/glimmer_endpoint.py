@@ -104,7 +104,7 @@ def sse(data):
 
 
 @contextmanager
-def serve(binary, model, *, stdout=None):
+def serve(binary, model, *options, stdout=None):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -119,6 +119,7 @@ def serve(binary, model, *, stdout=None):
             "glimmer",
             "--connection-deadline-secs",
             "1200",
+            *options,
         ],
         stdout=stdout,
     ) as server:

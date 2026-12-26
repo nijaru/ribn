@@ -46,8 +46,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    the early peer spent 6.52 s before first execution. Its visible answer
    took 7.93 s versus 1.41 s alone. The active stream's largest gap stayed
    near 21 ms. Preserve both measurements when evaluating concurrency.
-   Matched Rust replay, cancellation under contention, sustained throughput,
-   peak memory, multi-turn tool use and alternating cache reuse remain open.
+   [Matched Rust replay](../benchmarks/glimmer-serving.md#direct-chat-replay-and-cancellation)
+   reproduces that delay without HTTP. Dropping queued and running Rust
+   streams under contention restored both admission slots and all pages.
+   HTTP disconnects, sustained throughput, peak memory, multi-turn tool
+   use and alternating cache reuse remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

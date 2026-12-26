@@ -2,7 +2,7 @@ import json
 import unittest
 from time import monotonic
 
-from glimmer_workload import join_trace, receive
+from glimmer_workload import check_recovery, join_trace, receive
 
 
 def choice(delta, reason=None):
@@ -37,6 +37,39 @@ class GlimmerWorkload(unittest.TestCase):
         ]:
             with self.assertRaises(AssertionError):
                 receive(stream(*bad), monotonic())
+
+    def test_cancelled_runner_work(self):
+        def receipt(extra):
+            return {
+                "rows": [],
+                "completed": 3,
+                "cancelled": 2,
+                "pages": 1,
+                "trace": {"entries": [{"request": 1, "rows": 1064}, *extra]},
+                "cancellation": {
+                    "active": 1,
+                    "queued": 2,
+                    "sampled_before_drop": 1,
+                    "peers": [
+                        {
+                            "request": i,
+                            "prompt": 160,
+                            "generated": 53,
+                            "finish": "stop",
+                            "arrivals": [1450],
+                        }
+                        for i in range(3, 6)
+                    ],
+                },
+            }
+
+        step = {"request": 1, "rows": 1}
+        _, trace, result = check_recovery(receipt([step]))
+        self.assertEqual(trace["entries"], [])
+        self.assertEqual(result["cancellation"]["active_steps"], 2)
+        for extra in [[step, step], [{"request": 2, "rows": 160}]]:
+            with self.assertRaises(AssertionError):
+                check_recovery(receipt(extra))
 
     def test_first_runner_not_last(self):
         row = {

@@ -1,7 +1,9 @@
 """Fixed-offset Glimmer chat arrivals on an isolated step-trace build."""
 
+import argparse
 import json
 import os
+import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -64,21 +66,28 @@ def receive(response, sent):
     return request, usage, finish, arrivals, "".join(pieces)
 
 
+def case(count):
+    return {
+        "messages": [
+            ("system", "Current date: 2026-12-26."),
+            ("user", COUNT if count else CHECK),
+        ],
+        "max_tokens": 384 if count else 128,
+        "expected": ", ".join(map(str, range(1, 21))) if count else "7",
+    }
+
+
 def measure(port, origin, offset, name):
-    count = name == "count"
+    spec = case(name == "count")
     body = json.dumps(
         {
             "model": "glimmer",
             "temperature": 0,
             "reasoning_effort": "low",
             "messages": [
-                {"role": "system", "content": "Current date: 2026-12-26."},
-                {
-                    "role": "user",
-                    "content": COUNT if count else CHECK,
-                },
+                {"role": role, "content": text} for role, text in spec["messages"]
             ],
-            "max_tokens": 384 if count else 128,
+            "max_tokens": spec["max_tokens"],
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -94,59 +103,133 @@ def measure(port, origin, offset, name):
             assert response.headers.get_content_type() == "text/event-stream"
             request, usage, finish, arrivals, text = receive(response, sent)
         elapsed = (monotonic() - sent) * 1000
-    prompt, generated = (1064, 278) if count else (160, 53)
-    assert usage["prompt_tokens"] == prompt and usage["completion_tokens"] == generated
+    prompt = usage["prompt_tokens"]
+    generated = usage["completion_tokens"]
     assert usage["total_tokens"] == prompt + generated
     assert usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) == 0
-    expected = ", ".join(map(str, range(1, 21))) if count else "7"
-    assert finish == "stop" and text == expected
+    assert text == spec["expected"]
     return {
-        "name": name,
         "request": request,
-        "scheduled_ms": offset,
         "sent_ms": (sent - origin) * 1000,
         "prompt": prompt,
         "generated": generated,
         "finish": finish,
-        "visible_frames": len(arrivals),
-        "visible_ttft_ms": arrivals[0],
-        "last_visible_ms": arrivals[-1],
-        "max_gap_ms": max((b - a for a, b in pairwise(arrivals)), default=None),
+        "arrivals": arrivals,
         "elapsed_ms": elapsed,
     }
 
 
-def workload(port):
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for repeat in range(4):
-            for name in ("count", "digit"):
-                yield dict(
-                    phase="warm" if not repeat else "serial",
-                    repeat=repeat,
-                    **measure(port, monotonic(), 0, name),
-                )
-            if not repeat:
-                continue
-            origin = monotonic() + 0.05
-            jobs = [
-                pool.submit(measure, port, origin, offset, name)
-                for offset, name in [(0, "count"), (500, "early"), (6300, "late")]
-            ]
-            active, early, late = [job.result() for job in jobs]
-            for row in (active, early, late):
-                assert 0 <= row["sent_ms"] - row["scheduled_ms"] < 10, "late dispatch"
+def schedule():
+    for repeat in range(4):
+        for name in ("count", "digit"):
+            yield ("warm" if not repeat else "serial", repeat, [(0, name)])
+        if repeat:
+            yield ("mixed", repeat, [(0, "count"), (500, "early"), (6300, "late")])
+
+
+def audit(rows):
+    it = iter(rows)
+    for phase, repeat, group in schedule():
+        burst = []
+        for offset, name in group:
+            row = next(it)
+            assert (row["prompt"], row["generated"]) == (
+                (1064, 278) if name == "count" else (160, 53)
+            )
+            assert row["finish"] == "stop"
+            assert 0 <= row["sent_ms"] - offset < 10, "late dispatch"
+            arrivals = row.pop("arrivals")
+            assert 0 < arrivals[0] <= arrivals[-1] <= row["elapsed_ms"]
+            row.update(
+                phase=phase,
+                repeat=repeat,
+                name=name,
+                scheduled_ms=offset,
+                visible_frames=len(arrivals),
+                visible_ttft_ms=arrivals[0],
+                last_visible_ms=arrivals[-1],
+                max_gap_ms=max((b - a for a, b in pairwise(arrivals)), default=None),
+            )
+            burst.append(row)
+        if phase == "mixed":
+            active, _, late = burst
             assert (
                 active["visible_ttft_ms"]
                 < late["sent_ms"] - active["sent_ms"]
                 < active["last_visible_ms"]
             )
-            for row in (active, early, late):
-                yield dict(phase="mixed", repeat=repeat, **row)
+    assert next(it, None) is None
+
+
+def http():
+    rows = []
+    with TemporaryFile() as output:
+        with (
+            serve(
+                "target/release/ribn",
+                os.environ["RIBN_GLIMMER_GGUF"],
+                "--max-requests",
+                "3",
+                stdout=output,
+            ) as (port, _),
+            ThreadPoolExecutor(max_workers=3) as pool,
+        ):
+            for _, _, group in schedule():
+                origin = monotonic() + 0.05
+                jobs = [
+                    pool.submit(measure, port, origin, offset, name)
+                    for offset, name in group
+                ]
+                rows.extend(job.result() for job in jobs)
+        output.seek(0)
+        return rows, json.load(output)
+
+
+def rust():
+    spec = {
+        "count": case(True),
+        "digit": case(False),
+        "groups": [
+            [(ms, name == "count") for ms, name in group] for _, _, group in schedule()
+        ],
+    }
+    result = json.loads(
+        subprocess.check_output(
+            ["target/release/examples/glimmer_replay"],
+            input=json.dumps(spec),
+            text=True,
+            timeout=150,
+        )
+    )
+    return check_recovery(result)
+
+
+def check_recovery(result):
+    rows, trace = result.pop("rows"), result.pop("trace")
+    assert (
+        result["completed"] == len(rows) + 3
+        and result["cancelled"] == 2
+        and result["pages"] > 0
+    )
+    cancel = result["cancellation"]
+    calls = trace["entries"]
+    assert not any(c["request"] == cancel["queued"] for c in calls)
+    active = [c for c in calls if c["request"] == cancel["active"]]
+    assert 0 < len(active) < 278 and active[0]["rows"] == 1064
+    cancel["active_steps"] = len(active)
+    assert 0 <= len(active) - cancel["sampled_before_drop"] <= 1
+    assert len(cancel["peers"]) == 3
+    for peer in cancel["peers"]:
+        assert (peer["prompt"], peer["generated"], peer["finish"]) == (160, 53, "stop")
+        assert peer.pop("arrivals")
+        peer["phase"] = "recovery"
+    trace["entries"] = [c for c in calls if c["request"] != cancel["active"]]
+    return rows, trace, result
 
 
 def join_trace(rows, trace):
     assert not trace["truncated"]
-    early = {r["repeat"]: r["sent_ms"] for r in rows if r["name"] == "early"}
+    early = {r["repeat"]: r["sent_ms"] for r in rows if r.get("name") == "early"}
     steps = defaultdict(list)
     for entry in trace["entries"]:
         steps[entry["request"]].append(entry)
@@ -169,12 +252,22 @@ def join_trace(rows, trace):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("run without -O to enforce workload checks")
-    with TemporaryFile() as output:
-        with serve(
-            "target/release/ribn", os.environ["RIBN_GLIMMER_GGUF"], stdout=output
-        ) as (port, _):
-            rows = list(workload(port))
-        output.seek(0)
-        join_trace(rows, json.load(output))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--rust",
+        action="store_true",
+        help="Replay directly through submit_chat and check cancellation",
+    )
+    args = parser.parse_args()
+    if args.rust:
+        rows, trace, report = rust()
+        recovery = report["cancellation"]["peers"]
+    else:
+        rows, trace = http()
+        recovery = []
+    audit(rows)
+    join_trace(rows + recovery, trace)
     for row in rows:
-        print(json.dumps(row))
+        print(json.dumps({"client": "rust" if args.rust else "http", **row}))
+    if args.rust:
+        print(json.dumps({"client": "rust", "phase": "contention", **report}))

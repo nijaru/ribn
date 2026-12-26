@@ -31,5 +31,9 @@ ribn-models = { path = "../ribn-models" }
 [dev-dependencies]
 tokio = { version = "1", features = ["time"] }
 
+[[example]]
+name = "glimmer_replay"
+required-features = ["step-trace"]
+
 [lints]
 workspace = true
