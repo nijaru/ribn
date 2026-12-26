@@ -4,7 +4,7 @@ use ribn_cuda::glimmer::Runner;
 use ribn_models::arch::glimmer::Checkpoint;
 use std::{path::Path, sync::Arc};
 
-/// Single-lane literal text generation with streamed UD-Q4_K_XL weights.
+/// Single-lane text generation with streamed UD-Q4_K_XL weights.
 pub struct GlimmerOptions {
     pub model_name: String,
     pub max_requests: usize,
@@ -61,7 +61,7 @@ mod tests {
                 assert!(
                     engine
                         .submit_chat(
-                            vec![("user".into(), "hello".into())],
+                            vec![("assistant".into(), "hello".into())],
                             None,
                             crate::SamplingParams::default()
                         )

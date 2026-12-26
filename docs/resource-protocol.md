@@ -21,6 +21,11 @@ events and reserves two slots for final output and termination. A closed
 receiver or exhausted ordinary capacity cancels the request rather than
 blocking the worker. Retaining an unread stream holds admission even after
 execution finishes. This is a count bound, not a byte budget for the process.
+For recipient-framed chat the request stream applies a model-owned filter
+as it reads the mailbox. Hidden tokens still consume channel capacity and
+generation budget. They are counted in terminal usage but never returned
+by that stream. A framing error closes the receiver and fails only the
+affected stream; the worker observes ordinary disconnection.
 Dropping a [request stream](../crates/ribn-engine/src/lib.rs) signals cancellation.
 A final text flush has no sampled token ID. Consumers append the text but
 must not increment the token count for that event. A closed mailbox without

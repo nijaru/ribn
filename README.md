@@ -11,8 +11,8 @@ stage, not yet a library you can depend on.
   Run Gemma 4 from local SafeTensors on CUDA or Metal, or
   [packed Qwen4](docs/serving.md#packed-qwen4) on Linux with CUDA.
   Both support raw completions and single-turn text chat.
-  [Muse Glimmer](docs/serving.md#packed-glimmer) supports raw completions
-  on Linux CUDA with slow, streamed weights.
+  [Muse Glimmer](docs/serving.md#packed-glimmer) supports both on Linux
+  CUDA with slow, streamed weights. Allow extra tokens for chat framing.
 
 ## Try it
 

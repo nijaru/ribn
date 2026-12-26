@@ -25,8 +25,9 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    [Literal text to CUDA logits](../benchmarks/glimmer-reference.md#literal-text-to-cuda-logits)
    and two greedy continuations pass on a reusable single-sequence decoder.
    [Shared engine, CLI and raw HTTP completions](../benchmarks/glimmer-reference.md#shared-engine-and-raw-completions)
-   match the greedy fixture with streamed weights. Qualify structural chat
-   framing before registering message routes.
+   match the greedy fixture with streamed weights. [Single-turn chat](../benchmarks/glimmer-reference.md#single-turn-structural-chat)
+   passes prompt ID and recipient-filtered HTTP checks. History and tools
+   remain unqualified. Measure resident execution before making latency claims.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
    cache reuse across alternating conversations, queued TTFT, stream pauses,
    throughput and memory. Separate ordinary decoding from DFlash and compare

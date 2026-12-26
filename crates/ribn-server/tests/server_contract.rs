@@ -10,6 +10,7 @@ use axum::body::{Body, HttpBody as _};
 use axum::http::{Request, StatusCode};
 use futures_util::StreamExt;
 use llguidance::toktrie::{TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+use ribn_core::text::{ChatFilter, ChatOutput, ChatPrompt, TokenChat};
 use ribn_core::{
     DType, GrammarFactory, GrammarMaskRegistry, ModelRunner, PageArena, Result, StateLayout,
     StateSlotSpec, StepOutput, StepPlan, TokenLogprobs, TokenizerBridge,
@@ -688,41 +689,64 @@ async fn chat_completions_stochastic_sampling_admitted_and_validated() {
     }
 }
 
+struct AfterHeader {
+    seen: bool,
+    reject: bool,
+}
+impl ChatFilter for AfterHeader {
+    fn visible(&mut self, id: Option<u32>, _: &str) -> Result<bool> {
+        if self.reject {
+            return Err(ribn_core::RibnError::Execution("bad header".into()));
+        }
+        if id == Some(1) {
+            self.seen = true;
+            return Ok(false);
+        }
+        Ok(self.seen && id != Some(EOS))
+    }
+}
+struct Structural;
+impl TokenizerBridge for Structural {
+    fn token_chat(&self) -> Option<&dyn TokenChat> {
+        Some(self)
+    }
+    fn encode(&self, _: &str, _: bool) -> Result<Vec<u32>> {
+        panic!("no text roundtrip")
+    }
+    fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+        if id == 1 {
+            Ok(vec![])
+        } else {
+            ByteTokenizer.token_bytes(id)
+        }
+    }
+    fn vocab_size(&self) -> usize {
+        257
+    }
+    fn eos_token_ids(&self) -> &[u32] {
+        ByteTokenizer.eos_token_ids()
+    }
+}
+impl TokenChat for Structural {
+    fn prepare(&self, messages: &[(&str, &str)], effort: Option<&str>) -> Result<ChatPrompt> {
+        assert_eq!(messages, [("user", "hi")]);
+        let output = match effort {
+            None => ChatOutput::ReasoningUntil(1),
+            Some("filtered" | "invalid") => ChatOutput::Filtered(Box::new(AfterHeader {
+                seen: false,
+                reject: effort == Some("invalid"),
+            })),
+            _ => panic!("unexpected preparation"),
+        };
+        Ok(ChatPrompt {
+            ids: vec![8, 9, 10],
+            output,
+        })
+    }
+}
+
 #[tokio::test]
 async fn structural_chat_routes_by_id_and_reserves_before_encoding() {
-    use ribn_core::text::{ChatPrompt, TokenChat};
-    struct Structural;
-    impl TokenizerBridge for Structural {
-        fn token_chat(&self) -> Option<&dyn TokenChat> {
-            Some(self)
-        }
-        fn encode(&self, _: &str, _: bool) -> Result<Vec<u32>> {
-            panic!("no text roundtrip")
-        }
-        fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
-            if id == 1 {
-                Ok(vec![])
-            } else {
-                ByteTokenizer.token_bytes(id)
-            }
-        }
-        fn vocab_size(&self) -> usize {
-            257
-        }
-        fn eos_token_ids(&self) -> &[u32] {
-            ByteTokenizer.eos_token_ids()
-        }
-    }
-    impl TokenChat for Structural {
-        fn prepare(&self, messages: &[(&str, &str)], effort: Option<&str>) -> Result<ChatPrompt> {
-            assert_eq!(messages, [("user", "hi")]);
-            assert_eq!(effort, None);
-            Ok(ChatPrompt {
-                ids: vec![8, 9, 10],
-                reasoning_end: Some(1),
-            })
-        }
-    }
     let output = b"</think>\x01OK".iter().copied().map(u32::from).collect();
     let (mut state, _, _) = setup_tokenizer(output, false, 1, false, Arc::new(Structural));
     Arc::get_mut(&mut state).unwrap().message_routes = false;
@@ -756,6 +780,44 @@ async fn structural_chat_routes_by_id_and_reserves_before_encoding() {
         value["choices"][0]["message"],
         json!({"role":"assistant","reasoning_content":"</think>","content":"OK"})
     );
+    for streaming in [false, true] {
+        let mut body = chat_body(
+            streaming,
+            json!({"max_tokens":16,"reasoning_effort":"filtered"}),
+        );
+        if streaming {
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        let response = post(&app, path, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = String::from_utf8(body_bytes(response).await).unwrap();
+        assert!(!text.contains("think") && !text.contains("reasoning_content"));
+        if streaming {
+            let frames: Vec<Value> = text
+                .strip_suffix("data: [DONE]\n\n")
+                .unwrap()
+                .split_terminator("\n\n")
+                .map(|frame| serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap())
+                .collect();
+            assert_eq!(frames.len(), 5);
+            assert_eq!(frames[1]["choices"][0]["delta"]["content"], "O");
+            assert_eq!(frames[2]["choices"][0]["delta"]["content"], "K");
+            assert_eq!(frames[4]["usage"], value["usage"]);
+        } else {
+            let filtered: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(filtered["choices"][0]["message"]["content"], "OK");
+            assert_eq!(filtered["usage"], value["usage"]);
+        }
+    }
+    let failed = post(
+        &app,
+        path,
+        chat_body(false, json!({"reasoning_effort":"invalid"})),
+    )
+    .await;
+    assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(state.engine.is_ready());
+    state.engine.drain().await.unwrap();
 }
 
 #[tokio::test]

@@ -1,5 +1,6 @@
 """Check the pinned Glimmer greedy fixture through the CLI and a loopback server."""
 
+import argparse
 import json
 import os
 import socket
@@ -18,9 +19,9 @@ def check_usage(usage):
     assert usage["completion_tokens"] == 3, usage
 
 
-def check_http(port):
+def check_http(port, chat):
     def post(path, payload, status=200):
-        with closing(HTTPConnection("127.0.0.1", port, timeout=120)) as conn:
+        with closing(HTTPConnection("127.0.0.1", port, timeout=1200)) as conn:
             conn.request(
                 "POST",
                 f"/v1/{path}",
@@ -32,8 +33,46 @@ def check_http(port):
                 assert response.status == status, (path, response.status, data)
                 return data
 
-    for route in ("chat/completions", "responses", "messages", "messages/count_tokens"):
+    for route in ("responses", "messages", "messages/count_tokens"):
         post(route, {}, 404)
+    request = {
+        "model": "glimmer",
+        "messages": [{"role": "user", "content": "Reply with just the number 7."}],
+        "max_tokens": 128,
+        "temperature": 0,
+        "reasoning_effort": "low",
+    }
+    post("chat/completions", dict(request, reasoning_effort="off"), 400)
+    post("chat/completions", dict(request, messages=request["messages"] * 2), 400)
+    if chat:
+        result = json.loads(post("chat/completions", request))
+        print(result["usage"], result["choices"][0]["finish_reason"], flush=True)
+        assert result["usage"]["prompt_tokens"] == 149
+        assert result["usage"]["completion_tokens"] == 53
+        (choice,) = result["choices"]
+        assert choice["finish_reason"] == "stop" and choice["message"] == {
+            "role": "assistant",
+            "content": "7",
+        }, choice
+        return
+    # Stop within the first, non-user message. No header or private text may
+    # reach the wire, and usage must still include all four generated tokens.
+    chunks = sse(
+        post(
+            "chat/completions",
+            dict(
+                request,
+                max_tokens=4,
+                stream=True,
+                stream_options={"include_usage": True},
+            ),
+        )
+    )
+    assert chunks[-1]["usage"]["completion_tokens"] == 4
+    assert chunks[-1]["usage"]["prompt_tokens"] == 149
+    role, finish = [choice for event in chunks for choice in event["choices"]]
+    assert role["delta"] == {"role": "assistant"}
+    assert finish["delta"] == {} and finish["finish_reason"] == "length"
     args = {"model": "glimmer", "max_tokens": 3, "temperature": 0}
     post("completions", dict(args, prompt=[202048]), 400)
     result = json.loads(post("completions", dict(args, prompt=PROMPT)))
@@ -44,38 +83,52 @@ def check_http(port):
         "completions",
         dict(args, prompt=IDS, stream=True, stream_options={"include_usage": True}),
     )
-    chunks = [
-        line[5:].strip() for line in data.splitlines() if line.startswith(b"data:")
-    ]
-    assert chunks.pop() == b"[DONE]"
-    events = [json.loads(chunk) for chunk in chunks]
+    events = sse(data)
     check_usage(events[-1]["usage"])
     choices = [choice for event in events for choice in event["choices"]]
     assert choices[-1]["finish_reason"] == "length", choices
     assert "".join(choice["text"] for choice in choices) == TEXT, choices
 
 
+def sse(data):
+    chunks = [
+        line[5:].strip() for line in data.splitlines() if line.startswith(b"data:")
+    ]
+    assert chunks.pop() == b"[DONE]"
+    return [json.loads(chunk) for chunk in chunks]
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="check structural chat instead of literal completions",
+    )
+    chat = parser.parse_args().chat
     binary = "target/release/ribn"
     model = os.environ["RIBN_GLIMMER_GGUF"]
-    result = json.loads(
-        subprocess.check_output(
-            [
-                binary,
-                "generate",
-                model,
-                "--prompt",
-                PROMPT,
-                "--max-tokens",
-                "3",
-                "--json",
-            ],
-            timeout=180,
+    if not chat:
+        result = json.loads(
+            subprocess.check_output(
+                [
+                    binary,
+                    "generate",
+                    model,
+                    "--prompt",
+                    PROMPT,
+                    "--max-tokens",
+                    "3",
+                    "--json",
+                ],
+                timeout=180,
+            )
         )
-    )
-    check_usage(result)
-    assert result["text"] == TEXT and result["token_ids"] == [13796, 26, 589], result
-    print(result, flush=True)
+        check_usage(result)
+        assert result["text"] == TEXT and result["token_ids"] == [13796, 26, 589], (
+            result
+        )
+        print(result, flush=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -88,6 +141,8 @@ def main():
             f"127.0.0.1:{port}",
             "--model-name",
             "glimmer",
+            "--connection-deadline-secs",
+            "1200",
         ]
     ) as server:
         try:
@@ -104,7 +159,7 @@ def main():
                     break
                 except ConnectionRefusedError:
                     time.sleep(0.2)
-            check_http(port)
+            check_http(port, chat)
         finally:
             server.terminate()
             try:
@@ -113,7 +168,7 @@ def main():
                 server.kill()
                 raise
         assert server.returncode == 0, server.returncode
-    print("Glimmer CLI and loopback completions passed")
+    print("Glimmer endpoint checks passed")
 
 
 if __name__ == "__main__":

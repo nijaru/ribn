@@ -9,6 +9,7 @@ use std::{
     path::Path,
 };
 
+mod chat;
 mod tokenizer;
 pub use tokenizer::Vocabulary;
 

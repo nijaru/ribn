@@ -69,8 +69,24 @@ on startup; keep the file immutable while loaded. In Rust use
 One sequence runs at a time. Prompt and output together must fit 2,048
 tokens. HTTP defaults to eight new tokens, subject to the output cap.
 String prompts get BOS; explicit token arrays are used as supplied.
-Only raw completions are registered for generation. No chat, Responses,
-Messages, schema decoding or prefix sharing.
+For `/v1/chat/completions`, supply one string user message, optionally
+preceded by a string system message. Set `reasoning_effort` to `low`,
+`medium`, `high` or `xhigh` (template default). The template runs without
+a current date. Only the final user-directed message is delivered.
+Headers, internal reasoning and commentary still count toward usage; a
+length stop before the answer can return empty content. **Set an explicit
+chat budget** and allow a long connection deadline for streamed weights.
+For example, start the server with `--connection-deadline-secs 1200` and run:
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"glimmer","messages":[{"role":"user","content":"Reply with just the number 7."}],
+       "reasoning_effort":"low","max_tokens":128,"temperature":0}'
+```
+
+History, tools, media, chat stops, logprobs and response formats are
+unsupported. No Responses, Messages, schema decoding or prefix sharing.
 
 ## Packed Qwen4
 

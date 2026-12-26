@@ -1,7 +1,7 @@
 //! Single-turn text subset of `Qwen4ChatEncoder`. Keep segment boundaries:
 //! ordinary BPE must neither merge across roles nor interpret user markers.
 use super::shard::Vocabulary;
-use ribn_core::text::{ChatPrompt, TokenChat};
+use ribn_core::text::{ChatOutput, ChatPrompt, TokenChat};
 use ribn_core::{Result, RibnError, TokenizerBridge};
 
 const START: u32 = 248_045;
@@ -41,7 +41,11 @@ impl TokenChat for Vocabulary {
         }
         Ok(ChatPrompt {
             ids,
-            reasoning_end: (effort != "off").then_some(CLOSE),
+            output: if effort == "off" {
+                ChatOutput::Plain
+            } else {
+                ChatOutput::ReasoningUntil(CLOSE)
+            },
         })
     }
 }
@@ -72,10 +76,14 @@ pub(super) fn check_prompts(vocab: &Vocabulary) {
             expected.push(248_069);
         }
         assert_eq!(prompt.ids, expected);
-        assert_eq!(
-            prompt.reasoning_end,
-            (effort != Some("off")).then_some(248_069)
-        );
+        assert!(matches!(
+            (effort, prompt.output),
+            (Some("off"), ChatOutput::Plain)
+                | (
+                    None | Some("low" | "high" | "xhigh"),
+                    ChatOutput::ReasoningUntil(CLOSE)
+                )
+        ));
     }
     assert!(vocab.prepare(&[("assistant", "x")], None).is_err());
     assert!(vocab.prepare(&[("user", "x")], Some("medium")).is_err());

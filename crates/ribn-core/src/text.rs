@@ -41,8 +41,21 @@ pub trait TokenChat {
 
 pub struct ChatPrompt {
     pub ids: Vec<u32>,
-    /// When present, generation starts in reasoning until this token.
-    pub reasoning_end: Option<u32>,
+    pub output: ChatOutput,
+}
+
+/// Output framing is per request, not shared by the tokenizer.
+pub enum ChatOutput {
+    Plain,
+    ReasoningUntil(u32),
+    /// Suppress protocol headers and non-answer recipients before delivery.
+    Filtered(Box<dyn ChatFilter>),
+}
+
+pub trait ChatFilter: Send {
+    /// Inspect each generated token, including controls with empty text.
+    /// A final decoder flush has no token ID. Errors terminate this stream.
+    fn visible(&mut self, token_id: Option<u32>, text: &str) -> Result<bool>;
 }
 
 /// Incremental UTF-8 byte-stream decoder that withholds incomplete trailing multi-byte UTF-8

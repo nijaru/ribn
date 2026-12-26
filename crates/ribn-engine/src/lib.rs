@@ -27,6 +27,7 @@ pub use glimmer::GlimmerOptions;
 mod qwen4;
 #[cfg(all(target_os = "linux", feature = "cuda"))]
 pub use qwen4::Qwen4Options;
+use ribn_core::text::{ChatFilter, ChatOutput};
 pub use ribn_core::{FinishReason, SamplingParams};
 use serde::Serialize;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -302,6 +303,7 @@ pub struct RequestStream {
     grammar_cancel: Option<GrammarCancelHandle>,
     _lease: Arc<OwnedSemaphorePermit>,
     terminal: bool,
+    filter: Option<Box<dyn ChatFilter>>,
 }
 
 impl RequestStream {
@@ -336,14 +338,29 @@ impl Stream for RequestStream {
         if self.terminal {
             return Poll::Ready(None);
         }
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(event) => {
-                self.terminal = !matches!(event, Some(StreamEvent::Token { .. }));
-                Poll::Ready(Some(event.unwrap_or_else(|| StreamEvent::Failed {
+        loop {
+            let event =
+                std::task::ready!(self.rx.poll_recv(cx)).unwrap_or_else(|| StreamEvent::Failed {
                     message: "execution worker exited before completion".into(),
-                })))
+                });
+            if let StreamEvent::Token { token_id, text, .. } = &event {
+                if let Some(filter) = &mut self.filter {
+                    match filter.visible(*token_id, text) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(err) => {
+                            self.rx.close();
+                            self.terminal = true;
+                            return Poll::Ready(Some(StreamEvent::Failed {
+                                message: err.to_string(),
+                            }));
+                        }
+                    }
+                }
+            } else {
+                self.terminal = true;
             }
-            Poll::Pending => Poll::Pending,
+            return Poll::Ready(Some(event));
         }
     }
 }
@@ -615,7 +632,8 @@ impl ServingEngine {
     }
 
     /// Prepare structural IDs under the same admission permit as generation.
-    /// The caller routes generated tokens using the returned reasoning delimiter.
+    /// Recipient filtering precedes delivery. When a reasoning delimiter is
+    /// returned, the caller separates the two visible channels by token ID.
     pub async fn submit_chat(
         &self,
         messages: Vec<(String, String)>,
@@ -661,8 +679,16 @@ impl ServingEngine {
             stop: Vec::new(),
             response_schema: None,
         };
-        let stream = self.submit_reserved(request, lease, enqueued).await?;
-        Ok((stream, prompt.reasoning_end))
+        let mut stream = self.submit_reserved(request, lease, enqueued).await?;
+        let end = match prompt.output {
+            ChatOutput::Plain => None,
+            ChatOutput::ReasoningUntil(id) => Some(id),
+            ChatOutput::Filtered(filter) => {
+                stream.filter = Some(filter);
+                None
+            }
+        };
+        Ok((stream, end))
     }
 
     async fn submit_reserved(
@@ -760,6 +786,7 @@ impl ServingEngine {
             grammar_cancel,
             _lease: lease,
             terminal: false,
+            filter: None,
         })
     }
 

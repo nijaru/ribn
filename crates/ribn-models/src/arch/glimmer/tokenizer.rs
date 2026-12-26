@@ -1,10 +1,10 @@
-//! Literal text only. `inkling2` uses GPT-4o splitting, not its vocabulary.
+//! Literal text and structural chat. `inkling2` uses GPT-4o splitting, not its vocabulary.
 use super::{VOCAB, gguf};
 use ribn_core::{Result, RibnError, TokenizerBridge};
 
-const BOS: u32 = 200_000;
-const EOS: u32 = 200_001;
-const EOT: u32 = 200_008;
+pub(super) const BOS: u32 = 200_000;
+pub(super) const EOS: u32 = 200_001;
+pub(super) const EOT: u32 = 200_008;
 
 pub struct Vocabulary(tiktoken_rs::CoreBPE);
 
@@ -22,6 +22,9 @@ impl Vocabulary {
 }
 
 impl TokenizerBridge for Vocabulary {
+    fn token_chat(&self) -> Option<&dyn ribn_core::text::TokenChat> {
+        Some(self)
+    }
     fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>> {
         let mut ids = self.0.encode_ordinary(text);
         if add_special_tokens {
@@ -120,7 +123,7 @@ mod tests {
             assert_eq!(vocab.0.decode(&ids).unwrap(), text);
         }
         assert!(vocab.token_bytes(VOCAB as u32).is_err());
-        assert!(vocab.token_chat().is_none());
+        super::super::chat::check_prompts(&vocab);
         assert_eq!(vocab.eos_token_ids(), [EOS, EOT]);
     }
 }

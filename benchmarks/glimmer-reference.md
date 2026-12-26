@@ -97,7 +97,7 @@ or an engine integration.
 
 `Checkpoint::open_with_vocabulary` uses the digest-checked GGUF token table
 and GPT-4o splitting. Literal encoding optionally prepends BOS (200000);
-EOS (200001) and EOT (200008) stop generation. This does not implement chat.
+EOS (200001) and EOT (200008) stop generation. Literal encoding never applies chat framing.
 
 ```sh
 cargo test --release --locked -p ribn-models --lib glimmer::tokenizer -- --ignored
@@ -143,14 +143,40 @@ cargo build --release --locked -p ribn-cli --features cuda
 python3 benchmarks/glimmer_endpoint.py
 ```
 
-On RTX 4090 the engine rejected an overlength request and unsupported
+On RTX 4090 the engine rejected an overlength request and an assistant-only
 chat, cancelled a dropped stream after its first token, then emitted
 `[13796, 26, 589]` for the six-token prompt above. Drain recovered all
 arena pages. The [endpoint check](glimmer_endpoint.py) matched CLI JSON,
 non-streaming HTTP text and SSE from explicit IDs (` Paris. The`, length
 stop, six input and three output tokens). Invalid IDs returned 400 and
-unregistered message routes returned 404. This is a single-lane correctness
+Responses and Messages routes returned 404. This is a single-lane correctness
 check, not a resident-weight or latency result.
+
+## Single-turn structural chat
+
+With the same environment and binary:
+
+```sh
+uv run --python 3.13 benchmarks/glimmer_chat.py
+cargo test --release --locked -p ribn-models --lib glimmer::tokenizer -- --ignored
+python3 benchmarks/glimmer_endpoint.py --chat
+```
+
+The [independent processor](glimmer_chat.py) renders the pinned GGUF Jinja
+template with no clock or tools and uses Python tiktoken with GPT-4o
+splitting and the GGUF ranks. The first run may fetch tiktoken's base
+encoding for its split pattern. The six SHA-256 digests of little-endian
+u32 IDs match the Rust processor for all strengths, the default, optional
+system text, the strength override, control markers and media placeholders.
+
+On RTX 4090, `Reply with just the number 7.` at low effort and temperature
+zero used 149 prompt tokens and 53 generated tokens. Chat Completions
+returned only `7` with a stop finish. With a 40-token budget the same
+prompt returned empty content with a length finish. The ordinary endpoint
+gate also truncates an SSE request at four generated tokens: only the
+assistant role, length finish, usage and stream terminator reach the client.
+Host contract tests cover visible SSE deltas after a filtered header and
+malformed framing. No multi-turn, tools, media or latency claim follows.
 
 ## Distinct-token prefill and continuation
 
