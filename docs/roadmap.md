@@ -28,10 +28,14 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    match the greedy fixture in both placements. [Single-turn chat](../benchmarks/glimmer-reference.md#single-turn-structural-chat)
    passes prompt ID and recipient-filtered HTTP checks. History and tools
    remain unqualified. The short warm HTTP check is not a competitive baseline.
-3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
-   cache reuse across alternating conversations, queued TTFT, stream pauses,
-   throughput and memory. Separate ordinary decoding from DFlash and compare
-   like artifacts where possible.
+3. The [single-lane Glimmer baseline](../benchmarks/glimmer-serving.md)
+   against ordinary and speculative NInfer prioritizes prefill: 22.14 s for
+   1,064 input tokens and one generated token on RTX 4090. Attribute time
+   across projections, attention and launch overhead before changing kernels.
+   Require numerical gates and repeat the same endpoint sweep, including
+   the 128-interval decode control. Different artifacts do not establish
+   quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
+   stream pauses, sustained throughput and peak memory remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

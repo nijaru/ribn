@@ -126,6 +126,16 @@ impl ChatFilter for Recipient {
 #[cfg(test)]
 pub(super) fn check_prompts(vocab: &Vocabulary) {
     use sha2::{Digest, Sha256};
+    let check_digest = |ids: Vec<u32>, expected: &str| {
+        let bytes: Vec<_> = ids.into_iter().flat_map(u32::to_le_bytes).collect();
+        let hash = Sha256::digest(bytes);
+        for (i, b) in hash.iter().enumerate() {
+            assert_eq!(
+                *b,
+                u8::from_str_radix(&expected[2 * i..2 * i + 2], 16).unwrap()
+            );
+        }
+    };
     // GGUF Jinja rendered without strftime_now; Python tiktoken over the GGUF ranks.
     for (system, user, effort, expected) in [
         (
@@ -171,14 +181,33 @@ pub(super) fn check_prompts(vocab: &Vocabulary) {
         }
         messages.push(("user", user));
         let prompt = vocab.prepare(&messages, effort).unwrap();
-        let bytes: Vec<_> = prompt.ids.into_iter().flat_map(u32::to_le_bytes).collect();
-        let hash = Sha256::digest(bytes);
-        for (i, b) in hash.iter().enumerate() {
-            assert_eq!(
-                *b,
-                u8::from_str_radix(&expected[2 * i..2 * i + 2], 16).unwrap()
-            );
-        }
+        check_digest(prompt.ids, expected);
+    }
+    // NInfer return_token_ids captures from the fixed-date serving comparison.
+    for (padding, expected) in [
+        (
+            0,
+            "626621b2e3608b3a6c21e6a5167d9026bf79881b87617440037d7b2edeb94ba2",
+        ),
+        (
+            384,
+            "aaa34695a02b00b4739e538ed4f89992cf8eee88a757d94f4c836abe03f335e6",
+        ),
+        (
+            896,
+            "f8c78eb816b1feb529527cb773f809587d9b5c4f2eb895a0288f6c32eb96df4f",
+        ),
+    ] {
+        let user = "context ".repeat(padding)
+            + "Write every integer from 1 through 200 in order, separated by commas.";
+        let prompt = vocab
+            .prepare(
+                &[("system", "Current date: 2026-12-25."), ("user", &user)],
+                Some("low"),
+            )
+            .unwrap();
+        assert_eq!(prompt.ids.len(), 168 + padding);
+        check_digest(prompt.ids, expected);
     }
     assert!(vocab.prepare(&[("user", "test")], Some("off")).is_err());
     assert!(vocab.prepare(&[("assistant", "test")], None).is_err());
