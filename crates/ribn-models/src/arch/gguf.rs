@@ -8,6 +8,18 @@ pub(super) fn take<const N: usize>(src: &mut &[u8]) -> [u8; N] {
     *src.split_off(..N).unwrap().first_chunk().unwrap()
 }
 
+// Q4_K and Q5_K share twelve packed bytes for eight pairs of six-bit fields.
+pub(super) fn scale_min(b: &[u8], g: usize) -> (u8, u8) {
+    if g < 4 {
+        (b[4 + g] & 63, b[8 + g] & 63)
+    } else {
+        (
+            (b[8 + g] & 15) | ((b[g] >> 6) << 4),
+            (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4),
+        )
+    }
+}
+
 pub(super) struct Entry {
     pub(super) kind: u32,
     pub(super) shape: Vec<usize>,

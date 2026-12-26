@@ -81,7 +81,7 @@ fn recurrent_continuation() {
     let mut gated = [[0; 128]; 32];
     for pos in 2050..=2053 {
         c.1 = pos;
-        assert_eq!(history.as_slice().as_flattened(), c.floats("history"));
+        assert_eq!(history.as_flattened(), c.floats("history"));
         recurrent(
             &GdnWeights {
                 filter: fixed(rows(&c.floats("filter"))),

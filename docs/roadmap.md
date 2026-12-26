@@ -13,13 +13,13 @@ Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
 **Muse Glimmer 1.5 30B is the integration target.** Use Gemma for faster
 shared checks and Qwen4 for regression coverage, not as prerequisites.
 
-1. The pinned Unsloth UD-Q4_K_XL text GGUF passes layout checks for all
-   731 tensors. Run `RIBN_GLIMMER_GGUF=... cargo test -p ribn-models --lib glimmer::tests::text_weights -- --ignored`.
-   This checks metadata and sample reads, not inference or NInfer weights.
-2. Compare first-block outputs for fixed token IDs against an independent
-   implementation using the same GGUF. Then match logits through the
-   52-layer text decoder, including the 2,048-token sliding window and every fourth
-   layer's full attention. Then verify greedy continuation and tokenizer
+1. The pinned Unsloth UD-Q4_K_XL GGUF passes all 731 layout checks and the
+   [four-token CPU comparison](../benchmarks/glimmer-reference.md) at the first
+   block and final logits through 52 layers. Window selection has a synthetic
+   boundary test only. This is test code, not a serving executor.
+2. Check real continuation across the 2,048-token window with every fourth
+   layer retaining full attention. Compare the execution backend against the
+   same-artifact reference, then verify greedy continuation and tokenizer
    parity through the shared engine, CLI and HTTP.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,
    cache reuse across alternating conversations, queued TTFT, stream pauses,

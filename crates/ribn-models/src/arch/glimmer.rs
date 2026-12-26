@@ -93,6 +93,9 @@ impl Checkpoint {
 }
 
 #[cfg(test)]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -110,8 +113,10 @@ mod tests {
                 .read_weight(&format!("blk.{i}.attn_norm.weight"))
                 .unwrap();
             assert!(
-                norm.chunks_exact(4)
-                    .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite())
+                norm.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|v| f32::from_le_bytes(*v).is_finite())
             );
             assert_eq!(
                 model

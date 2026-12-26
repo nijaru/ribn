@@ -8,17 +8,7 @@ pub(super) fn round(x: f32) -> f32 {
     bf(bits(x))
 }
 
-// Q4_K and Q5_K share twelve packed bytes for eight pairs of six-bit fields.
-fn scale_min(b: &[u8], g: usize) -> (u8, u8) {
-    if g < 4 {
-        (b[4 + g] & 63, b[8 + g] & 63)
-    } else {
-        (
-            (b[8 + g] & 15) | ((b[g] >> 6) << 4),
-            (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4),
-        )
-    }
-}
+use super::super::gguf::scale_min;
 
 // The pinned S8 tensor-core layout stores expanded K-quant subscales
 // in binary16, even though the scale multiplication itself runs in FP32.
