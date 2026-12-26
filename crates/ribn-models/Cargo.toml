@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+reference-gates = []
+
 [dependencies]
 rayon.workspace = true
 ribn-core = { path = "../ribn-core" }

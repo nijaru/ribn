@@ -1,6 +1,7 @@
 //! CPU numerical gate, not a serving executor. F32 activations and weights,
 //! widened dot products. Keep only one packed projection resident at a time.
 use super::{Checkpoint, H, gguf};
+#[cfg(test)]
 use rayon::prelude::*;
 use ribn_core::dtype::fp16_to_f32;
 use std::path::Path;
@@ -62,17 +63,31 @@ struct History {
     keys: Rows,
     values: Rows,
 }
-impl Checkpoint {
+type Projection<'a> = dyn Fn(&[u8], &[Vec<f32>]) -> Rows + 'a;
+
+struct Reference<'a> {
+    weights: Checkpoint,
+    projection: &'a Projection<'a>,
+}
+
+impl<'a> Reference<'a> {
+    fn open(projection: &'a Projection<'a>) -> Self {
+        Self {
+            weights: Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap(),
+            projection,
+        }
+    }
     fn embeddings(&mut self, ids: &[usize]) -> Rows {
         use std::io::{Read, Seek, SeekFrom};
-        let start = self.entries["token_embd.weight"].start;
+        let start = self.weights.entries["token_embd.weight"].start;
         let mut buf = vec![0; H / 256 * 144];
         ids.iter()
             .map(|id| {
-                self.file
+                self.weights
+                    .file
                     .seek(SeekFrom::Start(start + (id * buf.len()) as u64))
                     .unwrap();
-                self.file.read_exact(&mut buf).unwrap();
+                self.weights.file.read_exact(&mut buf).unwrap();
                 let mut x = vec![0.; H];
                 unpack(&buf, &mut x);
                 rms(&mut x, &vec![1.; H], 1e-5);
@@ -82,29 +97,13 @@ impl Checkpoint {
     }
 
     fn project(&mut self, name: &str, input: &Rows) -> Rows {
-        let bytes = self.read_weight(&format!("{name}.weight")).unwrap();
-        let width = input[0].len();
-        let stride = width / 256 * 144;
-        let mut columns = vec![0.; bytes.len() / stride * input.len()];
-        columns
-            .par_chunks_mut(input.len())
-            .zip_eq(bytes.par_chunks_exact(stride))
-            .for_each_init(
-                || vec![0.; width],
-                |w, (col, row)| {
-                    unpack(row, w);
-                    for (out, x) in col.iter_mut().zip(input) {
-                        *out = dot(w, x);
-                    }
-                },
-            );
-        (0..input.len())
-            .map(|i| columns[i..].iter().step_by(input.len()).copied().collect())
-            .collect()
+        let bytes = self.weights.read_weight(&format!("{name}.weight")).unwrap();
+        (self.projection)(&bytes, input)
     }
 
     fn normalize(&mut self, name: &str, x: &mut Rows, eps: f32) {
         let w: Vec<_> = self
+            .weights
             .read_weight(&format!("{name}.weight"))
             .unwrap()
             .as_chunks::<4>()
@@ -163,6 +162,28 @@ impl Checkpoint {
         combine(&mut x, down, std::ops::Add::add);
         x
     }
+}
+
+#[cfg(test)]
+fn cpu(bytes: &[u8], input: &[Vec<f32>]) -> Rows {
+    let width = input[0].len();
+    let stride = width / 256 * 144;
+    let mut columns = vec![0.; bytes.len() / stride * input.len()];
+    columns
+        .par_chunks_mut(input.len())
+        .zip_eq(bytes.par_chunks_exact(stride))
+        .for_each_init(
+            || vec![0.; width],
+            |w, (col, row)| {
+                unpack(row, w);
+                for (out, x) in col.iter_mut().zip(input) {
+                    *out = dot(w, x);
+                }
+            },
+        );
+    (0..input.len())
+        .map(|i| columns[i..].iter().step_by(input.len()).copied().collect())
+        .collect()
 }
 
 fn attend(layer: usize, pos: usize, row: &mut [f32], keys: &Rows, values: &Rows) {
@@ -254,15 +275,20 @@ fn compare(path: &Path, actual: &[Vec<f32>], width: usize, tolerance: f32) {
 #[test]
 #[ignore = "requires RIBN_GLIMMER_GGUF and RIBN_GLIMMER_REFERENCE from glimmer_reference.py --full"]
 fn short_prompt() {
+    check_short_prompt(&cpu);
+}
+
+/// Check packed `Q4_K` projections at the first block and final logits.
+pub fn check_short_prompt(projection: &Projection<'_>) {
     let dir = std::path::PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
-    let mut model = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+    let mut model = Reference::open(projection);
     let mut history = std::array::from_fn(|_| History::default());
     let logits = forward(&mut model, &IDS, &mut history, 0, Some(&dir));
     compare(&dir.join("logits.f32"), &logits, super::VOCAB, 1e-3);
 }
 
 fn forward(
-    model: &mut Checkpoint,
+    model: &mut Reference<'_>,
     ids: &[usize],
     history: &mut [History; 52],
     extra: usize,
@@ -296,8 +322,13 @@ fn greedy(row: &[f32]) -> usize {
 #[test]
 #[ignore = "requires glimmer_reference.py --full --window"]
 fn cached_window() {
+    check_cached_window(&cpu);
+}
+
+/// Check packed `Q4_K` projections across two greedy continuation steps.
+pub fn check_cached_window(projection: &Projection<'_>) {
     let dir = std::path::PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
-    let mut model = Checkpoint::open(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+    let mut model = Reference::open(projection);
     let mut history = std::array::from_fn(|_| History::default());
     let mut logits = forward(&mut model, &IDS, &mut history, 2044, None);
     for step in 0..3 {

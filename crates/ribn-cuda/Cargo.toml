@@ -19,6 +19,7 @@ ribn-models = { path = "../ribn-models" }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "cublas", "cublaslt", "cuda-13020", "dynamic-loading", "nvrtc"], optional = true }
 
 [dev-dependencies]
+ribn-models = { path = "../ribn-models", features = ["reference-gates"] }
 serde_json.workspace = true
 
 # Mirrors ribn-metal: cargo forbids overriding `workspace.lints` alongside

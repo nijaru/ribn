@@ -17,8 +17,9 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    [CPU comparisons](../benchmarks/glimmer-reference.md): first block and
    52-layer logits on four tokens, then two cached greedy steps across the
    2,048-token window with a repeated prefix. This is test code, not a serving executor.
-2. Compare CUDA execution against the same-artifact reference, including
-   continuation with every fourth layer retaining full attention. Check a
+2. [CUDA projections with host attention](../benchmarks/glimmer-reference.md#cuda-projections-with-host-attention)
+   pass both comparisons. Move the remaining block operations and cache to
+   device and repeat the gates before measuring resident execution. Check a
    nonrepeating long prompt and physical cache eviction separately. Verify
    greedy continuation and tokenizer parity through the shared engine, CLI and HTTP.
 3. Include NInfer in Glimmer serving comparisons. Measure multi-turn tool use,

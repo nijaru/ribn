@@ -92,8 +92,8 @@ impl Checkpoint {
     }
 }
 
-#[cfg(test)]
-mod reference;
+#[cfg(any(test, feature = "reference-gates"))]
+pub mod reference;
 
 #[cfg(test)]
 mod tests {

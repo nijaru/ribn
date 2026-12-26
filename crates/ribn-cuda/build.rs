@@ -12,6 +12,7 @@ use std::{
 
 fn main() {
     println!("cargo::rerun-if-changed=kernels/kernels.cu");
+    println!("cargo::rerun-if-changed=kernels/glimmer.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_moe.cuh");
     println!("cargo::rerun-if-changed=kernels/qwen4_block.cuh");

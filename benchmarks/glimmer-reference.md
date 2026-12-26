@@ -1,4 +1,4 @@
-# Glimmer text decoder: CPU reference
+# Glimmer text decoder: numerical checks
 
 Use `Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf` from Unsloth revision
 `2dd5a0f81302c37277e463196ef0f0fe71d331ee`, SHA-256
@@ -54,4 +54,24 @@ before feeding back each of the first two predictions.
 
 A separate synthetic test isolates the first excluded key and value.
 These tests do not qualify arbitrary long prompts, physical cache eviction,
-tokenization, GPU execution, serving or speculative decoding.
+tokenization, serving or speculative decoding.
+
+## CUDA projections with host attention
+
+With the same environment and oracle files, run on an idle Linux CUDA device:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
+  -- --ignored --test-threads=1 --nocapture
+```
+
+The [CUDA test](../crates/ribn-cuda/src/glimmer.rs) streams one packed matrix
+at a time. A warp computes one output dot directly from GGUF Q4_K blocks
+and F32 inputs. All eight projections per layer and the vocabulary projection
+run on the GPU. Embeddings, norms, rotary transforms, attention, cache, gating,
+residuals, logit scaling and greedy selection remain on the host.
+
+On RTX 4090, maximum absolute errors (rounded up) were `4.77e-6` for the first
+block, `2.01e-5` for short logits and `1.03e-4` for the three window rows.
+All greedy IDs matched. This verifies the packed projection arithmetic, not
+resident weights, device attention or end-to-end inference speed.

@@ -3,6 +3,8 @@
 
 #![cfg_attr(not(feature = "cuda"), forbid(unsafe_code))]
 
+#[cfg(all(test, feature = "cuda", target_os = "linux"))]
+mod glimmer;
 pub mod ops;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 pub mod qwen4;
