@@ -273,6 +273,47 @@ merge fell from 9.13 ms to 1.12 ms. The first-norm-through-head span
 fell from 30.17 ms to 20.04 ms. See [numerical checks](glimmer-reference.md#resident-execution)
 and `benchmarks/results/qualification/glimmer-step-6d2841fd/`.
 
+## Reuse split activations
+
+On 2026-12-26 compare `3c9bc807` with one split per distinct activation.
+Q, K, V and attention gate reuse the same normalized input; FFN gate and
+up share another. Scratch is local to each group, with no reuse across
+layers or requests. In separate 2048-row CUPTI captures, input conversion
+fell from 416 launches (57.5 ms) to 208 (30.7 ms). The full prefill span
+fell from 2450.3 to 2432.6 ms.
+
+Same RTX 4090, `--long-decode`, three warm measured rounds per build,
+candidate first. Median one-token latency in ms [min–max]:
+
+| Input | Before | After |
+| --- | ---: | ---: |
+| 168 | 413.8 [412.8–414.2] | 412.9 [412.6–412.9] |
+| 552 | 795.5 [794.9–795.5] | 796.3 [795.5–796.6] |
+| 1064 | 1366.4 [1365.9–1369.8] | 1353.5 [1352.0–1357.3] |
+| 1800 | 2269.7 [2268.4–2271.0] | 2248.2 [2248.1–2250.4] |
+
+Decode at 168/1800 held at 50.28/48.34 tokens/s versus 50.30/48.32.
+An earlier variant also released the normalized F32 allocations sooner.
+It slowed short decode from 50.31 to 50.12 across two opposite-order
+sweeps, so the adopted version retains the prior F32 lifetimes.
+
+Two alternatives were not promoted:
+
+- Dropping either cross term for the three FFN projections failed the
+  independent long logit gate at position 2047. Omitting the weight
+  residual gave 3.08e-3 maximum absolute error; omitting the activation
+  residual gave 3.33e-3. Both exceed 1e-3 before continuation checks.
+- A synthetic CUDA-event sweep of up to 16 cuBLASLt heuristics per
+  projection and pass (32 MiB workspace cap, matching TN strides and
+  alpha/beta) gave little benefit at 2048 rows. Weighting by the 52
+  blocks, default GemmEx took 1802.8 ms, first Lt heuristic 1802.5 ms,
+  and retiming each shape's fastest candidate gave 1780.5 ms. The
+  corresponding 1064-row totals were 1054.0/1046.5/1004.1 ms. Repeated
+  buffers, synthetic operands and per-shape selection do not establish
+  model latency or numerical parity. No algorithm cache or runtime search.
+
+Receipts: `benchmarks/results/qualification/glimmer-lt-3c9bc807/`.
+
 ## Reproduce
 
 Use the pinned local weights. Run each server separately and wait for

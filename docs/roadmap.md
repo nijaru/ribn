@@ -38,7 +38,9 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    raised incremental decode from 24.38 to 44.75 tokens/s. [Launch and
    attention changes](../benchmarks/glimmer-serving.md#decode-launch-and-attention-costs)
    reached 50.38 tokens/s after 168 input tokens and 48.37 after 1,800.
-   Preserve the long numerical gate, common-history replay and endpoint
+   [Shared activation splits](../benchmarks/glimmer-serving.md#reuse-split-activations)
+   saved about 1% at 1,064 and 1,800 rows. Dropping either FFN correction
+   failed logit parity. Preserve the long numerical gate, common-history replay and endpoint
    sweep with `--long-decode`. Different artifacts do not establish quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
    stream pauses, sustained throughput and peak memory remain open.
 

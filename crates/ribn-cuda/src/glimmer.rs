@@ -64,132 +64,159 @@ impl Device {
         Ok(values.chunks_exact(width).map(<[f32]>::to_vec).collect())
     }
     fn project(&self, packed: &CudaSlice<u8>, x: &Tensor, width: usize) -> Result<Tensor> {
+        self.projections(x, width)(packed)
+    }
+    // Bind the scratch lifetime to one activation, not to the decoder. The
+    // vocabulary head and small or streamed projections never need a split.
+    fn projections<'a>(
+        &'a self,
+        x: &'a Tensor,
+        width: usize,
+    ) -> impl FnMut(&CudaSlice<u8>) -> Result<Tensor> + 'a {
         assert!(matches!(width, 4096 | H | 19968));
         let rows = x.len() / width;
         assert!((1..=2048).contains(&rows) && x.len() == rows * width);
         let blocks = width / 256;
         let stride = blocks * 144;
-        assert!(packed.len().is_multiple_of(stride));
-        let cols = packed.len() / stride;
-        assert!((1..=VOCAB).contains(&cols));
+        let mut split = None;
+        move |packed| {
+            assert!(packed.len().is_multiple_of(stride));
+            let cols = packed.len() / stride;
+            assert!((1..=VOCAB).contains(&cols));
 
-        // SAFETY: packed dots write every element. Both GEMM paths start
-        // with beta=0, so they initialize the full output without reading it.
-        let mut y = unsafe { self.stream.alloc::<f32>(rows * cols) }.map_err(cuda_error)?;
-        // Amortize expansion across prompt rows, never across requests. Exclude
-        // the vocabulary head so expanded weights use at most 19968 * H floats.
-        if let Some(blas) = &self.blas
-            && rows >= 32
-            && width * cols <= H * 19968
-            && (blocks * cols).is_multiple_of(8)
-        {
-            if rows >= SPLIT_ROWS {
-                self.split_gemm(blas, packed, x, &mut y, width)?;
+            // SAFETY: packed dots write every element. Both GEMM paths start
+            // with beta=0, so they initialize the full output without reading it.
+            let mut y = unsafe { self.stream.alloc::<f32>(rows * cols) }.map_err(cuda_error)?;
+            // Amortize expansion across prompt rows, never across requests. Exclude
+            // the vocabulary head so expanded weights use at most 19968 * H floats.
+            if let Some(blas) = &self.blas
+                && rows >= 32
+                && width * cols <= H * 19968
+                && (blocks * cols).is_multiple_of(8)
+            {
+                if rows >= SPLIT_ROWS {
+                    let input = match &split {
+                        Some(input) => input,
+                        None => split.insert(self.split_input(x, width)?),
+                    };
+                    self.split_gemm(blas, packed, input, &mut y, width)?;
+                    return Ok(y);
+                }
+                let kernel = self
+                    .module
+                    .load_function("glimmer_q4k_expand")
+                    .map_err(cuda_error)?;
+                let [outputs, tokens, inputs] =
+                    [cols, rows, width].map(|d| i32::try_from(d).unwrap());
+                // SAFETY: eight warps expand eight complete 144-byte blocks per CTA,
+                // initializing the entire scratch before SGEMM on the same stream.
+                // Column-major W^T [m,k] times X [k,n] writes row-major [rows,cols].
+                unsafe {
+                    let mut w = self.stream.alloc::<f32>(width * cols).map_err(cuda_error)?;
+                    self.stream
+                        .launch_builder(&kernel)
+                        .arg(packed)
+                        .arg(&mut w)
+                        .launch(grid(blocks * cols / 8, 1, 256))
+                        .map_err(cuda_error)?;
+                    blas.gemm(
+                        GemmConfig {
+                            transa: CUBLAS_OP_T,
+                            transb: CUBLAS_OP_N,
+                            m: outputs,
+                            n: tokens,
+                            k: inputs,
+                            alpha: 1.,
+                            lda: inputs,
+                            ldb: inputs,
+                            beta: 0.,
+                            ldc: outputs,
+                        },
+                        &w,
+                        x,
+                        &mut y,
+                    )
+                    .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
+                }
                 return Ok(y);
             }
             let kernel = self
                 .module
-                .load_function("glimmer_q4k_expand")
+                .load_function("glimmer_q4k")
                 .map_err(cuda_error)?;
-            let [outputs, tokens, inputs] = [cols, rows, width].map(|d| i32::try_from(d).unwrap());
-            // SAFETY: eight warps expand eight complete 144-byte blocks per CTA,
-            // initializing the entire scratch before SGEMM on the same stream.
-            // Column-major W^T [m,k] times X [k,n] writes row-major [rows,cols].
+            // SAFETY: eight warps per output dot over complete 256-element blocks.
+            // Device allocations are aligned; 144-byte blocks and their 16-byte
+            // headers preserve u32 alignment, and input groups span 32 floats.
             unsafe {
-                let mut w = self.stream.alloc::<f32>(width * cols).map_err(cuda_error)?;
                 self.stream
                     .launch_builder(&kernel)
                     .arg(packed)
-                    .arg(&mut w)
-                    .launch(grid(blocks * cols / 8, 1, 256))
+                    .arg(x)
+                    .arg(&mut y)
+                    .arg(&(blocks as u32))
+                    .launch(grid(cols, rows, 256))
                     .map_err(cuda_error)?;
-                blas.gemm(
-                    GemmConfig {
-                        transa: CUBLAS_OP_T,
-                        transb: CUBLAS_OP_N,
-                        m: outputs,
-                        n: tokens,
-                        k: inputs,
-                        alpha: 1.,
-                        lda: inputs,
-                        ldb: inputs,
-                        beta: 0.,
-                        ldc: outputs,
-                    },
-                    &w,
-                    x,
-                    &mut y,
-                )
-                .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
             }
-            return Ok(y);
+            Ok(y)
         }
-        let kernel = self
+    }
+
+    fn split_input(&self, x: &Tensor, width: usize) -> Result<CudaSlice<u16>> {
+        assert!(matches!(width, 4096 | H | 19968));
+        assert!(x.len().is_multiple_of(width) && x.len() <= 2048 * width);
+        let split = self
             .module
-            .load_function("glimmer_q4k")
+            .load_function("glimmer_split_input")
             .map_err(cuda_error)?;
-        // SAFETY: eight warps per output dot over complete 256-element blocks.
-        // Device allocations are aligned; 144-byte blocks and their 16-byte
-        // headers preserve u32 alignment, and input groups span 32 floats.
+        // SAFETY: validated projection widths are multiples of 256. One
+        // thread per element writes both halves within that element's row.
         unsafe {
+            let mut input = self.stream.alloc::<u16>(2 * x.len()).map_err(cuda_error)?;
             self.stream
-                .launch_builder(&kernel)
-                .arg(packed)
+                .launch_builder(&split)
                 .arg(x)
-                .arg(&mut y)
-                .arg(&(blocks as u32))
-                .launch(grid(cols, rows, 256))
+                .arg(&mut input)
+                .arg(&(width as u32))
+                .launch(grid(x.len() / 256, 1, 256))
                 .map_err(cuda_error)?;
+            Ok(input)
         }
-        Ok(y)
     }
     fn split_gemm(
         &self,
         blas: &CudaBlas,
         packed: &CudaSlice<u8>,
-        x: &Tensor,
+        input: &CudaSlice<u16>,
         y: &mut Tensor,
         width: usize,
     ) -> Result<()> {
         assert!(matches!(width, 4096 | H | 19968));
-        let rows = x.len() / width;
+        let rows = input.len() / (2 * width);
         let blocks = width / 256;
         let cols = packed.len() / (blocks * 144);
-        assert!((SPLIT_ROWS..=2048).contains(&rows) && x.len() == rows * width);
+        assert!((SPLIT_ROWS..=2048).contains(&rows) && input.len() == 2 * rows * width);
         assert!(width * cols <= H * 19968 && (blocks * cols).is_multiple_of(8));
         assert_eq!(y.len(), rows * cols);
         let expand = self
             .module
             .load_function("glimmer_q4k_split")
             .map_err(cuda_error)?;
-        let split = self
-            .module
-            .load_function("glimmer_split_input")
-            .map_err(cuda_error)?;
         let [outputs, tokens, inputs] = [cols, rows, width].map(|d| i32::try_from(d).unwrap());
         let stride = 2 * inputs;
-        // SAFETY: eight complete Q4_K blocks per expansion CTA, and 256
-        // activations per split CTA. Both write two halves per element.
+        // SAFETY: eight complete Q4_K blocks per expansion CTA, two halves
+        // per weight. The split input contains two halves per activation.
         // The stream orders both initializations, both GEMMs and the frees.
         unsafe {
             let mut weights = self
                 .stream
                 .alloc::<u16>(2 * width * cols)
                 .map_err(cuda_error)?;
-            let mut input = self.stream.alloc::<u16>(2 * x.len()).map_err(cuda_error)?;
             self.stream
                 .launch_builder(&expand)
                 .arg(packed)
                 .arg(&mut weights)
                 .arg(&(width as u32))
                 .launch(grid(blocks * cols / 8, 1, 256))
-                .map_err(cuda_error)?;
-            self.stream
-                .launch_builder(&split)
-                .arg(x)
-                .arg(&mut input)
-                .arg(&(width as u32))
-                .launch(grid(blocks * rows, 1, 256))
                 .map_err(cuda_error)?;
             let (wp, _weights) = weights.device_ptr(&self.stream);
             let (xp, _input) = input.device_ptr(&self.stream);
@@ -431,18 +458,28 @@ fn block(
     mut weight: impl FnMut(&str) -> Result<Arc<CudaSlice<u8>>>,
 ) -> Result<()> {
     let normalized = gpu.norm(x, &*weight("attn_norm")?, 1e-5)?;
-    let q = gpu.project(&*weight("attn_q")?, &normalized, H)?;
-    let k = gpu.project(&*weight("attn_k")?, &normalized, H)?;
-    let values = gpu.project(&*weight("attn_v")?, &normalized, H)?;
-    let gate = gpu.project(&*weight("attn_gate")?, &normalized, H)?;
+    let (q, k, values, gate) = {
+        let mut project = gpu.projections(&normalized, H);
+        (
+            project(&*weight("attn_q")?)?,
+            project(&*weight("attn_k")?)?,
+            project(&*weight("attn_v")?)?,
+            project(&*weight("attn_gate")?)?,
+        )
+    };
     let query = gpu.norm(&q, &*weight("attn_q_norm")?, 1e-5)?;
     let key = gpu.norm(&k, &*weight("attn_k_norm")?, 1e-5)?;
     let attn = gpu.attention(step, cache, &query, &key, &values, &gate)?;
     let out = gpu.project(&*weight("attn_output")?, &attn, 4096)?;
     gpu.add(x, &gpu.norm(&out, &*weight("post_attention_norm")?, 1e-8)?)?;
     let normalized = gpu.norm(x, &*weight("ffn_norm")?, 1e-5)?;
-    let gate = gpu.project(&*weight("ffn_gate")?, &normalized, H)?;
-    let up = gpu.project(&*weight("ffn_up")?, &normalized, H)?;
+    let (gate, up) = {
+        let mut project = gpu.projections(&normalized, H);
+        (
+            project(&*weight("ffn_gate")?)?,
+            project(&*weight("ffn_up")?)?,
+        )
+    };
     let down = gpu.project(&*weight("ffn_down")?, &gpu.silu(&gate, &up)?, 19968)?;
     gpu.add(x, &gpu.norm(&down, &*weight("post_ffw_norm")?, 1e-8)?)?;
     Ok(())
