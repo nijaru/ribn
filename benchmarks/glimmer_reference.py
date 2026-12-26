@@ -129,6 +129,11 @@ def main():
     logits = forward(0)
     if args.text:
         logits.tofile(args.output / "text.f32")
+        # Recompute every prefix, without importing the runner's KV history.
+        for step in range(1, 3):
+            ids.append(int(logits[-1].argmax()))
+            logits = forward(0)
+            logits[-1].tofile(args.output / f"text{step}.f32")
     elif args.full:
         logits.tofile(args.output / ("long.f32" if args.long else "logits.f32"))
     if args.window:

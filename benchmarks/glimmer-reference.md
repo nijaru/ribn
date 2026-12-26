@@ -65,7 +65,7 @@ cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
   -- --ignored --skip long --skip device_text --test-threads=1 --nocapture
 ```
 
-The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer.rs) (`short_prompt`
+The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer/tests.rs) (`short_prompt`
 and `cached_window`) stream one packed matrix
 at a time. A warp computes one output dot directly from GGUF Q4_K blocks
 and F32 inputs. All eight projections per layer and the vocabulary projection
@@ -103,7 +103,7 @@ EOS (200001) and EOT (200008) stop generation. This does not implement chat.
 cargo test --release --locked -p ribn-models --lib glimmer::tokenizer -- --ignored
 OPENBLAS_NUM_THREADS=2 uv run --python 3.13 benchmarks/glimmer_reference.py \
   "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --text
-cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::device_text \
+cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::tests::device_text \
   -- --exact --ignored --nocapture
 ```
 
@@ -117,8 +117,20 @@ where llama.cpp recognizes a whole control piece despite `--no-parse-special`.
 For `The capital of France is` (no trailing newline), llama.cpp returned
 `[200000, 954, 7963, 323, 11698, 373]`. NumPy uses these fixed IDs; the CUDA
 test encodes the string through Ribn. All six greedy IDs matched and the
-maximum absolute logit error was below `8.83e-6` on RTX 4090. This tests the
-streamed decoder directly, not CLI or HTTP routing.
+maximum absolute logit error was below `8.83e-6` on RTX 4090.
+
+The [CUDA decoder](../crates/ribn-cuda/src/glimmer.rs) then appends its own
+greedy choices while NumPy recomputes each complete prefix independently.
+The last prompt row and two decode rows selected `13796`, `26`, `589`;
+the decode rows had maximum absolute errors below `7.04e-6` and `8.35e-6`.
+The same test rejects empty and out-of-vocabulary appends without advancing,
+resets the lane and rechecks BOS logits. This qualifies one streamed lane,
+not CLI or HTTP routing.
+
+A lane holds at most 2,050 positions. Append multiple rows only through
+position 2,047 inclusive; subsequent appends must be single tokens. Reset
+retains allocations but starts attention at position zero. A failed device
+submission invalidates the lane; discard the decoder rather than resetting it.
 
 ## Distinct-token prefill and continuation
 
@@ -133,7 +145,7 @@ IDs are checked, not fed back.
 ```sh
 OPENBLAS_NUM_THREADS=12 uv run --python 3.13 benchmarks/glimmer_reference.py \
   "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --long
-cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::device_long \
+cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::tests::device_long \
   -- --exact --ignored --nocapture
 ```
 
@@ -143,6 +155,6 @@ The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
 
-With at least 18 GiB free, substitute `glimmer::resident_long` to retain
+With at least 18 GiB free, substitute `glimmer::tests::resident_long` to retain
 all 730 decoder and output tensors after prefill. Embedding lookup remains
 on the host. This separate test is not qualified by the streamed result.

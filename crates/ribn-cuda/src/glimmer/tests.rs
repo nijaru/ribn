@@ -1,0 +1,203 @@
+use super::*;
+use ribn_models::arch::glimmer::reference;
+use std::path::PathBuf;
+
+impl Device {
+    fn projection(&self, packed: &[u8], rows: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let width = rows[0].len();
+        assert!(rows.iter().all(|r| r.len() == width));
+        let x = self.stream.clone_htod(&rows.concat()).unwrap();
+        let weights = self.stream.clone_htod(packed).unwrap();
+        let y = self.project(&weights, &x, width).unwrap();
+        self.read(&y, y.len() / rows.len()).unwrap()
+    }
+}
+
+// Require exactly one
+// slot to change in each layer, independently of the logit tolerance.
+fn check_append(before: &[f32], after: &[f32], slot: usize) {
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<_> = before
+        .as_chunks::<512>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<512>().0)
+        .enumerate()
+        .filter_map(|(i, (a, b))| {
+            a.iter()
+                .zip(b)
+                .any(|(x, y)| x.to_bits() != y.to_bits())
+                .then_some(i)
+        })
+        .collect();
+    assert_eq!(changed, [slot]);
+}
+
+#[derive(Clone, Copy)]
+enum Case {
+    Text,
+    Short,
+    Repeated,
+    Long,
+}
+
+fn input(case: Case) -> (Checkpoint, Vec<usize>) {
+    use ribn_core::TokenizerBridge;
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    if matches!(case, Case::Text) {
+        let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
+        let ids = vocab.encode("The capital of France is", true).unwrap();
+        return (weights, ids.into_iter().map(|id| id as usize).collect());
+    }
+    let ids = if matches!(case, Case::Long) {
+        (0..2048).map(long_id).collect()
+    } else {
+        reference::IDS.to_vec()
+    };
+    (Checkpoint::open(path).unwrap(), ids)
+}
+
+fn decoder(case: Case, resident: bool) {
+    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
+
+    let (weights, mut ids) = input(case);
+    let placement = if resident {
+        Placement::Resident
+    } else {
+        Placement::Streamed
+    };
+    let mut decoder = Decoder::new(weights, placement).unwrap();
+    let mut teacher_forced = Vec::new();
+    let turns = if matches!(case, Case::Short) { 1 } else { 3 };
+    for turn in 0..turns {
+        let base = decoder.position.unwrap();
+        let before = (turn > 0).then(|| {
+            decoder
+                .history
+                .iter()
+                .map(|kv| decoder.gpu.stream.clone_dtoh(kv).unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut rows = if turn == 0 && !matches!(case, Case::Long) {
+            let mut step = Step::checked(0, ids.len()).unwrap();
+            if matches!(case, Case::Repeated) {
+                step.extra = 2044;
+            }
+            if matches!(case, Case::Short) {
+                decoder.first_block = Some(Vec::new());
+            }
+            decoder
+                .forward(step, &ids, !matches!(case, Case::Repeated))
+                .unwrap()
+        } else {
+            vec![
+                decoder
+                    .append(&ids.iter().map(|&id| id as u32).collect::<Vec<_>>())
+                    .unwrap(),
+            ]
+        };
+        assert_eq!(
+            decoder.retained.tensors.len(),
+            if resident { 730 } else { 14 }
+        );
+        if let Some(before) = before {
+            for (kv, prior) in decoder.history.iter().zip(before) {
+                check_append(
+                    &prior,
+                    &decoder.gpu.stream.clone_dtoh(kv).unwrap(),
+                    base % (kv.len() / 512),
+                );
+            }
+        }
+        if let Some(block) = decoder.first_block.take() {
+            reference::compare(&dir.join("block0.f32"), &block, H, 1e-4);
+        }
+        let last = rows.last().unwrap();
+        if matches!(case, Case::Long) {
+            ids = vec![long_id(decoder.position.unwrap())];
+            teacher_forced.push(rows.pop().unwrap());
+            continue;
+        }
+        let (file, actual) = match case {
+            Case::Short => ("logits.f32".to_owned(), rows.as_slice()),
+            Case::Text if turn == 0 => ("text.f32".to_owned(), rows.as_slice()),
+            Case::Text => (format!("text{turn}.f32"), std::slice::from_ref(last)),
+            Case::Repeated => (format!("window{turn}.f32"), std::slice::from_ref(last)),
+            Case::Long => unreachable!(),
+        };
+        reference::compare(&dir.join(file), actual, VOCAB, 1e-3);
+        ids = vec![reference::greedy(last)];
+    }
+    if matches!(case, Case::Long) {
+        reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
+    }
+    if matches!(case, Case::Text) {
+        let pos = decoder.position;
+        assert!(decoder.append(&[VOCAB as u32]).is_err());
+        assert!(decoder.append(&[]).is_err());
+        assert_eq!(decoder.position, pos);
+        decoder.reset().unwrap();
+        let row = decoder.append(&[200_000]).unwrap();
+        let bytes = std::fs::read(dir.join("text.f32")).unwrap();
+        assert_eq!(row.len(), VOCAB);
+        for (&x, &b) in row.iter().zip(bytes[..4 * VOCAB].as_chunks::<4>().0) {
+            assert!((x - f32::from_le_bytes(b)).abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn append_limits() {
+    assert!(Step::checked(0, 0).is_err());
+    assert!(Step::checked(0, WINDOW).is_ok());
+    assert!(Step::checked(1, WINDOW).is_err());
+    assert!(Step::checked(WINDOW, 2).is_err());
+    assert!(Step::checked(CONTEXT - 1, 1).is_ok());
+    assert!(Step::checked(CONTEXT, 1).is_err());
+    assert!(Step::checked(1, usize::MAX).is_err());
+}
+
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full"]
+fn short_prompt() {
+    let gpu = Device::new().unwrap();
+    reference::check_short_prompt(&|w, x| gpu.projection(w, x));
+}
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --window"]
+fn cached_window() {
+    let gpu = Device::new().unwrap();
+    reference::check_cached_window(&|w, x| gpu.projection(w, x));
+}
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full"]
+fn device_blocks() {
+    decoder(Case::Short, false);
+}
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --window"]
+fn device_window() {
+    decoder(Case::Repeated, false);
+}
+
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --text"]
+fn device_text() {
+    decoder(Case::Text, false);
+}
+
+fn long_id(pos: usize) -> usize {
+    (pos * 7919 + 17) % 100_000
+}
+
+#[test]
+#[ignore = "requires idle CUDA GPU, pinned GGUF and glimmer_reference.py --full --long"]
+fn device_long() {
+    decoder(Case::Long, false);
+}
+
+#[test]
+#[ignore = "requires 18 GiB free on idle CUDA GPU and glimmer_reference.py --full --long"]
+fn resident_long() {
+    decoder(Case::Long, true);
+}

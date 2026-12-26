@@ -1,56 +1,16 @@
 //! CPU numerical gate, not a serving executor. F32 activations and weights,
 //! widened dot products. Keep only one packed projection resident at a time.
-use super::{Checkpoint, H, gguf};
+#[cfg(test)]
+use super::unpack;
+use super::{Checkpoint, H};
 #[cfg(test)]
 use rayon::prelude::*;
-use ribn_core::dtype::fp16_to_f32;
+
 use std::path::Path;
 
 pub const IDS: [usize; 4] = [1, 42, 12345, 42];
 const D: usize = 128;
 type Rows = Vec<Vec<f32>>;
-
-pub fn embeddings(weights: &mut Checkpoint, ids: &[usize]) -> Rows {
-    use std::io::{Read, Seek, SeekFrom};
-    let start = weights.entries["token_embd.weight"].start;
-    let mut buf = vec![0; H / 256 * 144];
-    ids.iter()
-        .map(|id| {
-            assert!(*id < super::VOCAB);
-            weights
-                .file
-                .seek(SeekFrom::Start(start + (id * buf.len()) as u64))
-                .unwrap();
-            weights.file.read_exact(&mut buf).unwrap();
-            let mut x = vec![0.; H];
-            unpack(&buf, &mut x);
-            rms(&mut x, &vec![1.; H], 1e-5);
-            x
-        })
-        .collect()
-}
-
-fn unpack(bytes: &[u8], dst: &mut [f32]) {
-    assert_eq!(bytes.len() * 256, dst.len() * 144);
-    for (b, out) in bytes
-        .as_chunks::<144>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<256>().0)
-    {
-        let d = fp16_to_f32(u16::from_le_bytes([b[0], b[1]]));
-        let min = fp16_to_f32(u16::from_le_bytes([b[2], b[3]]));
-        for (g, group) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-            let (s, m) = gguf::scale_min(b, g);
-            let scale = d * f32::from(s);
-            let offset = min * f32::from(m);
-            for (i, x) in group.iter_mut().enumerate() {
-                let q = b[16 + g / 2 * 32 + i] >> (4 * (g % 2));
-                *x = scale * f32::from(q & 15) - offset;
-            }
-        }
-    }
-}
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
@@ -295,7 +255,15 @@ fn forward(
     extra: usize,
     reference: Option<&Path>,
 ) -> Rows {
-    let mut x = embeddings(&mut model.weights, ids);
+    let mut x = model
+        .weights
+        .embeddings(ids)
+        .unwrap()
+        .as_chunks::<H>()
+        .0
+        .iter()
+        .map(|row| row.to_vec())
+        .collect::<Rows>();
     for (layer, cache) in history.iter_mut().enumerate() {
         x = model.block(layer, x, cache, extra);
         if layer == 0

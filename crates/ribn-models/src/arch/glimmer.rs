@@ -1,6 +1,7 @@
 //! Muse Glimmer 1.5 30B text weights, Unsloth UD-Q4_K_XL revision
 //! 2dd5a0f81302c37277e463196ef0f0fe71d331ee. No drafter or vision tower.
 use super::gguf;
+use ribn_core::dtype::fp16_to_f32;
 use ribn_core::{Result, RibnError};
 use std::{
     fs::File,
@@ -92,6 +93,30 @@ impl Checkpoint {
         Ok((Self { file, entries }, header))
     }
 
+    /// Row-major, unit-weight RMS-normalized input for the text decoder.
+    pub fn embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        if ids.iter().any(|&id| id >= VOCAB) {
+            return Err(RibnError::InvalidArgument(
+                "invalid Glimmer token ID".into(),
+            ));
+        }
+        let start = self.entries["token_embd.weight"].start;
+        let mut buf = vec![0; H / 256 * 144];
+        let mut result = vec![0.; ids.len() * H];
+        for (&id, row) in ids.iter().zip(result.as_chunks_mut::<H>().0) {
+            self.file
+                .seek(SeekFrom::Start(start + (id * buf.len()) as u64))?;
+            self.file.read_exact(&mut buf)?;
+            unpack(&buf, row);
+            let sum = row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+            let scale = (sum as f32 / H as f32 + 1e-5).sqrt().recip();
+            for x in row {
+                *x *= scale;
+            }
+        }
+        Ok(result)
+    }
+
     /// Read one packed matrix or F32 norm without staging the full model.
     pub fn read_weight(&mut self, name: &str) -> Result<Vec<u8>> {
         let entry = self
@@ -102,6 +127,28 @@ impl Checkpoint {
         let mut data = vec![0; entry.bytes];
         self.file.read_exact(&mut data)?;
         Ok(data)
+    }
+}
+
+fn unpack(bytes: &[u8], dst: &mut [f32]) {
+    assert_eq!(bytes.len() * 256, dst.len() * 144);
+    for (b, out) in bytes
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<256>().0)
+    {
+        let d = fp16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        let min = fp16_to_f32(u16::from_le_bytes([b[2], b[3]]));
+        for (g, group) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let (s, m) = gguf::scale_min(b, g);
+            let scale = d * f32::from(s);
+            let offset = min * f32::from(m);
+            for (i, x) in group.iter_mut().enumerate() {
+                let q = b[16 + g / 2 * 32 + i] >> (4 * (g % 2));
+                *x = scale * f32::from(q & 15) - offset;
+            }
+        }
     }
 }
 
