@@ -389,6 +389,30 @@ A materially different backend, real collectives/sharding and disaggregated tran
 independent gates. External systems own fleet allocation. Do not make single-device use
 traverse serialization or distributed-worker layers.
 
+### Product acceptance
+
+After the first matched Glimmer baseline, test the same artifact through a
+real client. These checks complement the performance matrix; they don't
+block first-block parity or require a new frontend.
+
+- **Client compatibility:** Pin one unmodified coding client and its provider
+  configuration. Stream a tool call, return its result, repeat, then cancel
+  mid-stream and start another turn. Check call IDs, arguments, reasoning
+  boundaries, terminal events and token accounting. Run an ordinary text
+  conversation too. Report support by model and protocol, not route presence.
+- **First run:** From a clean supported host with a local checkpoint, follow
+  the public instructions through CLI generation and an SDK request. Record
+  setup time separately from load and first-token latency. Require no internal
+  tuning flags. Show resolved limits and test an actionable failure for a
+  missing shard or oversized request.
+- **Next model:** Record time to first correct output separately from time to
+  competitive serving. Check a compatible checkpoint without code changes and
+  explain any shared runtime changes a new architecture needs. Run the same
+  client checks for the capabilities claimed.
+- **Sustained service:** Repeat the mixed-load and cancellation cases across
+  warmup, steady load and drain. Verify bounded memory, queue recovery and
+  stable output quality. Report the run duration and failures.
+
 ### Conditional multi-replica placement
 
 This is **not** on the current serving, paging or single-device optimization
