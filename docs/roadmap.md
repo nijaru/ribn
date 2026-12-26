@@ -49,7 +49,10 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    [Matched Rust replay](../benchmarks/glimmer-serving.md#direct-chat-replay-and-cancellation)
    reproduces that delay without HTTP. Dropping queued and running Rust
    streams under contention restored both admission slots and all pages.
-   HTTP disconnects, sustained throughput, peak memory, multi-turn tool
+   [Loopback disconnects](../benchmarks/glimmer-serving.md#http-disconnects-and-sampled-vram)
+   passed three rounds. Sampled server VRAM reached 16,176 MiB in mixed
+   bursts and 16,528 MiB at 2,047+1. These single-lane observations do not
+   establish sustained throughput or multi-lane capacity. Multi-turn tool
    use and alternating cache reuse remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)

@@ -77,9 +77,8 @@ def case(count):
     }
 
 
-def measure(port, origin, offset, name):
-    spec = case(name == "count")
-    body = json.dumps(
+def payload(spec):
+    return json.dumps(
         {
             "model": "glimmer",
             "temperature": 0,
@@ -92,6 +91,11 @@ def measure(port, origin, offset, name):
             "stream_options": {"include_usage": True},
         }
     )
+
+
+def measure(port, origin, offset, name):
+    spec = case(name == "count")
+    body = payload(spec)
     with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
         sleep(max(0, origin + offset / 1000 - monotonic()))
         sent = monotonic()
@@ -161,26 +165,31 @@ def audit(rows):
     assert next(it, None) is None
 
 
+def bursts(port):
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for phase, repeat, group in schedule():
+            origin = monotonic() + 0.05
+            jobs = [
+                pool.submit(measure, port, origin, offset, name)
+                for offset, name in group
+            ]
+            yield phase, repeat, [job.result() for job in jobs]
+
+
+def server(output):
+    return serve(
+        "target/release/ribn",
+        os.environ["RIBN_GLIMMER_GGUF"],
+        "--max-requests",
+        "3",
+        stdout=output,
+    )
+
+
 def http():
-    rows = []
     with TemporaryFile() as output:
-        with (
-            serve(
-                "target/release/ribn",
-                os.environ["RIBN_GLIMMER_GGUF"],
-                "--max-requests",
-                "3",
-                stdout=output,
-            ) as (port, _),
-            ThreadPoolExecutor(max_workers=3) as pool,
-        ):
-            for _, _, group in schedule():
-                origin = monotonic() + 0.05
-                jobs = [
-                    pool.submit(measure, port, origin, offset, name)
-                    for offset, name in group
-                ]
-                rows.extend(job.result() for job in jobs)
+        with server(output) as (port, _):
+            rows = [row for _, _, group in bursts(port) for row in group]
         output.seek(0)
         return rows, json.load(output)
 

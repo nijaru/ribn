@@ -450,3 +450,63 @@ HTTP transport disconnects, stalled consumers or a cancellation latency SLO.
 
 Receipts: `benchmarks/results/qualification/glimmer-replay-b817dcd2/`
 (`http.jsonl`, `final.jsonl`).
+
+## HTTP disconnects and sampled VRAM
+
+Use the same resident RTX 4090 setup with a separate, instrumented
+[pressure run](glimmer_pressure.py). It owns the loopback server, needs
+Linux `stdbuf` and `nvidia-smi`, and does not supply comparison latencies.
+
+```sh
+cargo build --release --locked -p ribn-cli --features cuda,step-trace
+python3 benchmarks/glimmer_pressure.py > pressure.json
+```
+
+On 2026-12-26 at `a9b9b53b`, all 17 warmup, serial and mixed SSE
+requests passed the same answer, usage, timing-window and trace checks.
+Three additional rounds each opened a count stream, waited for its first
+visible digit and queued two digit requests. With one running and two
+waiting, a fourth received HTTP 503 for exhausted request slots.
+
+1. Shut down the queued client's socket after its assistant role frame.
+   Require one cancellation and one remaining waiter, then admit a replacement.
+2. Shut down the count socket. Require a second cancellation, then admit
+   another replacement while the other two requests remain live.
+3. Check all three surviving answers through usage, `[DONE]` and EOF.
+   Require five admissions, two cancellations, no waiting or running
+   requests, no pending frees and all arena pages free in each round.
+
+All nine survivors returned `7` with 160 + 53 tokens. All 3,329 pages
+returned each time. In the drained trace no abandoned queued request
+reached the runner. Each interrupted count ran 227 of 278 steps. The
+last runner call ended at most 18.3, 19.3 and 16.5 ms after shutdown
+respectively (100 ms regression limit). This conservative bound subtracts
+the client's role-receipt-to-shutdown interval from the final runner end
+relative to submission, allowing for trace rounding. The role is received
+after submission. This bounds runner work, not the time to release every
+resource or the latency of arbitrary network failures.
+
+Sample server PID memory at a requested 10 ms interval from readiness
+through post-request idle. Use the sample timestamps, require one GPU,
+coverage across the phase boundaries and gaps no larger than 50 ms.
+The 98 s run had 9,591 in-phase samples and a maximum gap of 11 ms.
+
+| Phase | Highest sampled process MiB |
+| --- | ---: |
+| Ready | 14,862 |
+| Serial digit | 15,568 |
+| Serial count | 16,176 |
+| Mixed bursts | 16,176 |
+| Disconnect rounds | 16,176 |
+| 2,047 prompt + 1 generated | 16,528 |
+| Final idle | 14,896 |
+
+All three mixed bursts and all three disconnect rounds ended at 14,864
+MiB. The final full-context probe uses the serial counting task with
+1,879 padding tokens and the local date; require length finish and one
+generated token, not a visible answer. These are sampled process maxima,
+not exact allocation peaks. Short spikes may be missed. This run excludes
+loading and teardown and does not establish sustained capacity, multi-lane
+headroom or a lower automatic placement threshold.
+
+Receipts: `benchmarks/results/qualification/glimmer-pressure-a9b9b53b/final.json`.
