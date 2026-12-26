@@ -125,7 +125,9 @@ impl Device {
             .module
             .load_function("glimmer_q4k")
             .map_err(cuda_error)?;
-        // SAFETY: one warp per output dot over complete 256-element blocks.
+        // SAFETY: eight warps per output dot over complete 256-element blocks.
+        // Device allocations are aligned; 144-byte blocks and their 16-byte
+        // headers preserve u32 alignment, and input groups span 32 floats.
         unsafe {
             self.stream
                 .launch_builder(&kernel)
@@ -133,7 +135,7 @@ impl Device {
                 .arg(x)
                 .arg(&mut y)
                 .arg(&(blocks as u32))
-                .launch(grid(cols, rows, 32))
+                .launch(grid(cols, rows, 256))
                 .map_err(cuda_error)?;
         }
         Ok(y)

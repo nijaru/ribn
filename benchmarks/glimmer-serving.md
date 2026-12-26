@@ -201,6 +201,39 @@ These are single-lane results, not a claim about other GPUs, quality
 parity or the optimal crossover. Raw receipts and capture:
 `benchmarks/results/qualification/glimmer-split-c80c2c09/`.
 
+## Packed decode
+
+On 2026-12-26 compare `7446be1b` with an eight-warp Q4_K dot on the same
+RTX 4090. A warp reads 128 packed bytes per block, four adjacent bytes
+per lane. Each lane consumes two groups of four F32 activations. The
+eight partial sums change the reduction order; see the
+[common-history and oracle gates](glimmer-reference.md#common-history-decode-replay).
+This affects all single-token projections, the vocabulary head, short
+prompts below 32 rows and streamed execution. It does not change the
+resident SGEMM or split GEMM dispatch thresholds.
+
+| Chat median, three repeats | One warp | Eight warps |
+| --- | ---: | ---: |
+| 168 + 1, ms | 417.3 | 416.8 |
+| 552 + 1, ms | 801.4 | 803.3 |
+| 1064 + 1, ms | 1383.9 | 1383.9 |
+| 168 + 129, ms | 5667.0 | 3275.9 |
+| Incremental decode, tokens/s | 24.38 [24.37–24.38] | 44.75 [44.72–44.77] |
+
+All timed requests hit their caps. Both checks returned `7` after 53
+generated tokens. For raw one-token completions using the long fixture
+prefixes, cycle through 1/6/16/31/32 prompt tokens once to warm and three
+times to measure. Median milliseconds went from 40.7/135.6/334.4/648.7/270.6
+to 22.3/80.9/203.1/384.2/270.1. The jump at 32 still favors SGEMM.
+
+CUPTI, mean of the two teacher-forced continuations after the 2048-row
+prefill: first RMS norm through vocabulary head fell from 48.70 to
+30.17 ms. The 417 packed projections fell from 35.42 to 16.83 ms,
+including FFN gate/up/down from 26.00 to 12.76 ms. The test also reads
+back KV between steps to check overwrites; those copies are outside
+these spans. These long-context device spans are not HTTP throughput.
+Raw receipts: `benchmarks/results/qualification/glimmer-dot-7446be1b/`.
+
 ## Reproduce
 
 Use the pinned local weights. Run each server separately and wait for

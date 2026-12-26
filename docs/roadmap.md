@@ -34,9 +34,10 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    1,064+1 from 22.14 s to 1.73 s on RTX 4090; ordinary NInfer took 150 ms.
    Four-head attention cut 1.74 s to 1.61 s. Split FP16 projections from
    512 rows cut 1.61 s to 1.38 s in a second matched Ribn sweep. GEMMs still
-   take 75% of the long prefill trace. Preserve the long numerical gate and
-   repeat the endpoint sweep, including the 128-interval decode control. Different artifacts do not establish
-   quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
+   take 75% of the long prefill trace. [Eight-warp packed dots](../benchmarks/glimmer-serving.md#packed-decode)
+   raised incremental decode from 24.38 to 44.75 tokens/s. Preserve the long
+   numerical gate, common-history replay and endpoint sweep, including the
+   128-interval decode control. Different artifacts do not establish quality parity. Multi-turn tool use, alternating cache reuse, queued TTFT,
    stream pauses, sustained throughput and peak memory remain open.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)

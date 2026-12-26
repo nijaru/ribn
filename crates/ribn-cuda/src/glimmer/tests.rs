@@ -194,6 +194,81 @@ fn check_split_boundary(decoder: &mut Decoder) {
     }
 }
 
+// Capture and replay are separate ignored tests: a verification run must
+// never silently create or overwrite its own reference.
+#[test]
+#[ignore = "requires a trusted CUDA build and a new RIBN_GLIMMER_REPLAY path"]
+fn capture_decode() {
+    use std::io::{BufWriter, Write};
+    let file = std::fs::File::create_new(std::env::var_os("RIBN_GLIMMER_REPLAY").unwrap()).unwrap();
+    let mut writer = BufWriter::new(file);
+    decode_history(|_, row| {
+        for value in row {
+            writer.write_all(&value.to_le_bytes()).unwrap();
+        }
+        reference::greedy(row)
+    });
+    writer.flush().unwrap();
+}
+
+#[test]
+#[ignore = "requires resident CUDA and RIBN_GLIMMER_REPLAY captured by the baseline"]
+fn replay_decode() {
+    use std::io::{BufReader, Read};
+    let file = std::fs::File::open(std::env::var_os("RIBN_GLIMMER_REPLAY").unwrap()).unwrap();
+    let mut reader = BufReader::new(file);
+    let mut bytes = vec![0; VOCAB * 4];
+    let mut worst = 0.0_f32;
+    decode_history(|step, row| {
+        reader.read_exact(&mut bytes).unwrap();
+        let expected: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
+            .collect();
+        assert!(expected.iter().all(|v| v.is_finite()));
+        for (a, b) in row.iter().zip(&expected) {
+            worst = worst.max((a - b).abs());
+        }
+        assert!(worst < 1e-3, "step {step}: max abs {worst:e}");
+        let next = reference::greedy(&expected);
+        assert_eq!(reference::greedy(row), next, "step {step}");
+        next
+    });
+    assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+    eprintln!("129 rows: max abs {worst:e}");
+}
+
+fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
+    use ribn_core::text::TokenChat;
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
+    // Same fixed-date, zero-padding case as the model's prompt digest test.
+    let prompt = vocab
+        .prepare(
+            &[
+                ("system", "Current date: 2026-12-25."),
+                (
+                    "user",
+                    "Write every integer from 1 through 200 in order, separated by commas.",
+                ),
+            ],
+            Some("low"),
+        )
+        .unwrap();
+    assert_eq!(prompt.ids.len(), 168);
+    let mut decoder = Decoder::new(weights, Placement::Resident).unwrap();
+    assert!(decoder.gpu.blas.is_some());
+    let mut ids = prompt.ids;
+    for step in 0..=128 {
+        let row = decoder.append(&ids).unwrap();
+        assert_eq!(row.len(), VOCAB);
+        assert!(row.iter().all(|v| v.is_finite()));
+        ids = vec![next(step, &row) as u32];
+    }
+}
+
 #[test]
 fn append_limits() {
     assert!(Step::checked(0, 0).is_err());

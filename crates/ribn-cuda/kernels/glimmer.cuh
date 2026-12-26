@@ -1,15 +1,21 @@
-// One lane decodes the same eight elements for both projection paths.
+// Eight 32-value groups share a 12-byte scale/minimum header.
+static __device__ __forceinline__ float2 glimmer_factors(const unsigned char *b,
+                                                         unsigned g, float d, float m) {
+    const int scale = g < 4 ? b[4+g] & 63 : (b[8+g] & 15) | ((b[g] >> 6) << 4);
+    const int min_q = g < 4 ? b[8+g] & 63 : (b[8+g] >> 4) | ((b[4+g] >> 6) << 4);
+    return make_float2(d * scale, m * min_q);
+}
+
+// One lane decodes the same eight elements for both expansion paths.
 static __device__ __forceinline__ void glimmer_unpack(const unsigned char *b,
                                                        unsigned lane, float *values) {
     const float d = __half2float(__ushort_as_half(b[0] | (b[1] << 8)));
     const float m = __half2float(__ushort_as_half(b[2] | (b[3] << 8)));
     #pragma unroll
     for (unsigned g = 0; g < 8; ++g) {
-        const int scale = g < 4 ? b[4+g] & 63 : (b[8+g] & 15) | ((b[g] >> 6) << 4);
-        const int min_q = g < 4 ? b[8+g] & 63 : (b[8+g] >> 4) | ((b[4+g] >> 6) << 4);
+        const float2 f = glimmer_factors(b, g, d, m);
         const int q = (b[16 + (g/2)*32 + lane] >> (4*(g%2))) & 15;
-        const float w = (d * scale) * q - m * min_q;
-        values[g] = w;
+        values[g] = f.x * q - f.y;
     }
 }
 
@@ -54,25 +60,45 @@ extern "C" __global__ void glimmer_split_input(const float *input, half *out, un
     glimmer_split(input[i] * (1.f / 32.f), out[width], out[0]);
 }
 
-// A warp computes one (token, output) dot.
+// Eight warps share an output dot. A warp reads one block's 128 payload
+// bytes in one pass. Each lane owns four adjacent bytes, hence two float4
+// activation vectors (low and high nibbles belong to neighboring groups).
 extern "C" __global__ void glimmer_q4k(const unsigned char *weights,
                                        const float *input, float *output,
                                        unsigned blocks) {
-    const unsigned lane = threadIdx.x;
+    __shared__ float partial[8];
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     weights += size_t(blockIdx.x) * blocks * 144;
     input += blockIdx.y * blocks * 256;
     float sum = 0.f;
-    for (unsigned i = 0; i < blocks; ++i) {
+    #pragma unroll 2
+    for (unsigned i = warp; i < blocks; i += 8) {
         const unsigned char *b = weights + i * 144;
-        float values[8];
-        glimmer_unpack(b, lane, values);
+        const float d = __half2float(__ushort_as_half(b[0] | (b[1] << 8)));
+        const float m = __half2float(__ushort_as_half(b[2] | (b[3] << 8)));
+        const unsigned bytes = reinterpret_cast<const unsigned *>(b + 16)[lane];
         #pragma unroll
-        for (unsigned g = 0; g < 8; ++g)
-            sum = fmaf(values[g], input[i*256 + g*32 + lane], sum);
+        for (unsigned h = 0; h < 2; ++h) {
+            const unsigned g = (lane / 8) * 2 + h;
+            const float2 f = glimmer_factors(b, g, d, m);
+            const float4 x = reinterpret_cast<const float4 *>(input + i*256 + g*32)[lane % 8];
+            const unsigned q = bytes >> (4 * h);
+            sum = fmaf(f.x * (q & 15) - f.y, x.x, sum);
+            sum = fmaf(f.x * ((q >> 8) & 15) - f.y, x.y, sum);
+            sum = fmaf(f.x * ((q >> 16) & 15) - f.y, x.z, sum);
+            sum = fmaf(f.x * ((q >> 24) & 15) - f.y, x.w, sum);
+        }
     }
     for (int delta = 16; delta; delta >>= 1)
         sum += __shfl_down_sync(0xffffffff, sum, delta);
-    if (!lane) output[blockIdx.y * gridDim.x + blockIdx.x] = sum;
+    if (!lane) partial[warp] = sum;
+    __syncthreads();
+    if (!threadIdx.x) {
+        float result = 0.f;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) result += partial[i];
+        output[blockIdx.y * gridDim.x + blockIdx.x] = result;
+    }
 }
 
 // Adjacent rotary pairs. Position is absolute even when the KV slot wraps.

@@ -62,18 +62,19 @@ With the same environment and oracle files, run on an idle Linux CUDA device:
 
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
-  -- --ignored --skip long --skip device_text --test-threads=1 --nocapture
+  -- --ignored --skip long --skip device_text --skip resident_reload \
+  --skip capture_decode --skip replay_decode --test-threads=1 --nocapture
 ```
 
 The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer/tests.rs) (`short_prompt`
 and `cached_window`) stream one packed matrix
-at a time. A warp computes one output dot directly from GGUF Q4_K blocks
+at a time. Eight warps compute one output dot directly from GGUF Q4_K blocks
 and F32 inputs. All eight projections per layer and the vocabulary projection
 run on the GPU. Embeddings, norms, rotary transforms, attention, cache, gating,
 residuals, logit scaling and greedy selection remain on the host.
 
-On RTX 4090, maximum absolute errors (rounded up) were `4.77e-6` for the first
-block, `2.01e-5` for short logits and `1.03e-4` for the three window rows.
+On RTX 4090, maximum absolute errors (rounded up) were `2.87e-6` for the first
+block, `1.19e-5` for short logits and `1.06e-4` for the three window rows.
 All greedy IDs matched. This verifies the packed projection arithmetic, not
 resident weights, device attention or end-to-end inference speed.
 
@@ -87,8 +88,8 @@ after each append: only slots 0 then 1 change in the 39 local layers;
 only slots 2,048 then 2,049 change in the 13 full-attention layers.
 RoPE uses absolute positions even when local slots wrap.
 
-On RTX 4090, maximum absolute errors (rounded up) were `6.20e-6` for the first
-block, `1.39e-5` for short logits and `1.11e-4` across the three window rows.
+On RTX 4090, maximum absolute errors (rounded up) were `2.87e-6` for the first
+block, `1.01e-5` for short logits and `1.06e-4` across the three window rows.
 All greedy IDs matched. These tests exercise the repeated-prefix shortcut
 and two physical overwrites, not general prefill, resident-weight performance
 or an engine integration.
@@ -117,12 +118,12 @@ where llama.cpp recognizes a whole control piece despite `--no-parse-special`.
 For `The capital of France is` (no trailing newline), llama.cpp returned
 `[200000, 954, 7963, 323, 11698, 373]`. NumPy uses these fixed IDs; the CUDA
 test encodes the string through Ribn. All six greedy IDs matched and the
-maximum absolute logit error was below `8.83e-6` on RTX 4090.
+maximum absolute logit error was below `5.73e-6` on RTX 4090.
 
 The [CUDA decoder](../crates/ribn-cuda/src/glimmer.rs) then appends its own
 greedy choices while NumPy recomputes each complete prefix independently.
 The last prompt row and two decode rows selected `13796`, `26`, `589`;
-the decode rows had maximum absolute errors below `7.04e-6` and `8.35e-6`.
+the decode rows had maximum absolute errors below `4.92e-6` and `6.38e-6`.
 The same test rejects empty and out-of-vocabulary appends without advancing,
 resets the lane and rechecks BOS logits. This qualifies one streamed lane,
 not CLI or HTTP routing.
@@ -196,10 +197,36 @@ cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer::tests:
 ```
 
 With [four-head attention](glimmer-serving.md#four-head-attention) on RTX 4090
-the maximum absolute errors were `7.40e-5`, `8.02e-5` and `1.20e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
+the maximum absolute errors were `7.66e-5`, `7.73e-5` and `1.25e-4` (rounded up), below `1e-3`. Greedy IDs and slot checks passed.
 The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
+
+## Common-history decode replay
+
+For packed kernel changes, compare the 168-token fixed-date chat fixture
+(2026-12-25) and 128 greedy continuations with a trusted resident CUDA build.
+Use the same test source in both builds. For the first comparison, overlay
+`crates/ribn-cuda/src/glimmer/tests.rs` on `7446be1b` in a disposable
+baseline checkout. Use separate build directories and the same absolute
+path to a **new** file under an ignored results directory.
+
+```sh
+export RIBN_GLIMMER_REPLAY=/absolute/path/to/new-baseline.f32
+# Baseline checkout only, with the pinned RIBN_GLIMMER_GGUF:
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::capture_decode -- --ignored --exact --nocapture
+# Candidate checkout:
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::replay_decode -- --ignored --exact --nocapture
+```
+
+Capture writes 129 rows of 202,048 little-endian F32 logits. Replay
+checks finite values, maximum absolute difference below 1e-3 and greedy
+agreement on every row, feeding back the baseline choice. The
+[eight-warp kernel](glimmer-serving.md#packed-decode) matched all choices
+with worst error 2.021e-5. This verifies a real decode history against the
+previous implementation, not an independent oracle or output quality.
 
 ## Resident execution
 
@@ -208,11 +235,11 @@ With at least 18 GiB free on RTX 4090, substitute
 decoder and output tensors are resident before prefill and after each step.
 Embedding lookup remains on the host. The resident gate requires cuBLAS
 to exercise [split prefill](glimmer-serving.md#split-fp16-prefill).
-Maximum absolute errors at positions 2047–2049 were 1.48e-4, 1.05e-4 and
-1.51e-4 (rounded up). Greedy IDs and physical slot checks passed. The
+Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.01e-4 and
+1.50e-4 (rounded up). Greedy IDs and physical slot checks passed. The
 same decoder resets and compares the first 512 and 513 IDs processed in
 one append against 511 rows of F32 SGEMM followed by packed single-token
-appends. All logits agreed within 1.08e-4 and 7.44e-5 respectively and
+appends. All logits agreed within 1.07e-4 and 7.01e-5 respectively and
 greedy IDs matched. This boundary check supplements the long independent
 oracle. Without a loadable cuBLAS library, resident serving retains
 packed projections.
