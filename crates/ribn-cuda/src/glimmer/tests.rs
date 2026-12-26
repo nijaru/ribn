@@ -156,6 +156,16 @@ fn decoder(case: Case, resident: bool) {
 }
 
 #[test]
+#[ignore = "requires 18 GiB free on idle CUDA GPU and the pinned GGUF"]
+fn resident_reload() {
+    for _ in 0..2 {
+        let (weights, _) = input(Case::Long);
+        let decoder = Decoder::load(weights, None).unwrap();
+        assert_eq!(decoder.retained.tensors.len(), 730);
+    }
+}
+
+#[test]
 fn append_limits() {
     assert!(Step::checked(0, 0).is_err());
     assert!(Step::checked(0, WINDOW).is_ok());

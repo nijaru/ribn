@@ -97,7 +97,9 @@ the same request ID, exact next position and complete ordered grant.
 Position zero resets the visible history, not the physical allocation.
 The runner synchronizes before returning logits for host sampling.
 Weights and temporary device allocations are outside the KV grant.
-At startup the runner checks free device memory once before allocating KV.
+At startup the runner synchronizes its default stream before checking free
+device memory once, so a prior decoder's stream-ordered frees can retire
+before placement selection and KV allocation.
 With at least 18 GiB free it loads all decoder and output weights; otherwise
 it loads only layer zero and stages other weights on demand. The stream
 synchronizes before readiness. This threshold is not a memory reservation:

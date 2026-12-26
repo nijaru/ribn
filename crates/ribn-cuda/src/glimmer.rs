@@ -343,6 +343,9 @@ impl Decoder {
 
     fn load(mut source: Checkpoint, requested: Option<Placement>) -> Result<Self> {
         let mut gpu = Device::new()?;
+        // A previous decoder's CudaSlice drops enqueue frees on this stream.
+        // Let the pool release them before selecting placement on reload.
+        gpu.stream.synchronize().map_err(cuda_error)?;
         let fits = gpu.stream.context().mem_get_info().map_err(cuda_error)?.0 >= 18 << 30;
         let placement = requested.unwrap_or(if fits {
             Placement::Resident
