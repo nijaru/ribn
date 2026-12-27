@@ -855,3 +855,51 @@ Keep one lane: even the smallest mixed tile delayed the active answer.
 Two-lane cancellation, memory and sustained load remain unqualified.
 
 Local receipts: `benchmarks/results/qualification/glimmer-packed-e814aa78/`.
+
+## Positive greedy selection
+
+Compare `9eb7b855` with the same projection and readback on RTX 4090.
+Validate all 202,048 raw scores before advancing decoder position.
+For unmasked pure greedy sampling without logprobs, evaluate the model's
+F32 scale and tanh only on positive inputs. A strictly positive result
+beats every nonpositive input. Compare **transformed** values in token
+order, retaining the first on ties: the raw maximum alone is insufficient
+because the softcap can round distinct values to the same score.
+If no transformed score is positive, including underflow to zero, run the
+full sampler. Stochastic sampling, logprob reports and the public decoder
+still use complete transformed rows. The saving depends on the fraction
+of positive scores, not just vocabulary size.
+
+Run `glimmer_serving.py ribn --long-decode` against fresh servers,
+candidate then baseline, three measured rounds. Median incremental
+decode after 168 tokens rose from 50.28 to 51.79 tokens/s; after 1,800,
+48.46 to 49.83. The 1,064+1 control was 1,345 ms for both. A preliminary
+baseline-first sweep gave 50.14 → 51.77 and 48.30 → 49.78. A separate
+four-worker CPU reduction over all scores gave just 50.36 and 48.58;
+no worker pool added. All nine Glimmer device gates passed, including
+full-logit replay with worst error 3.96e-5. All three HTTP disconnect
+rounds recovered the slots and pages.
+
+### Joint attention probe (not promoted)
+
+In the disposable +1 runner, combine the two one-row KV appends and
+write attention directly into adjacent rows. Keep independent positions
+and cache pointers. Long lanes use eight splits, short lanes one
+unsplit block per head. The comparison includes eliminating per-layer
+allocation, zeroing and two copies for concatenation. Before changing
+selection, toggle joint execution in alternating order on the same
+histories, overwriting the same slots. Synchronized two-output calls
+at positions 1,064/64 took 22.00 → 21.21 ms and at 2,047/2,047 took
+23.14 → 21.85 ms (nine measured pairs). Both rows matched bitwise
+across seven position pairs. These are not advancing-sequence timings.
+
+With positive greedy selection on both builds, repeat `--overlap`
+(joint +1 then one lane). Three-round median burst span fell from
+9.55 to 8.29 s and early peer first text from 7.68 to 5.14 s. Count
+first text still slipped from 5.70 to 5.80 s. Late-only worst visible
+gap was 20.0 → 20.5 ms, with only 26 of 160 peer prompt rows shared
+at the median. This comparison does not isolate the joint kernel.
+Keep one lane. The combined probe has not passed varied arrivals,
+two-lane cancellation, memory or sustained-load gates.
+
+Local receipts: `benchmarks/results/qualification/glimmer-tail-9eb7b855/`.

@@ -81,6 +81,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    decode. The paired probe cut burst span 11% and kept late-only gaps
    near 22 ms, but active first text still regressed across all six pair
    controls. Keep one lane and target the remaining active-step overhead.
+10. [Positive greedy selection](../benchmarks/glimmer-serving.md#positive-greedy-selection)
+    reached 51.79/49.83 tokens/s short/long without changing the full
+    logit contract. A joint attention probe shortened the burst by 13%
+    but delayed active first text by 105 ms. Before widening, compare
+    against the faster solo baseline across arrival and lifecycle gates.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

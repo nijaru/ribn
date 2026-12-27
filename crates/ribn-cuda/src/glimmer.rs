@@ -14,7 +14,7 @@ use cudarc::driver::{
     LaunchConfig, PushKernelArg,
 };
 use ribn_core::{Result, RibnError};
-use ribn_models::arch::glimmer::Checkpoint;
+use ribn_models::arch::glimmer::{Checkpoint, OutputRow};
 use std::{collections::BTreeMap, sync::Arc};
 
 fn cuda_error(err: DriverError) -> RibnError {
@@ -583,14 +583,18 @@ impl Decoder {
     /// Return last-token logits. Once the local window is full, append one
     /// token per call so a later query never evicts an earlier query's keys.
     pub fn append(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.append_raw(ids).map(OutputRow::into_logits)
+    }
+
+    fn append_raw(&mut self, ids: &[u32]) -> Result<OutputRow> {
         let base = self.position.ok_or_else(failed)?;
         let step = Step::checked(base, ids.len())?;
         let ids: Vec<_> = ids.iter().map(|&id| id as usize).collect();
-        let mut rows = self.forward(step, &ids, false)?;
+        let mut rows = self.forward_raw(step, &ids, false)?;
         rows.pop().ok_or_else(failed)
     }
 
-    fn forward(&mut self, step: Step, ids: &[usize], all: bool) -> Result<Vec<Vec<f32>>> {
+    fn forward_raw(&mut self, step: Step, ids: &[usize], all: bool) -> Result<Vec<OutputRow>> {
         let input = self.source.embeddings(ids)?;
         self.position = None;
         let gpu = &self.gpu;
@@ -614,13 +618,12 @@ impl Decoder {
         let mut output = |name: &str| self.retained.get(gpu, &mut self.source, name);
         let normalized = gpu.norm(&x, &*output("output_norm.weight")?, 1e-5)?;
         let logits = gpu.project(&*output("output.weight")?, &normalized, H)?;
-        let mut rows = gpu.read(&logits, VOCAB)?;
-        for val in rows.iter_mut().flatten() {
-            if !val.is_finite() {
-                return Err(RibnError::Execution("non-finite Glimmer logit".into()));
-            }
-            *val = 20. * (*val * 0.196_116_13 / 20.).tanh();
-        }
+        // Validate before committing the append, even for scores that cannot win.
+        let rows = gpu
+            .read(&logits, VOCAB)?
+            .into_iter()
+            .map(OutputRow::checked)
+            .collect::<Result<_>>()?;
         self.position = Some(step.base + step.extra + step.rows);
         Ok(rows)
     }

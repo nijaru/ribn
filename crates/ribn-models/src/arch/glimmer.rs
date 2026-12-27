@@ -23,6 +23,51 @@ const H: usize = 6656;
 const FF: usize = 19968;
 const VOCAB: usize = 202_048;
 
+fn softcap(raw: f32) -> f32 {
+    20. * (raw * 0.196_116_13 / 20.).tanh()
+}
+
+/// A complete, finite vocabulary projection before scaling and softcapping.
+pub struct OutputRow(Vec<f32>);
+
+impl OutputRow {
+    pub fn checked(raw: Vec<f32>) -> Result<Self> {
+        if raw.len() != VOCAB || raw.iter().any(|x| !x.is_finite()) {
+            return Err(RibnError::Execution("invalid Glimmer output row".into()));
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub fn into_logits(mut self) -> Vec<f32> {
+        for x in &mut self.0 {
+            *x = softcap(*x);
+        }
+        self.0
+    }
+
+    /// Find a strictly positive greedy winner in a validated, unmasked raw row.
+    /// Positive scaling and tanh cannot turn nonpositive inputs positive. Still
+    /// compare the transformed scores: rounding and saturation can create ties.
+    /// If every result is nonpositive (including underflow to zero), the caller
+    /// must sample the full transformed row.
+    #[must_use]
+    pub fn positive_greedy(&self) -> Option<u32> {
+        let mut winner = None;
+        let mut best = 0.;
+        for (id, &value) in self.0.iter().enumerate() {
+            if value > 0. {
+                let score = softcap(value);
+                if score > best {
+                    best = score;
+                    winner = Some(id as u32);
+                }
+            }
+        }
+        winner
+    }
+}
+
 pub struct Checkpoint {
     file: File,
     entries: std::collections::BTreeMap<String, gguf::Entry>,
@@ -198,6 +243,45 @@ pub mod reference;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn positive_winner_preserves_softcap_ties_and_fallback() {
+        for (prefix, expected) in [
+            ([0., -0., f32::from_bits(1)], None),
+            ([-5., -1., -2.], None),
+            ([1., 3., 3.], Some(1)),
+            ([1., 10_000., f32::MAX], Some(1)),
+        ] {
+            let mut raw = vec![-10.; VOCAB];
+            raw[..3].copy_from_slice(&prefix);
+            let row = OutputRow::checked(raw).unwrap();
+            let winner = row.positive_greedy();
+            assert_eq!(winner, expected);
+            let logits = row.into_logits();
+            let full = ribn_core::sample_from_logits(
+                &logits,
+                None,
+                None,
+                &ribn_core::SamplingParams::default(),
+                0.,
+            );
+            if let Some(id) = winner {
+                assert_eq!(Some(id), full);
+            } else {
+                assert!(logits.iter().all(|&x| x <= 0.));
+            }
+        }
+    }
+
+    #[test]
+    fn validation_includes_nonwinning_scores() {
+        assert!(OutputRow::checked(vec![1.; VOCAB - 1]).is_err());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut row = vec![1.; VOCAB];
+            row[VOCAB - 1] = bad;
+            assert!(OutputRow::checked(row).is_err());
+        }
+    }
+
     #[test]
     fn rejects_unknown_header() {
         assert!(gguf::directory(&[0; 24], DIGEST, 13_080_029, SIZE).is_err());

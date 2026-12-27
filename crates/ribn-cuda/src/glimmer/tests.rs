@@ -2,6 +2,16 @@ use super::*;
 use ribn_models::arch::glimmer::reference;
 use std::path::PathBuf;
 
+impl Decoder {
+    fn test_rows(&mut self, step: Step, ids: &[usize], all: bool) -> Vec<Vec<f32>> {
+        self.forward_raw(step, ids, all)
+            .unwrap()
+            .into_iter()
+            .map(OutputRow::into_logits)
+            .collect()
+    }
+}
+
 impl Device {
     fn projection(&self, packed: &[u8], rows: &[Vec<f32>]) -> Vec<Vec<f32>> {
         let width = rows[0].len();
@@ -95,9 +105,7 @@ fn decoder(case: Case, resident: bool) {
             if matches!(case, Case::Short) {
                 decoder.first_block = Some(Vec::new());
             }
-            decoder
-                .forward(step, &ids, !matches!(case, Case::Repeated))
-                .unwrap()
+            decoder.test_rows(step, &ids, !matches!(case, Case::Repeated))
         } else {
             vec![
                 decoder
@@ -329,7 +337,12 @@ fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
     assert!(decoder.gpu.blas.is_some());
     let mut ids = prompt.ids;
     for step in 0..=128 {
-        let row = decoder.append(&ids).unwrap();
+        let raw = decoder.append_raw(&ids).unwrap();
+        let winner = raw.positive_greedy();
+        let row = raw.into_logits();
+        if let Some(id) = winner {
+            assert_eq!(id as usize, reference::greedy(&row));
+        }
         assert_eq!(row.len(), VOCAB);
         assert!(row.iter().all(|v| v.is_finite()));
         ids = vec![next(step, &row) as u32];
