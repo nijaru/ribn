@@ -1027,3 +1027,82 @@ decode, pressure or memory qualification. Before reusing the probe, handle
 nonfinite groups and subnormal scales explicitly; the prototype assumes
 normal finite inputs or zero groups. Local code, stage timings and receipts:
 `benchmarks/results/qualification/glimmer-int8-38f934ed/`.
+
+## DFlash width and rejection
+
+The pinned Unsloth revision also contains
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (1,883,987,232 bytes, SHA-256
+`06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9`).
+Its 81 tensors describe a separate five-layer noncausal assistant, not
+a target MTP head. Read the five 6,656-wide residuals **entering** layers
+2, 14, 26, 38 and 50 in metadata order; the
+[converter](https://github.com/ggml-org/llama.cpp/blob/6a72ead/conversion/muse_glimmer.py)
+already added one to the output indices. The Q4_K FC projects 33,280
+to 6,656. Assistant attention has 32 query and eight KV heads of width
+128, with a 2,048 sliding window throughout. The sidecar includes
+two-tap convolutions (groups of 16) and a rank-256 top-16 selector.
+The trained block has 16 rows, anchor plus masks (ID 201818). A shorter
+noncausal block can change every proposal; measure it directly.
+
+### Same-artifact external control
+
+On RTX 4090 use llama.cpp `6a72ead`, a fresh process per K, the same
+UD-Q4_K_XL target, and no vision projector. For K=0 omit the last line
+of the server command. Stop each server before starting the next.
+
+```sh
+llama-server -m "$RIBN_GLIMMER_GGUF" --host 127.0.0.1 --port 8091 \
+  -ngl 999 -fa on -np 1 -c 2048 --alias glimmer --jinja --no-warmup --log-disable \
+  --model-draft "$DRAFT" --spec-type draft-dflash2 --spec-draft-n-max "$K" -ngld 999
+python3 benchmarks/glimmer_dflash.py --port 8091 --proposals "$K"
+```
+
+One count warmup, then one greedy request per task capped at 129,
+no prompt reuse, K=0/1/2/3/7/15 in order. Prompt lengths 168/174/180/651.
+Each cell is incremental tokens/s (128 divided by server predicted
+seconds), then accepted drafts / attempted drafts. All hit the cap.
+This measures generation including hidden tokens, not visible answers,
+task accuracy, identical continuations or Ribn throughput.
+
+| K | Count | Code | Chat | Invoice lookup |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 55.4 | 55.4 | 55.4 | 55.1 |
+| 1 | 87.7 · 62/65 | 76.6 · 52/75 | 75.2 · 51/76 | 83.5 · 59/68 |
+| 2 | 122.1 · 82/91 | 98.0 · 70/115 | 98.0 · 70/115 | 120.0 · 81/93 |
+| 3 | 148.9 · 92/107 | 102.7 · 75/159 | 98.6 · 73/160 | 140.4 · 90/113 |
+| 7 | 241.6 · 107/146 | 115.5 · 82/312 | 108.3 · 79/332 | 206.2 · 103/174 |
+| 15 | 327.4 · 114/209 | 117.2 · 87/577 | 96.5 · 78/717 | 202.1 · 105/328 |
+
+An earlier reverse sweep at K=15/7/3/0 reproduced the acceptance counts.
+These are four diagnostic prompts, not a held-out distribution.
+
+### Ribn target control
+
+Cached blocks up to 16 rows starting with at least 127 prior tokens now
+use the same eight-way attention reduction as singleton decode for each
+query. The merge flattens row and head. At width 16 the partial buffer
+is 2,129,920 bytes. Repeating [cached verification](#cached-target-verification)
+gave 19.19/19.72/25.17/46.60/89.97 ms at widths 1/2/4/8/16, including
+all-row readback but not token decisions.
+
+Run `glimmer::tests::verify_rejected_suffixes` with the same CUDA test
+command and pinned target; no replay file needed. Force the first wrong
+proposal at every depth and full acceptance at widths 4/8/16, starting
+at positions 127/168/1896. Keep the anchor and matched inputs, leaving
+the correction or bonus unprocessed. The test resets the logical position
+only after successful verification. Causal reads exclude stale suffixes
+and subsequent writes replace them before use. Reject the last proposal
+again and recover with a singleton, including at slot 2047. All retained
+vocabulary logits matched separate sequential execution bit for bit.
+This excludes wrapping, crossing the split threshold, assistant state,
+scheduler settlement, cancellation and output delivery. Rewind is test-only.
+
+**Start at K=3.** As a budget estimate only, assume one target token per
+round plus accepted drafts. Chat gives roughly 128/(128−73) = 2.33 tokens
+per round. To reach 1.5× at 19.19 ms/token, the four-row target leaves
+about 4.6 ms per round for everything else. Code leaves 5.7 ms. At K=7,
+the eight-row target alone exceeds both budgets. This combines different
+engines, ignores tail effects and assumes acceptance transfers. Measure
+actual commits and complete round times before changing the engine.
+
+Local receipts: `benchmarks/results/qualification/glimmer-verify-bd0289a1/`.

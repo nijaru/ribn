@@ -479,6 +479,78 @@ fn replay_decode_blocks() {
     }
 }
 
+// Test-only greedy verification. The correction or bonus is returned to the
+// caller, not yet in KV. No wrap is allowed: stale suffix slots must be past
+// every live key, and every later append overwrites its slot before reading.
+fn verify(decoder: &mut Decoder, input: &[usize]) -> Vec<Vec<f32>> {
+    let base = decoder.position.unwrap();
+    assert!(base + 1 >= SPLIT_KEYS && (1..=16).contains(&input.len()));
+    assert!(base + input.len() <= WINDOW);
+    let step = Step::checked(base, input.len()).unwrap();
+    let mut rows = Vec::new();
+    for row in decoder.forward_raw(step, input, true).unwrap() {
+        let logits = row.into_logits();
+        let next = reference::greedy(&logits);
+        rows.push(logits);
+        if input.get(rows.len()) != Some(&next) {
+            break;
+        }
+    }
+    decoder.position = Some(base + rows.len());
+    rows
+}
+
+#[test]
+#[ignore = "requires resident CUDA and RIBN_GLIMMER_GGUF"]
+fn verify_rejected_suffixes() {
+    let (mut decoder, prompt) = decode_fixture();
+    for width in [4, 8, 16] {
+        // Commit 1, 2, ... width inputs. Reject the final proposal
+        // of one more block, then overwrite it with a singleton. At
+        // width 16 this recovers the final legal serving slot.
+        let total = width * (width + 1) / 2 + width;
+        let prefix = match width {
+            4 => prompt[..SPLIT_KEYS - 1].to_vec(),
+            8 => prompt.clone(),
+            _ => (0..WINDOW - total).map(|i| long_id(i) as u32).collect(),
+        };
+        decoder.reset().unwrap();
+        let mut ids = vec![reference::greedy(&decoder.append(&prefix).unwrap())];
+        let mut expected = Vec::new();
+        for i in 0..total {
+            let row = decoder.append(&[ids[i] as u32]).unwrap();
+            ids.push(reference::greedy(&row));
+            expected.push(row);
+        }
+        decoder.reset().unwrap();
+        assert_eq!(reference::greedy(&decoder.append(&prefix).unwrap()), ids[0]);
+        let mut start = 0;
+        for keep in (1..=width).chain([width - 1, 1]) {
+            let end = (start + width).min(total);
+            let mut input = ids[start..end].to_vec();
+            for id in &mut input[keep..] {
+                *id = (*id + 1) % VOCAB;
+            }
+            let rows = verify(&mut decoder, &input);
+            assert_eq!(rows.len(), keep);
+            for (i, logits) in rows.into_iter().enumerate() {
+                let index = start + i;
+                assert_eq!(reference::greedy(&logits), ids[index + 1]);
+                assert!(
+                    logits
+                        .iter()
+                        .zip(&expected[index])
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "width {width}, keep {keep}, row {index}"
+                );
+            }
+            start += keep;
+            assert_eq!(decoder.position, Some(prefix.len() + start));
+        }
+        assert_eq!(start, total);
+    }
+}
+
 #[test]
 fn append_limits() {
     assert!(Step::checked(0, 0).is_err());

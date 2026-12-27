@@ -302,6 +302,9 @@ extern "C" __global__ void glimmer_attention(const float2 *q, const float *cache
 extern "C" __global__ void glimmer_attention_parts(const float2 *q, const float *cache,
                                                    float *parts, unsigned base,
                                                    unsigned capacity) {
+    // One contiguous set of 32 heads per query. The merge flattens
+    // [row, head] in its x dimension, including for a single row.
+    parts += blockIdx.y * 32 * 8 * 130;
     glimmer_attend<1, 8>(q, cache, nullptr, parts, base, 0, capacity);
 }
 

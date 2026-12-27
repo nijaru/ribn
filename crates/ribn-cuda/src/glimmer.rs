@@ -381,7 +381,9 @@ impl Device {
                 .arg(&(cap as u32))
                 .launch(grid(rows + extra, 1, 128))
                 .map_err(cuda_error)?;
-            if rows == 1 && base + 1 >= SPLIT_KEYS {
+            // Cached verification must reduce each query like one-token
+            // decode. Limit the split workspace to one Glimmer draft block.
+            if rows <= 16 && base + 1 >= SPLIT_KEYS {
                 // SAFETY: each head has at least 128 keys, so none of its eight
                 // partitions is empty. Each writes 128 values and two scalars
                 // before the same-stream merge reads them and gates 128 outputs.
@@ -393,8 +395,11 @@ impl Device {
                     .module
                     .load_function("glimmer_attention_merge")
                     .map_err(cuda_error)?;
-                let mut parts = self.stream.alloc::<f32>(32 * 8 * 130).map_err(cuda_error)?;
-                let mut config = grid(32, 1, 256);
+                let mut parts = self
+                    .stream
+                    .alloc::<f32>(rows * 32 * 8 * 130)
+                    .map_err(cuda_error)?;
+                let mut config = grid(32, rows, 256);
                 config.grid_dim.2 = 8;
                 self.stream
                     .launch_builder(&split)
@@ -410,7 +415,7 @@ impl Device {
                     .arg(&parts)
                     .arg(gate)
                     .arg(&mut out)
-                    .launch(grid(32, 1, 128))
+                    .launch(grid(rows * 32, 1, 128))
                     .map_err(cuda_error)?;
                 return Ok(out);
             }
