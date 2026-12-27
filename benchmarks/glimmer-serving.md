@@ -707,12 +707,12 @@ position zero:
 | Rows | Two heads | Four | Eight | Four, reused workspace |
 | ---: | ---: | ---: | ---: | ---: |
 | 512 | 368 | 318 | 476 | 252 |
-| 1,064 | 1,709 | 1,262 | 1,909 | 1,003 |
-| 2,048 | 6,450 | 4,559 | 6,872 | 3,663 |
+| 1,064 | 1,716 | 1,262 | 1,917 | 1,003 |
+| 2,048 | 6,467 | 4,631 | 6,880 | 3,663 |
 
 Eight heads required dynamic shared memory opt-in. Sixteen with full
 scores exceeded the 101,376-byte opt-in limit. With a 1,024-key bound,
-sixteen, eight and four heads took about 1,543, 1,009 and 873 µs at
+sixteen, eight and four heads took about 1,543, 1,009 and 874 µs at
 1,024 rows. Keep the full range without length-specific dispatch.
 Standalone outputs matched bitwise, including separate checks of the
 four-head result and split partials at 128, 129, 1,064 and 2,048–2,050
