@@ -15,22 +15,7 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Test proposal quality before widening verification.** The
-   [four-column resident pair](../benchmarks/glimmer-serving.md#four-column-resident-rounds)
-   cut complete rounds to about 26 ms. That cleared the old 61-round
-   chat budget but missed 1.5× on a fresh 69-round chat. Choosing
-   branches by score still needed 66 rounds before tree overhead. Keep three
-   proposals and test whether a longer noncausal assistant block improves
-   the first three enough to pay for its extra work. Measure acceptance
-   on fixed ordinary histories and include draft time before building
-   a new verifier. Reject changes that cannot cover the gap across
-   tasks; do not tune per prompt. Preserve full finite logits, greedy
-   agreement, physical KV and suffix recovery. Require ≥1.5× complete
-   generation throughput including drafting on held-out chat, code and
-   retrieval before extending the one-token receipt. Check visible
-   latency, cancellation, drain and memory under the same engine
-   contract before exposing speculation.
-2. **Halve long prefill latency.** [Grouped integer projections](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
+1. **Halve long prefill latency.** [Grouped integer projections](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
    reached the speed target in a probe but failed long chat replay.
    Three activation bytes missed both gates. Keep corrected cuBLAS.
    Before another arithmetic change, establish independent F64 controls
@@ -39,6 +24,17 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    2,048+2 and both common-history gates. Require ≥2× at 1,064+1 and
    1,800+1 on matched warm endpoints, short controls, decode within 2%,
    pressure and memory checks. A miss rules out default use.
+2. **Keep speculation test-only.** The [four-column resident pair](../benchmarks/glimmer-serving.md#four-column-resident-rounds)
+   reached ~26 ms/round but missed 1.5× on a fresh 69-round chat.
+   Score-based forks needed 66 rounds before tree overhead. [Longer
+   assistant blocks](../benchmarks/glimmer-serving.md#longer-assistant-blocks-same-three-proposals)
+   cost more than they saved and failed the residual gate. Keep the
+   four-row assistant and selector. Reopen for a materially cheaper
+   verifier or better proposals, not per-prompt tuning. Require ≥1.5×
+   complete generation throughput including drafting on fresh chat,
+   code and retrieval, full finite logits, greedy agreement, physical KV
+   and suffix recovery before extending the one-token receipt. Check
+   visible latency, cancellation, drain and memory before exposure.
 3. **Defer scheduling and launch tuning.** Keep one lane. At 1,064 cached
    positions a solo call took 20.29 ms; a separate CUPTI run measured
    16.1 ms of non-head projection activity. That suggests only about

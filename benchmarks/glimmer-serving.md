@@ -1280,3 +1280,46 @@ compaction or tree throughput was tested.
 Local receipts: `benchmarks/results/qualification/glimmer-quad-708b482c/`
 (`final.log`, `fresh.log`, `gates.log`, `regression.log`, `ablate.log`,
 `trees.log` and disposable sources).
+
+### Longer assistant blocks, same three proposals
+
+**Keep the four-row block.** A disposable RTX 4090 probe on
+`f625d6a2` widened the assistant, not the verifier. Each input was one
+anchor and 3, 7 or 15 masks. Run all rows through all five noncausal
+layers, including convolution across four-row tile boundaries. Use
+`linear_gemv_b4/b8/b16` for the respective coefficient projections.
+Only then slice to four rows for the head and chained selector.
+
+Replay the 12 tasks above. At each of 128 ordinary greedy positions,
+time each width from embedding lookup through selection and stream
+synchronization. Rotate their order by position, then repeat in reverse
+outside timing and require identical raw and corrected proposals.
+Append just the ordinary anchor and inject its target taps. For each
+policy separately, walk this fixed history: keep the matching prefix
+and one correction or bonus, clipped to the cap. Four rows reproduced
+all previous round and attempt counts. No generated IDs are logged.
+
+| Assistant rows | Rounds | Without correction | Chat-bread rounds | Median draft ms | Draft sum at visited positions |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 639 | 663 | 69 | 3.62 | 2.74 s |
+| 8 | 641 | 669 | 69 | 5.13 | 3.59 s |
+| 16 | 629 | 654 | 71 | 8.26 | 5.53 s |
+
+Round counts total 1,536 incremental tokens each. Times use corrected
+choices; the median is over per-task medians. The sum includes only the
+positions a given policy would visit. It excludes target verification
+and tap injection. Sixteen rows saved ten rounds but added 2.79 seconds
+of drafting. Even crediting a full 26 ms per saved round covers only
+0.26 seconds. This is a feasibility check, not a throughput measurement.
+
+The wider variants also **failed** the [proposal gate](glimmer-reference.md#dflash-noncausal-proposals).
+The NumPy oracle ran the entire noisy block and projected only its
+first four rows. Five residual elements at width eight and 52 at width
+16 exceeded the layer-five mixed bound, by factors up to 1.93 and 2.28.
+Both failures included retained rows. Continuing the diagnostic showed
+first-four assistant logits within 1.15e-5, matching selector choices
+and successful forced-rejection recovery. That does not waive the
+residual gate. No wider path was retained.
+
+Local receipts: `benchmarks/results/qualification/glimmer-masks-f625d6a2/`
+(`oracle.py`, `ops.rs`, `proposal.rs`, `rounds.rs`, `history.log`).
