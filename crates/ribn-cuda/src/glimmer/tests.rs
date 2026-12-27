@@ -274,10 +274,22 @@ fn check_split_boundary(decoder: &mut Decoder, boundary: usize) {
 #[test]
 #[ignore = "requires a trusted CUDA build and a new RIBN_GLIMMER_REPLAY path"]
 fn capture_decode() {
+    capture("RIBN_GLIMMER_REPLAY", decode_history);
+}
+
+#[test]
+#[ignore = "requires a trusted CUDA build and a new RIBN_GLIMMER_PREFILL_REPLAY path"]
+fn capture_decode_prefill() {
+    capture("RIBN_GLIMMER_PREFILL_REPLAY", prefill_histories);
+}
+
+type History = fn(&mut dyn FnMut(usize, &[f32]) -> usize);
+
+fn capture(variable: &str, history: History) {
     use std::io::{BufWriter, Write};
-    let file = std::fs::File::create_new(std::env::var_os("RIBN_GLIMMER_REPLAY").unwrap()).unwrap();
+    let file = std::fs::File::create_new(std::env::var_os(variable).unwrap()).unwrap();
     let mut writer = BufWriter::new(file);
-    decode_history(|_, row| {
+    history(&mut |_, row| {
         for value in row {
             writer.write_all(&value.to_le_bytes()).unwrap();
         }
@@ -289,12 +301,26 @@ fn capture_decode() {
 #[test]
 #[ignore = "requires resident CUDA and RIBN_GLIMMER_REPLAY captured by the baseline"]
 fn replay_decode() {
+    replay("RIBN_GLIMMER_REPLAY", decode_history);
+}
+
+#[test]
+#[ignore = "requires resident CUDA and RIBN_GLIMMER_PREFILL_REPLAY captured by the baseline"]
+fn replay_decode_prefill() {
+    replay("RIBN_GLIMMER_PREFILL_REPLAY", prefill_histories);
+}
+
+fn replay(variable: &str, history: History) {
     use std::io::{BufReader, Read};
-    let file = std::fs::File::open(std::env::var_os("RIBN_GLIMMER_REPLAY").unwrap()).unwrap();
+    let file = std::fs::File::open(std::env::var_os(variable).unwrap()).unwrap();
     let mut reader = BufReader::new(file);
     let mut bytes = vec![0; VOCAB * 4];
     let mut worst = 0.0_f32;
-    decode_history(|step, row| {
+    let mut count = 0;
+    let mut worst_step = 0;
+    history(&mut |step, row| {
+        assert_eq!(step, count);
+        count += 1;
         reader.read_exact(&mut bytes).unwrap();
         let expected: Vec<_> = bytes
             .as_chunks::<4>()
@@ -304,15 +330,19 @@ fn replay_decode() {
             .collect();
         assert!(expected.iter().all(|v| v.is_finite()));
         for (a, b) in row.iter().zip(&expected) {
-            worst = worst.max((a - b).abs());
+            let error = (a - b).abs();
+            if error > worst {
+                worst = error;
+                worst_step = step;
+            }
         }
-        assert!(worst < 1e-3, "step {step}: max abs {worst:e}");
         let next = reference::greedy(&expected);
         assert_eq!(reference::greedy(row), next, "step {step}");
         next
     });
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
-    eprintln!("129 rows: max abs {worst:e}");
+    eprintln!("{count} rows: max abs {worst:e}");
+    assert!(worst < 1e-3, "step {worst_step}: max abs {worst:e}");
 }
 
 fn decode_fixture() -> (Decoder, Vec<u32>) {
@@ -338,7 +368,46 @@ fn decode_fixture() -> (Decoder, Vec<u32>) {
     (decoder, prompt.ids)
 }
 
-fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
+// The short replay never reaches the dense long-prefill path. Compare the
+// last prompt row and four cached continuations per independently reset chat.
+fn prefill_histories(next: &mut dyn FnMut(usize, &[f32]) -> usize) {
+    use ribn_core::text::TokenChat;
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
+    let mut decoder = Decoder::new(weights, Placement::Resident).unwrap();
+    assert!(decoder.gpu.blas.is_some());
+    let count = "Write every integer from 1 through 200 in order, separated by commas.";
+    for (case, (padding, length, task)) in [
+        (384, 552, count),
+        (896, 1064, count),
+        (1632, 1800, count),
+        (896, 1056, "Reply with just the number 7."),
+        (480, 643, "Write a Rust iterator that flattens a tree."),
+        (1400, 1557, "What causes an eclipse?"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = "context ".repeat(padding) + task;
+        let prompt = vocab
+            .prepare(
+                &[("system", "Current date: 2026-12-26."), ("user", &text)],
+                Some("low"),
+            )
+            .unwrap();
+        assert_eq!(prompt.ids.len(), length);
+        decoder.reset().unwrap();
+        let mut ids = prompt.ids;
+        for i in 0..5 {
+            let row = decoder.append(&ids).unwrap();
+            assert_eq!(row.len(), VOCAB);
+            assert!(row.iter().all(|x| x.is_finite()));
+            ids = vec![next(case * 5 + i, &row) as u32];
+        }
+    }
+}
+
+fn decode_history(next: &mut dyn FnMut(usize, &[f32]) -> usize) {
     let (mut decoder, mut ids) = decode_fixture();
     for step in 0..=128 {
         let raw = decoder.append_raw(&ids).unwrap();

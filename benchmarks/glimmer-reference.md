@@ -230,6 +230,28 @@ the same replay matched all choices with worst error 2.319e-5.
 This verifies a real decode history against the
 previous implementation, not an independent oracle or output quality.
 
+### Long chat replay
+
+The 168-token capture bypasses dense long prefill. For changes to that
+path, also capture a separate file with the trusted corrected build
+(`38f934ed` plus the new test source). Run the same two commands above
+with these substitutions, retaining `--exact`:
+
+- `RIBN_GLIMMER_PREFILL_REPLAY` instead of `RIBN_GLIMMER_REPLAY`, pointing
+  to a different, initially nonexistent file.
+- `capture_decode_prefill` and `replay_decode_prefill` as test names.
+
+Each of six fixed-date chats starts with an independent reset. The
+fixture uses repeated context padding and count, digit, code and science
+questions at 552, 1,064, 1,800, 1,056, 643 and 1,557 tokens respectively.
+Compare the final prompt row and four teacher-forced continuations per
+chat (30 full F32 vocabulary rows total). Require finite logits, greedy
+agreement and maximum absolute error below 1e-3. A same-build replay
+matched exactly on RTX 4090. This is a differential regression check,
+not an independent reference or task-quality assessment. It caught
+[grouped integer projections](glimmer-serving.md#grouped-integer-projections-rejected)
+that passed the distinct-token oracle.
+
 ## Resident execution
 
 With at least 18 GiB free on RTX 4090, substitute

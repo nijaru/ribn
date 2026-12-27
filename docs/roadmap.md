@@ -15,17 +15,7 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Halve long prefill latency.** The [one-pass control](../benchmarks/glimmer-serving.md#one-pass-fp16-prefill-rejected)
-   reached 2.47× but failed numerical parity. Next isolate Q4_K × grouped
-   INT8 tensor-core dots with affine corrections on the three projection
-   widths. Include packing, activation conversion and output in the budget.
-   Compare with corrected cuBLAS and one-pass FP16. Stop before integration
-   if the measured projection savings cannot halve total time with the
-   remaining work unchanged. Require ≥2× at both 1,064+1 and 1,800+1 on
-   matched warm endpoints, with short controls, decode within 2%, pressure
-   and memory checks. Keep the independent 2,048+2 oracle, <1e-3 full-logit
-   error, greedy, KV and common-history gates. A miss rules out default use.
-2. **Measure committed tokens per round.** [Cached verification](../benchmarks/glimmer-serving.md#cached-target-verification)
+1. **Measure committed tokens per round.** [Cached verification](../benchmarks/glimmer-serving.md#cached-target-verification)
    makes four rows a useful first cost control. Verify the separate
    assistant's weights, target taps, masking and supported proposal lengths
    before assuming a DFlash block can shrink. No native MTP assumed.
@@ -34,6 +24,15 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    drafting on held-out chat, code and retrieval, not counting alone.
    Check visible latency, cancellation, drain and memory under the same
    engine contract before exposing speculation.
+2. **Halve long prefill latency.** [Grouped integer projections](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
+   reached the speed target in a probe but failed long chat replay.
+   Three activation bytes missed both gates. Keep corrected cuBLAS.
+   Before another arithmetic change, establish independent F64 controls
+   for the sensitive long chats; disagreement with corrected execution
+   alone cannot attribute the error. Retain <1e-3 full-logit, greedy, KV,
+   2,048+2 and both common-history gates. Require ≥2× at 1,064+1 and
+   1,800+1 on matched warm endpoints, short controls, decode within 2%,
+   pressure and memory checks. A miss rules out default use.
 3. **Defer scheduling and launch tuning.** Keep one lane. At 1,064 cached
    positions a solo call took 20.29 ms; a separate CUPTI run measured
    16.1 ms of non-head projection activity. That suggests only about

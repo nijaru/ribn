@@ -975,3 +975,55 @@ there is no evidence here for acceptance rates, rejection recovery,
 DFlash compatibility or end-to-end speculative speed.
 
 Local receipts: `benchmarks/results/qualification/glimmer-reset-36c86562/`.
+
+## Grouped integer projections (rejected)
+
+On RTX 4090, preserve Q4_K nibbles and reconstruct each group of 32
+weights as `s*w - minimum`. Quantize the activation group with one scale
+`d = max(abs(x)) / peak` and integer vector `q = round(x / d)` (zeros for
+an all-zero group). Compute `s*d*dot(w,q) - minimum*d*sum(q)` in F32 from
+signed-byte m16n8k32 MMA results. No activation or weight changes to KV
+storage, the head, decode or projections below 193 rows.
+
+First isolate layer-zero FFN up/down, query, attention output and key
+shapes using the pinned weights and synthetic F32 inputs. Time each stage
+with CUDA events (median of five batches of three calls). Weight by
+2/1/2/1/2 projections per layer, sharing input conversion across Q/K/V
+and gate, and across gate/up in the FFN. With two activation bytes
+(peak 16,256, radix 128), four 32×32 warp tiles per CTA and output
+columns traversed in 512-column bands (256 for K/V), the 1,064-row
+projection estimate fell from 1,216 to 467 ms: 53 ms unpacking weights,
+11 ms converting inputs and 403 ms for products including stores.
+At 1,800 rows the estimate fell from 1,945 to 751 ms. These are sums
+of microbenchmarks, not model timings. Weights were unpacked per call;
+no extra resident copy.
+
+For the disposable full decoder, increase two-byte precision to peak
+32,512 and radix 255. Separately test three signed bytes with peak
+2,080,768 and radix 128. Split by rounding the high digit then encoding
+the remainder. Recombine the integer dots before applying group factors.
+Repeat the [raw prefix sweep](#one-pass-fp16-prefill-rejected), one warm
+cycle and three measured cycles per candidate, fresh servers. Median ms:
+
+| Prompt + 1 | Earlier corrected control | Two bytes | Three bytes |
+| ---: | ---: | ---: | ---: |
+| 168 | 364.4 | 363.4 | 362.9 |
+| 552 | 791.9 | 329.5 | 411.9 |
+| 1064 | 1347.2 | 583.0 | 721.8 |
+| 1800 | 2232.9 | 1024.8 | 1254.7 |
+| 2047 | 2419.1 | 1163.2 | 1437.3 |
+
+Both passed `resident_long`, including KV overwrites, greedy checks and
+dispatch boundaries. Worst independent 2,048+2 errors were 7.96e-4 and
+1.23e-4. Both **failed** [long chat replay](glimmer-reference.md#long-chat-replay)
+against corrected execution: all 30 greedy choices matched, but maximum
+absolute logit differences reached 3.29e-2 and 1.58e-3. Two bytes missed
+on all six chats, three on the 1,800 and 1,557 cases. Restricting two
+bytes to FFN gate/up or down alone still failed. These differences do
+not establish which path is closer to F64 on chat.
+
+Keep corrected cuBLAS. Neither candidate earned matched promotion runs,
+decode, pressure or memory qualification. Before reusing the probe, handle
+nonfinite groups and subnormal scales explicitly; the prototype assumes
+normal finite inputs or zero groups. Local code, stage timings and receipts:
+`benchmarks/results/qualification/glimmer-int8-38f934ed/`.
