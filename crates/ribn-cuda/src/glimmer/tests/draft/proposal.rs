@@ -30,34 +30,94 @@ fn selector_chains_corrected_ids() {
         predecessor: table,
         successor,
     };
-    let logits = vec![vec![0.; TOP]; ROWS];
+    let logits = vec![candidates((0..TOP).map(|id| (id, 0.))); ROWS];
     let gates = vec![vec![1.; RANK]; ROWS];
     assert_eq!(draft.select(3, &logits, &gates, None), [3, 7, 9, 0]);
 }
 
-fn candidates(row: &[f32]) -> [usize; TOP] {
-    // Insertion sort only when a score enters the shortlist. Visit IDs
-    // in ascending order so exact ties keep the lower token first.
-    let mut ids = [0; TOP];
-    let mut scores = [f32::NEG_INFINITY; TOP];
-    for (id, &value) in row.iter().enumerate() {
-        if value <= scores[TOP - 1] {
+type Candidates = [(usize, f32); TOP];
+
+fn candidates(values: impl Iterator<Item = (usize, f32)>) -> Candidates {
+    let mut best = [(0, f32::NEG_INFINITY); TOP];
+    for (id, value) in values {
+        // Both input orders (full vocabulary and stable per-block sort)
+        // encounter tied scores in increasing ID order.
+        if value <= best[TOP - 1].1 {
             continue;
         }
-        let i = scores.partition_point(|&s| s >= value);
-        ids[i..].rotate_right(1);
-        scores[i..].rotate_right(1);
-        ids[i] = id;
-        scores[i] = value;
+        let i = best.partition_point(|&(_, s)| s >= value);
+        best[i..].rotate_right(1);
+        best[i] = (id, value);
     }
-    ids
+    best
+}
+
+fn shortlist(gpu: &Device, logits: &Tensor) -> Option<Vec<Candidates>> {
+    const BLOCKS: usize = VOCAB.div_ceil(1024);
+    const WIDTH: usize = 2 * TOP * BLOCKS;
+    assert_eq!(logits.len(), ROWS * VOCAB);
+    assert_eq!(TOP, 16);
+    assert!(VOCAB.is_multiple_of(TOP) && VOCAB < (1 << 24));
+    let kernel = gpu.module.load_function("glimmer_shortlist").unwrap();
+    let mut out: Tensor = gpu.stream.alloc_zeros(ROWS * WIDTH).unwrap();
+    // SAFETY: each block reads at most 1024 scores and writes TOP scores
+    // and TOP exactly representable IDs. No padding can enter the final 16.
+    unsafe {
+        gpu.stream
+            .launch_builder(&kernel)
+            .arg(logits)
+            .arg(&mut out)
+            .arg(&(VOCAB as u32))
+            .launch(grid(BLOCKS, ROWS, 256))
+            .unwrap();
+    }
+    let data = gpu.stream.clone_dtoh(&out).unwrap();
+    if !data.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some(
+        data.as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .map(|row| {
+                candidates(
+                    row.as_chunks::<{ 2 * TOP }>()
+                        .0
+                        .iter()
+                        .flat_map(|block| (0..TOP).map(|i| (block[TOP + i] as usize, block[i]))),
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+#[ignore = "requires CUDA"]
+fn shortlist_preserves_ties_and_rejects_hidden_nonfinite_scores() {
+    let gpu = Device::new().unwrap();
+    let mut x = vec![-1.; ROWS * VOCAB];
+    for id in (7..VOCAB).step_by(1021) {
+        x[id] = 4.;
+    }
+    x[VOCAB..2 * VOCAB].fill(-0.);
+    x[VOCAB + TOP] = 0.;
+    x[ROWS * VOCAB - 1] = 1.;
+    let run = |v: &[f32]| shortlist(&gpu, &gpu.stream.clone_htod(v).unwrap());
+    let top = run(&x).unwrap();
+    for (i, row) in x.as_chunks::<VOCAB>().0.iter().enumerate() {
+        assert_eq!(top[i], candidates(row.iter().copied().enumerate()));
+    }
+    for bad in [f32::NAN, f32::NEG_INFINITY, f32::INFINITY] {
+        x[ROWS * VOCAB - 2] = bad;
+        assert!(run(&x).is_none());
+    }
 }
 
 impl Context {
     fn select(
         &self,
         anchor: usize,
-        logits: &[Vec<f32>],
+        logits: &[Candidates],
         gates: &[Vec<f32>],
         oracle: Option<&Path>,
     ) -> [usize; ROWS] {
@@ -66,15 +126,14 @@ impl Context {
         let mut tokens = [anchor; ROWS];
         let mut trace = Vec::new();
         for i in 1..ROWS {
-            let row = &logits[i];
-            let ids = candidates(row);
+            let ids = logits[i].map(|(id, _)| id);
             let mut pred = lookup(&self.predecessor, tokens[i - 1]);
             for (p, &gate) in pred.iter_mut().zip(&gates[i]) {
                 *p *= gate;
             }
-            let scores = ids.map(|id| {
+            let scores = logits[i].map(|(id, score)| {
                 let successor = lookup(&self.successor, id);
-                row[id] + pred.iter().zip(successor).map(|(a, b)| a * b).sum::<f32>()
+                score + pred.iter().zip(successor).map(|(a, b)| a * b).sum::<f32>()
             });
             assert!(scores.iter().all(|x| x.is_finite()));
             tokens[i] = ids[reference::greedy(&scores)];
@@ -139,13 +198,28 @@ impl Context {
         // The sidecar shares the target matrix but has no logit scale or softcap.
         let logits = gpu.project(&head, &hidden, H).unwrap();
         let gates = ops::bf16(gpu, &hidden, &self.weights["selector_hidden.weight"], RANK);
-        let logits = gpu.read(&logits, VOCAB).unwrap();
+        let top = if gpu.planes {
+            shortlist(gpu, &logits).expect("nonfinite assistant logits")
+        } else {
+            let full = gpu.read(&logits, VOCAB).unwrap();
+            assert!(full.iter().flatten().all(|x| x.is_finite()));
+            full.iter()
+                .map(|row| candidates(row.iter().copied().enumerate()))
+                .collect()
+        };
         let gates = gpu.read(&gates, RANK).unwrap();
-        assert!(logits.iter().chain(&gates).flatten().all(|x| x.is_finite()));
+        assert!(gates.iter().flatten().all(|x| x.is_finite()));
         if let Some(dir) = oracle {
-            reference::compare(&dir.join("assistant.f32"), &logits, VOCAB, 1e-3);
+            let full = gpu.read(&logits, VOCAB).unwrap();
+            reference::compare(&dir.join("assistant.f32"), &full, VOCAB, 1e-3);
+            for (row, selected) in full.iter().zip(&top) {
+                assert!(
+                    candidates(row.iter().copied().enumerate()) == *selected,
+                    "shortlist mismatch"
+                );
+            }
         }
-        self.select(anchor, &logits, &gates, oracle)
+        self.select(anchor, &top, &gates, oracle)
     }
 }
 
@@ -174,10 +248,22 @@ fn check_residual(path: &Path, rows: &[Vec<f32>]) {
 #[test]
 #[ignore = "requires resident CUDA, pinned target, DFlash and --full --draft oracle"]
 fn noncausal_block() {
-    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
     let (target, _) = Checkpoint::verified(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
-    let mut decoder = Decoder::new(target, Placement::Resident).unwrap();
-    let mut draft = Context::load(&decoder.gpu);
+    let decoder = Decoder::new(target, Placement::Resident).unwrap();
+    let draft = Context::load(&decoder.gpu);
+    check_block(decoder, draft);
+}
+
+#[test]
+#[ignore = "requires resident CUDA, pinned target, DFlash and --full --draft oracle"]
+fn packed_block() {
+    let (target, _) = Checkpoint::verified(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap();
+    let (decoder, draft) = packed::pair(target);
+    check_block(decoder, draft);
+}
+
+fn check_block(mut decoder: Decoder, mut draft: Context) {
+    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
     draft.reset(&decoder.gpu);
     decoder.draft_taps = Some(decoder.gpu.stream.alloc_zeros(ROWS * FC_WIDTH).unwrap());
     let rows = decoder.test_rows(Step::checked(0, ROWS).unwrap(), &reference::IDS, true);

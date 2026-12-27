@@ -102,6 +102,15 @@ fn run(
     }
 }
 
+const PLAN: (&str, &str) = (
+    "chat-plan",
+    "My parents are visiting for a rainy weekend. One loves art and one has limited mobility. Help me plan two relaxed days without assuming which city we live in.",
+);
+const EXPLAIN: (&str, &str) = (
+    "chat-explain",
+    "Why is it harder to hear someone across a busy restaurant than in a quiet room, even at the same distance? Explain to a curious twelve-year-old.",
+);
+
 fn retrieval_tasks() -> (String, String, String) {
     let invoices = (0..56)
         .map(|j| format!("Invoice {j} totals {} dollars.", j * 37 + 19))
@@ -168,14 +177,8 @@ fn greedy_rounds() {
             "I have a balcony, a few pots, and an hour each week. How could I grow herbs for cooking? Give a concrete plan.",
         ),
         ("retrieve", retrieve.as_str()),
-        (
-            "chat-plan",
-            "My parents are visiting for a rainy weekend. One loves art and one has limited mobility. Help me plan two relaxed days without assuming which city we live in.",
-        ),
-        (
-            "chat-explain",
-            "Why is it harder to hear someone across a busy restaurant than in a quiet room, even at the same distance? Explain to a curious twelve-year-old.",
-        ),
+        PLAN,
+        EXPLAIN,
         (
             "code-python",
             "Write a Python function to merge overlapping half-open intervals. Include type hints, a docstring and tests covering empty input and touching endpoints.",
@@ -215,6 +218,124 @@ fn greedy_rounds() {
         };
         compare(name, reverse, prompt.ids.len(), normal, spec);
     }
+}
+
+// Run each arm with its own fixed resident weights, never converting a
+// matrix inside a request. Keep the matched host rows for post-timing checks.
+#[test]
+#[ignore = "requires resident CUDA, pinned target and DFlash"]
+fn packed_rounds() {
+    let items = (0..48)
+        .map(|i| {
+            format!(
+                "Bin {} holds {} bolts and {} nuts.",
+                i + 11,
+                (i * 37 + 13) % 87,
+                (i * 19 + 7) % 51
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let inventory = format!(
+        "{items} Which bins have at least twice as many nuts as bolts? Include both counts, sorted by bin number."
+    );
+    let tasks = [
+        PLAN,
+        EXPLAIN,
+        (
+            "chat-move",
+            "My friend is moving to a new city for work and is anxious about making friends. Draft a warm, practical message that doesn't sound like a list of tips.",
+        ),
+        (
+            "chat-science",
+            "How do migratory birds find their way back to familiar places? Describe the evidence for different mechanisms and where scientists still disagree.",
+        ),
+        (
+            "code-js",
+            "Create a JavaScript function that runs an array of async tasks with a concurrency limit and preserves their result order. Explain what happens if one rejects.",
+        ),
+        ("inventory", inventory.as_str()),
+    ];
+    compare_resident(&tasks);
+}
+
+#[test]
+#[ignore = "requires resident CUDA, pinned target and DFlash"]
+fn packed_holdouts() {
+    compare_resident(&[
+        (
+            "chat-friend",
+            "I keep putting off calling an old friend. How do I get past the awkwardness?",
+        ),
+        (
+            "chat-bread",
+            "Why does fresh bread go stale faster in the fridge?",
+        ),
+        (
+            "code-go",
+            "Write a Go function that reads a CSV file and reports duplicate email addresses with their original line numbers.",
+        ),
+        (
+            "code-context",
+            "Implement a Python context manager that atomically replaces a file and cleans up after exceptions.",
+        ),
+        (
+            "classes",
+            "Monday’s notice moved pottery to Room 8. Tuesday’s correction moved painting to Room 6. Wednesday’s update moved pottery to Room 3 but left sculpture in Room 8. Where should each class meet?",
+        ),
+        (
+            "orders",
+            "Order A17 shipped May 4 and arrived May 9. A71 arrived May 6. A17’s replacement shipped May 12 and arrived May 15. A19 was refunded May 13. How long did each A17 shipment take?",
+        ),
+    ]);
+}
+
+fn compare_resident(tasks: &[(&str, &str)]) {
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    let mut saved = BTreeMap::new();
+    for (speculative, reverse) in [(false, false), (true, false), (true, true), (false, true)] {
+        let (target, vocab) = Checkpoint::verified(&path).unwrap();
+        let (mut decoder, mut draft) = if speculative {
+            let (decoder, mut draft) = packed::pair(target);
+            draft.reset(&decoder.gpu);
+            (decoder, Some(draft))
+        } else {
+            (Decoder::new(target, Placement::Resident).unwrap(), None)
+        };
+        for n in [168, 224] {
+            run(&mut decoder, draft.as_mut(), &vec![42; n], &[], 6);
+        }
+        for i in 0..tasks.len() {
+            let (name, task) = tasks[if reverse { tasks.len() - 1 - i } else { i }];
+            let prompt = vocab
+                .prepare(
+                    &[("system", "Current date: 2026-12-26."), ("user", task)],
+                    Some("low"),
+                )
+                .unwrap();
+            let result = run(
+                &mut decoder,
+                draft.as_mut(),
+                &prompt.ids,
+                vocab.eos_token_ids(),
+                LIMIT,
+            );
+            // Save the ordinary arm on the forward pass, the speculative
+            // arm on the reverse pass. Only one model pair fits at a time.
+            if speculative == reverse {
+                assert!(saved.insert(name, result).is_none());
+            } else {
+                let first = saved.remove(name).unwrap();
+                let (normal, spec) = if reverse {
+                    (result, first)
+                } else {
+                    (first, result)
+                };
+                compare(name, reverse, prompt.ids.len(), normal, spec);
+            }
+        }
+    }
+    assert!(saved.is_empty());
 }
 
 fn compare(name: &str, reverse: bool, prompt_len: usize, normal: Run, spec: Run) {

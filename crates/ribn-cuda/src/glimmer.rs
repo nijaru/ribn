@@ -44,6 +44,8 @@ fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
 }
 
 struct Device {
+    #[cfg(test)]
+    planes: bool,
     blas: Option<CudaBlas>,
     stream: Arc<CudaStream>,
     module: Arc<CudaModule>,
@@ -52,6 +54,8 @@ impl Device {
     fn new() -> Result<Self> {
         let ctx = CudaContext::new(0).map_err(cuda_error)?;
         Ok(Self {
+            #[cfg(test)]
+            planes: false,
             blas: None,
             stream: ctx.default_stream(),
             module: ctx.load_module(crate::kernels()?).map_err(cuda_error)?,
@@ -106,10 +110,7 @@ impl Device {
                     self.split_gemm(blas, packed, input, &mut y, width)?;
                     return Ok(y);
                 }
-                let kernel = self
-                    .module
-                    .load_function("glimmer_q4k_expand")
-                    .map_err(cuda_error)?;
+                let expand = self.expansion::<f32>(packed, blocks)?;
                 let [outputs, tokens, inputs] =
                     [cols, rows, width].map(|d| i32::try_from(d).unwrap());
                 // Bound the expanded weights without partitioning the reduction.
@@ -124,14 +125,8 @@ impl Device {
                     let mut w = self.stream.alloc::<f32>(width * tile).map_err(cuda_error)?;
                     for first in (0..cols).step_by(tile) {
                         let count = tile.min(cols - first);
-                        let part = packed.slice(first * stride..(first + count) * stride);
                         let mut dest = y.slice_mut(first..);
-                        self.stream
-                            .launch_builder(&kernel)
-                            .arg(&part)
-                            .arg(&mut w)
-                            .launch(grid(blocks * count / 8, 1, 256))
-                            .map_err(cuda_error)?;
+                        expand(&mut w, first, count)?;
                         blas.gemm(
                             GemmConfig {
                                 transa: CUBLAS_OP_T,
@@ -152,6 +147,11 @@ impl Device {
                         .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
                     }
                 }
+                return Ok(y);
+            }
+            #[cfg(test)]
+            if self.planes {
+                self.project_planes(packed, x, &mut y, width)?;
                 return Ok(y);
             }
             let (name, tile, columns) = match rows {
@@ -178,6 +178,50 @@ impl Device {
             }
             Ok(y)
         }
+    }
+
+    // The two dense workspaces each need four bytes per element: F32
+    // tiles, or the full high and residual FP16 planes.
+    fn expansion<'a, T: cudarc::driver::DeviceRepr>(
+        &'a self,
+        packed: &'a CudaSlice<u8>,
+        blocks: usize,
+    ) -> Result<impl Fn(&mut CudaSlice<T>, usize, usize) -> Result<()> + 'a> {
+        let stride = blocks * 144;
+        assert!(matches!(size_of::<T>(), 2 | 4));
+        let split = size_of::<T>() == 2;
+        let name = if split {
+            "glimmer_q4k_split"
+        } else {
+            "glimmer_q4k_expand"
+        };
+        #[cfg(test)]
+        let name = if self.planes { "glimmer_expand4" } else { name };
+        let kernel = self.module.load_function(name).map_err(cuda_error)?;
+        Ok(move |out: &mut CudaSlice<T>, first: usize, count: usize| {
+            assert!(!split || (first == 0 && count * stride == packed.len()));
+            assert!((count * blocks).is_multiple_of(8));
+            assert!(out.len() * size_of::<T>() >= count * blocks * 256 * 4);
+            #[cfg(test)]
+            if self.planes {
+                return self.expand_planes(&kernel, packed, out, blocks, first, count);
+            }
+            let part = packed.slice(first * stride..(first + count) * stride);
+            let width = (blocks * 256) as u32;
+            // SAFETY: eight full blocks per CTA, all output stores fit the
+            // checked workspace. Only the split kernel takes the row width.
+            unsafe {
+                let mut launch = self.stream.launch_builder(&kernel);
+                launch.arg(&part).arg(out);
+                if split {
+                    launch.arg(&width);
+                }
+                launch
+                    .launch(grid(blocks * count / 8, 1, 256))
+                    .map_err(cuda_error)?;
+            }
+            Ok(())
+        })
     }
 
     fn split_input(&self, x: &Tensor, width: usize) -> Result<CudaSlice<u16>> {
@@ -216,10 +260,6 @@ impl Device {
         assert!((SPLIT_ROWS..=2048).contains(&rows) && input.len() == 2 * rows * width);
         assert!(width * cols <= H * 19968 && (blocks * cols).is_multiple_of(8));
         assert_eq!(y.len(), rows * cols);
-        let expand = self
-            .module
-            .load_function("glimmer_q4k_split")
-            .map_err(cuda_error)?;
         let [outputs, tokens, inputs] = [cols, rows, width].map(|d| i32::try_from(d).unwrap());
         let stride = 2 * inputs;
         // SAFETY: eight complete Q4_K blocks per expansion CTA, two halves
@@ -230,13 +270,7 @@ impl Device {
                 .stream
                 .alloc::<u16>(2 * width * cols)
                 .map_err(cuda_error)?;
-            self.stream
-                .launch_builder(&expand)
-                .arg(packed)
-                .arg(&mut weights)
-                .arg(&(width as u32))
-                .launch(grid(blocks * cols / 8, 1, 256))
-                .map_err(cuda_error)?;
+            self.expansion::<u16>(packed, blocks)?(&mut weights, 0, cols)?;
             let (wp, _weights) = weights.device_ptr(&self.stream);
             let (xp, _input) = input.device_ptr(&self.stream);
             let (yp, _output) = y.device_ptr_mut(&self.stream);
@@ -469,6 +503,8 @@ impl Weights {
         if let Some(tensor) = self.tensors.get(name) {
             return Ok(Arc::clone(tensor));
         }
+        #[cfg(test)]
+        assert!(!gpu.planes, "cannot stream GGUF into a converted decoder");
         let bytes = source.read_weight(name)?;
         Ok(Arc::new(gpu.stream.clone_htod(&bytes).map_err(cuda_error)?))
     }

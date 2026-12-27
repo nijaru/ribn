@@ -1189,3 +1189,94 @@ without tracing before crediting any kernel improvement.
 
 Local receipts: `benchmarks/results/qualification/glimmer-draft-f74477e0/`
 (`full.log`, `regress.log`, `trace.log`, `events.txt`, `activity.py`).
+
+## Four-column resident rounds
+
+Use the [same pinned pair](glimmer-reference.md#four-column-resident-verification)
+on an idle RTX 4090. No oracle files needed for timing:
+
+```sh
+for test in packed_rounds packed_holdouts; do
+  cargo test --release --locked -p ribn-cuda --features cuda --lib \
+    "glimmer::tests::draft::rounds::$test" -- --ignored --exact --nocapture
+done
+```
+
+Compare ordinary target-only decoding in the original layout with the
+converted target and assistant, K=3 and a device shortlist. Each arm
+loads fresh weights and warms 168- and 224-token prompts. Run all six
+tasks on one arm before loading the next. Repeat in reverse task and
+arm order. Include the actual prefill for each layout, with tap capture
+and injection on the speculative arm. Exclude loading and one-time
+packing. Generation includes all draft and target work through stream
+synchronization as [above](#ribn-greedy-rounds), except the host now
+receives 198 block shortlists per assistant row instead of 202,048
+scores. The target still returns full rows.
+
+The first six tasks informed development. The last six were chosen
+after freezing the layout and selection policy, before measuring them.
+All reached the cap of 129 tokens. All 3,096 paired rows matched
+bit for bit, including greedy choices. Ratios are ordinary time divided
+by speculative time, ordinary-first / speculative-first. These are
+two measurements per task, not confidence intervals.
+
+| Prompt | Input | Rounds | Committed / attempted | Generation × | With prefill × |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chat-plan | 184 | 61 | 67 / 182 | 1.570 / 1.558 | 1.450 / 1.441 |
+| chat-explain | 183 | 56 | 72 / 167 | 1.709 / 1.695 | 1.556 / 1.541 |
+| chat-move | 184 | 49 | 79 / 147 | 1.954 / 1.939 | 1.725 / 1.711 |
+| chat-science | 177 | 56 | 72 / 166 | 1.711 / 1.699 | 1.554 / 1.542 |
+| code-js | 181 | 52 | 76 / 155 | 1.840 / 1.827 | 1.648 / 1.636 |
+| inventory | 749 | 38 | 90 / 111 | 2.415 / 2.403 | 1.611 / 1.603 |
+| chat-friend | 170 | 51 | 77 / 153 | 1.880 / 1.867 | 1.672 / 1.663 |
+| chat-bread | 163 | 69 | 59 / 204 | 1.392 / 1.380 | 1.321 / 1.311 |
+| code-go | 172 | 59 | 69 / 173 | 1.622 / 1.611 | 1.492 / 1.480 |
+| code-context | 169 | 55 | 73 / 163 | 1.744 / 1.729 | 1.579 / 1.565 |
+| classes | 195 | 44 | 84 / 128 | 2.164 / 2.151 | 1.717 / 1.706 |
+| orders | 204 | 49 | 79 / 146 | 1.949 / 1.947 | 1.597 / 1.594 |
+
+**Keep the combined path test-only.** Chat-plan fell from
+30.9–31.1 to 26.0 ms/round at the same acceptance. Five of six fresh
+tasks cleared 1.5× generation in both orders. Four cleared it
+including prefill.
+Chat-bread committed just 59 drafts in 69 rounds for 128 incremental
+tokens. At the observed 26.0 ms/round it would need at most 63 rounds
+to pass both orders, or 23.9–24.1 ms/round at the same acceptance.
+These are capped decoder runs, not natural completions, quality scores
+or HTTP latency measurements.
+
+The timings above measure the combination, not individual kernels.
+A separate chat-plan diagnostic kept both models loaded and converted
+weights between prefill and generation, **excluding** conversion and
+restoration. Relative to ordinary generation, native K=3 gave
+1.305 / 1.322×, conversion only 1.478 / 1.502×, shortlist only
+1.330 / 1.343× and both 1.522 / 1.530×. All took 61 rounds. This
+isolates the larger contribution from layout in that diagnostic; it
+does not estimate request cost for a layout that changes mid-request.
+
+### Three proposal slots: chain or fork?
+
+A separate offline diagnostic used the same 12 prompts.
+At **every** ordinary target position, inject its real prefix, run the
+four-row assistant and retain the top three corrected choices per depth
+along the greedy path in memory. Count how far each of four shapes would
+advance on the known target continuation, including one correction or
+bonus. Compare the chain, the first two greedy nodes plus a sibling at
+depth one or two, and three siblings at depth one. Take the next step
+from the resulting frontier. The chain reproduced every measured round
+count.
+
+For a causal choice among shapes, apply softmax over the 16 corrected
+scores at each depth. Score a shape by summing the products of these
+probabilities along each path from the anchor to a node, counting each
+node once. Choosing the highest score reduced rounds on ten prompts,
+tied one and regressed one. On chat-bread the chain, early fork, late
+fork and three siblings needed 69, 65, 70 and 74 rounds. The score-based
+choice needed 66. Even at zero added cost that misses the budget.
+Minimizing rounds backwards with the **future target answers** gives
+59 for those shapes, not an achievable policy. No tree attention, KV
+compaction or tree throughput was tested.
+
+Local receipts: `benchmarks/results/qualification/glimmer-quad-708b482c/`
+(`final.log`, `fresh.log`, `gates.log`, `regression.log`, `ablate.log`,
+`trees.log` and disposable sources).

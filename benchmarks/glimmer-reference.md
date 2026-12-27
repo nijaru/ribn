@@ -296,6 +296,58 @@ Median four-row injection plus proposal generation and selection was
 See [complete rounds](glimmer-serving.md#ribn-greedy-rounds) for
 acceptance and target verification.
 
+## Four-column resident verification
+
+These CUDA tests use the same pinned pair. For the first command use the
+[`--full --draft` fixtures](#dflash-context-injection). For the second,
+point `RIBN_GLIMMER_REFERENCE` at the separate
+[`--full --long` fixtures](#distinct-token-prefill-and-continuation).
+Keep `RIBN_GLIMMER_DRAFT` set for both.
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::draft::proposal:: -- --ignored --test-threads=1 --nocapture
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::draft::packed::packed_long -- --ignored --exact --nocapture
+```
+
+[Prepare](../crates/ribn-cuda/src/glimmer/tests/draft/packed.rs) the
+417 target and 36 assistant Q4_K matrices once, reusing one temporary
+buffer sized for the shared head. Keep the original quantization and
+byte count. For each block index, group four adjacent output columns.
+Store their four 16-byte headers separately from the payload, transposing
+the six-bit factors so each lane gets two groups for all four columns.
+Interleave the payload by 32-bit word. The
+[verification kernel](../crates/ribn-cuda/kernels/glimmer_verify.cuh)
+shares activation loads across columns while preserving the original
+eight-warp reduction order. Pad incomplete four-row tiles and discard
+padding. Expand directly into the existing SGEMM or split FP16 workspace
+for dense prefill. No request-time conversion back to GGUF. Check
+the second 128-column tile of layer zero's K projection and both FP16
+components of the full matrix bit for bit against native expansion.
+Run the usual partial-tile, prefill boundary and physical cache checks.
+
+Only the assistant readback changes. A stable radix sort returns 16
+scores and IDs per 1,024 entries. Any omitted score already has at
+least 16 predecessors in its own block. Merge in block order so equal
+scores still prefer lower IDs. Map all nonfinite inputs to positive
+infinity for sorting and reject such a result before selection. Check
+signed-zero ties, cross-block ties, the partial final block, NaNs and
+both infinities. Compare the merged shortlist against the complete
+host scan before checking the independent proposal oracle. The target
+still validates every logit.
+
+On RTX 4090 both layouts passed the proposal and rejection checks above.
+Median injection plus proposal and selection was 4.73 ms native vs
+3.48 ms converted in the same run. The converted target stayed within
+1.53e-4 on all three long rows. With the [long chat replay](#long-chat-replay)
+environment, run `glimmer::tests::draft::packed::packed_prefill_replay`
+instead of `packed_long` to compare the converted target against the
+trusted ordinary capture. Maximum absolute error was zero over 30 rows.
+See the
+[paired decoder timings](glimmer-serving.md#four-column-resident-rounds)
+for the combined effect, including prefill and rejected work.
+
 ## Common-history decode replay
 
 For packed kernel changes, compare the 168-token fixed-date chat fixture

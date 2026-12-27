@@ -1,5 +1,6 @@
 //! `DFlash` injection and noncausal proposal gates.
 mod ops;
+mod packed;
 mod proposal;
 mod rounds;
 use super::*;

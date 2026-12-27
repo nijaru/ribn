@@ -71,15 +71,22 @@ fn input(case: Case) -> (Checkpoint, Vec<usize>) {
 }
 
 fn decoder(case: Case, resident: bool) {
-    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
-
-    let (weights, mut ids) = input(case);
+    let (weights, ids) = input(case);
     let placement = if resident {
         Placement::Resident
     } else {
         Placement::Streamed
     };
-    let mut decoder = Decoder::new(weights, placement).unwrap();
+    check_decoder(
+        Decoder::new(weights, placement).unwrap(),
+        ids,
+        case,
+        resident,
+    );
+}
+
+fn check_decoder(mut decoder: Decoder, mut ids: Vec<usize>, case: Case, resident: bool) {
+    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
     assert_eq!(
         decoder.gpu.blas.is_some(),
         resident,
@@ -374,10 +381,19 @@ fn decode_fixture() -> (Decoder, Vec<u32>) {
 // The short replay never reaches the dense long-prefill path. Compare the
 // last prompt row and four cached continuations per independently reset chat.
 fn prefill_histories(next: &mut dyn FnMut(usize, &[f32]) -> usize) {
+    prefill_with(next, |weights| {
+        Decoder::new(weights, Placement::Resident).unwrap()
+    });
+}
+
+fn prefill_with(
+    next: &mut dyn FnMut(usize, &[f32]) -> usize,
+    prepare: impl FnOnce(Checkpoint) -> Decoder,
+) {
     use ribn_core::text::TokenChat;
     let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
     let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
-    let mut decoder = Decoder::new(weights, Placement::Resident).unwrap();
+    let mut decoder = prepare(weights);
     assert!(decoder.gpu.blas.is_some());
     let count = "Write every integer from 1 through 200 in order, separated by commas.";
     for (case, (padding, length, task)) in [

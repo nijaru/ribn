@@ -44,6 +44,7 @@
 #include <math.h>
 #include <mma.h>
 #include "glimmer.cuh"
+#include "glimmer_verify.cuh"
 #include "qwen4_scan.cuh"
 #include "qwen4_fp8.cuh"
 #include "qwen4_ple.cuh"
