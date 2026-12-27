@@ -85,17 +85,20 @@ class GlimmerWorkload(unittest.TestCase):
 
         for offset, expected in [(0, 1), (1, 0)]:
             peer = row(2, "late")
+            peer["prompt"] = 9
             trace = {
                 "truncated": False,
                 "entries": [
                     call(1, 1, 2, True),
-                    call(2, 1 + offset, 1, False),
-                    call(2, 2 + offset, 1, True),
+                    call(2, 1 + offset, 3, False),
+                    call(2, 2 + offset, 6, True),
                 ],
             }
             join_trace([row(1, "count"), peer], trace)
             self.assertEqual(peer["prefill_calls"], 2)
             self.assertEqual(peer["prefill_calls_with_count"], expected)
+            self.assertEqual(peer["prefill_rows_with_count"], 3 * expected)
+            self.assertEqual(peer["max_shared_prefill_ms"], 1.0 if expected else None)
 
     def test_cancelled_runner_work(self):
         def receipt(extra):

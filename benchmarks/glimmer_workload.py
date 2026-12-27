@@ -269,8 +269,14 @@ def join_trace(rows, trace):
             row["prefill_calls"] = first + 1
             if row["name"] != "count":
                 active = count_steps[row["phase"], row["repeat"]]
-                row["prefill_calls_with_count"] = sum(
-                    c["step"] in active for c in calls[: first + 1]
+                # The final chunk can grow when the count finishes. Count
+                # actual shared prompt rows, not calls times the configured cap.
+                shared = [c for c in calls[: first + 1] if c["step"] in active]
+                row["prefill_calls_with_count"] = len(shared)
+                row["prefill_rows_with_count"] = sum(c["rows"] for c in shared)
+                # Duration belongs to the entire step, not the peer alone.
+                row["max_shared_prefill_ms"] = max(
+                    (c["runner_us"] / 1000 for c in shared), default=None
                 )
         else:
             assert step["rows"] == row["prompt"] and step["emit"]

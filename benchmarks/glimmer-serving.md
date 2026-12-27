@@ -641,3 +641,50 @@ one lane: faster projection work shortens the blocking step but does
 not remove it.
 
 Local receipts: `benchmarks/results/qualification/glimmer-short-845993a7/`.
+
+## Paired packed projections (not promoted)
+
+A disposable two-grant runner on `16790bf3` let a decode advance during
+peer prefill without changing the synchronous receipt. Concatenate rows in
+plan order for projections, split attention at the sequence boundary with
+independent positions and KV, then gather each sequence's last hidden row
+for the head. At 2, 4 or 8 total rows the existing eight-warp Q4_K loop
+loaded one packed block for multiple row accumulators. Other small widths
+used the original packed dots. Both heads ran even for non-emitting chunks.
+
+Run the same RTX 4090 `--overlap` schedule with one lane and with mixed
+prefill caps of 1, 3 and 7 peer rows per step. Medians of three repeats
+in ms. Burst span ends at the last completion relative to scheduled start.
+The final two columns use **only the late arrival**: in every paired burst,
+the 6,300 ms arrival preceded the count's first visible text.
+
+| Runner | Burst count first | Early peer first | Burst span | Worst count gap | Late peer first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One lane | 5,838 | 7,888 | 9,791 | 20.6 | 2,087 |
+| Pair +1 | 6,712 | 6,018 | 9,466 | 24.6 | 2,179 |
+| Pair +3 | 7,158 | 3,983 | 9,358 | 35.6 | 2,415 |
+| Pair +7 | 8,474 | 3,752 | 9,782 | 96.0 | 2,722 |
+
+The one-lane and +1 rows come from a matched rerun. In the late-only
+control, +1 shared 34 of 35 prefill calls, but only **34 of 160 prompt
+rows**. The last call processed the remaining 126 after the count finished.
+`prefill_rows_with_count` sums peer rows in shared steps through first
+emission. `max_shared_prefill_ms` reports the longest such whole runner
+step (null if none), not incremental peer cost. Its +1 median was 24.65 ms.
+The earlier +3 and +7 runs shared 34/35 and 23/23 calls respectively.
+
+All answers and usage matched. A separate device test compared every
+finite vocabulary logit exactly against solo execution for active prefix
+lengths 2,046, 126, 160 and 1,064 paired with 1, 3, 7 and 1 new peer rows
+respectively, then one continuation each in reversed order. This does not
+cover every chunk history or remainder. No two-lane cancellation, pressure,
+memory or sustained-load qualification. The configuration combines batching,
+kernel specialization and scheduling; timings do not isolate their effects.
+
+Keep one lane. +3 shortened the burst by 4.4% but delayed count first
+text by 1.32 s. Even +1 delayed both the active count and the late-only
+peer. Compare mixed step cost against solo decode and report how much
+prompt work actually finished concurrently before revisiting these caps.
+
+Local prototype, numerical receipt and HTTP rows:
+`benchmarks/results/qualification/glimmer-pair-16790bf3/`.

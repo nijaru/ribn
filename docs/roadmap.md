@@ -63,10 +63,14 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    and the separate visible interruption control (`--overlap`).
 6. [Tiled short prefill](../benchmarks/glimmer-serving.md#tiled-short-prefill)
    reduced 160+1 from 397 to 346 ms and the experimental two-lane pause
-   from 419 to 372 ms. The single-lane gap is still only 21 ms. The next
-   concurrency experiment needs a way for a decode to complete without
-   waiting for a whole peer prefill. Keep both correction terms and
-   recheck numerical, cancellation and visible-stream gates.
+   from 419 to 372 ms. The single-lane gap is still only 21 ms.
+7. [Paired packed projections](../benchmarks/glimmer-serving.md#paired-packed-projections-not-promoted)
+   let decode advance during peer prefill. One peer row per step kept
+   gaps near 25 ms but delayed count first text by 874 ms. Three rows
+   shortened the burst 4.4% but delayed the count by 1.32 s. Keep one
+   lane. Target the extra cost per shared step before widening execution;
+   check shared prompt rows, active latency and peer completion together.
+   Preserve numerical, cancellation and visible-stream gates.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
