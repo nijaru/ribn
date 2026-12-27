@@ -9,6 +9,65 @@ use rayon::prelude::*;
 use std::path::Path;
 
 pub const IDS: [usize; 4] = [1, 42, 12345, 42];
+/// Residual stream entering each target layer, in the sidecar's FC order.
+pub const DRAFT_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
+
+/// Authenticate the pinned `DFlash` sidecar and read only context injection
+/// weights. No assistant decoder or tokenizer is exposed by this gate.
+pub fn draft_context(
+    path: &Path,
+) -> ribn_core::Result<std::collections::BTreeMap<String, Vec<u8>>> {
+    use ribn_core::RibnError;
+    use std::io::{Read, Seek, SeekFrom};
+    const SIZE: u64 = 1_883_987_232;
+    const HEADER_DIGEST: [u8; 32] = [
+        0xe2, 0x3d, 0x91, 0x63, 0x65, 0xec, 0x0d, 0x09, 0xa6, 0x37, 0x68, 0xa3, 0x48, 0xd0, 0x94,
+        0x6e, 0x54, 0xce, 0x94, 0x81, 0x9e, 0x75, 0x03, 0xae, 0xbe, 0x7f, 0xcd, 0x36, 0xca, 0x57,
+        0x6e, 0xc8,
+    ];
+    const DIGEST: [u8; 32] = [
+        0x06, 0x61, 0x7f, 0xd2, 0x23, 0xcf, 0xaa, 0xa9, 0xce, 0xd6, 0xeb, 0x06, 0xd9, 0x26, 0xa6,
+        0x3e, 0x28, 0xb9, 0x1f, 0x3d, 0xdf, 0xe9, 0x60, 0x1d, 0xe3, 0x99, 0x33, 0x20, 0x3f, 0x0e,
+        0x4b, 0xe9,
+    ];
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != SIZE {
+        return Err(RibnError::TensorFormat(
+            "unexpected Glimmer assistant length".into(),
+        ));
+    }
+    let mut header = vec![0; 13_084_960];
+    file.read_exact(&mut header)?;
+    let entries = super::gguf::directory(&header, HEADER_DIGEST, 13_080_037, SIZE)?;
+    super::verify_digest(&mut file, DIGEST)?;
+    let mut weights = std::collections::BTreeMap::new();
+    let mut load = |name: &str, shape: &[usize]| -> ribn_core::Result<()> {
+        let (kind, bytes) = match shape {
+            [n] => (0, n * 4),
+            [k, n] => (12, k / 256 * 144 * n),
+            _ => unreachable!(),
+        };
+        let entry = entries
+            .get(name)
+            .filter(|e| e.shape == shape && e.kind == kind && e.bytes == bytes)
+            .ok_or_else(|| RibnError::TensorFormat(format!("invalid assistant tensor {name}")))?;
+        file.seek(SeekFrom::Start(entry.start))?;
+        let mut data = vec![0; bytes];
+        file.read_exact(&mut data)?;
+        weights.insert(name.to_owned(), data);
+        Ok(())
+    };
+    load("fc.weight", &[H * DRAFT_TAPS.len(), H])?;
+    load("enc.output_norm.weight", &[H])?;
+    for layer in 0..5 {
+        for part in ["k", "v"] {
+            load(&format!("blk.{layer}.attn_{part}.weight"), &[H, 1024])?;
+        }
+        load(&format!("blk.{layer}.attn_k_norm.weight"), &[128])?;
+    }
+    Ok(weights)
+}
+
 const D: usize = 128;
 type Rows = Vec<Vec<f32>>;
 

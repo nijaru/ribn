@@ -76,7 +76,8 @@ impl Device {
         x: &'a Tensor,
         width: usize,
     ) -> impl FnMut(&CudaSlice<u8>) -> Result<Tensor> + 'a {
-        assert!(matches!(width, 4096 | H | 19968));
+        // Assistant FC spans five target states, only in packed small blocks.
+        assert!(matches!(width, 4096 | H | 19968) || (width == 5 * H && x.len() <= 16 * width));
         let rows = x.len() / width;
         assert!((1..=2048).contains(&rows) && x.len() == rows * width);
         let blocks = width / 256;
@@ -529,6 +530,8 @@ pub struct Decoder {
     position: Option<usize>,
     #[cfg(test)]
     first_block: Option<Vec<Vec<f32>>>,
+    #[cfg(test)]
+    draft_taps: Option<Tensor>,
 }
 
 impl Decoder {
@@ -576,6 +579,8 @@ impl Decoder {
             position: Some(0),
             #[cfg(test)]
             first_block: None,
+            #[cfg(test)]
+            draft_taps: None,
         })
     }
 
@@ -605,6 +610,10 @@ impl Decoder {
         let gpu = &self.gpu;
         let mut x = gpu.stream.clone_htod(&input).map_err(cuda_error)?;
         for (layer, cache) in self.history.iter_mut().enumerate() {
+            #[cfg(test)]
+            if let Some(taps) = &mut self.draft_taps {
+                tests::capture_tap(gpu, layer, &x, taps)?;
+            }
             block(gpu, step, cache, &mut x, |name| {
                 self.retained
                     .get(gpu, &mut self.source, &format!("blk.{layer}.{name}.weight"))

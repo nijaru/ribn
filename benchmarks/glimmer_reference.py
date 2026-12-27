@@ -5,6 +5,7 @@
 """Independent CPU oracle for the pinned Glimmer GGUF. Writes little-endian F32 rows."""
 
 import argparse
+import hashlib
 from pathlib import Path
 
 import gguf
@@ -20,6 +21,42 @@ def rotate(x, positions):
     phase = positions[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
     z = (x[..., ::2] + 1j * x[..., 1::2]) * np.exp(1j * phase)
     return np.stack([z.real, z.imag], axis=-1).reshape(x.shape)
+
+
+def linear(weights, name, x):
+    # Bound temporary memory even for the vocabulary projection.
+    t = weights[name + ".weight"]
+    chunks = []
+    for i in range(0, len(t.data), 512):
+        w = gguf.dequantize(t.data[i : i + 512], t.tensor_type)
+        chunks.append(x @ w.astype(np.float64).T)
+    return np.concatenate(chunks, axis=1)
+
+
+def draft_context(path, output, taps):
+    """Independent DFlash context projection and per-layer cache rows."""
+    reader = gguf.GGUFReader(path)
+    weights = {t.name: t for t in reader.tensors}
+
+    assert reader.fields["dflash.target_layers"].contents() == list(taps)
+    x = np.concatenate(list(taps.values()), axis=1)
+    x.astype("<f4").tofile(output / "taps.f32")
+    fc = linear(weights, "fc", x)
+    fc.astype("<f4").tofile(output / "fc.f32")
+    g = rms(fc) * weights["enc.output_norm.weight"].data
+    g.astype("<f4").tofile(output / "context.f32")
+    # Assistant uses split halves, not the target's interleaved pairs.
+    phase = np.arange(len(x))[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
+    for layer in range(5):
+        prefix = f"blk.{layer}.attn_"
+        k = linear(weights, prefix + "k", g).reshape(-1, 8, 128)
+        k = rms(k) * weights[prefix + "k_norm.weight"].data
+        z = (k[..., :64] + 1j * k[..., 64:]) * np.exp(1j * phase)
+        k = np.concatenate([z.real, z.imag], axis=-1).reshape(len(x), -1)
+        v = linear(weights, prefix + "v", g)
+        np.concatenate([k, v], axis=1).astype("<f4").tofile(
+            output / f"draft{layer}.f32"
+        )
 
 
 def main():
@@ -40,13 +77,32 @@ def main():
     parser.add_argument(
         "--text", action="store_true", help="literal text fixture from llama-tokenize"
     )
+    parser.add_argument(
+        "--draft", type=Path, help="DFlash sidecar for four-token context injection"
+    )
     args = parser.parse_args()
+    if args.draft and (not args.full or args.text or args.long or args.window):
+        parser.error("--draft requires --full alone")
     if args.text and (args.long or args.window or not args.full):
         parser.error("--text requires --full and excludes --long and --window")
     if args.long and (args.window or not args.full):
         parser.error("--long requires --full and excludes --window")
     if args.window and not args.full:
         parser.error("--window requires --full")
+    if args.draft:
+        for path, digest in [
+            (
+                args.model,
+                "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa",
+            ),
+            (
+                args.draft,
+                "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
+            ),
+        ]:
+            with path.open("rb") as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != digest:
+                    parser.error(f"unexpected checkpoint: {path}")
     reader = gguf.GGUFReader(args.model)
     tensors = {t.name: t for t in reader.tensors}
     ids = (
@@ -63,12 +119,8 @@ def main():
         t = tensors[name + ".weight"]
         return gguf.dequantize(t.data[index], t.tensor_type).astype(np.float64)
 
-    def linear(name, x):
-        # Bound temporary memory even for the vocabulary projection.
-        n = len(tensors[name + ".weight"].data)
-        return np.concatenate(
-            [x @ rows(name, slice(i, i + 512)).T for i in range(0, n, 512)], axis=1
-        )
+    def project(name, x):
+        return linear(tensors, name, x)
 
     def norm(name, x, eps=1e-5):
         return rms(x, eps) * tensors[name + ".weight"].data
@@ -82,18 +134,21 @@ def main():
             "muse-glimmer.attention.sliding_window_pattern"
         ].contents()
         window = reader.fields["muse-glimmer.attention.sliding_window"].contents()
+        taps = {}
         for layer in range(52 if args.full else 1):
+            if args.draft and layer in (2, 14, 26, 38, 50):
+                taps[layer] = x.copy()
             mask = np.where(
                 (distance < 0) | (local[layer] & (distance >= window)), -np.inf, 0.0
             )
             p = f"blk.{layer}."
             h = norm(p + "attn_norm", x)
             q = rotate(
-                norm(p + "attn_q_norm", linear(p + "attn_q", h).reshape(-1, 32, 128)),
+                norm(p + "attn_q_norm", project(p + "attn_q", h).reshape(-1, 32, 128)),
                 positions,
             )
-            k = norm(p + "attn_k_norm", linear(p + "attn_k", h).reshape(-1, 2, 128))
-            v = linear(p + "attn_v", h).reshape(-1, 2, 128)
+            k = norm(p + "attn_k_norm", project(p + "attn_k", h).reshape(-1, 2, 128))
+            v = project(p + "attn_v", h).reshape(-1, 2, 128)
             # A constant prefix has identical values at every position: each
             # attention row returns that value regardless of its normalized scores.
             # Expand keys before RoPE so every position gets its own rotation.
@@ -109,20 +164,24 @@ def main():
                 prob /= prob.sum(axis=-1, keepdims=True)
                 attn[:, head] = prob @ v[:, group]
             attn = attn.reshape(len(ids), -1)
-            gated = attn / (1 + np.exp(-linear(p + "attn_gate", h)))
-            x += norm(p + "post_attention_norm", linear(p + "attn_output", gated), 1e-8)
+            gated = attn / (1 + np.exp(-project(p + "attn_gate", h)))
+            x += norm(
+                p + "post_attention_norm", project(p + "attn_output", gated), 1e-8
+            )
             h = norm(p + "ffn_norm", x)
-            g = linear(p + "ffn_gate", h)
-            down = linear(
-                p + "ffn_down", linear(p + "ffn_up", h) * g / (1 + np.exp(-g))
+            g = project(p + "ffn_gate", h)
+            down = project(
+                p + "ffn_down", project(p + "ffn_up", h) * g / (1 + np.exp(-g))
             )
             x += norm(p + "post_ffw_norm", down, 1e-8)
             if args.long:
                 print(f"layer {layer} complete", flush=True)
             elif layer == 0 and not extra and not args.text:
                 x.astype("<f4").tofile(args.output / "block0.f32")
+        if args.draft:
+            draft_context(args.draft, args.output, taps)
         if args.full:
-            logits = linear("output", norm("output_norm", x[-3:] if args.long else x))
+            logits = project("output", norm("output_norm", x[-3:] if args.long else x))
             scale = reader.fields["muse-glimmer.logit_scale"].contents()
             return (20 * np.tanh(logits * scale / 20)).astype("<f4")
 

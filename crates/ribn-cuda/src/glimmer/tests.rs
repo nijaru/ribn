@@ -2,6 +2,9 @@ use super::*;
 use ribn_models::arch::glimmer::reference;
 use std::path::PathBuf;
 
+mod draft;
+pub(super) use draft::capture_tap;
+
 impl Decoder {
     fn test_rows(&mut self, step: Step, ids: &[usize], all: bool) -> Vec<Vec<f32>> {
         self.forward_raw(step, ids, all)

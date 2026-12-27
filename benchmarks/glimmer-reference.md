@@ -63,7 +63,7 @@ With the same environment and oracle files, run on an idle Linux CUDA device:
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
   -- --ignored --skip long --skip device_text --skip resident_reload \
-  --skip capture_decode --skip replay_decode --test-threads=1 --nocapture
+  --skip capture_decode --skip replay_decode --skip draft:: --test-threads=1 --nocapture
 ```
 
 The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer/tests.rs) (`short_prompt`
@@ -201,6 +201,49 @@ the maximum absolute errors were `7.66e-5`, `7.73e-5` and `1.22e-4` (rounded up)
 The streamed decoder tests retain layer zero's 14 tensors across steps and
 upload the remaining layers and output weights on demand. Only the last
 prompt row reaches the vocabulary projection in the window and long cases.
+
+## DFlash context injection
+
+Use the same pinned target and the [matching assistant](glimmer-serving.md#dflash-width-and-rejection).
+Set `RIBN_GLIMMER_DRAFT` to the sidecar file. Both the independent
+oracle and the CUDA test authenticate both artifacts by SHA-256.
+Use a fresh directory, separate from the window and long fixtures:
+
+```sh
+export RIBN_GLIMMER_REFERENCE=$(mktemp -d)
+OPENBLAS_NUM_THREADS=2 uv run --python 3.13 benchmarks/glimmer_reference.py \
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --draft "$RIBN_GLIMMER_DRAFT"
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::draft::context_injection -- --ignored --exact --nocapture
+```
+
+Capture the four-token fixture's residual rows entering target layers
+2/14/26/38/50. Concatenate in that order and compare all 33,280 values
+per row. Check the raw FC projection separately so RMS normalization
+cannot hide a scale error. The 6,656-wide normalized result feeds each
+assistant layer's own K and V projections. Normalize K per 128-value
+head, then rotate pairs (j, j+64) at absolute positions with base 500,000.
+V stays unnormalized and unrotated. See the
+[upstream injection graph](https://github.com/ggml-org/llama.cpp/blob/6a72ead/src/models/dflash.cpp#L419-L449).
+
+Use four rows at once, two pairs and four singleton appends. For the
+first pair, run four target inputs with a deliberately different suffix,
+commit all five taps for the first two rows and recompute the last two
+positions. After each injection check that every later assistant KV
+slot is still zero. Compare the final keys and values of all five layers
+with the independent F64 computation exported as F32. This tests a
+prescribed commit length, not an assistant or scheduler acceptance decision.
+
+On RTX 4090 the largest absolute differences across the three schedules
+were 9.16e-5 for the residuals, 2.45e-4 before FC normalization, 7.75e-7
+after it and 3.36e-6 for assistant KV (limit 1e-3). The regenerated
+target block and logit files matched their earlier SHA-256 hashes.
+With resident weights and captured rows already on device, synchronized
+median injection times over 21 calls were 265/267/325 µs for 1/2/4 rows.
+These include projection, normalization, position setup, rotation and
+cache writes, not target capture, proposal generation or verification.
+The test allocates 80 MiB of F32 assistant KV. No production cache,
+long-prompt injection or serving mode is qualified.
 
 ## Common-history decode replay
 

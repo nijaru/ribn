@@ -18,10 +18,13 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 1. **Measure committed tokens per round.** [Same-GGUF DFlash controls](../benchmarks/glimmer-serving.md#dflash-width-and-rejection)
    support three proposals as a first experiment. Target rejection and KV
    overwrite matched sequential logits at widths 4/8/16 in a nonwrapping
-   test, not in the scheduler. Next qualify the assistant's five input
-   taps, FC and context injection against an independent reference, then
-   measure complete four-row rounds. Chat suggests only ~4.6 ms beyond
-   verification: account for draft KV, selector, target decisions and
+   test, not in the scheduler. [Assistant context injection](../benchmarks/glimmer-reference.md#dflash-context-injection)
+   passed the four-token F64 gate, including a prescribed rejection.
+   Next qualify a four-row noncausal assistant block with the real anchor
+   and three masks, including both dynamic convolutions, then the full
+   stack and top-16 selector. Measure complete rounds. Chat suggests only
+   ~4.6 ms beyond verification: account for tap capture, draft KV (325 µs
+   for four already captured rows), selector, target decisions and
    rejected suffixes before extending the one-token receipt. Preserve
    exact greedy replay. Require ≥1.5× complete generation throughput including
    drafting on held-out chat, code and retrieval, not counting alone.
