@@ -2,13 +2,14 @@
 # requires-python = ">=3.11"
 # dependencies = ["gguf==0.19.0", "numpy==2.5.5"]
 # ///
-"""Independent CPU oracle for the pinned Glimmer GGUF. Writes little-endian F32 rows."""
+"""Independent Glimmer oracle. Little-endian F32 exports except F64 long chat."""
 
 import argparse
 import hashlib
 from pathlib import Path
 
 import gguf
+import glimmer_prefill
 import numpy as np
 
 
@@ -151,16 +152,21 @@ def main():
         type=Path,
         help="DFlash sidecar for four-token context and three proposals",
     )
+    parser.add_argument(
+        "--prefill",
+        type=Path,
+        help="trusted long-chat replay for teacher forcing; requires exported prompts",
+    )
     args = parser.parse_args()
-    if args.draft and (not args.full or args.text or args.long or args.window):
-        parser.error("--draft requires --full alone")
-    if args.text and (args.long or args.window or not args.full):
-        parser.error("--text requires --full and excludes --long and --window")
-    if args.long and (args.window or not args.full):
-        parser.error("--long requires --full and excludes --window")
-    if args.window and not args.full:
-        parser.error("--window requires --full")
-    if args.draft:
+    modes = [args.prefill, args.draft, args.text, args.long, args.window]
+    if sum(map(bool, modes)) > 1 or (any(modes) and not args.full):
+        parser.error("fixture options require --full and are mutually exclusive")
+    baseline = None
+    if args.prefill:
+        if (args.output / "prefill.f64").exists():
+            parser.error("use a fresh reference directory")
+        baseline = glimmer_prefill.load_capture(args.prefill)
+    if args.draft or args.prefill:
         for path, digest in [
             (
                 args.model,
@@ -171,6 +177,8 @@ def main():
                 "06617fd223cfaaa9ced6eb06d926a63e28b91f3ddfe9601de39933203f0e4be9",
             ),
         ]:
+            if path is None:
+                continue
             with path.open("rb") as file:
                 if hashlib.file_digest(file, "sha256").hexdigest() != digest:
                     parser.error(f"unexpected checkpoint: {path}")
@@ -197,10 +205,17 @@ def main():
         return rms(x, eps) * tensors[name + ".weight"].data
 
     def forward(extra):
-        x = rms(rows("token_embd", ids))
-        positions = np.arange(len(ids)) + extra
-        positions[0] = 0
-        distance = positions[:, None] - np.arange(len(ids) + extra)
+        if baseline is not None:
+            tokens, positions, distance, output = glimmer_prefill.inputs(
+                args.output, baseline
+            )
+        else:
+            tokens = ids
+            positions = np.arange(len(tokens)) + extra
+            positions[0] = 0
+            distance = positions[:, None] - np.arange(len(tokens) + extra)
+            output = slice(-3, None) if args.long else slice(None)
+        x = rms(rows("token_embd", tokens))
         local = reader.fields[
             "muse-glimmer.attention.sliding_window_pattern"
         ].contents()
@@ -223,9 +238,12 @@ def main():
             # A constant prefix has identical values at every position: each
             # attention row returns that value regardless of its normalized scores.
             # Expand keys before RoPE so every position gets its own rotation.
-            counts = [extra + 1] + [1] * (len(ids) - 1)
-            k = rotate(k.repeat(counts, axis=0), np.arange(len(ids) + extra))
-            v = v.repeat(counts, axis=0)
+            if extra:
+                counts = [extra + 1] + [1] * (len(tokens) - 1)
+                k = rotate(k.repeat(counts, axis=0), np.arange(len(tokens) + extra))
+                v = v.repeat(counts, axis=0)
+            else:
+                k = rotate(k, positions)
             # Work one head at a time to bound score storage for long prompts.
             attn = np.empty_like(q)
             for head in range(32):
@@ -234,7 +252,7 @@ def main():
                 prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
                 prob /= prob.sum(axis=-1, keepdims=True)
                 attn[:, head] = prob @ v[:, group]
-            attn = attn.reshape(len(ids), -1)
+            attn = attn.reshape(len(tokens), -1)
             gated = attn / (1 + np.exp(-project(p + "attn_gate", h)))
             x += norm(
                 p + "post_attention_norm", project(p + "attn_output", gated), 1e-8
@@ -245,19 +263,29 @@ def main():
                 p + "ffn_down", project(p + "ffn_up", h) * g / (1 + np.exp(-g))
             )
             x += norm(p + "post_ffw_norm", down, 1e-8)
-            if args.long:
+            if args.long or args.prefill:
                 print(f"layer {layer} complete", flush=True)
             elif layer == 0 and not extra and not args.text:
                 x.astype("<f4").tofile(args.output / "block0.f32")
         if args.full:
-            logits = project("output", norm("output_norm", x[-3:] if args.long else x))
+            logits = project("output", norm("output_norm", x[output]))
             scale = reader.fields["muse-glimmer.logit_scale"].contents()
-            logits = (20 * np.tanh(logits * scale / 20)).astype("<f4")
+            logits = 20 * np.tanh(logits * scale / 20)
+            if args.prefill:
+                return logits.astype("<f8", copy=False)
+            logits = logits.astype("<f4")
             if args.draft:
                 draft(args.draft, args.output, taps, tensors, logits[-1].argmax())
             return logits
 
     logits = forward(0)
+    if baseline is not None:
+        passed = glimmer_prefill.compare(logits, baseline)
+        with (args.output / "prefill.f64").open("xb") as file:
+            logits.tofile(file)
+        if not passed:
+            raise SystemExit("trusted capture failed the independent prefill gate")
+        return
     if args.text:
         logits.tofile(args.output / "text.f32")
         # Recompute every prefix, without importing the runner's KV history.

@@ -15,15 +15,20 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Halve long prefill latency.** [Grouped integer projections](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
-   reached the speed target in a probe but failed long chat replay.
-   Three activation bytes missed both gates. Keep corrected cuBLAS.
-   Before another arithmetic change, establish independent F64 controls
-   for the sensitive long chats; disagreement with corrected execution
-   alone cannot attribute the error. Retain <1e-3 full-logit, greedy, KV,
-   2,048+2 and both common-history gates. Require ≥2× at 1,064+1 and
-   1,800+1 on matched warm endpoints, short controls, decode within 2%,
-   pressure and memory checks. A miss rules out default use.
+1. **Resolve long prefill accuracy before optimizing it.** The
+   [independent F64 gate](../benchmarks/glimmer-reference.md#independent-long-chat-logits)
+   caught four failing rows in the current split FP16 baseline despite
+   exact CUDA replay. F32 SGEMM passed against F64 but missed the
+   historical replay gate. Neither [grouped integer probe](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
+   passed. Do not tune to cancel a baseline error, silently replace the
+   capture or switch dispatch by prompt. Compare attention projection
+   outputs and residuals by layer on fixed histories first: replacing
+   just those projections with SGEMM passed F64 narrowly but missed
+   replay. Confirm on fresh long chats. Retain <1e-3
+   full-logit, greedy, KV, 2,048+2 and both common-history gates.
+   For a faster default require ≥2× at 1,064+1 and 1,800+1 on matched
+   warm endpoints, short controls, decode within 2%, pressure and
+   memory checks.
 2. **Keep speculation test-only.** The [four-column resident pair](../benchmarks/glimmer-serving.md#four-column-resident-rounds)
    reached ~26 ms/round but missed 1.5× on a fresh 69-round chat.
    Score-based forks needed 66 rounds before tree overhead. [Longer

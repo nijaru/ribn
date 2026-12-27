@@ -52,6 +52,10 @@ the engine preloads all decoder and output tensors before reporting ready.
 Otherwise it streams most weights on every step, which can take seconds per
 token. Placement stays fixed until reload. Embeddings stay on the host.
 
+The resident CUDA decoder matched all 30 greedy choices in the
+[long-chat numerical check](../benchmarks/glimmer-reference.md#independent-long-chat-logits),
+but four rows exceeded the 1e-3 logit error limit against F64.
+
 ```sh
 target/release/ribn generate "$RIBN_GLIMMER_GGUF" --prompt 'The capital of France is' --max-tokens 3 --json
 target/release/ribn serve "$RIBN_GLIMMER_GGUF" --model-name glimmer

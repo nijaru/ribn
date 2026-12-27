@@ -398,6 +398,100 @@ not an independent reference or task-quality assessment. It caught
 [grouped integer projections](glimmer-serving.md#grouped-integer-projections-rejected)
 that passed the distinct-token oracle.
 
+### Independent long chat logits
+
+Use the same 30-row **trusted** replay as teacher input, not a new
+candidate capture. The numerical oracle shares the Rust prompt IDs
+but not the CUDA decoder implementation. It checks the pinned GGUF
+payload, the exact prompt batch and the shape and finiteness of the
+capture. Record its printed SHA-256 with the results. For this run
+the capture was `b6c778bf8fab20a891e6c9ef727fff8c75aece4ccfef9e67e5bd1b741f9fba28`.
+
+```sh
+# Keep RIBN_GLIMMER_GGUF and RIBN_GLIMMER_PREFILL_REPLAY from above.
+export RIBN_GLIMMER_REFERENCE=$(mktemp -d)
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::capture_decode_prefill_prompts -- --ignored --exact
+OPENBLAS_NUM_THREADS=8 uv run --python 3.13 benchmarks/glimmer_reference.py \
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full \
+  --prefill "$RIBN_GLIMMER_PREFILL_REPLAY"
+```
+
+The first command only exports the six fixed prompts. The second
+appends four teacher choices to each prompt in memory. A causal forward
+can then check the final prompt row and next four rows without a
+second decode implementation. The [prefix batch](glimmer_prefill.py)
+uses one row per distinct token prefix (1,895 instead of 6,696).
+RoPE uses the logical position along each path. Attention sees only
+that row and its ancestors; repeated padding at different positions
+is **not** collapsed. Gather the last five rows per path in replay
+order and project all 202,048 scores. Check every greedy choice,
+including the fifth, and require finite logits and maximum absolute
+error <1e-3. No generated IDs or text are printed.
+
+Unlike the other fixtures, keep `prefill.f64` in little-endian F64
+through comparison. The oracle uses a fresh file and returns failure
+on disagreement even though it retains the reference for diagnosis.
+Do not pass this file to the F32 CUDA replay reader. To compare a new
+30-row F32 capture after the same-history replay, run:
+
+```sh
+uv run --with-requirements benchmarks/requirements-host.txt \
+  benchmarks/glimmer_prefill.py "$RIBN_GLIMMER_REFERENCE/prefill.f64" \
+  /path/to/candidate.f32
+```
+
+A candidate captured on its own greedy trajectory is comparable only
+through the first divergent choice. On divergence fail the gate and
+use the trusted history for subsequent attribution. This checks
+arithmetic, not tokenization, answer quality or endpoint latency.
+
+**The current resident path fails this independent gate** on RTX 4090.
+It still matches the trusted CUDA replay exactly. Of 30 rows, three
+in the 1,064-token case and one in the 1,557-token case exceeded the
+limit (109 logits in all). All greedy choices matched. Recomputing
+the 1,064-token case alone with the earlier dense causal mask
+(`f625d6a2`, same inputs, last five rows in F64) matched the batched
+reference within 6.40e-13 and reproduced the 1.56e-3 error. A passing
+differential check does not guarantee agreement with the oracle.
+
+For the controls below, keep the same six prompts, teacher choices,
+KV, attention, singleton continuations and packed output projection.
+Change only the dense prefill projections. Force tiled F32 SGEMM
+instead of the corrected split FP16 path or substitute the
+[grouped integer probes](glimmer-serving.md#grouped-integer-projections-rejected).
+Maximum absolute error against F64 over five rows per case, rounded up:
+
+| Prompt tokens | Split FP16 | F32 SGEMM | Two bytes | Three bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 552 | 3.20e-4 | 1.93e-4 | 1.26e-2 | 2.84e-4 |
+| 1,064 | 1.56e-3 | 9.34e-4 | 3.40e-2 | 1.58e-3 |
+| 1,800 | 9.95e-4 | 6.72e-4 | 1.65e-2 | 1.23e-3 |
+| 1,056 | 5.69e-4 | 6.24e-4 | 2.35e-2 | 7.49e-4 |
+| 643 | 2.88e-4 | 5.32e-4 | 6.44e-3 | 4.75e-4 |
+| 1,557 | 1.39e-3 | 5.78e-4 | 1.83e-2 | 7.24e-4 |
+
+All four produced finite logits and identical winners. Of these, only
+F32 SGEMM passed every independent comparison. It differed from the
+historical CUDA capture by up to 1.44e-3, so switching back would fail
+the existing replay gate.
+
+Two additional controls changed only one projection family at a time:
+
+| F32 SGEMM during prefill | Other projections | Max vs F64 | Max vs CUDA capture |
+| --- | --- | ---: | ---: |
+| Attention projections | Split FP16 | 9.95e-4 | 1.64e-3 |
+| FFN projections | Split FP16 | 1.56e-3 | 8.33e-4 |
+
+Both matched all greedy choices. Attention projections are the first
+place to look for error growth, not a proven sole cause. Changing the
+FFN also changed which histories missed. **No tested configuration
+passed both logit gates.** No change to serving dispatch.
+
+Local receipts: `benchmarks/results/qualification/glimmer-masks-f625d6a2/`
+(`pref64.log`, `iso.log`, `candidates.log`, `parts_check.log`, `compare/`,
+`chat/prefill.f64` and F32 captures).
+
 ## Resident execution
 
 With at least 18 GiB free on RTX 4090, substitute

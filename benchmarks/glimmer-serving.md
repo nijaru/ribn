@@ -1019,10 +1019,12 @@ dispatch boundaries. Worst independent 2,048+2 errors were 7.96e-4 and
 against corrected execution: all 30 greedy choices matched, but maximum
 absolute logit differences reached 3.29e-2 and 1.58e-3. Two bytes missed
 on all six chats, three on the 1,800 and 1,557 cases. Restricting two
-bytes to FFN gate/up or down alone still failed. These differences do
-not establish which path is closer to F64 on chat.
+bytes to FFN gate/up or down alone still failed. A later [independent F64 check](glimmer-reference.md#independent-long-chat-logits)
+found errors above 1e-3 for both candidates **and** the corrected
+control. Three bytes missed on the 1,064 and 1,800 cases against F64,
+not the same pair as against corrected execution.
 
-Keep corrected cuBLAS. Neither candidate earned matched promotion runs,
+Neither candidate earned matched promotion runs,
 decode, pressure or memory qualification. Before reusing the probe, handle
 nonfinite groups and subnormal scales explicitly; the prototype assumes
 normal finite inputs or zero groups. Local code, stage timings and receipts:

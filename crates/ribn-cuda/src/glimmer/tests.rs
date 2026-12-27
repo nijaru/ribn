@@ -390,13 +390,37 @@ fn prefill_with(
     next: &mut dyn FnMut(usize, &[f32]) -> usize,
     prepare: impl FnOnce(Checkpoint) -> Decoder,
 ) {
+    let (weights, prompts) = prefill_prompts();
+    let mut decoder = prepare(weights);
+    assert!(decoder.gpu.blas.is_some());
+    for (case, mut ids) in prompts.into_iter().enumerate() {
+        decoder.reset().unwrap();
+        for i in 0..5 {
+            let row = decoder.append(&ids).unwrap();
+            assert_eq!(row.len(), VOCAB);
+            assert!(row.iter().all(|x| x.is_finite()));
+            ids = vec![next(case * 5 + i, &row) as u32];
+        }
+    }
+}
+
+// Export only the fixed input prompts. The independent oracle obtains
+// teacher-forced continuation inputs from a separate trusted capture.
+#[test]
+#[ignore = "requires pinned target and a new reference directory"]
+fn capture_decode_prefill_prompts() {
+    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
+    let (_, prompts) = prefill_prompts();
+    let file = std::fs::File::create_new(dir.join("prefill-prompts.json")).unwrap();
+    serde_json::to_writer(file, &prompts).unwrap();
+}
+
+fn prefill_prompts() -> (Checkpoint, [Vec<u32>; 6]) {
     use ribn_core::text::TokenChat;
     let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
     let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
-    let mut decoder = prepare(weights);
-    assert!(decoder.gpu.blas.is_some());
     let count = "Write every integer from 1 through 200 in order, separated by commas.";
-    for (case, (padding, length, task)) in [
+    let prompts = [
         (384, 552, count),
         (896, 1064, count),
         (1632, 1800, count),
@@ -404,9 +428,7 @@ fn prefill_with(
         (480, 643, "Write a Rust iterator that flattens a tree."),
         (1400, 1557, "What causes an eclipse?"),
     ]
-    .into_iter()
-    .enumerate()
-    {
+    .map(|(padding, length, task)| {
         let text = "context ".repeat(padding) + task;
         let prompt = vocab
             .prepare(
@@ -415,15 +437,9 @@ fn prefill_with(
             )
             .unwrap();
         assert_eq!(prompt.ids.len(), length);
-        decoder.reset().unwrap();
-        let mut ids = prompt.ids;
-        for i in 0..5 {
-            let row = decoder.append(&ids).unwrap();
-            assert_eq!(row.len(), VOCAB);
-            assert!(row.iter().all(|x| x.is_finite()));
-            ids = vec![next(case * 5 + i, &row) as u32];
-        }
-    }
+        prompt.ids
+    });
+    (weights, prompts)
 }
 
 fn decode_history(next: &mut dyn FnMut(usize, &[f32]) -> usize) {
