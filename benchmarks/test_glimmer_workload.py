@@ -2,7 +2,7 @@ import json
 import unittest
 from time import monotonic
 
-from glimmer_workload import check_recovery, join_trace, receive
+from glimmer_workload import audit, check_recovery, join_trace, receive, schedule
 
 
 def choice(delta, reason=None):
@@ -37,6 +37,65 @@ class GlimmerWorkload(unittest.TestCase):
         ]:
             with self.assertRaises(AssertionError):
                 receive(stream(*bad), monotonic())
+
+    def test_visible_control_cannot_be_hidden_by_early_peer(self):
+        def replay(miss):
+            rows = []
+            for phase, _, group in schedule(overlap=True):
+                for offset, name in group:
+                    count = name == "count"
+                    first = 8500 if phase == "burst" or miss else 5800
+                    rows.append(
+                        {
+                            "sent_ms": offset,
+                            "finish": "stop",
+                            "prompt": 1064 if count else 160,
+                            "generated": 278 if count else 53,
+                            "arrivals": [first, first + 1100] if count else [1400],
+                            "elapsed_ms": 10000,
+                        }
+                    )
+            audit(rows, overlap=True)
+            return [r["during_visible"] for r in rows if r["name"] == "late"]
+
+        self.assertEqual(replay(False), [False, True] * 3)
+        with self.assertRaisesRegex(AssertionError, "missed visible stream"):
+            replay(True)
+
+    def test_shared_prefill_calls_are_not_arrival_overlap(self):
+        def row(request, name):
+            return {
+                "phase": "visible",
+                "repeat": 1,
+                "request": request,
+                "name": name,
+                "prompt": 2,
+                "generated": 1,
+            }
+
+        def call(request, step, width, emit):
+            return {
+                "request": request,
+                "step": step,
+                "rows": width,
+                "emit": emit,
+                "age_us": 100,
+                "runner_us": 1000,
+            }
+
+        for offset, expected in [(0, 1), (1, 0)]:
+            peer = row(2, "late")
+            trace = {
+                "truncated": False,
+                "entries": [
+                    call(1, 1, 2, True),
+                    call(2, 1 + offset, 1, False),
+                    call(2, 2 + offset, 1, True),
+                ],
+            }
+            join_trace([row(1, "count"), peer], trace)
+            self.assertEqual(peer["prefill_calls"], 2)
+            self.assertEqual(peer["prefill_calls_with_count"], expected)
 
     def test_cancelled_runner_work(self):
         def receipt(extra):

@@ -54,6 +54,13 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    bursts and 16,528 MiB at 2,047+1. These single-lane observations do not
    establish sustained throughput or multi-lane capacity. Multi-turn tool
    use and alternating cache reuse remain open.
+5. [Keep one Glimmer lane](../benchmarks/glimmer-serving.md#two-serial-lanes-not-promoted).
+   Serial execution across two KV grants cut early peer first text from
+   7.93 to 3.34 s but delayed the count by 2.71 s. A late-only peer
+   stretched the worst visible gap from 21 to 419 ms. Mixed prefill caps
+   of 32 and one traded smaller gaps for slower bursts. Reduce mixed-step
+   work or blocking before widening execution. Preserve the fixed arrivals
+   and the separate visible interruption control (`--overlap`).
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

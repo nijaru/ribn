@@ -510,3 +510,79 @@ loading and teardown and does not establish sustained capacity, multi-lane
 headroom or a lower automatic placement threshold.
 
 Receipts: `benchmarks/results/qualification/glimmer-pressure-a9b9b53b/final.json`.
+
+## Two serial lanes: not promoted
+
+**Keep one lane.** On the RTX 4090 a second KV lane let the early digit
+start sooner, but the count took 2.71 s longer to show text. A peer
+arriving during visible counting introduced a 419 ms pause. The time to
+finish the whole burst barely changed.
+
+Reproduce the one-lane control with the same release `cuda,step-trace`
+build and pinned GGUF:
+
+```sh
+python3 benchmarks/glimmer_workload.py --overlap > overlap.jsonl
+```
+
+This HTTP diagnostic replaces the serial repeats with two matched cases:
+
+- **Burst:** keep the 0/500/6,300 ms offsets. Report whether the final
+  request started during visible text (`during_visible`). Do not discard
+  a run just because earlier work shifted the first answer.
+- **Visible:** omit the 500 ms peer. Still send the digit at 6,300 ms,
+  requiring the send to fall between the first and last visible count
+  frames. Otherwise the burst can hide the prefill stall entirely.
+  Arrival overlap does not prove shared execution: compare the peer's
+  `prefill_calls_with_count` (same trace step ID) with `prefill_calls`.
+
+On 2026-12-26 compare `27b3e60a` with a disposable resident runner. Keep
+three admission slots and the 2,048-token step budget. Give the scheduler
+two 3,329-page recurrent grants, each addressing independent KV, position
+and owner via its ordered page range. Share checkpoint, weights and CUDA
+stream. Validate both grants before mutation, then run each sequence in
+plan order and return a single synchronous result. No fused projection,
+parallel streams or new scheduling policy. The second lane is **not**
+a shipping option.
+
+Fresh processes, control then candidate, no memory sampler. All 17
+requests per build passed exact visible answer, usage and terminal
+checks. Three measured repeats; median ms. First text is relative to
+each send. Span is the last EOF relative to the group's scheduled start.
+
+| Case | Lanes | Count first | Early first | Late first | Count end | Max count gap | Span |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Burst | 1 | 5831 | 7927 | 3558 | 7017 | 20.6 | 9878 |
+| Burst | 2 | 8540 | 3336 | 2482 | 9861 | 40.4 | 9861 |
+| Visible | 1 | 5832 | — | 2130 | 7019 | 20.6 | 8450 |
+| Visible | 2 | 5821 | — | 2115 | 8057 | 419.3 | 8435 |
+
+In the burst the early digit's submission-to-runner delay fell from
+6,516 to 868 ms. The late digit arrived **before** the first visible
+count frame in all three two-lane bursts. In the visible control, the
+largest count gap ranged from 20.57–20.61 ms with one lane versus
+418.80–419.36 ms with two. The mixed step containing the 160-row peer
+prefill took 418.96–419.35 ms. Its duration belongs to the entire step,
+not to each sequence separately. Decode-first scheduling cannot deliver
+the active token until the runner returns.
+
+Separate instrumented runs tested the existing mixed-prefill cap.
+With 32 prefill rows per mixed step the median worst visible gap fell
+to 288 ms, but late first text took 3,045 ms and burst span reached
+11,731 ms. At one row the gap fell to 40 ms while late first text took
+2,718 ms and burst span reached 13,838 ms. In the visible control,
+the peer shared five of five prefill calls with the count at cap 32,
+and 34 of 35 at cap one (the tail ran after the count ended). These
+are only two cap settings. Neither met both goals. Sampled process maxima for this
+workload were 16,176 MiB with one lane and 16,368 MiB with two.
+
+An isolation probe interleaved 2,047- and 160-row inputs, single-token
+continuations and lane reuse. All 202,048 finite logits per checked
+row equaled their solo runs. This checks state isolation on those
+histories, not general two-lane numerical qualification. No two-lane
+cancellation or sustained-load claim. Revisit with a way to reduce
+mixed-step work or its blocking time, not another concurrency setting
+alone.
+
+Local receipts and disposable sources:
+`benchmarks/results/qualification/glimmer-lanes-27b3e60a/`.

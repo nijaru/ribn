@@ -123,17 +123,27 @@ def measure(port, origin, offset, name):
     }
 
 
-def schedule():
-    for repeat in range(4):
-        for name in ("count", "digit"):
-            yield ("warm" if not repeat else "serial", repeat, [(0, name)])
-        if repeat:
-            yield ("mixed", repeat, [(0, "count"), (500, "early"), (6300, "late")])
+def schedule(overlap=False):
+    for name in ("count", "digit"):
+        yield ("warm", 0, [(0, name)])
+    for repeat in range(1, 4):
+        if not overlap:
+            for name in ("count", "digit"):
+                yield ("serial", repeat, [(0, name)])
+        yield (
+            "burst" if overlap else "mixed",
+            repeat,
+            [(0, "count"), (500, "early"), (6300, "late")],
+        )
+        if overlap:
+            # An early peer may push all visible text past the late arrival.
+            # Remove it to isolate a prefill that interrupts visible output.
+            yield ("visible", repeat, [(0, "count"), (6300, "late")])
 
 
-def audit(rows):
+def audit(rows, overlap=False):
     it = iter(rows)
-    for phase, repeat, group in schedule():
+    for phase, repeat, group in schedule(overlap):
         burst = []
         for offset, name in group:
             row = next(it)
@@ -155,19 +165,20 @@ def audit(rows):
                 max_gap_ms=max((b - a for a, b in pairwise(arrivals)), default=None),
             )
             burst.append(row)
-        if phase == "mixed":
-            active, _, late = burst
-            assert (
-                active["visible_ttft_ms"]
-                < late["sent_ms"] - active["sent_ms"]
-                < active["last_visible_ms"]
+        if len(burst) > 1:
+            active, late = burst[0], burst[-1]
+            offset = late["sent_ms"] - active["sent_ms"]
+            late["during_visible"] = (
+                active["visible_ttft_ms"] < offset < active["last_visible_ms"]
             )
+            if phase != "burst":
+                assert late["during_visible"], "peer missed visible stream"
     assert next(it, None) is None
 
 
-def bursts(port):
+def bursts(port, overlap=False):
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for phase, repeat, group in schedule():
+        for phase, repeat, group in schedule(overlap):
             origin = monotonic() + 0.05
             jobs = [
                 pool.submit(measure, port, origin, offset, name)
@@ -186,10 +197,10 @@ def server(output):
     )
 
 
-def http():
+def http(overlap=False):
     with TemporaryFile() as output:
         with server(output) as (port, _):
-            rows = [row for _, _, group in bursts(port) for row in group]
+            rows = [row for _, _, group in bursts(port, overlap) for row in group]
         output.seek(0)
         return rows, json.load(output)
 
@@ -242,14 +253,30 @@ def join_trace(rows, trace):
     steps = defaultdict(list)
     for entry in trace["entries"]:
         steps[entry["request"]].append(entry)
+    count_steps = {
+        (r["phase"], r["repeat"]): {c["step"] for c in steps[r["request"]]}
+        for r in rows
+        if r["phase"] in ("burst", "visible") and r["name"] == "count"
+    }
     for row in rows:
         calls = steps.pop(row["request"])
         assert sum(call["emit"] for call in calls) == row["generated"]
         step = calls[0]
-        assert step["rows"] == row["prompt"] and step["emit"]
+        if row["phase"] in ("burst", "visible"):
+            first = next(i for i, c in enumerate(calls) if c["emit"])
+            assert sum(c["rows"] for c in calls[: first + 1]) == row["prompt"]
+            assert all(c["rows"] == 1 and c["emit"] for c in calls[first + 1 :])
+            row["prefill_calls"] = first + 1
+            if row["name"] != "count":
+                active = count_steps[row["phase"], row["repeat"]]
+                row["prefill_calls_with_count"] = sum(
+                    c["step"] in active for c in calls[: first + 1]
+                )
+        else:
+            assert step["rows"] == row["prompt"] and step["emit"]
         row["submit_to_first_runner_ms"] = step["age_us"] / 1000
         row["first_runner_ms"] = step["runner_us"] / 1000
-        if row["phase"] == "mixed" and row["name"] == "count":
+        if row["phase"] in ("mixed", "burst") and row["name"] == "count":
             # Bound runner entry from above by charging all non-runner time
             # to startup. No synchronization of client/server clocks needed.
             slack = row["elapsed_ms"] - sum(c["runner_us"] for c in calls) / 1000
@@ -262,7 +289,13 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("run without -O to enforce workload checks")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--overlap",
+        action="store_true",
+        help="Pair each HTTP burst with a late-only stream interruption control",
+    )
+    mode.add_argument(
         "--rust",
         action="store_true",
         help="Replay directly through submit_chat and check cancellation",
@@ -272,9 +305,9 @@ if __name__ == "__main__":
         rows, trace, report = rust()
         recovery = report["cancellation"]["peers"]
     else:
-        rows, trace = http()
+        rows, trace = http(args.overlap)
         recovery = []
-    audit(rows)
+    audit(rows, args.overlap)
     join_trace(rows + recovery, trace)
     for row in rows:
         print(json.dumps({"client": "rust" if args.rust else "http", **row}))
