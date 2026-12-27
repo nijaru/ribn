@@ -315,7 +315,7 @@ fn replay_decode() {
     eprintln!("129 rows: max abs {worst:e}");
 }
 
-fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
+fn decode_fixture() -> (Decoder, Vec<u32>) {
     use ribn_core::text::TokenChat;
     let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
     let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
@@ -333,9 +333,13 @@ fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
         )
         .unwrap();
     assert_eq!(prompt.ids.len(), 168);
-    let mut decoder = Decoder::new(weights, Placement::Resident).unwrap();
+    let decoder = Decoder::new(weights, Placement::Resident).unwrap();
     assert!(decoder.gpu.blas.is_some());
-    let mut ids = prompt.ids;
+    (decoder, prompt.ids)
+}
+
+fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
+    let (mut decoder, mut ids) = decode_fixture();
     for step in 0..=128 {
         let raw = decoder.append_raw(&ids).unwrap();
         let winner = raw.positive_greedy();
@@ -346,6 +350,63 @@ fn decode_history(mut next: impl FnMut(usize, &[f32]) -> usize) {
         assert_eq!(row.len(), VOCAB);
         assert!(row.iter().all(|v| v.is_finite()));
         ids = vec![next(step, &row) as u32];
+    }
+}
+
+// Target-only cost with perfect proposals. Compare every row, not just the
+// bonus token. No proposal model, speculative scheduler or public rewind API.
+#[test]
+#[ignore = "requires resident CUDA and RIBN_GLIMMER_REPLAY captured by the baseline"]
+fn replay_decode_blocks() {
+    let bytes = std::fs::read(std::env::var_os("RIBN_GLIMMER_REPLAY").unwrap()).unwrap();
+    assert_eq!(bytes.len(), 129 * VOCAB * 4);
+    let expected: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect();
+    assert!(expected.iter().all(|x| x.is_finite()));
+    let rows = expected.as_chunks::<VOCAB>().0;
+    let ids: Vec<_> = rows.iter().map(|row| reference::greedy(row)).collect();
+    let (mut decoder, prompt) = decode_fixture();
+    for width in [1, 2, 4, 8, 16] {
+        decoder.reset().unwrap();
+        let first = decoder.append(&prompt).unwrap();
+        assert_eq!(reference::greedy(&first), ids[0]);
+        let mut worst = first
+            .iter()
+            .zip(&rows[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0_f32, f32::max);
+        let mut times = Vec::new();
+        for start in (0..128).step_by(width) {
+            let base = prompt.len() + start;
+            assert_eq!(decoder.position, Some(base));
+            let step = Step::checked(base, width).unwrap();
+            let input = &ids[start..start + width];
+            let now = std::time::Instant::now();
+            let outputs = decoder.forward_raw(step, input, true).unwrap();
+            times.push(now.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(outputs.len(), width);
+            for (i, output) in outputs.into_iter().enumerate() {
+                let row = output.into_logits();
+                let index = start + i + 1;
+                assert_eq!(
+                    reference::greedy(&row),
+                    ids[index],
+                    "width {width}, step {index}"
+                );
+                for (a, b) in row.iter().zip(&rows[index]) {
+                    worst = worst.max((a - b).abs());
+                }
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        let middle = times.len() / 2;
+        let median = f64::midpoint(times[middle - 1], times[middle]);
+        eprintln!("width {width}: median {median:.3} ms, max abs {worst:e}");
+        assert!(worst < 1e-3);
     }
 }
 

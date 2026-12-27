@@ -903,3 +903,75 @@ Keep one lane. The combined probe has not passed varied arrivals,
 two-lane cancellation, memory or sustained-load gates.
 
 Local receipts: `benchmarks/results/qualification/glimmer-tail-9eb7b855/`.
+
+## Projection and verifier budgets
+
+Two independent RTX 4090 experiments against `36c86562`. The first changes
+arithmetic and **fails** qualification. The second uses shipping arithmetic
+with known continuations. Neither changes serving.
+
+### One-pass FP16 prefill (rejected)
+
+For resident projections at 193+ rows only, unpack Q4_K directly to one
+contiguous half per weight. Convert X/32 to half once per activation.
+Use one cuBLAS GemmEx with both leading dimensions K, depth K, F32
+accumulation and output, alpha 32 and beta zero. No residual buffers
+or cross terms. This measures both less arithmetic and less traffic.
+
+Run the [raw prefix procedure](#split-fp16-prefill) on fresh release
+`cuda,step-trace` servers. Cycle through the five lengths once to warm,
+then three times; reverse server order in a second window. Median
+loopback milliseconds including one greedy token:
+
+| Prompt | Corrected first | One pass second | One pass first | Corrected second |
+| ---: | ---: | ---: | ---: | ---: |
+| 168 | 364.4 | 364.7 | 364.0 | 362.2 |
+| 552 | 791.9 | 318.3 | 318.2 | 790.9 |
+| 1064 | 1347.2 | 546.0 | 545.1 | 1345.3 |
+| 1800 | 2232.9 | 941.1 | 939.5 | 2226.2 |
+| 2047 | 2419.1 | 1049.0 | 1047.6 | 2416.4 |
+
+The unchanged 168-row SGEMM is a control. Usage and length checks passed;
+they say nothing about the answer. At 1,064 rows the gain was 2.47× in
+both orders, but `resident_long` failed on the **first** independent
+2,048-token output (maximum absolute logit error 7.095e-3, limit 1e-3).
+Later rows were not evaluated. The 168-token replay cannot qualify this
+path. Do not use the one-pass numbers as shipping performance.
+
+The earlier 2,048-row profile spent 130 ms expanding weights versus
+1,892 ms in GEMMs. Fusing only expansion cannot explain a several-fold
+gain. [NInfer's Glimmer recipe](https://github.com/tensorninja/ninfer-4090/blob/63bc03bfd7f4131fcb33b52d694e4fd03b1ce675/docs/maintainer/muse-glimmer-1.5-30b-model.md)
+uses trained fractional weights and per-token INT8 activations; its 150 ms
+chat result is not a same-weight target. A closer layout precedent is
+[llama.cpp's quantized matrix product](https://github.com/ggml-org/llama.cpp/blob/3c13a6e30951f860e91391cc898ed1407daa3c73/ggml/src/ggml-cuda/mmq-vec-dot.cuh).
+For each 32-value Q4_K group, the integer dot needs both a scale and
+a minimum correction proportional to the activation sum. Quantizing
+activations is a separate source of error.
+
+### Cached target verification
+
+With the [common-history capture](glimmer-reference.md#common-history-decode-replay)
+and its environment variables, run:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::replay_decode_blocks -- --ignored --exact --nocapture
+```
+
+Reset and prefill the same 168 tokens per width. Feed 128 baseline
+choices in consecutive blocks. Check all 129 full vocabulary rows and
+greedy choices per width; worst error 4.34e-5. Median target call times
+for widths 1/2/4/8/16 were **19.21/20.45/25.78/46.93/89.91 ms**.
+Includes KV writes, every vocabulary projection, synchronized readback
+and finite validation. Excludes prefill, softcap, decisions and drafting.
+One history, fixed width order, 128 down to eight calls per width.
+
+A four-row call consumes the current token and three perfect proposals.
+Its ideal target-only ratio is 4 × 19.21 / 25.78 = 2.98×. To break even,
+mean committed tokens must exceed (25.78 + extra ms per round) / 19.21
+using these representative costs. At two committed tokens that leaves
+12.64 ms for all other work. Measure actual total time and commits;
+there is no evidence here for acceptance rates, rejection recovery,
+DFlash compatibility or end-to-end speculative speed.
+
+Local receipts: `benchmarks/results/qualification/glimmer-reset-36c86562/`.

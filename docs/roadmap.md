@@ -13,6 +13,47 @@ Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
 **Muse Glimmer 1.5 30B is the integration target.** Use Gemma for faster
 shared checks and Qwen4 for regression coverage, not as prerequisites.
 
+### Next decisions
+
+1. **Halve long prefill latency.** The [one-pass control](../benchmarks/glimmer-serving.md#one-pass-fp16-prefill-rejected)
+   reached 2.47× but failed numerical parity. Next isolate Q4_K × grouped
+   INT8 tensor-core dots with affine corrections on the three projection
+   widths. Include packing, activation conversion and output in the budget.
+   Compare with corrected cuBLAS and one-pass FP16. Stop before integration
+   if the measured projection savings cannot halve total time with the
+   remaining work unchanged. Require ≥2× at both 1,064+1 and 1,800+1 on
+   matched warm endpoints, with short controls, decode within 2%, pressure
+   and memory checks. Keep the independent 2,048+2 oracle, <1e-3 full-logit
+   error, greedy, KV and common-history gates. A miss rules out default use.
+2. **Measure committed tokens per round.** [Cached verification](../benchmarks/glimmer-serving.md#cached-target-verification)
+   makes four rows a useful first cost control. Verify the separate
+   assistant's weights, target taps, masking and supported proposal lengths
+   before assuming a DFlash block can shrink. No native MTP assumed.
+   Test rejection at each position, KV overwrite and exact greedy replay
+   before serving. Require ≥1.5× complete generation throughput including
+   drafting on held-out chat, code and retrieval, not counting alone.
+   Check visible latency, cancellation, drain and memory under the same
+   engine contract before exposing speculation.
+3. **Defer scheduling and launch tuning.** Keep one lane. At 1,064 cached
+   positions a solo call took 20.29 ms; a separate CUPTI run measured
+   16.1 ms of non-head projection activity. That suggests only about
+   1.26× even if all other work disappeared, not a measured bound. Revisit
+   graphs, sampling or lane count when a new measured bottleneck warrants
+   it, with varied arrivals and active-stream controls.
+
+**Precision policy.** No approximate serving mode is approved. Before
+considering one, freeze a same-GGUF evaluation: at least 100 held-out
+prompts spanning 193–256, 512, 1,064 and 1,800 tokens, 128 teacher-forced
+steps each. Proposed per-length limits: finite logits, mean KL(reference
+to candidate) ≤1e-4 nats/token, p99 ≤1e-3 and ≥99.5% greedy agreement.
+Also require at least 500 paired scored tasks across reasoning, code,
+retrieval and structured answers, counting truncations as failures;
+one-sided 95% upper bound on accuracy loss ≤1 percentage point and no
+new malformed answers. These gates would support an opt-in decision,
+not reference equivalence.
+
+### Glimmer evidence
+
 1. The pinned Unsloth UD-Q4_K_XL GGUF passes all 731 layout checks and the
    [CPU comparisons](../benchmarks/glimmer-reference.md): first block and
    52-layer logits on four tokens, then two cached greedy steps across the
@@ -80,7 +121,7 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    cut 16+1 raw latency from 211 to 85 ms without changing single-row
    decode. The paired probe cut burst span 11% and kept late-only gaps
    near 22 ms, but active first text still regressed across all six pair
-   controls. Keep one lane and target the remaining active-step overhead.
+   controls. Keep one lane.
 10. [Positive greedy selection](../benchmarks/glimmer-serving.md#positive-greedy-selection)
     reached 51.79/49.83 tokens/s short/long without changing the full
     logit contract. A joint attention probe shortened the burst by 13%
