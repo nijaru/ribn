@@ -140,8 +140,10 @@ fn decoder(case: Case, resident: bool) {
     if matches!(case, Case::Long) {
         reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
         if resident {
-            check_split_boundary(&mut decoder, SPLIT_KEYS);
-            check_split_boundary(&mut decoder, SPLIT_ROWS);
+            check_tiled_outputs(&mut decoder);
+            for boundary in [SGEMM_ROWS, SPLIT_KEYS, 160, SPLIT_ROWS, 512] {
+                check_split_boundary(&mut decoder, boundary);
+            }
         }
     }
     if matches!(case, Case::Text) {
@@ -166,6 +168,35 @@ fn resident_reload() {
         let (weights, _) = input(Case::Long);
         let decoder = Decoder::load(weights, None).unwrap();
         assert_eq!(decoder.retained.tensors.len(), 730);
+    }
+}
+
+// Check the full strided destination, including partial FFN tiles. The
+// end-to-end gates normally read logits for only the final prompt row.
+fn check_tiled_outputs(decoder: &mut Decoder) {
+    let gpu = &mut decoder.gpu;
+    for (name, width, cols) in [
+        ("attn_output", 4096, H),
+        ("ffn_up", H, 19968),
+        ("ffn_down", 19968, H),
+    ] {
+        let weight = &decoder.retained.tensors[&format!("blk.0.{name}.weight")];
+        let input: Vec<_> = (0..33 * width)
+            .map(|i| (long_id(i) as f32 - 50000.) / 50000.)
+            .collect();
+        let x = gpu.stream.clone_htod(&input).unwrap();
+        let project = |device: &Device| {
+            let y = device.project(weight, &x, width).unwrap();
+            assert_eq!(y.len(), 33 * cols);
+            device.read(&y, cols).unwrap()
+        };
+        let tiled = project(gpu);
+        let blas = gpu.blas.take().unwrap();
+        let packed = project(gpu);
+        gpu.blas = Some(blas);
+        for (a, b) in tiled.iter().flatten().zip(packed.iter().flatten()) {
+            assert!((a - b).abs() < 1e-3, "{name}: {a} vs {b}");
+        }
     }
 }
 

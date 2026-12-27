@@ -61,6 +61,12 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    of 32 and one traded smaller gaps for slower bursts. Reduce mixed-step
    work or blocking before widening execution. Preserve the fixed arrivals
    and the separate visible interruption control (`--overlap`).
+6. [Tiled short prefill](../benchmarks/glimmer-serving.md#tiled-short-prefill)
+   reduced 160+1 from 397 to 346 ms and the experimental two-lane pause
+   from 419 to 372 ms. The single-lane gap is still only 21 ms. The next
+   concurrency experiment needs a way for a decode to complete without
+   waiting for a whole peer prefill. Keep both correction terms and
+   recheck numerical, cancellation and visible-stream gates.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

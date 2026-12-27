@@ -239,11 +239,14 @@ Embedding lookup remains on the host. The resident gate requires cuBLAS
 to exercise [split prefill](glimmer-serving.md#split-fp16-prefill).
 Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.03e-4 and
 1.53e-4 (rounded up). Greedy IDs and physical slot checks passed. The
-same decoder resets and compares one-shot prefixes against three
-single-token appends after 126 and 510 rows of F32 SGEMM. All greedy IDs
-matched; worst errors were 1.53e-5 across 127–129 keys (split attention)
-and 1.09e-4 across 511–513 rows (split projections). These boundary checks
-supplement the long independent oracle. Without a loadable cuBLAS library, resident serving retains
+same decoder compares every element of 33-row [tiled F32](glimmer-serving.md#tiled-short-prefill)
+attention-output, FFN-up and FFN-down projections against packed dots,
+including the partial final tiles. It also compares one-shot prefixes with
+single-token appends across 31–33, 127–129, 159–161, 192–194 and 511–513
+rows. All greedy IDs matched. Worst absolute logit error was 1.28e-4
+(rounded up) at the new 193-row split boundary. The 168-token common-history
+replay matched all 129 choices within 3.96e-5. These comparisons supplement
+the long independent oracle. Without a loadable cuBLAS library, resident serving retains
 packed projections.
 
 Run `glimmer::tests::resident_reload` separately or with `resident_long`

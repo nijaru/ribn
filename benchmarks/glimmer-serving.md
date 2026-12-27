@@ -586,3 +586,58 @@ alone.
 
 Local receipts and disposable sources:
 `benchmarks/results/qualification/glimmer-lanes-27b3e60a/`.
+
+## Tiled short prefill
+
+On 2026-12-26 compare `845993a7` with two changes to resident CUDA
+projections on the same RTX 4090. From 32 through 192 prompt rows,
+expand Q4_K weights into at most **52 MiB** of F32 scratch per matrix
+instead of up to 507 MiB. Tile the output columns, not the reduction.
+Each SGEMM writes into the full output stride; the same stream consumes
+a tile before expanding the next. Round down to a multiple of 128
+columns: 3,328, 2,048 and 640 columns for input widths 4,096, 6,656
+and 19,968 respectively. At **193 rows** switch to the existing corrected
+split FP16 path, which still uses up to 507 MiB. Packed dots below 32,
+streamed execution and the vocabulary head are unchanged.
+
+To reproduce, run the raw ID prefix procedure in [split FP16 prefill](#split-fp16-prefill)
+with the lengths below. Warm each length once, then cycle three times.
+Medians in ms for one greedy output, including HTTP:
+
+| Input | 33 | 65 | 97 | 112 | 144 | 160 | 176 | 193 | 224 | 352 | 480 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 273 | 302 | 316 | 321 | 394 | 397 | 417 | 467 | 480 | 643 | 810 |
+| After | 195 | 263 | 323 | 330 | 339 | 346 | 370 | 413 | 422 | 540 | 665 |
+
+The sweep found a small regression at 97 and 112 rows. Avoid a separate
+dispatch rule for those two samples. In exploratory runs, split FP16
+alone took 389 ms at 160 and 414 ms at 168. Of 32, 39, 52 and 64 MiB
+tile bounds, 52 MiB gave the best 160-row median. At 192 rows tiled
+SGEMM took 381 ms versus 421 ms split. At 193 rows it took 454 ms
+versus 413 ms split. These timings do not measure cache hits or establish
+an optimal threshold for other devices.
+
+Repeat `glimmer_serving.py ribn --long-decode` as above, baseline first.
+The 168+1 median fell from 413.2 ms (412.9–413.7) to 366.3 ms
+(366.3–367.0); 168+129 fell from 2,958 to 2,914 ms. The 1,064+1 median
+was 1,355 ms for both. Short/long incremental decode was 50.30/48.37
+versus 50.25/48.36 tokens/s. The marginal prefill estimator crosses
+dispatch paths: a faster short prompt can lower the reported rate
+without slowing the long prompt.
+
+The [numerical gates](glimmer-reference.md#resident-execution) passed.
+The [HTTP pressure run](#http-disconnects-and-sampled-vram) recovered
+all pages after each disconnect round. Sampled serial digit peak fell
+from 15,568 to 15,024 MiB; mixed and full-context maxima stayed at
+16,176 and 16,528 MiB.
+
+Repeat `--overlap` on one lane then the same disposable uncapped
+[two-lane probe](#two-serial-lanes-not-promoted). The median worst count
+gap with a late-only peer fell from the previous 419.3 to **371.6 ms**
+(370.9–371.8), versus **20.7 ms** on one lane. Peer first text took
+2,074 versus 2,086 ms respectively. In the three-request burst the
+second lane still delayed count first text from 5.84 to 8.41 s. Keep
+one lane: faster projection work shortens the blocking step but does
+not remove it.
+
+Local receipts: `benchmarks/results/qualification/glimmer-short-845993a7/`.

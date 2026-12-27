@@ -29,7 +29,10 @@ fn cuda_error(err: DriverError) -> RibnError {
 type Tensor = CudaSlice<f32>;
 const H: usize = 6656;
 const VOCAB: usize = 202_048;
-const SPLIT_ROWS: usize = 512;
+const SGEMM_ROWS: usize = 32;
+// Measured crossover between tiled F32 and split FP16 on RTX 4090.
+const SPLIT_ROWS: usize = 193;
+const SGEMM_TILE_BYTES: usize = 52 << 20;
 const SPLIT_KEYS: usize = 128;
 
 fn grid(x: usize, y: usize, threads: u32) -> LaunchConfig {
@@ -90,7 +93,7 @@ impl Device {
             // Amortize expansion across prompt rows, never across requests. Exclude
             // the vocabulary head so expanded weights use at most 19968 * H floats.
             if let Some(blas) = &self.blas
-                && rows >= 32
+                && rows >= SGEMM_ROWS
                 && width * cols <= H * 19968
                 && (blocks * cols).is_multiple_of(8)
             {
@@ -108,35 +111,45 @@ impl Device {
                     .map_err(cuda_error)?;
                 let [outputs, tokens, inputs] =
                     [cols, rows, width].map(|d| i32::try_from(d).unwrap());
-                // SAFETY: eight warps expand eight complete 144-byte blocks per CTA,
-                // initializing the entire scratch before SGEMM on the same stream.
-                // Column-major W^T [m,k] times X [k,n] writes row-major [rows,cols].
+                // Bound the expanded weights without partitioning the reduction.
+                // Round down to 128 output columns (at least 640 at width 19968).
+                let tile = (SGEMM_TILE_BYTES / size_of::<f32>() / width / 128 * 128).min(cols);
+                // SAFETY: eight complete Q4_K blocks per expansion CTA. Full
+                // tiles preserve that alignment, so the final remainder does too.
+                // Each SGEMM writes count contiguous columns at first in every
+                // row (ldc = cols); beta=0 never reads uninitialized output.
+                // The same stream consumes each tile before overwriting scratch.
                 unsafe {
-                    let mut w = self.stream.alloc::<f32>(width * cols).map_err(cuda_error)?;
-                    self.stream
-                        .launch_builder(&kernel)
-                        .arg(packed)
-                        .arg(&mut w)
-                        .launch(grid(blocks * cols / 8, 1, 256))
-                        .map_err(cuda_error)?;
-                    blas.gemm(
-                        GemmConfig {
-                            transa: CUBLAS_OP_T,
-                            transb: CUBLAS_OP_N,
-                            m: outputs,
-                            n: tokens,
-                            k: inputs,
-                            alpha: 1.,
-                            lda: inputs,
-                            ldb: inputs,
-                            beta: 0.,
-                            ldc: outputs,
-                        },
-                        &w,
-                        x,
-                        &mut y,
-                    )
-                    .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
+                    let mut w = self.stream.alloc::<f32>(width * tile).map_err(cuda_error)?;
+                    for first in (0..cols).step_by(tile) {
+                        let count = tile.min(cols - first);
+                        let part = packed.slice(first * stride..(first + count) * stride);
+                        let mut dest = y.slice_mut(first..);
+                        self.stream
+                            .launch_builder(&kernel)
+                            .arg(&part)
+                            .arg(&mut w)
+                            .launch(grid(blocks * count / 8, 1, 256))
+                            .map_err(cuda_error)?;
+                        blas.gemm(
+                            GemmConfig {
+                                transa: CUBLAS_OP_T,
+                                transb: CUBLAS_OP_N,
+                                m: i32::try_from(count).unwrap(),
+                                n: tokens,
+                                k: inputs,
+                                alpha: 1.,
+                                lda: inputs,
+                                ldb: inputs,
+                                beta: 0.,
+                                ldc: outputs,
+                            },
+                            &w,
+                            x,
+                            &mut dest,
+                        )
+                        .map_err(|e| RibnError::Execution(format!("Glimmer SGEMM: {e:?}")))?;
+                    }
                 }
                 return Ok(y);
             }
