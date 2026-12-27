@@ -62,6 +62,25 @@ class GlimmerWorkload(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "missed visible stream"):
             replay(True)
 
+    def test_pair_offsets_and_shape_specific_usage(self):
+        for prompt, generated in [(168, 369), (552, 294), (1064, 278)]:
+            rows = [
+                {
+                    "sent_ms": offset,
+                    "prompt": prompt if name == "count" else 160,
+                    "generated": generated if name == "count" else 53,
+                    "finish": "stop",
+                    "arrivals": [5500, 6600] if name == "count" else [1400],
+                    "elapsed_ms": 7000,
+                }
+                for _, _, group in schedule(pair_prompt=prompt)
+                for offset, name in group
+            ]
+            audit(rows, pair_prompt=prompt)
+            peers = [row for row in rows if row["name"] == "digit"]
+            self.assertEqual([r["scheduled_ms"] for r in peers], [100, 3000])
+            self.assertFalse(any(r["during_visible"] for r in peers))
+
     def test_shared_prefill_calls_are_not_arrival_overlap(self):
         def row(request, name):
             return {
@@ -96,6 +115,7 @@ class GlimmerWorkload(unittest.TestCase):
             }
             join_trace([row(1, "count"), peer], trace)
             self.assertEqual(peer["prefill_calls"], 2)
+            self.assertEqual(peer["calls_with_count"], expected)
             self.assertEqual(peer["prefill_calls_with_count"], expected)
             self.assertEqual(peer["prefill_rows_with_count"], 3 * expected)
             self.assertEqual(peer["max_shared_prefill_ms"], 1.0 if expected else None)

@@ -15,10 +15,9 @@ from time import monotonic, sleep
 from glimmer_endpoint import serve
 from glimmer_serving import CHECK
 
-COUNT = (
-    "context " * 896
-    + "Write every integer from 1 through 20 in order, separated by commas."
-)
+COUNT_TASK = "Write every integer from 1 through 20 in order, separated by commas."
+# Fixed-date greedy usage includes hidden tokens and changes with padding.
+COUNT_USAGE = {168: 369, 552: 294, 1064: 278}
 
 
 def receive(response, sent):
@@ -66,11 +65,11 @@ def receive(response, sent):
     return request, usage, finish, arrivals, "".join(pieces)
 
 
-def case(count):
+def case(count, prompt=1064):
     return {
         "messages": [
             ("system", "Current date: 2026-12-26."),
-            ("user", COUNT if count else CHECK),
+            ("user", "context " * (prompt - 168) + COUNT_TASK if count else CHECK),
         ],
         "max_tokens": 384 if count else 128,
         "expected": ", ".join(map(str, range(1, 21))) if count else "7",
@@ -93,8 +92,8 @@ def payload(spec):
     )
 
 
-def measure(port, origin, offset, name):
-    spec = case(name == "count")
+def measure(port, origin, offset, name, prompt=1064):
+    spec = case(name == "count", prompt)
     body = payload(spec)
     with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
         sleep(max(0, origin + offset / 1000 - monotonic()))
@@ -123,7 +122,12 @@ def measure(port, origin, offset, name):
     }
 
 
-def schedule(overlap=False):
+def schedule(overlap=False, pair_prompt=None):
+    if pair_prompt is not None:
+        yield ("warm", 0, [(0, "count")])
+        for repeat, offset in enumerate((100, 3000), 1):
+            yield ("pair", repeat, [(0, "count"), (offset, "digit")])
+        return
     for name in ("count", "digit"):
         yield ("warm", 0, [(0, name)])
     for repeat in range(1, 4):
@@ -141,14 +145,15 @@ def schedule(overlap=False):
             yield ("visible", repeat, [(0, "count"), (6300, "late")])
 
 
-def audit(rows, overlap=False):
+def audit(rows, overlap=False, pair_prompt=None):
     it = iter(rows)
-    for phase, repeat, group in schedule(overlap):
+    prompt = pair_prompt or 1064
+    for phase, repeat, group in schedule(overlap, pair_prompt):
         burst = []
         for offset, name in group:
             row = next(it)
             assert (row["prompt"], row["generated"]) == (
-                (1064, 278) if name == "count" else (160, 53)
+                (prompt, COUNT_USAGE[prompt]) if name == "count" else (160, 53)
             )
             assert row["finish"] == "stop"
             assert 0 <= row["sent_ms"] - offset < 10, "late dispatch"
@@ -171,17 +176,17 @@ def audit(rows, overlap=False):
             late["during_visible"] = (
                 active["visible_ttft_ms"] < offset < active["last_visible_ms"]
             )
-            if phase != "burst":
+            if phase in ("mixed", "visible"):
                 assert late["during_visible"], "peer missed visible stream"
     assert next(it, None) is None
 
 
-def bursts(port, overlap=False):
+def bursts(port, overlap=False, pair_prompt=None):
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for phase, repeat, group in schedule(overlap):
+        for phase, repeat, group in schedule(overlap, pair_prompt):
             origin = monotonic() + 0.05
             jobs = [
-                pool.submit(measure, port, origin, offset, name)
+                pool.submit(measure, port, origin, offset, name, pair_prompt or 1064)
                 for offset, name in group
             ]
             yield phase, repeat, [job.result() for job in jobs]
@@ -197,10 +202,14 @@ def server(output):
     )
 
 
-def http(overlap=False):
+def http(overlap=False, pair_prompt=None):
     with TemporaryFile() as output:
         with server(output) as (port, _):
-            rows = [row for _, _, group in bursts(port, overlap) for row in group]
+            rows = [
+                row
+                for _, _, group in bursts(port, overlap, pair_prompt)
+                for row in group
+            ]
         output.seek(0)
         return rows, json.load(output)
 
@@ -256,13 +265,13 @@ def join_trace(rows, trace):
     count_steps = {
         (r["phase"], r["repeat"]): {c["step"] for c in steps[r["request"]]}
         for r in rows
-        if r["phase"] in ("burst", "visible") and r["name"] == "count"
+        if r["phase"] in ("burst", "visible", "pair") and r["name"] == "count"
     }
     for row in rows:
         calls = steps.pop(row["request"])
         assert sum(call["emit"] for call in calls) == row["generated"]
         step = calls[0]
-        if row["phase"] in ("burst", "visible"):
+        if row["phase"] in ("burst", "visible", "pair"):
             first = next(i for i, c in enumerate(calls) if c["emit"])
             assert sum(c["rows"] for c in calls[: first + 1]) == row["prompt"]
             assert all(c["rows"] == 1 and c["emit"] for c in calls[first + 1 :])
@@ -272,6 +281,7 @@ def join_trace(rows, trace):
                 # The final chunk can grow when the count finishes. Count
                 # actual shared prompt rows, not calls times the configured cap.
                 shared = [c for c in calls[: first + 1] if c["step"] in active]
+                row["calls_with_count"] = sum(c["step"] in active for c in calls)
                 row["prefill_calls_with_count"] = len(shared)
                 row["prefill_rows_with_count"] = sum(c["rows"] for c in shared)
                 # Duration belongs to the entire step, not the peer alone.
@@ -302,6 +312,12 @@ if __name__ == "__main__":
         help="Pair each HTTP burst with a late-only stream interruption control",
     )
     mode.add_argument(
+        "--pair-prompt",
+        type=int,
+        choices=COUNT_USAGE,
+        help="Run separate count/digit pairs with the digit at 100 and 3000 ms",
+    )
+    mode.add_argument(
         "--rust",
         action="store_true",
         help="Replay directly through submit_chat and check cancellation",
@@ -311,9 +327,9 @@ if __name__ == "__main__":
         rows, trace, report = rust()
         recovery = report["cancellation"]["peers"]
     else:
-        rows, trace = http(args.overlap)
+        rows, trace = http(args.overlap, args.pair_prompt)
         recovery = []
-    audit(rows, args.overlap)
+    audit(rows, args.overlap, args.pair_prompt)
     join_trace(rows + recovery, trace)
     for row in rows:
         print(json.dumps({"client": "rust" if args.rust else "http", **row}))

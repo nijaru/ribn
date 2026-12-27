@@ -734,3 +734,77 @@ All nine Glimmer device gates and seven CUDA parity tests passed.
 Resident long oracle and common-history replay worst errors remained
 1.53e-4 and 3.96e-5. Local receipts:
 `benchmarks/results/qualification/glimmer-width-dc3c6037/`.
+
+## Mixed step cost and output selection
+
+On the same RTX 4090 at `0c448a50`, repeat the disposable paired runner
+with explicit output selection. Gather the last hidden row only for
+sequences emitting a sample. An empty selection still synchronizes the
+stream after KV writes. This resembles [llama.cpp's output row gather](https://github.com/ggml-org/llama.cpp/blob/3c13a6e30951f860e91391cc898ed1407daa3c73/src/models/llama.cpp#L158-L168),
+but here selection is after the last FFN. Keep packed weights shared
+across row accumulators as in [weight-only batched GEMV](https://github.com/NVIDIA/TensorRT-LLM/blob/v1.0.0/cpp/tensorrt_llm/kernels/weightOnlyBatchedGemv/kernel.h#L90-L131),
+without changing F32 activation or reduction precision.
+
+Replay a single append at fixed positions with distinct-token prefixes
+of 168, 1,064 and 1,800 rows and a peer at 64. Restore the starting
+positions before every trial so appends overwrite the same slots. At
+1,064, median wall time over eight post-warmup trials, including host
+logit processing but not sampling:
+
+| Decoder call | ms |
+| --- | ---: |
+| Solo | 20.29 |
+| One peer row, both outputs | 24.23 |
+| One peer row, active output only | 23.38 |
+| Three peer rows, both outputs | 34.20 |
+| Three peer rows, active output only | 33.90 |
+
+In a separate CUPTI run (three repeats), summed non-head packed
+projection activity rose from 16.1 ms solo to 18.6 ms with one peer
+row and 28.7 ms with three (both outputs). Append and attention rose
+from 0.77 to 1.26 ms with one peer row. Selecting just the active
+output reduced the two-row head kernel from 0.90 to 0.80 ms. This
+does not explain the entire wall-time saving. Activity totals exclude
+host work and gaps; no hardware counters were available.
+
+The endpoint candidate also unrolled the two-row block loop by four
+and used four warps for four rows, each warp computing two of the
+original eight partitions in sequence. This preserves reduction order.
+In a separate rotating-order sweep, 1,064-row active-only medians fell
+from 23.49 to 23.23 ms (+1) and 33.57 to 31.96 ms (+3). For the four
+[paired cases](#paired-packed-projections-not-promoted), all output masks
+and subsequent reversed-order continuations matched solo logits exactly
+after first overwriting target KV slots with unrelated tokens.
+
+Repeat `--overlap` with the combined candidate. Three-round medians in
+ms; gaps and late peer first text use the late-only control:
+
+| Runner | Burst count first | Early peer first | Burst span | Worst count gap | Late peer first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One lane | 5,827 | 7,878 | 9,780 | 20.6 | 2,080 |
+| Pair +1 | 6,534 | 5,846 | 9,235 | 23.5 | 2,123 |
+| Pair +3 | 6,857 | 3,829 | 9,185 | 32.6 | 2,313 |
+
+To test arrival and prompt sensitivity, run each shape in a fresh
+server so the bounded trace cannot accumulate across shapes:
+
+```sh
+for n in 168 552 1064; do
+  python3 benchmarks/glimmer_workload.py --pair-prompt "$n"
+done
+```
+
+Each invocation warms the count then runs two separate count/digit pairs,
+with the digit at 100 and 3,000 ms. Padding changes the hidden history:
+the count generates 369, 294 and 278 tokens respectively. Compare each
+shape to its own control. `calls_with_count` includes shared decode calls;
+`prefill_rows_with_count` counts only peer prompt rows in shared steps.
+No requirement that the count already be visible here; retain `--overlap`
+for that check.
+
+Across the six pairs (one observation each), +1 shared all 160 digit
+prompt rows, shortened pair completion by 225–722 ms and delayed count
+first text by 383–697 ms. All answers and usage matched. Keep one lane:
+the active regression persists outside the original burst. No two-lane
+pressure, cancellation, memory or sustained-load qualification. Local
+receipts: `benchmarks/results/qualification/glimmer-emit-0c448a50/`.

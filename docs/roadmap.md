@@ -71,6 +71,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    lane. Target the extra cost per shared step before widening execution;
    check shared prompt rows, active latency and peer completion together.
    Preserve numerical, cancellation and visible-stream gates.
+8. [Selecting only emitting outputs](../benchmarks/glimmer-serving.md#mixed-step-cost-and-output-selection)
+   and retuning paired dots cut burst span by 6% but still delayed the
+   active answer across all six prompt/offset controls. Non-head packed
+   projections explain most extra GPU activity. Use `--pair-prompt`
+   alongside `--overlap`; do not widen based on aggregate throughput alone.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.
