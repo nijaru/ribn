@@ -688,3 +688,49 @@ prompt work actually finished concurrently before revisiting these caps.
 
 Local prototype, numerical receipt and HTTP rows:
 `benchmarks/results/qualification/glimmer-pair-16790bf3/`.
+
+## Reuse attention workspace
+
+On 2026-12-27, compared `dc3c6037` with the same four-head kernel
+storing rotated queries in the score/partial union. Every warp copies
+the queries before a block barrier permits score writes. On RTX 4090
+(`nvcc -O3 -arch=sm_89`), ptxas reported 34,896 → 32,848 shared bytes
+per block, 41 registers per thread unchanged. Split decode used 4,608 →
+4,096 bytes and 38 registers. These are compiler reports, not measured
+occupancy or cache behavior.
+
+A standalone sweep used identical F32 inputs, 256 threads, eight warps
+and CUDA events, shuffling variant order each round. Median microseconds
+per invocation over nine measured rounds after warmup, starting at
+position zero:
+
+| Rows | Two heads | Four | Eight | Four, reused workspace |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 368 | 318 | 476 | 252 |
+| 1,064 | 1,709 | 1,262 | 1,909 | 1,003 |
+| 2,048 | 6,450 | 4,559 | 6,872 | 3,663 |
+
+Eight heads required dynamic shared memory opt-in. Sixteen with full
+scores exceeded the 101,376-byte opt-in limit. With a 1,024-key bound,
+sixteen, eight and four heads took about 1,543, 1,009 and 873 µs at
+1,024 rows. Keep the full range without length-specific dispatch.
+Standalone outputs matched bitwise, including separate checks of the
+four-head result and split partials at 128, 129, 1,064 and 2,048–2,050
+keys for both cache capacities.
+
+Run `glimmer_serving.py ribn --long-decode` against fresh servers,
+baseline then candidate and again in reverse order. Three-round median
+HTTP latencies in ms, including one sampled token:
+
+| Prompt | Baseline → reuse | Reverse run, baseline → reuse |
+| ---: | ---: | ---: |
+| 168 | 367.0 → 366.8 | 368.3 → 366.5 |
+| 552 | 796.0 → 792.8 | 796.9 → 792.5 |
+| 1,064 | 1,354.4 → 1,346.5 | 1,359.3 → 1,347.8 |
+| 1,800 | 2,249.0 → 2,226.0 | 2,254.5 → 2,224.9 |
+
+Short and long incremental decode stayed near 50.1 and 48.3 tokens/s.
+All nine Glimmer device gates and seven CUDA parity tests passed.
+Resident long oracle and common-history replay worst errors remained
+1.53e-4 and 3.96e-5. Local receipts:
+`benchmarks/results/qualification/glimmer-width-dc3c6037/`.

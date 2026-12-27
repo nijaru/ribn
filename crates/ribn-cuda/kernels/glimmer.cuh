@@ -129,11 +129,11 @@ static __device__ __forceinline__ void glimmer_attend(
     unsigned base, unsigned extra, unsigned capacity) {
     static_assert((heads == 4 && splits == 1) || (heads == 1 && splits == 8));
     union Workspace {
+        float2 query[64];
         float scores[(2050 + splits - 1) / splits];
         float4 partial[8][32];
     };
     __shared__ Workspace work[heads];
-    __shared__ float2 query[heads][64];
     __shared__ float denom[heads];
     const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const unsigned pos = base + blockIdx.y + (blockIdx.y ? extra : 0);
@@ -144,14 +144,15 @@ static __device__ __forceinline__ void glimmer_attend(
     const unsigned offset = (blockIdx.y * 32 + blockIdx.x * heads) * 128;
     const unsigned group = (blockIdx.x * heads / 16) * 128;
     if (tid < heads * 64)
-        query[tid / 64][tid % 64] = glimmer_rotate(q[offset/2 + tid], pos, tid % 64);
+        work[tid / 64].query[tid % 64] = glimmer_rotate(q[offset/2 + tid], pos, tid % 64);
     __syncthreads();
     float4 rotated[heads];
     #pragma unroll
     for (unsigned h = 0; h < heads; ++h) {
-        const float2 lo = query[h][2 * lane], hi = query[h][2 * lane + 1];
+        const float2 lo = work[h].query[2 * lane], hi = work[h].query[2 * lane + 1];
         rotated[h] = make_float4(lo.x, lo.y, hi.x, hi.y);
     }
+    __syncthreads(); // All warps must copy the queries before scores overwrite them.
     for (unsigned i = warp; i < count; i += 8) {
         const unsigned slot = first + i < capacity ? first + i : first + i - capacity;
         const float4 key = reinterpret_cast<const float4 *>(cache + slot * 512 + group)[lane];
