@@ -76,6 +76,11 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    active answer across all six prompt/offset controls. Non-head packed
    projections explain most extra GPU activity. Use `--pair-prompt`
    alongside `--overlap`; do not widen based on aggregate throughput alone.
+9. [Packed row and column tiles](../benchmarks/glimmer-serving.md#packed-row-and-column-tiles)
+   cut 16+1 raw latency from 211 to 85 ms without changing single-row
+   decode. The paired probe cut burst span 11% and kept late-only gaps
+   near 22 ms, but active first text still regressed across all six pair
+   controls. Keep one lane and target the remaining active-step overhead.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

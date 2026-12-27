@@ -153,21 +153,26 @@ impl Device {
                 }
                 return Ok(y);
             }
-            let kernel = self
-                .module
-                .load_function("glimmer_q4k")
-                .map_err(cuda_error)?;
-            // SAFETY: eight warps per output dot over complete 256-element blocks.
-            // Device allocations are aligned; 144-byte blocks and their 16-byte
-            // headers preserve u32 alignment, and input groups span 32 floats.
+            let (name, tile, columns) = match rows {
+                2 if cols.is_multiple_of(2) => ("glimmer_q4k_pair", 2, 2),
+                3.. if cols.is_multiple_of(2) => ("glimmer_q4k_quad", 4, 2),
+                _ => ("glimmer_q4k", 1, 1),
+            };
+            let kernel = self.module.load_function(name).map_err(cuda_error)?;
+            let tokens = rows as u32;
+            let blocks = blocks as u32;
+            // SAFETY: eight warps cover complete Q4_K blocks. The 144-byte
+            // stride and 32-float input groups preserve 16-byte alignment.
+            // Tiled launches cover pairs of columns exactly and guard the
+            // last row tile. Only the tiled kernels take a token count.
             unsafe {
-                self.stream
-                    .launch_builder(&kernel)
-                    .arg(packed)
-                    .arg(x)
-                    .arg(&mut y)
-                    .arg(&(blocks as u32))
-                    .launch(grid(cols, rows, 256))
+                let mut launch = self.stream.launch_builder(&kernel);
+                launch.arg(packed).arg(x).arg(&mut y).arg(&blocks);
+                if tile > 1 {
+                    launch.arg(&tokens);
+                }
+                launch
+                    .launch(grid(cols / columns, rows.div_ceil(tile), 256))
                     .map_err(cuda_error)?;
             }
             Ok(y)

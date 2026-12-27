@@ -101,6 +101,83 @@ extern "C" __global__ void glimmer_q4k(const unsigned char *weights,
     }
 }
 
+// Two adjacent output columns share the activation loads. Each packed
+// weight serves a small tile of rows, with the same eight partial sums
+// and reduction order as glimmer_q4k. The last tile repeats its last
+// input row for inactive accumulators but never writes those outputs.
+template<unsigned rows>
+static __device__ __forceinline__ void glimmer_tile(
+    const unsigned char *weights, const float *input, float *output,
+    unsigned blocks, unsigned tokens) {
+    __shared__ float partial[2][rows][8];
+    const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    const unsigned first = blockIdx.y * rows;
+    float sum[2][rows] = {};
+    #pragma unroll 2
+    for (unsigned i = warp; i < blocks; i += 8) {
+        #pragma unroll
+        for (unsigned c = 0; c < 2; ++c) {
+            const unsigned col = 2 * blockIdx.x + c;
+            const unsigned char *b = weights + (size_t(col) * blocks + i) * 144;
+            const unsigned bytes = reinterpret_cast<const unsigned *>(b + 16)[lane];
+            const uint4 header = *reinterpret_cast<const uint4 *>(b);
+            const float d = __half2float(__ushort_as_half(header.x & 65535));
+            const float m = __half2float(__ushort_as_half(header.x >> 16));
+            #pragma unroll
+            for (unsigned h = 0; h < 2; ++h) {
+                const unsigned g = (lane / 8) * 2 + h;
+                // Bytes 4..11 contain the first four scale/min pairs plus
+                // the high two bits of pairs 4..7. Bytes 12..15 hold low nibbles.
+                const unsigned shift = (g % 4) * 8;
+                const unsigned a = header.y >> shift, t = header.z >> shift;
+                const unsigned u = header.w >> shift;
+                const float scale = d * (g < 4 ? a & 63 : (u & 15) | ((a >> 2) & 48));
+                const float bias = m * (g < 4 ? t & 63 : ((u >> 4) & 15) | ((t >> 2) & 48));
+                const unsigned q = bytes >> (4 * h);
+                #pragma unroll
+                for (unsigned r = 0; r < rows; ++r) {
+                    const unsigned row = min(first + r, tokens - 1);
+                    const float *p = input + (row * blocks + i) * 256 + g * 32;
+                    const float4 x = reinterpret_cast<const float4 *>(p)[lane % 8];
+                    float &z = sum[c][r];
+                    z = fmaf(scale * (q & 15) - bias, x.x, z);
+                    z = fmaf(scale * ((q >> 8) & 15) - bias, x.y, z);
+                    z = fmaf(scale * ((q >> 16) & 15) - bias, x.z, z);
+                    z = fmaf(scale * ((q >> 24) & 15) - bias, x.w, z);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned c = 0; c < 2; ++c) {
+        #pragma unroll
+        for (unsigned r = 0; r < rows; ++r) {
+            float z = sum[c][r];
+            for (int delta = 16; delta; delta >>= 1)
+                z += __shfl_down_sync(0xffffffff, z, delta);
+            if (!lane) partial[c][r][warp] = z;
+        }
+    }
+    __syncthreads();
+    const unsigned c = threadIdx.x / rows, r = threadIdx.x % rows;
+    if (c < 2 && first + r < tokens) {
+        float z = 0.f;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) z += partial[c][r][i];
+        output[((first + r) * gridDim.x + blockIdx.x) * 2 + c] = z;
+    }
+}
+
+extern "C" __global__ void glimmer_q4k_pair(const unsigned char *w, const float *x,
+                                            float *y, unsigned blocks, unsigned tokens) {
+    glimmer_tile<2>(w, x, y, blocks, tokens);
+}
+
+extern "C" __global__ void glimmer_q4k_quad(const unsigned char *w, const float *x,
+                                            float *y, unsigned blocks, unsigned tokens) {
+    glimmer_tile<4>(w, x, y, blocks, tokens);
+}
+
 // Adjacent rotary pairs. Position is absolute even when the KV slot wraps.
 static __device__ float2 glimmer_rotate(float2 x, unsigned pos, unsigned pair) {
     float s, c;

@@ -808,3 +808,50 @@ first text by 383–697 ms. All answers and usage matched. Keep one lane:
 the active regression persists outside the original burst. No two-lane
 pressure, cancellation, memory or sustained-load qualification. Local
 receipts: `benchmarks/results/qualification/glimmer-emit-0c448a50/`.
+
+## Packed row and column tiles
+
+Compare `e814aa78` with two-column packed Q4_K tiles on the RTX 4090.
+For two rows, each block computes two rows by two columns; for three or
+more packed rows, four by two. Share activation loads across columns and
+decoded weights across rows. Read each aligned 16-byte scale/min header
+as a uint4. The last tile clamps inactive reads and suppresses their
+stores. Keep the eight-warp F32 reduction order, original single-row and
+odd-column fallback, and resident cuBLAS thresholds. The tiled path also
+applies to streamed multi-row projections.
+
+For raw HTTP, request one greedy token after distinct IDs
+`(7919 * i + 17) % 100000` starting at zero. Cycle lengths
+1–9, 12, 16, 17, 24, 28 and 30–33 once to warm and three times to
+measure. Require exact usage and length finish. Selected medians in ms:
+
+| Prompt rows | 1 | 2 | 3 | 4 | 6 | 8 | 16 | 24 | 31 | 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before | 20.4 | 31.8 | 43.6 | 56.1 | 81.0 | 104.9 | 210.8 | 303.3 | 392.4 | 139.6 |
+| After | 20.3 | 20.7 | 23.9 | 25.1 | 42.1 | 44.9 | 84.5 | 127.1 | 165.6 | 138.6 |
+
+The step at 32 is the switch to SGEMM. In the reverse-order chat control
+(`--long-decode`), 1,064+1 was 1,349 → 1,347 ms and short/long incremental
+decode was 50.18/48.34 → 50.15/48.31 tokens/s. Treat these as unchanged.
+All nine Glimmer device gates and seven CUDA parity tests passed, including
+the [packed output comparisons](glimmer-reference.md#resident-execution).
+
+Re-run the disposable [output-selecting paired runner](#mixed-step-cost-and-output-selection)
+with the same tiles. Three-round `--overlap` medians in ms, comparing
+against one lane **with** the new kernels. The last two columns use
+only the late arrival:
+
+| Runner | Burst count first | Early peer first | Burst span | Worst count gap | Late peer first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One lane | 5,823 | 7,872 | 9,774 | 20.6 | 2,075 |
+| Pair +1 | 6,095 | 5,430 | 8,681 | 21.6 | 2,055 |
+| Pair +3 | 6,256 | 3,430 | 8,799 | 27.1 | 2,130 |
+
+In the late-only control, +1 shared just 33 of 160 prompt rows at the
+median. In the six `--pair-prompt` controls above (one observation each),
++1 shared all 160 rows, shortened pair completion by 0.59–1.15 s and
+delayed active first text by 0.14–0.30 s. All answers and usage matched.
+Keep one lane: even the smallest mixed tile delayed the active answer.
+Two-lane cancellation, memory and sustained load remain unqualified.
+
+Local receipts: `benchmarks/results/qualification/glimmer-packed-e814aa78/`.

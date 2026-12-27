@@ -193,6 +193,33 @@ fn check_tiled_outputs(decoder: &mut Decoder) {
         let tiled = project(gpu);
         let blas = gpu.blas.take().unwrap();
         let packed = project(gpu);
+        // Each row must retain the single-row reduction order. Exercise
+        // the pair, a full quad, and every partial quad width after one
+        // complete tile. Compare all columns, not just the greedy choice.
+        let solo: Vec<_> = input
+            .chunks_exact(width)
+            .take(7)
+            .map(|row| {
+                let x = gpu.stream.clone_htod(row).unwrap();
+                let y = gpu.project(weight, &x, width).unwrap();
+                gpu.stream.clone_dtoh(&y).unwrap()
+            })
+            .collect();
+        for rows in 2..=7 {
+            let x = gpu.stream.clone_htod(&input[..rows * width]).unwrap();
+            let y = gpu.project(weight, &x, width).unwrap();
+            let actual = gpu.read(&y, cols).unwrap();
+            assert_eq!(actual.len(), rows);
+            for (a, b) in actual.iter().zip(&solo) {
+                assert_eq!(a.len(), cols);
+                assert!(
+                    a.iter()
+                        .zip(b)
+                        .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+                    "{name}: {rows} packed rows"
+                );
+            }
+        }
         gpu.blas = Some(blas);
         for (a, b) in tiled.iter().flatten().zip(packed.iter().flatten()) {
             assert!((a - b).abs() < 1e-3, "{name}: {a} vs {b}");

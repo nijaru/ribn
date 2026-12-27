@@ -241,7 +241,11 @@ Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.03e-4 and
 1.53e-4 (rounded up). Greedy IDs and physical slot checks passed. The
 same decoder compares every element of 33-row [tiled F32](glimmer-serving.md#tiled-short-prefill)
 attention-output, FFN-up and FFN-down projections against packed dots,
-including the partial final tiles. It also compares one-shot prefixes with
+including the partial final tiles. For the same three projection widths,
+[packed row and column tiles](glimmer-serving.md#packed-row-and-column-tiles)
+at 2–7 rows must match independent one-row calls bit for bit in every
+column, including partial final tiles of one, two and three rows.
+It also compares one-shot prefixes with
 single-token appends across 31–33, 127–129, 159–161, 192–194 and 511–513
 rows. All greedy IDs matched. Worst absolute logit error was 1.28e-4
 (rounded up) at the new 193-row split boundary. The 168-token common-history
