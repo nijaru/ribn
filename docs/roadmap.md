@@ -15,21 +15,20 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Measure committed tokens per round.** [Same-GGUF DFlash controls](../benchmarks/glimmer-serving.md#dflash-width-and-rejection)
-   support three proposals as a first experiment. Target rejection and KV
-   overwrite matched sequential logits at widths 4/8/16 in a nonwrapping
-   test, not in the scheduler. [Assistant context injection](../benchmarks/glimmer-reference.md#dflash-context-injection)
-   passed the four-token F64 gate, including a prescribed rejection.
-   Next qualify a four-row noncausal assistant block with the real anchor
-   and three masks, including both dynamic convolutions, then the full
-   stack and top-16 selector. Measure complete rounds. Chat suggests only
-   ~4.6 ms beyond verification: account for tap capture, draft KV (325 µs
-   for four already captured rows), selector, target decisions and
-   rejected suffixes before extending the one-token receipt. Preserve
-   exact greedy replay. Require ≥1.5× complete generation throughput including
-   drafting on held-out chat, code and retrieval, not counting alone.
-   Check visible latency, cancellation, drain and memory under the same
-   engine contract before exposing speculation.
+1. **Reduce complete verification cost.** [Ribn greedy rounds](../benchmarks/glimmer-serving.md#ribn-greedy-rounds)
+   with three proposals missed 1.5× on both new chat prompts despite
+   clearing it on the earlier control. The harder chat committed 128
+   tokens in 61 rounds. At that acceptance, budget about 27 ms for
+   everything, including drafting. Four-row target verification alone
+   previously took 25.17 ms. Target FFN projections accounted for
+   16.98 ms of kernel activity per real round. First test whether a
+   four-row packed projection can save ~4 ms per round across layers.
+   Reject a change that cannot cover the gap at observed acceptance. Preserve
+   full finite logits, greedy agreement, physical KV and suffix recovery.
+   Require ≥1.5× complete generation throughput including drafting on
+   held-out chat, code and retrieval before extending the one-token
+   receipt. Check visible latency, cancellation, drain and memory under
+   the same engine contract before exposing speculation.
 2. **Halve long prefill latency.** [Grouped integer projections](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
    reached the speed target in a probe but failed long chat replay.
    Three activation bytes missed both gates. Keep corrected cuBLAS.
@@ -132,6 +131,13 @@ not reference equivalence.
     logit contract. A joint attention probe shortened the burst by 13%
     but delayed active first text by 105 ms. Before widening, compare
     against the faster solo baseline across arrival and lifecycle gates.
+11. [DFlash proposals](../benchmarks/glimmer-reference.md#dflash-noncausal-proposals)
+    passed independent four-row comparisons through all five layers,
+    the shared head and the rank-256 selector. Test-only rejection at
+    every depth matched fresh assistant KV and subsequent proposals.
+    [Paired greedy replay](../benchmarks/glimmer-serving.md#ribn-greedy-rounds)
+    matched ordinary target logits bit for bit. This does not qualify
+    window wrap, a split-threshold crossover or speculative serving.
 
 The other sprints are not parallel assignments. [Prior qualifications and superseded plans](qualification-history.md)
 are evidence, not a backlog.

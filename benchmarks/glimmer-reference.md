@@ -239,11 +239,62 @@ were 9.16e-5 for the residuals, 2.45e-4 before FC normalization, 7.75e-7
 after it and 3.36e-6 for assistant KV (limit 1e-3). The regenerated
 target block and logit files matched their earlier SHA-256 hashes.
 With resident weights and captured rows already on device, synchronized
-median injection times over 21 calls were 265/267/325 µs for 1/2/4 rows.
+median injection times over 21 calls with the interleaved SDPA cache
+were 277/269/331 µs for 1/2/4 rows.
 These include projection, normalization, position setup, rotation and
 cache writes, not target capture, proposal generation or verification.
-The test allocates 80 MiB of F32 assistant KV. No production cache,
-long-prompt injection or serving mode is qualified.
+The test allocates 80 MiB of F32 assistant KV. No production cache
+or serving mode is qualified.
+
+## DFlash noncausal proposals
+
+The same oracle now produces the five residual files, `assistant.f32`
+and `selector.f32`. Regenerate older fixtures before running:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::draft::proposal::noncausal_block -- --ignored --exact --nocapture
+```
+
+Use the final target greedy token and three masks (201818), starting at
+position four. The pinned GGUF shares the target's **raw** embeddings
+and output matrix, not its input RMSNorm, logit scale or softcap.
+Each of the five [decoder layers](https://github.com/ggml-org/llama.cpp/blob/6a72ead/src/models/dflash.cpp#L515-L654)
+has two residual branches. In each, project the RMS-normalized input
+once to get both sets of dynamic coefficients. Apply one convolution
+before attention or SwiGLU and one to its projected output before adding
+the residual. Tap zero reads the current row and tap one the previous
+row, with zero left padding at the block boundary. Add the destination
+row's dynamic coefficient per group of 16 to the learned per-channel
+base. All queries see the four injected rows **and** all four noisy rows.
+The existing paged SDPA kernel gets one inclusive limit for every query;
+RoPE still uses each query's own position. Check that scratch writes
+change neither the committed prefix nor slots past the noisy block.
+Then prescribe commit lengths one through four and compare all five
+layers' committed KV bit for bit against fresh singleton reconstruction.
+The next proposals must also agree.
+
+The [selector](https://github.com/ggml-org/llama.cpp/blob/6a72ead/src/models/dflash2.cpp#L141-L211)
+uses the final normalized state for both projections. For each mask, take
+the raw head's top 16. Add the dot product of each successor vector with
+the elementwise product of the predecessor vector and rank-256 hidden
+projection. Start with the anchor, then use the previous **corrected**
+winner. The gate reads only the needed BF16 table rows on the host.
+Compare all candidate IDs, corrected scores and selected IDs against
+NumPy. A separate synthetic test forces a non-top-1 first choice and
+checks its effect on the next proposal.
+
+On RTX 4090, all four 202,048-wide assistant logit rows matched greedy
+IDs and stayed within 1.34e-5 maximum absolute error. Selector scores
+were within 1.15e-5. Both use the 1e-3 absolute gate. For unnormalized
+intermediate residuals only, use `1e-3 + 1e-5 * abs(reference)` per
+element: magnitudes reach 19,355, where one F32 ULP exceeds 1e-3.
+Maximum absolute residual differences by layer were 1.84e-4, 2.06e-4,
+7.33e-4, 1.47e-3 and 9.77e-3 (at most 98.1% of the mixed bound).
+Median four-row injection plus proposal generation and selection was
+4.65 ms over 21 synchronized calls with captured taps on device.
+See [complete rounds](glimmer-serving.md#ribn-greedy-rounds) for
+acceptance and target verification.
 
 ## Common-history decode replay
 

@@ -178,6 +178,22 @@ extern "C" __global__ void glimmer_q4k_quad(const unsigned char *w, const float 
     glimmer_tile<4>(w, x, y, blocks, tokens);
 }
 
+// DFlash2: two taps, with zero left padding at the block boundary.
+// Both sides use coefficients predicted from the normalized branch input
+// at the destination row, shared by each contiguous group of 16 channels.
+extern "C" __global__ void glimmer_draft_conv(const float *x, const float *base,
+                                               const float *dynamic, float *out,
+                                               unsigned side) {
+    constexpr unsigned width = 6656, groups = width / 16;
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned i = blockIdx.y * width + c;
+    const float *b = base + side * 2 * width + c;
+    const float *d = dynamic + (blockIdx.y * 4 + side * 2) * groups + c / 16;
+    float value = (b[0] + d[0]) * x[i];
+    if (blockIdx.y) value += (b[width] + d[groups]) * x[i - width];
+    out[i] = value;
+}
+
 // Adjacent rotary pairs. Position is absolute even when the KV slot wraps.
 static __device__ float2 glimmer_rotate(float2 x, unsigned pos, unsigned pair) {
     float s, c;

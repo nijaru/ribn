@@ -12,13 +12,21 @@ pub const IDS: [usize; 4] = [1, 42, 12345, 42];
 /// Residual stream entering each target layer, in the sidecar's FC order.
 pub const DRAFT_TAPS: [usize; 5] = [2, 14, 26, 38, 50];
 
-/// Authenticate the pinned `DFlash` sidecar and read only context injection
-/// weights. No assistant decoder or tokenizer is exposed by this gate.
-pub fn draft_context(
+/// The assistant shares the embedding table but not target input normalization.
+pub fn draft_input(target: &mut Checkpoint, anchor: usize) -> ribn_core::Result<Vec<f32>> {
+    const MASK: usize = 201_818;
+    target.raw_embeddings(&[anchor, MASK, MASK, MASK])
+}
+
+/// Authenticate the pinned `DFlash` sidecar and validate all 81 tensors.
+pub fn draft_weights(
     path: &Path,
 ) -> ribn_core::Result<std::collections::BTreeMap<String, Vec<u8>>> {
     use ribn_core::RibnError;
     use std::io::{Read, Seek, SeekFrom};
+    const F32: u32 = 0;
+    const Q4_K: u32 = 12;
+    const BF16: u32 = 30;
     const SIZE: u64 = 1_883_987_232;
     const HEADER_DIGEST: [u8; 32] = [
         0xe2, 0x3d, 0x91, 0x63, 0x65, 0xec, 0x0d, 0x09, 0xa6, 0x37, 0x68, 0xa3, 0x48, 0xd0, 0x94,
@@ -41,10 +49,12 @@ pub fn draft_context(
     let entries = super::gguf::directory(&header, HEADER_DIGEST, 13_080_037, SIZE)?;
     super::verify_digest(&mut file, DIGEST)?;
     let mut weights = std::collections::BTreeMap::new();
-    let mut load = |name: &str, shape: &[usize]| -> ribn_core::Result<()> {
-        let (kind, bytes) = match shape {
-            [n] => (0, n * 4),
-            [k, n] => (12, k / 256 * 144 * n),
+    let mut load = |name: &str, shape: &[usize], kind| -> ribn_core::Result<()> {
+        let n = shape.iter().product::<usize>();
+        let bytes = match kind {
+            F32 => n * 4,
+            Q4_K => n / 256 * 144,
+            BF16 => n * 2,
             _ => unreachable!(),
         };
         let entry = entries
@@ -57,13 +67,39 @@ pub fn draft_context(
         weights.insert(name.to_owned(), data);
         Ok(())
     };
-    load("fc.weight", &[H * DRAFT_TAPS.len(), H])?;
-    load("enc.output_norm.weight", &[H])?;
+    load("fc.weight", &[H * DRAFT_TAPS.len(), H], Q4_K)?;
+    load("enc.output_norm.weight", &[H], F32)?;
+    load("output_norm.weight", &[H], F32)?;
+    load("selector_hidden.weight", &[H, 256], BF16)?;
+    for part in ["predecessor", "successor"] {
+        load(
+            &format!("selector_{part}.weight"),
+            &[256, super::VOCAB],
+            BF16,
+        )?;
+    }
     for layer in 0..5 {
-        for part in ["k", "v"] {
-            load(&format!("blk.{layer}.attn_{part}.weight"), &[H, 1024])?;
+        let mut block =
+            |part: &str, shape: &[usize], kind| load(&format!("blk.{layer}.{part}"), shape, kind);
+        for branch in ["attn", "ffn"] {
+            block(&format!("{branch}_norm.weight"), &[H], F32)?;
+            block(&format!("{branch}_conv_base"), &[H, 2, 2], F32)?;
+            block(&format!("{branch}_conv_proj.weight"), &[H, H / 4], BF16)?;
         }
-        load(&format!("blk.{layer}.attn_k_norm.weight"), &[128])?;
+        for part in ["q", "k"] {
+            block(&format!("attn_{part}_norm.weight"), &[128], F32)?;
+        }
+        for (part, input, output) in [
+            ("attn_q", H, 4096),
+            ("attn_k", H, 1024),
+            ("attn_v", H, 1024),
+            ("attn_output", 4096, H),
+            ("ffn_gate", H, super::FF),
+            ("ffn_up", H, super::FF),
+            ("ffn_down", super::FF, H),
+        ] {
+            block(&format!("{part}.weight"), &[input, output], Q4_K)?;
+        }
     }
     Ok(weights)
 }

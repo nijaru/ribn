@@ -152,8 +152,7 @@ impl Checkpoint {
         Ok((Self { file, entries }, header))
     }
 
-    /// Row-major, unit-weight RMS-normalized input for the text decoder.
-    pub fn embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+    fn raw_embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
         if ids.iter().any(|&id| id >= VOCAB) {
             return Err(RibnError::InvalidArgument(
                 "invalid Glimmer token ID".into(),
@@ -167,6 +166,14 @@ impl Checkpoint {
                 .seek(SeekFrom::Start(start + (id * buf.len()) as u64))?;
             self.file.read_exact(&mut buf)?;
             unpack(&buf, row);
+        }
+        Ok(result)
+    }
+
+    /// Row-major, unit-weight RMS-normalized input for the text decoder.
+    pub fn embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
+        let mut result = self.raw_embeddings(ids)?;
+        for row in result.as_chunks_mut::<H>().0 {
             let sum = row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
             let scale = (sum as f32 / H as f32 + 1e-5).sqrt().recip();
             for x in row {

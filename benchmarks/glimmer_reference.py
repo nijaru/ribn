@@ -33,8 +33,16 @@ def linear(weights, name, x):
     return np.concatenate(chunks, axis=1)
 
 
-def draft_context(path, output, taps):
-    """Independent DFlash context projection and per-layer cache rows."""
+def draft_rotate(x, start):
+    # Assistant uses split halves, not the target's interleaved pairs.
+    positions = start + np.arange(len(x))
+    phase = positions[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
+    z = (x[..., :64] + 1j * x[..., 64:]) * np.exp(1j * phase)
+    return np.concatenate([z.real, z.imag], axis=-1)
+
+
+def draft(path, output, taps, target, anchor):
+    """Inject target context, run a four-row DFlash2 block and walk the selector."""
     reader = gguf.GGUFReader(path)
     weights = {t.name: t for t in reader.tensors}
 
@@ -45,18 +53,79 @@ def draft_context(path, output, taps):
     fc.astype("<f4").tofile(output / "fc.f32")
     g = rms(fc) * weights["enc.output_norm.weight"].data
     g.astype("<f4").tofile(output / "context.f32")
-    # Assistant uses split halves, not the target's interleaved pairs.
-    phase = np.arange(len(x))[:, None, None] * 500000.0 ** (-np.arange(64) / 64)
+    mask = reader.fields["tokenizer.ggml.mask_token_id"].contents()
+    embedding = target["token_embd.weight"]
+    x = gguf.dequantize(
+        embedding.data[[anchor, mask, mask, mask]], embedding.tensor_type
+    ).astype(np.float64)
+
+    def branch(name, residual):
+        u = rms(residual) * weights[name + "_norm.weight"].data
+        dynamic = linear(weights, name + "_conv_proj", u).reshape(len(u), 2, 2, -1)
+        coeff = weights[name + "_conv_base"].data + dynamic.repeat(16, axis=-1)
+
+        def conv(side, values):
+            result = coeff[:, side, 0] * values
+            result[1:] += coeff[1:, side, 1] * values[:-1]
+            return result
+
+        return conv(0, u), lambda values: conv(1, values)
+
     for layer in range(5):
-        prefix = f"blk.{layer}.attn_"
-        k = linear(weights, prefix + "k", g).reshape(-1, 8, 128)
-        k = rms(k) * weights[prefix + "k_norm.weight"].data
-        z = (k[..., :64] + 1j * k[..., 64:]) * np.exp(1j * phase)
-        k = np.concatenate([z.real, z.imag], axis=-1).reshape(len(x), -1)
-        v = linear(weights, prefix + "v", g)
-        np.concatenate([k, v], axis=1).astype("<f4").tofile(
+        p = f"blk.{layer}."
+
+        def project(name, h, prefix=p):
+            return linear(weights, prefix + name, h)
+
+        def heads(name, h, start, prefix=p):
+            y = project("attn_" + name, h).reshape(len(h), -1, 128)
+            return draft_rotate(
+                rms(y) * weights[prefix + "attn_" + name + "_norm.weight"].data, start
+            )
+
+        ck = heads("k", g, 0)
+        cv = project("attn_v", g).reshape(len(g), 8, 128)
+        np.concatenate([ck, cv], axis=1).astype("<f4").tofile(
             output / f"draft{layer}.f32"
         )
+        h, post = branch(p + "attn", x)
+        q = heads("q", h, len(g))
+        k = np.concatenate([ck, heads("k", h, len(g))]).repeat(4, axis=1)
+        v = np.concatenate([cv, project("attn_v", h).reshape(len(h), 8, 128)]).repeat(
+            4, axis=1
+        )
+        # Every query sees the committed prefix and ALL four noisy rows.
+        scores = np.einsum("thd,shd->ths", q, k) / np.sqrt(128)
+        prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        prob /= prob.sum(axis=-1, keepdims=True)
+        attention = np.einsum("ths,shd->thd", prob, v)
+        x += post(project("attn_output", attention.reshape(len(x), -1)))
+        h, post = branch(p + "ffn", x)
+        gate = project("ffn_gate", h)
+        x += post(
+            project("ffn_down", project("ffn_up", h) * gate / (1 + np.exp(-gate)))
+        )
+        x.astype("<f4").tofile(output / f"residual{layer}.f32")
+
+    hidden = rms(x) * weights["output_norm.weight"].data
+    logits = linear(target, "output", hidden)
+    logits.astype("<f4").tofile(output / "assistant.f32")
+    gates = linear(weights, "selector_hidden", hidden)
+    pred = anchor
+    selected = []
+
+    def lookup(name, ids):
+        t = weights["selector_" + name + ".weight"]
+        return gguf.dequantize(t.data[ids], t.tensor_type).astype(np.float64)
+
+    for row, gate in zip(logits[1:], gates[1:], strict=True):
+        ids = np.argsort(-row, kind="stable")[:16]
+        scores = row[ids] + lookup("successor", ids) @ (
+            lookup("predecessor", [pred])[0] * gate
+        )
+        pred = ids[scores.argmax()]
+        selected.append(np.concatenate([ids, scores, [pred]]))
+    np.asarray(selected, dtype="<f4").tofile(output / "selector.f32")
 
 
 def main():
@@ -78,7 +147,9 @@ def main():
         "--text", action="store_true", help="literal text fixture from llama-tokenize"
     )
     parser.add_argument(
-        "--draft", type=Path, help="DFlash sidecar for four-token context injection"
+        "--draft",
+        type=Path,
+        help="DFlash sidecar for four-token context and three proposals",
     )
     args = parser.parse_args()
     if args.draft and (not args.full or args.text or args.long or args.window):
@@ -178,12 +249,13 @@ def main():
                 print(f"layer {layer} complete", flush=True)
             elif layer == 0 and not extra and not args.text:
                 x.astype("<f4").tofile(args.output / "block0.f32")
-        if args.draft:
-            draft_context(args.draft, args.output, taps)
         if args.full:
             logits = project("output", norm("output_norm", x[-3:] if args.long else x))
             scale = reader.fields["muse-glimmer.logit_scale"].contents()
-            return (20 * np.tanh(logits * scale / 20)).astype("<f4")
+            logits = (20 * np.tanh(logits * scale / 20)).astype("<f4")
+            if args.draft:
+                draft(args.draft, args.output, taps, tensors, logits[-1].argmax())
+            return logits
 
     logits = forward(0)
     if args.text:

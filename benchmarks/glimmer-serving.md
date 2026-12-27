@@ -1106,3 +1106,86 @@ engines, ignores tail effects and assumes acceptance transfers. Measure
 actual commits and complete round times before changing the engine.
 
 Local receipts: `benchmarks/results/qualification/glimmer-verify-bd0289a1/`.
+
+## Ribn greedy rounds
+
+This is a resident RTX 4090 **decoder test**, not a serving mode. Use
+the pinned target and sidecar from the [proposal gate](glimmer-reference.md#dflash-noncausal-proposals).
+No oracle files are needed for the paired replay:
+
+```sh
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::draft::rounds::greedy_rounds -- --ignored --exact --nocapture
+```
+
+[Replay source](../crates/ribn-cuda/src/glimmer/tests/draft/rounds.rs).
+Keep both models resident in both arms. Warm short and long prefill,
+singleton decode and cached verification. Reset before each fixed-date
+low-effort chat. Run ordinary then speculative for each task, reverse
+both task and arm order, and retain the validated target rows in host
+memory for comparison outside timing. The four controls informed K=3;
+the last six prompts were held out from that choice and implementation.
+Treat them as regression fixtures after this comparison.
+
+- Prefill includes the first greedy decision and, for K=3, capture and
+  injection in chunks of at most four rows. Generation times the remaining
+  tokens through stream synchronization, including hidden tokens, assistant
+  embedding reads, the shared head, full vocabulary readback, finite checks,
+  selector, rejected work, target decisions and committed tap injection.
+  Total includes both phases, not model loading, prompt formatting, content
+  filtering, scheduling or client delivery.
+- At each round use the previous target winner as anchor, generate three
+  candidates and verify at most four inputs (clip to remaining budget).
+  Stop at the first mismatch. Keep the anchor and matched draft inputs;
+  the correction or bonus becomes the next anchor, not a cached input.
+  Overwrite assistant scratch with **target** features for the committed
+  prefix only. There is no wrap, split crossover or public rollback API.
+- Require identical length and every retained transformed vocabulary row
+  bit for bit, including the greedy winner. Neither generated text nor
+  token IDs are logged. This does not judge answer quality or visible latency.
+
+All ten prompts hit the cap of 129 (128 incremental). All 2,580 paired
+rows matched exactly. Prompt length, round count and committed/attempted
+draft inputs repeated in reverse order. Attempted counts proposals
+submitted to the target, including later rejected inputs but excluding
+unused tail masks. Speedups are ordinary time divided by K=3 time,
+ordinary-first / speculative-first.
+
+| Prompt | Input | Rounds | Committed / attempted | Generation × | With prefill × |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| count | 168 | 47 | 81 / 141 | 1.684 / 1.706 | 1.536 / 1.555 |
+| code | 174 | 50 | 78 / 147 | 1.594 / 1.614 | 1.464 / 1.483 |
+| chat | 180 | 51 | 77 / 151 | 1.566 / 1.579 | 1.440 / 1.454 |
+| retrieve | 651 | 48 | 80 / 143 | 1.616 / 1.624 | 1.354 / 1.368 |
+| chat-plan | 184 | 61 | 67 / 182 | 1.303 / 1.319 | 1.240 / 1.256 |
+| chat-explain | 183 | 56 | 72 / 167 | 1.418 / 1.436 | 1.330 / 1.348 |
+| code-python | 179 | 52 | 76 / 152 | 1.531 / 1.553 | 1.415 / 1.435 |
+| code-sql | 184 | 50 | 78 / 148 | 1.587 / 1.609 | 1.455 / 1.477 |
+| retrieve-crates | 760 | 43 | 85 / 129 | 1.789 / 1.807 | 1.420 / 1.439 |
+| retrieve-teams | 919 | 42 | 86 / 125 | 1.814 / 1.839 | 1.390 / 1.410 |
+
+**Do not promote K=3.** The control chat cleared 1.5×, but neither
+held-out chat did. Both held-out code and retrieval pairs cleared the
+incremental gate; none cleared 1.5× including prefill. These are two
+orders per prompt, not population estimates. On chat-plan, 2.10 tokens
+per round gave 67.5–67.9 tokens/s. At that acceptance and ordinary
+throughput, reaching 1.5× requires 27.0–27.2 ms per round instead of
+30.9–31.1 ms. The earlier 25.17 ms target-only result and the 4.65 ms
+short assistant result are separate measurements, not a profile of
+these rounds.
+
+In a separate ordinary-first chat-plan replay with CUPTI concurrent
+kernel and memcpy activity, the same 67 draft inputs committed over
+61 rounds. For each of the last 61 selector hidden projections
+(`linear_gemv_b4`, grid X=256), count target kernels until the next
+vocabulary head. Check the eight packed launches per layer in order
+(grid X=2048/128/128/2048/3328/9984/9984/3328, repeated 52 times).
+Mean target activity per round: 16.98 ms FFN projections, 4.39 ms
+attention projections, 1.06 ms vocabulary projection and 1.84 ms
+other kernels. This excludes the assistant, copies and host gaps.
+No hardware stall or occupancy counters. A 4 ms saving from FFN alone
+would require about 24% less FFN time. Measure whole rounds again
+without tracing before crediting any kernel improvement.
+
+Local receipts: `benchmarks/results/qualification/glimmer-draft-f74477e0/`
+(`full.log`, `regress.log`, `trace.log`, `events.txt`, `activity.py`).
