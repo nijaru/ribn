@@ -63,7 +63,7 @@ With the same environment and oracle files, run on an idle Linux CUDA device:
 ```sh
 cargo test --release --locked -p ribn-cuda --features cuda --lib glimmer:: \
   -- --ignored --skip long --skip device_text --skip resident_reload \
-  --skip capture_decode --skip replay_decode --skip draft:: --test-threads=1 --nocapture
+  --skip capture_ --skip replay_decode --skip draft:: --test-threads=1 --nocapture
 ```
 
 The projection-only [CUDA tests](../crates/ribn-cuda/src/glimmer/tests.rs) (`short_prompt`
@@ -438,8 +438,16 @@ Do not pass this file to the F32 CUDA replay reader. To compare a new
 ```sh
 uv run --with-requirements benchmarks/requirements-host.txt \
   benchmarks/glimmer_prefill.py "$RIBN_GLIMMER_REFERENCE/prefill.f64" \
-  /path/to/candidate.f32
+  /path/to/candidate.f32 --replay "$RIBN_GLIMMER_PREFILL_REPLAY"
 ```
+
+With `--replay`, both comparisons must pass. The report counts
+individual logits that miss the CUDA bound, how many moved closer to
+F64 and how many already missed the independent gate in the trusted
+capture. It also reports where the reference and replay are at least
+2e-3 apart, so no value can be strictly within 1e-3 of both. These
+counts are diagnostic only. Omit `--replay` to check just the independent
+gate.
 
 A candidate captured on its own greedy trajectory is comparable only
 through the first divergent choice. On divergence fail the gate and
@@ -491,6 +499,120 @@ passed both logit gates.** No change to serving dispatch.
 Local receipts: `benchmarks/results/qualification/glimmer-masks-f625d6a2/`
 (`pref64.log`, `iso.log`, `candidates.log`, `parts_check.log`, `compare/`,
 `chat/prefill.f64` and F32 captures).
+
+### Layer and reduction controls
+
+On RTX 4090, trace the 52 blocks at positions 0, 32, half the prompt
+length (rounded down), the last prompt row and four cached continuation
+rows. Gather the same logical positions from the F64 prefix batch. With
+taps enabled the logits still matched the previous split and attention
+SGEMM captures byte for byte, and the F64 file kept its digest.
+
+To separate local error from inherited error, apply each projection to
+the **same** four sampled prefill activations per chat from the split
+run. Use the normalized block input for Q/K/V/gate and the gated
+attention result for the output projection. Shadow GEMMs still use the
+entire prompt shape. Recompute the sampled dots with dequantized weights
+in F64. Median relative L2 error per row, in parts per million
+(1,248 rows per projection, including shared prefixes):
+
+| Projection | Split | Split, shorter sums | F32 SGEMM |
+| --- | ---: | ---: | ---: |
+| Q | 1.46 | 0.81 | 0.30 |
+| K | 1.87 | 0.81 | 0.28 |
+| V | 2.19 | 0.88 | 0.35 |
+| Gate | 1.32 | 0.74 | 0.24 |
+| Output | 1.60 | 0.91 | 0.39 |
+
+Shorter sums split only the high × high reduction into consecutive
+512-element cuBLAS products, each adding to the F32 output initialized
+by the unchanged cross terms. At layers 0, 8, 16, 24, 32, 40, 48 and 51,
+reproducing the three split products in F64 gave median errors of
+0.019–0.040 ppm across projections. The omitted low × low term alone
+was 0.014–0.029 ppm. The executed GEMMs account for much more local
+error than the split representation. This does not identify a particular
+hardware rounding mode or cuBLAS algorithm.
+
+Error also grows downstream. Across the six last prompt rows the median
+relative residual error after blocks 0, 26, 31 and 39 (zero-based)
+was 1.2, 6.6, 15.1 and 41.4 ppm. For the worst 1,064-token continuation,
+block 27's attention update multiplied absolute RMS residual error by
+3.75. The failing 1,557-token prompt row already had 30 ppm relative
+error by block 23. No single block explains both failures.
+
+Cross the shorter sums and attention SGEMM controls with a rotary
+control: compute frequencies, phases and sine/cosine in F64 for both
+queries and keys, round coefficients once to F32, and retain F32
+rotation arithmetic. This affects cached continuations too. The GEMM
+changes affect only dense prefill. No latency claim for these probes.
+
+### Observation-log control
+
+Keep a separate reference directory for three held-out chats. Instead
+of repeated padding, they share a growing list of station measurements.
+Ask for retrieval, code and an explanation at 1,010, 1,494 and 1,662
+tokens respectively. This checks different inputs, not three independent
+domains. The 15 rows are **not** part of the historical 30-row file.
+
+```sh
+export RIBN_GLIMMER_REFERENCE=$(mktemp -d)
+export RIBN_GLIMMER_OBSERVATIONS="$RIBN_GLIMMER_REFERENCE/observations.f32"
+# Use the trusted decoder for this capture, never the candidate.
+for test in capture_observation_prompts capture_observations; do
+  cargo test --release --locked -p ribn-cuda --features cuda --lib \
+    "glimmer::tests::$test" -- --ignored --exact || exit 1
+done
+OPENBLAS_NUM_THREADS=8 uv run --python 3.13 benchmarks/glimmer_reference.py \
+  "$RIBN_GLIMMER_GGUF" "$RIBN_GLIMMER_REFERENCE" --full --observations \
+  --prefill "$RIBN_GLIMMER_OBSERVATIONS"
+```
+
+As above, failure still saves the F64 reference. Use `--observations`
+on `glimmer_prefill.py` for comparisons. The prompt exporter needs
+only the pinned GGUF. The second test requires resident CUDA and
+writes greedy outputs to a new file. Keep the teacher fixed when
+evaluating changes; do not use a divergent suffix for attribution.
+The split teacher here (`7cb11986` decoder) had SHA-256
+`f0c4bac37b00ca7027067ad332ff1dc259e1c0fc8e418c6875263505ade42029`.
+
+### Long-chat results across both fixtures
+
+Peak absolute logit error against F64 on RTX 4090, rounded up. All
+eight variants produced finite logits and agreed with all 45 greedy
+choices. The observation-log runs repeated the same-input projection
+check: across the five projections the median local errors were
+2.17–2.88 ppm for split and 0.69–0.87 ppm with shorter sums.
+
+| Dense prefill | Rotary coefficients | Padded | Observations |
+| --- | --- | ---: | ---: |
+| Split (current) | F32 | 1.56e-3 | 3.87e-3 |
+| F32 attention projections | F32 | 9.95e-4 | 2.21e-3 |
+| Shorter attention sums | F32 | 1.51e-3 | 2.80e-3 |
+| Shorter sums throughout | F32 | 1.29e-3 | 1.71e-3 |
+| Split | F64 → F32 | 1.35e-3 | 2.59e-3 |
+| F32 attention projections | F64 → F32 | 5.53e-4 | 1.07e-3 |
+| Shorter attention sums | F64 → F32 | 5.74e-4 | 1.16e-3 |
+| Shorter sums throughout | F64 → F32 | 3.18e-4 | 3.31e-4 |
+
+Only the last probe passed F64 on both sets. It **failed historical
+replay** by reaching 1.24e-3. Of 25 individual replay misses across
+four rows, 24 were already outside the F64 bound in the historical
+capture. All 25 moved closer to F64, as implied by the probe's peak
+error below half the tolerance. The historical and F64 bounds overlap
+on every padded logit; the problem there is not mathematical
+incompatibility.
+
+On the observation logs the current decoder missed F64 on three rows,
+including the final prompt row at 1,662 tokens. At 19 logits of the
+1,494-token case and two of the 1,662-token case, its error exceeded
+2e-3. **Do not add this new teacher as a second numerical bound** on
+those histories: agreement with it and F64 would be impossible.
+Keep it as an input-history control. This finding does not change
+either existing replay gate. No dispatch change or speed qualification.
+
+Local receipts: `benchmarks/results/qualification/glimmer-layer-7cb11986/`
+(`device-commands.txt`, `matched.log`, `freshmatched.log`, `growth.log`,
+`variants.log`, `segments.log`, `conflict.log`, `holdout.log`, traces and captures).
 
 ## Resident execution
 

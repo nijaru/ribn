@@ -157,7 +157,14 @@ def main():
         type=Path,
         help="trusted long-chat replay for teacher forcing; requires exported prompts",
     )
+    parser.add_argument(
+        "--observations",
+        action="store_true",
+        help="use the observation-log fixture with --prefill",
+    )
     args = parser.parse_args()
+    if args.observations and not args.prefill:
+        parser.error("--observations requires --prefill")
     modes = [args.prefill, args.draft, args.text, args.long, args.window]
     if sum(map(bool, modes)) > 1 or (any(modes) and not args.full):
         parser.error("fixture options require --full and are mutually exclusive")
@@ -165,7 +172,12 @@ def main():
     if args.prefill:
         if (args.output / "prefill.f64").exists():
             parser.error("use a fresh reference directory")
-        baseline = glimmer_prefill.load_capture(args.prefill)
+        fixture = (
+            glimmer_prefill.OBSERVATIONS
+            if args.observations
+            else glimmer_prefill.PADDED
+        )
+        baseline = glimmer_prefill.load_capture(args.prefill, fixture)
     if args.draft or args.prefill:
         for path, digest in [
             (
@@ -207,7 +219,7 @@ def main():
     def forward(extra):
         if baseline is not None:
             tokens, positions, distance, output = glimmer_prefill.inputs(
-                args.output, baseline
+                args.output, baseline, fixture
             )
         else:
             tokens = ids
@@ -280,7 +292,7 @@ def main():
 
     logits = forward(0)
     if baseline is not None:
-        passed = glimmer_prefill.compare(logits, baseline)
+        passed = glimmer_prefill.compare(logits, baseline, fixture)
         with (args.output / "prefill.f64").open("xb") as file:
             logits.tofile(file)
         if not passed:

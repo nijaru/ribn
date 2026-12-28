@@ -16,16 +16,19 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 ### Next decisions
 
 1. **Resolve long prefill accuracy before optimizing it.** The
-   [independent F64 gate](../benchmarks/glimmer-reference.md#independent-long-chat-logits)
-   caught four failing rows in the current split FP16 baseline despite
-   exact CUDA replay. F32 SGEMM passed against F64 but missed the
-   historical replay gate. Neither [grouped integer probe](../benchmarks/glimmer-serving.md#grouped-integer-projections-rejected)
-   passed. Do not tune to cancel a baseline error, silently replace the
-   capture or switch dispatch by prompt. Compare attention projection
-   outputs and residuals by layer on fixed histories first: replacing
-   just those projections with SGEMM passed F64 narrowly but missed
-   replay. Confirm on fresh long chats. Retain <1e-3
-   full-logit, greedy, KV, 2,048+2 and both common-history gates.
+   [layer controls and fresh chats](../benchmarks/glimmer-reference.md#long-chat-results-across-both-fixtures)
+   implicate both GEMM reduction error and rotary phase precision.
+   Shorter high-product sums throughout prefill plus F64-derived
+   rotary coefficients passed F64 on all 45 rows (peak 3.31e-4)
+   but failed historical replay (1.24e-3). Decide explicitly how to
+   adjudicate replay misses that correct baseline errors before
+   promotion. Until then retain <1e-3 full-logit, greedy, KV, 2,048+2
+   and both common-history gates. Never tune for cancellation, silently
+   replace a capture or switch by prompt. Use the new observation logs
+   for F64 and teacher forcing, not a third CUDA bound: 21 logits have
+   disjoint tolerances. For faster arithmetic, preserve the measured
+   reduction accuracy; restoring the low × low term alone misses the
+   dominant local error.
    For a faster default require ≥2× at 1,064+1 and 1,800+1 on matched
    warm endpoints, short controls, decode within 2%, pressure and
    memory checks.

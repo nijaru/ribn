@@ -391,7 +391,14 @@ fn prefill_with(
     prepare: impl FnOnce(Checkpoint) -> Decoder,
 ) {
     let (weights, prompts) = prefill_prompts();
-    let mut decoder = prepare(weights);
+    run_prefill(prepare(weights), prompts, next);
+}
+
+fn run_prefill(
+    mut decoder: Decoder,
+    prompts: impl IntoIterator<Item = Vec<u32>>,
+    next: &mut dyn FnMut(usize, &[f32]) -> usize,
+) {
     assert!(decoder.gpu.blas.is_some());
     for (case, mut ids) in prompts.into_iter().enumerate() {
         decoder.reset().unwrap();
@@ -409,10 +416,13 @@ fn prefill_with(
 #[test]
 #[ignore = "requires pinned target and a new reference directory"]
 fn capture_decode_prefill_prompts() {
+    write_prompts(&prefill_prompts().1);
+}
+
+fn write_prompts(prompts: &[Vec<u32>]) {
     let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
-    let (_, prompts) = prefill_prompts();
     let file = std::fs::File::create_new(dir.join("prefill-prompts.json")).unwrap();
-    serde_json::to_writer(file, &prompts).unwrap();
+    serde_json::to_writer(file, prompts).unwrap();
 }
 
 fn prefill_prompts() -> (Checkpoint, [Vec<u32>; 6]) {
@@ -440,6 +450,72 @@ fn prefill_prompts() -> (Checkpoint, [Vec<u32>; 6]) {
         prompt.ids
     });
     (weights, prompts)
+}
+
+// A separate control with varying observations rather than single-token
+// padding. Never append these rows to the historical six-chat replay.
+fn observation_prompts() -> (Checkpoint, [Vec<u32>; 3]) {
+    use ribn_core::text::TokenChat;
+    use std::fmt::Write;
+
+    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+    let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
+    let cases = [
+        (
+            64,
+            1010,
+            "Which station reported the highest temperature? Return its name only.",
+        ),
+        (
+            101,
+            1494,
+            "Write a short Python function that reads these observations and reports the lowest humidity.",
+        ),
+        (
+            114,
+            1662,
+            "What is the difference between temperature and humidity? Explain in two sentences.",
+        ),
+    ];
+    let prompts = cases.map(|(count, length, task)| {
+        let mut text = String::from(
+            "Observation log: station, temperature in C, relative humidity in percent.\n",
+        );
+        for j in 0..count {
+            let temperature = (17 * j + 11) % 47;
+            let humidity = 25 + (j * 31 + 7) % 73;
+            writeln!(text, "Station {}: {temperature} C, {humidity}% RH.", j + 1).unwrap();
+        }
+        text.push_str(task);
+        let prompt = vocab
+            .prepare(
+                &[("system", "Current date: 2026-12-27."), ("user", &text)],
+                Some("low"),
+            )
+            .unwrap();
+        assert_eq!(prompt.ids.len(), length);
+        prompt.ids
+    });
+    (weights, prompts)
+}
+
+#[test]
+#[ignore = "requires pinned target and a new reference directory"]
+fn capture_observation_prompts() {
+    write_prompts(&observation_prompts().1);
+}
+
+#[test]
+#[ignore = "requires resident CUDA and a new RIBN_GLIMMER_OBSERVATIONS path"]
+fn capture_observations() {
+    capture("RIBN_GLIMMER_OBSERVATIONS", |next| {
+        let (weights, prompts) = observation_prompts();
+        run_prefill(
+            Decoder::new(weights, Placement::Resident).unwrap(),
+            prompts,
+            next,
+        );
+    });
 }
 
 fn decode_history(next: &mut dyn FnMut(usize, &[f32]) -> usize) {
