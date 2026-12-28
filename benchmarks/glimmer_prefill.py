@@ -100,25 +100,42 @@ def compare(oracle, actual, fixture=PADDED, *, replay=None):
         )
         passed &= greedy and float(errors.max()) < LIMIT
     if replay is not None:
-        if replay.shape != actual.shape or not np.isfinite(replay).all():
-            raise ValueError("invalid Glimmer replay")
-        delta = np.abs(actual - replay)
-        misses = delta >= LIMIT
-        prior = np.abs(replay - expected)
-        closer = np.abs(actual[misses] - expected[misses]) < prior[misses]
-        greedy = np.array_equal(actual.argmax(axis=-1), replay.argmax(axis=-1))
-        print(
-            f"vs replay: max abs {delta.max():.8e} greedy={greedy} "
-            f"misses={misses.sum()} closer to F64={closer.sum()} "
-            f"already outside F64 bound={(prior[misses] >= LIMIT).sum()}"
-        )
-        # Strict bounds cannot intersect when their centers are 2 * LIMIT apart.
-        print(
-            f"replay vs F64: max abs {prior.max():.8e} "
-            f"disjoint bounds={(prior >= 2 * LIMIT).sum()}"
-        )
-        passed &= greedy and float(delta.max()) < LIMIT
+        result = check_replay(expected, actual, replay)
+        passed &= result.strict
     return passed
+
+
+@dataclass(frozen=True)
+class Replay:
+    greedy: bool
+    misses: int
+    closer: int
+
+    @property
+    def strict(self):
+        return self.greedy and self.misses == 0
+
+
+def check_replay(expected, actual, replay):
+    """Report differences separately from the independent F64 verdict."""
+    if replay.shape != actual.shape or not np.isfinite(replay).all():
+        raise ValueError("invalid Glimmer replay")
+    delta = np.abs(actual - replay)
+    misses = delta >= LIMIT
+    prior = np.abs(replay - expected)
+    closer = np.abs(actual[misses] - expected[misses]) < prior[misses]
+    greedy = np.array_equal(actual.argmax(axis=-1), replay.argmax(axis=-1))
+    print(
+        f"vs replay: max abs {delta.max():.8e} greedy={greedy} "
+        f"misses={misses.sum()} closer to F64={closer.sum()} "
+        f"already outside F64 bound={(prior[misses] >= LIMIT).sum()}"
+    )
+    # Strict bounds cannot intersect when their centers are 2 * LIMIT apart.
+    print(
+        f"replay vs F64: max abs {prior.max():.8e} "
+        f"disjoint bounds={(prior >= 2 * LIMIT).sum()}"
+    )
+    return Replay(greedy, int(misses.sum()), int(closer.sum()))
 
 
 if __name__ == "__main__":

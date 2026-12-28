@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import glimmer_corrections as corrections
 import glimmer_prefill as replay
 import numpy as np
 
@@ -111,6 +112,70 @@ class PrefillReplay(unittest.TestCase):
                 replay.compare(oracle, candidate, fixture, replay=teacher)
             with self.assertRaises(ValueError):
                 replay.compare(oracle, candidate)
+
+    @patch.object(replay, "VOCAB", 3)
+    def test_adjudicate_each_historical_miss(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            fixture = replay.PADDED
+            candidate = np.zeros(fixture.shape, dtype="<f4")
+            candidate[:, :, 0] = 1
+            oracle = candidate.astype("<f8")
+            teacher = candidate.copy()
+            teacher[0, 0, 1] = 0.002
+            teacher[-1, -1, 2] = -0.0006
+            paths = [Path(tmp) / name for name in ("oracle", "teacher")]
+            oracle.tofile(paths[0])
+            teacher.tofile(paths[1])
+            pins = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+
+            def check():
+                return corrections.check_batch(fixture, candidate, paths, *pins)
+
+            self.assertTrue(check())
+            self.assertFalse(replay.compare(oracle, candidate, replay=teacher))
+            candidate[-1, -1, 2] = 0.0006  # Equal distance, not a correction.
+            self.assertFalse(check())
+            candidate[-1, -1, 2] = 0.0007  # One improved miss cannot offset this.
+            self.assertFalse(check())
+            candidate[-1, -1, 2] = 0
+            candidate[0, 0, 1] = 0.001  # Closer, still fails F64.
+            self.assertFalse(check())
+            candidate[0, 0, 1] = 0
+            paths[1].write_bytes(candidate.tobytes())
+            with self.assertRaisesRegex(ValueError, "unexpected reference"):
+                check()
+
+    @patch.object(replay, "VOCAB", 3)
+    def test_correction_requires_both_complete_batches(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            path = Path(tmp) / "candidate"
+            padded = np.zeros(replay.PADDED.shape, dtype="<f4")
+            observations = np.zeros(replay.OBSERVATIONS.shape, dtype="<f4")
+            padded.tofile(path)
+            with self.assertRaises(ValueError):
+                corrections.adjudicate(path, (), ())
+            teacher = observations.copy()
+            teacher[-1, -1, 2] = 0.0001  # Fifth winner differs from candidate and F64.
+            np.concatenate((padded, observations)).tofile(path)
+            with patch.object(
+                corrections,
+                "pinned",
+                side_effect=[
+                    padded.astype("<f8"),
+                    padded,
+                    observations.astype("<f8"),
+                    teacher,
+                ],
+            ):
+                self.assertFalse(
+                    corrections.adjudicate(path, (None, None), (None, None))
+                )
 
     @patch.object(replay, "VOCAB", 3)
     def test_reject_bad_teacher_data(self):

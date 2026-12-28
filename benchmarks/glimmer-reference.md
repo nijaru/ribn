@@ -614,6 +614,57 @@ Local receipts: `benchmarks/results/qualification/glimmer-layer-7cb11986/`
 (`device-commands.txt`, `matched.log`, `freshmatched.log`, `growth.log`,
 `variants.log`, `segments.log`, `conflict.log`, `holdout.log`, traces and captures).
 
+### Adjudicating long-prefill corrections
+
+Keep strict replay for ordinary regression testing. For a deliberate
+arithmetic correction, report the strict result **and** run
+[`glimmer_corrections.py`](glimmer_corrections.py). It can classify a
+historical miss as a correction, not turn it into a strict pass:
+
+- Require finite logits, absolute error **<1e-3 against F64** at every
+  coordinate and the same greedy winners as both F64 and the teacher
+  on all 45 rows, including the last winner in each chat.
+- On the six padded chats, identify misses by the original F32 replay
+  subtraction. **Every** miss must have strictly smaller absolute
+  error against F64 than the teacher at that coordinate. A tie or one
+  regression fails, regardless of improvements elsewhere. This does
+  not require improvement at every sub-threshold coordinate.
+- The observation logs are an independent accuracy check, not another
+  CUDA score bound. Both teachers and both F64 arrays must match the
+  pinned SHA-256 digests. Regenerating numerically similar files on
+  another host does not establish byte identity.
+
+Use one resident decoder and a verified checkpoint for the entire
+candidate. Keep the build revision, settings and printed capture hash
+together. The file contains the six padded chats followed by the
+three observation logs; never splice different implementations.
+Candidate generation follows greedy history: the first divergence
+fails the comparison, so a pass implies identical input histories.
+On failure do not attribute differences after a divergent choice
+without teacher forcing.
+
+```sh
+export RIBN_GLIMMER_CANDIDATE="$(mktemp -d)/candidate.f32"
+cargo test --release --locked -p ribn-cuda --features cuda --lib \
+  glimmer::tests::capture_prefill_candidate -- --ignored --exact
+uv run --with-requirements benchmarks/requirements-host.txt \
+  benchmarks/glimmer_corrections.py "$RIBN_GLIMMER_CANDIDATE" \
+  --padded "$PADDED_DIR/prefill.f64" "$RIBN_GLIMMER_PREFILL_REPLAY" \
+  --observations "$OBS_DIR/prefill.f64" "$RIBN_GLIMMER_OBSERVATIONS"
+```
+
+Here `PADDED_DIR` and `OBS_DIR` are the two reference directories from
+the preceding checks. The candidate must be a fresh file. Keep the
+original CUDA capture and the short decode replay unchanged.
+
+Retrospectively pairing the two archived captures per configuration
+above, only shorter sums throughout plus F64-derived coefficients
+passed this check. Strict historical replay still failed. These
+offline results (`benchmarks/results/qualification/glimmer-judge-cdfc5c45/`)
+do not verify the single-run capture path or qualify serving. Require
+a new device run, short replay, physical KV, 2,048+2 and endpoint
+qualification before promotion.
+
 ## Resident execution
 
 With at least 18 GiB free on RTX 4090, substitute

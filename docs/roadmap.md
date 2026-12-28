@@ -20,15 +20,15 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    implicate both GEMM reduction error and rotary phase precision.
    Shorter high-product sums throughout prefill plus F64-derived
    rotary coefficients passed F64 on all 45 rows (peak 3.31e-4)
-   but failed historical replay (1.24e-3). Decide explicitly how to
-   adjudicate replay misses that correct baseline errors before
-   promotion. Until then retain <1e-3 full-logit, greedy, KV, 2,048+2
-   and both common-history gates. Never tune for cancellation, silently
-   replace a capture or switch by prompt. Use the new observation logs
-   for F64 and teacher forcing, not a third CUDA bound: 21 logits have
-   disjoint tolerances. For faster arithmetic, preserve the measured
-   reduction accuracy; restoring the low × low term alone misses the
-   dominant local error.
+   but failed historical replay (1.24e-3). Only this probe passed
+   [correction adjudication](../benchmarks/glimmer-reference.md#adjudicating-long-prefill-corrections)
+   on archived captures. Next reproduce both fixtures on one resident
+   decoder, check short replay, physical KV and 2,048+2. Report strict
+   replay separately. For intentional long-prefill corrections require
+   every historical miss to improve against F64, <1e-3 on both full
+   fixtures and identical greedy choices. No silent rebaseline or
+   per-prompt switches. Preserve reduction accuracy when optimizing;
+   restoring the low × low term alone misses the dominant local error.
    For a faster default require ≥2× at 1,064+1 and 1,800+1 on matched
    warm endpoints, short controls, decode within 2%, pressure and
    memory checks.

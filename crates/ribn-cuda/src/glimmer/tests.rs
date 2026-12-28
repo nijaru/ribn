@@ -1,5 +1,5 @@
 use super::*;
-use ribn_models::arch::glimmer::reference;
+use ribn_models::arch::glimmer::{Vocabulary, reference};
 use std::path::PathBuf;
 
 mod draft;
@@ -390,8 +390,8 @@ fn prefill_with(
     next: &mut dyn FnMut(usize, &[f32]) -> usize,
     prepare: impl FnOnce(Checkpoint) -> Decoder,
 ) {
-    let (weights, prompts) = prefill_prompts();
-    run_prefill(prepare(weights), prompts, next);
+    let (weights, vocab) = prefill_checkpoint();
+    run_prefill(prepare(weights), prefill_prompts(&vocab), next);
 }
 
 fn run_prefill(
@@ -416,7 +416,7 @@ fn run_prefill(
 #[test]
 #[ignore = "requires pinned target and a new reference directory"]
 fn capture_decode_prefill_prompts() {
-    write_prompts(&prefill_prompts().1);
+    write_prompts(&prefill_prompts(&prefill_checkpoint().1));
 }
 
 fn write_prompts(prompts: &[Vec<u32>]) {
@@ -425,12 +425,14 @@ fn write_prompts(prompts: &[Vec<u32>]) {
     serde_json::to_writer(file, prompts).unwrap();
 }
 
-fn prefill_prompts() -> (Checkpoint, [Vec<u32>; 6]) {
+fn prefill_checkpoint() -> (Checkpoint, Vocabulary) {
+    Checkpoint::open_with_vocabulary(std::env::var_os("RIBN_GLIMMER_GGUF").unwrap()).unwrap()
+}
+
+fn prefill_prompts(vocab: &Vocabulary) -> [Vec<u32>; 6] {
     use ribn_core::text::TokenChat;
-    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
-    let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
     let count = "Write every integer from 1 through 200 in order, separated by commas.";
-    let prompts = [
+    [
         (384, 552, count),
         (896, 1064, count),
         (1632, 1800, count),
@@ -448,18 +450,15 @@ fn prefill_prompts() -> (Checkpoint, [Vec<u32>; 6]) {
             .unwrap();
         assert_eq!(prompt.ids.len(), length);
         prompt.ids
-    });
-    (weights, prompts)
+    })
 }
 
 // A separate control with varying observations rather than single-token
 // padding. Never append these rows to the historical six-chat replay.
-fn observation_prompts() -> (Checkpoint, [Vec<u32>; 3]) {
+fn observation_prompts(vocab: &Vocabulary) -> [Vec<u32>; 3] {
     use ribn_core::text::TokenChat;
     use std::fmt::Write;
 
-    let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
-    let (weights, vocab) = Checkpoint::open_with_vocabulary(path).unwrap();
     let cases = [
         (
             64,
@@ -477,7 +476,7 @@ fn observation_prompts() -> (Checkpoint, [Vec<u32>; 3]) {
             "What is the difference between temperature and humidity? Explain in two sentences.",
         ),
     ];
-    let prompts = cases.map(|(count, length, task)| {
+    cases.map(|(count, length, task)| {
         let mut text = String::from(
             "Observation log: station, temperature in C, relative humidity in percent.\n",
         );
@@ -495,21 +494,38 @@ fn observation_prompts() -> (Checkpoint, [Vec<u32>; 3]) {
             .unwrap();
         assert_eq!(prompt.ids.len(), length);
         prompt.ids
-    });
-    (weights, prompts)
+    })
 }
 
 #[test]
 #[ignore = "requires pinned target and a new reference directory"]
 fn capture_observation_prompts() {
-    write_prompts(&observation_prompts().1);
+    write_prompts(&observation_prompts(&prefill_checkpoint().1));
 }
 
 #[test]
 #[ignore = "requires resident CUDA and a new RIBN_GLIMMER_OBSERVATIONS path"]
 fn capture_observations() {
     capture("RIBN_GLIMMER_OBSERVATIONS", |next| {
-        let (weights, prompts) = observation_prompts();
+        let (weights, vocab) = prefill_checkpoint();
+        run_prefill(
+            Decoder::new(weights, Placement::Resident).unwrap(),
+            observation_prompts(&vocab),
+            next,
+        );
+    });
+}
+
+// Both fixtures must come from one candidate, not the best run per suite.
+#[test]
+#[ignore = "requires resident CUDA and a new RIBN_GLIMMER_CANDIDATE path"]
+fn capture_prefill_candidate() {
+    capture("RIBN_GLIMMER_CANDIDATE", |next| {
+        let path = std::env::var_os("RIBN_GLIMMER_GGUF").unwrap();
+        let (weights, vocab) = Checkpoint::verified(path).unwrap();
+        let prompts = prefill_prompts(&vocab)
+            .into_iter()
+            .chain(observation_prompts(&vocab));
         run_prefill(
             Decoder::new(weights, Placement::Resident).unwrap(),
             prompts,
