@@ -1114,6 +1114,72 @@ Local receipts: `benchmarks/results/qualification/glimmer-fast-1b20bc44/`
 (`fast.rs`, `fast.cuh`, `screen.log`, per-radix captures and reports,
 `gates.log`, `endpoint.log`, `tiles.cu`, `tiles.txt`, `stages.py`).
 
+#### Tiled causal attention and horizontal products
+
+On `64e623c8`, retest the centered radix-255 product before changing
+attention. Use the same five-shape CUDA event estimate and compare
+variants in both orders. At 1,800 rows, merging the two low-byte loads
+and vectorizing factor loads took 1,003 ms versus 886 ms for direct
+horizontal products (four 32×32 warps covering 32×128). Reassociating
+the arithmetic as two chained FMAs took 892 ms with merged loads.
+Even omitting the minimum correction entirely, **not a valid result**,
+took 818 ms. In a separate run, keeping the original math and using
+`__launch_bounds__(128, 3)` on horizontal products took 875 ms versus
+903 ms for the original 64×64 CTA. The bounded horizontal variant was
+bitwise identical in the stage check. The launch bound is a compiler
+hint, not measured occupancy.
+
+For initial resident prompts of 193–2,048 rows, keep the existing
+physical KV append. Rotate and group queries by KV head, then use
+two F32 cuBLAS GEMMs per query tile per KV head. With T queries ending
+at position E (exclusive), form 16T × E scores against keys 0 through
+E−1. Mask each query's future positions before the softmax reduction,
+then multiply by values. Restore the original head order and gate.
+Reuse a single score buffer (16 MiB at T=128 and 2,048 rows). Cached
+steps, short prompts and the simulated repeated prefix still use the
+original attention algorithm with precise rotary coefficients.
+
+| Query tile | Max vs F64, 45 rows | Max vs historical, 30 rows | Historical misses closer to F64 |
+| ---: | ---: | ---: | ---: |
+| 128 | 4.58e-4 | 1.58e-3 | 367 / 367 |
+| 256 | 6.10e-4 | 1.65e-3 | 580 / 580 |
+| 512 | 7.97e-4 | 1.80e-3 | 1,900 / 1,912 |
+
+All matched greedy choices and passed independent F64, all failed
+strict long replay. **Reject T=512:** twelve historical misses did
+not improve. On the original product grid, T=128 and T=256 took
+728/1,210 and 727/1,207 ms respectively at 1,064/1,800 rows in the
+[resident decoder sweep](glimmer-reference.md#cost-of-the-accurate-control)
+(one warm cycle and three timed cycles per variant). Keep the smaller
+workspace. Combining T=128 with bounded horizontal products gave
+693/1,154 ms and reproduced its 45-row capture byte for byte.
+The combined probe passed short replay (1.16e-4), 2,048+2 (1.29e-5),
+physical KV and dispatch boundaries. The separate strict long replay
+confirmed the 1.58e-3 failure.
+
+Repeat the matched loopback sweep in current/combined/combined/current
+order. Warm medians in ms for one greedy output, first / reverse order:
+
+| Prompt | Current | Combined |
+| ---: | ---: | ---: |
+| 168 | 362.2 / 361.8 | 364.9 / 364.4 |
+| 552 | 789.0 / 790.1 | 396.3 / 395.9 |
+| 1,064 | 1,343.5 / 1,343.4 | 694.1 / 693.3 |
+| 1,800 | 2,222.1 / 2,223.7 | 1,156.4 / 1,154.7 |
+| 2,047 | 2,409.2 / 2,409.2 | 1,301.5 / 1,299.5 |
+
+All 80 requests passed usage and length checks. This is **1.94×** at
+1,064 and **1.92–1.93×** at 1,800, still 22–23 and 43–46 ms short
+of 2× respectively. Keep the comparison against current, not the slower
+accuracy control. Not a promotion: matched decode, pressure and memory
+qualification remain open. In addition to the score buffer, account for
+the grouped context buffer (32 MiB at 2,048 rows).
+
+Local receipts: `benchmarks/results/qualification/glimmer-products-64e623c8/`
+(`p.cu`, `regs.cu`, per-grid event results, `att.rs`, `att.cuh`, per-tile
+captures and reports, `combo.rs`, `combo.cuh`, `combo.log`, `endpoint.log`,
+`final.log`). The horizontal launch is for radix 255 only.
+
 ## DFlash width and rejection
 
 The pinned Unsloth revision also contains

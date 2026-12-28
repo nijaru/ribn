@@ -25,14 +25,14 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    on both archived captures and one resident decoder. Short replay,
    physical KV and 2,048+2 passed, but the [accurate control](../benchmarks/glimmer-reference.md#cost-of-the-accurate-control)
    slowed long prefill 12–13%. Keep it as a numerical reference.
-   [Centered three-byte projections](../benchmarks/glimmer-serving.md#three-byte-projections-with-precise-rotary-coefficients)
-   with precise rotary coefficients passed correction, short replay
-   and 2,048+2, but only reached 1.82× / 1.74× over current. Strict
-   long replay failed. Next target the grouped product itself: at
-   1,800 rows the [remaining gap](../benchmarks/glimmer-serving.md#matched-latency-and-remaining-gap)
-   is ~168 ms against ~909 ms of estimated products. Neither unpack
-   elimination nor the tested warp layouts suffice. Report strict
-   replay separately. For intentional long-prefill corrections require
+   [Tiled causal attention and horizontal products](../benchmarks/glimmer-serving.md#tiled-causal-attention-and-horizontal-products)
+   raised centered three-byte prefill to 1.94× / 1.92–1.93× over
+   current. Correction, short replay, 2,048+2 and physical KV passed;
+   strict long replay failed. Next measure the combined critical path.
+   Need another 23/46 ms at 1,064/1,800. Test whether weight expansion
+   can overlap useful work within the existing memory budget before
+   changing layouts. Keep strict replay separate. For intentional
+   long-prefill corrections require
    every historical miss to improve against F64, <1e-3 on both full
    fixtures and identical greedy choices. No silent rebaseline or
    per-prompt switches. Preserve reduction accuracy when optimizing;
