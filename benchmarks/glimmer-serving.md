@@ -978,6 +978,10 @@ Local receipts: `benchmarks/results/qualification/glimmer-reset-36c86562/`.
 
 ## Grouped integer projections (rejected)
 
+These first probes used F32 rotary phases. See the [follow-up with
+precise phases](#three-byte-projections-with-precise-rotary-coefficients)
+for the independent accuracy and latency comparison.
+
 On RTX 4090, preserve Q4_K nibbles and reconstruct each group of 32
 weights as `s*w - minimum`. Quantize the activation group with one scale
 `d = max(abs(x)) / peak` and integer vector `q = round(x / d)` (zeros for
@@ -1029,6 +1033,86 @@ decode, pressure or memory qualification. Before reusing the probe, handle
 nonfinite groups and subnormal scales explicitly; the prototype assumes
 normal finite inputs or zero groups. Local code, stage timings and receipts:
 `benchmarks/results/qualification/glimmer-int8-38f934ed/`.
+
+### Three-byte projections with precise rotary coefficients
+
+Retest the grouped projection on `1b20bc44` with the [accurate
+control's rotary coefficients](glimmer-reference.md#layer-and-reduction-controls)
+for both prefill and decode. Keep the packed decode, output head and
+short projection paths. For resident dense projections at 193+ rows,
+use three signed bytes per activation, radix R and peak 127R². Round
+to the nearest integer and decompose into high, middle and low digits.
+Recombine the three integer dots **before** converting to F32. Mark
+nonfinite groups with a NaN scale; clamp a nonzero group's scale to
+at least the smallest normal F32. This bounds conversion for tiny
+groups, not a relative accuracy guarantee at extreme magnitudes.
+
+For R=255, center weight nibbles at eight. Replace each weight code
+w by w−8 and the subtracted minimum by minimum−8s. This keeps the
+largest absolute 32-element integer dot below 2³¹ (32 × 8 × 127 ×
+255²). It also changes F32 cancellation, so comparison with R=181
+is not a pure precision ablation.
+
+One resident decoder per variant on RTX 4090. Maximum absolute logit
+errors rounded up, with the [pinned correction check](glimmer-reference.md#adjudicating-long-prefill-corrections):
+
+| Radix | Padded vs F64 | Observations vs F64 | Padded vs historical | Historical misses |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 8.11e-4 | 8.93e-4 | 1.75e-3 | 1,096 |
+| 181 | 4.91e-4 | 1.93e-4 | 1.79e-3 | 314 |
+| 255 | 4.67e-4 | 1.65e-4 | 1.53e-3 | 199 |
+
+All passed F64, matched all 45 greedy choices and improved every
+historical miss against F64. All **failed strict historical replay**.
+R=255 also passed short replay (129 rows, 1.16e-4), physical KV,
+dispatch boundaries and 2,048+2 (peak 1.20e-5). The separate strict
+30-row CUDA replay reproduced the 1.53e-3 failure. Only R=255 went
+through these additional gates.
+
+#### Matched latency and remaining gap
+
+Use the [raw prefix procedure](#split-fp16-prefill) with one greedy
+output, release `cuda,step-trace`, fresh loopback servers, one warm
+cycle then three measured cycles per server. Run current split, the
+[accurate split control](glimmer-reference.md#cost-of-the-accurate-control)
+and R=255, then reverse. All 120 requests passed usage and length
+checks. Median ms, first order / reverse:
+
+| Prompt + 1 | Current | Accurate split | R=255 |
+| ---: | ---: | ---: | ---: |
+| 168 | 361.7 / 362.3 | 364.9 / 365.2 | 364.7 / 364.4 |
+| 552 | 789.7 / 790.6 | 887.0 / 886.7 | 421.9 / 421.8 |
+| 1,064 | 1,342.8 / 1,342.3 | 1,516.0 / 1,515.2 | 739.3 / 738.6 |
+| 1,800 | 2,226.2 / 2,225.2 | 2,491.3 / 2,490.4 | 1,280.0 / 1,280.5 |
+| 2,047 | 2,409.1 / 2,409.9 | 2,755.0 / 2,751.0 | 1,466.4 / 1,466.3 |
+
+**Not a default.** Speedups over current were 1.82× and 1.74× at
+1,064 and 1,800. Even against the slower accurate control, 2.05×
+and 1.95× do not meet both targets. Budget against current is about
+671 and 1,113 ms, leaving 68 and 168 ms to remove. No matched decode,
+pressure or peak memory qualification.
+
+Repeat the five-shape stage estimate above with R=255 and 512-column
+bands (256 for K/V). Compare four warp layouts in forward and reverse
+order. Each product matched the original bitwise at 1,064, 1,494,
+1,800 and 2,048 rows on the synthetic activation fixture. Estimated
+product ms across 52 layers (mean of the two median-based estimates):
+
+| Warp tile | CTA tile | Activation loads | 1,064 | 1,800 |
+| --- | --- | --- | ---: | ---: |
+| 32×32 | 64×64 | Direct | 541 | 909 |
+| 16×64 | 64×64 | Direct | 854 | 1,250 |
+| 32×32 | 32×128 | Direct | 522 | 867 |
+| 32×32 | 32×128 | Double-buffered shared | 583 | 918 |
+
+Unpack and activation conversion added an estimated 52 + 14 ms at
+1,064 and 52 + 27 ms at 1,800. Neither eliminating unpack alone nor
+the best layout change closes the gap. These are isolated stage
+estimates, not a measured decomposition of the HTTP timings.
+
+Local receipts: `benchmarks/results/qualification/glimmer-fast-1b20bc44/`
+(`fast.rs`, `fast.cuh`, `screen.log`, per-radix captures and reports,
+`gates.log`, `endpoint.log`, `tiles.cu`, `tiles.txt`, `stages.py`).
 
 ## DFlash width and rejection
 
