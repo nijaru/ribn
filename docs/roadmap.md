@@ -15,15 +15,18 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Resolve long prefill accuracy before optimizing it.** The
+1. **Halve long prefill latency without losing accuracy.** The
    [layer controls and fresh chats](../benchmarks/glimmer-reference.md#long-chat-results-across-both-fixtures)
    implicate both GEMM reduction error and rotary phase precision.
    Shorter high-product sums throughout prefill plus F64-derived
    rotary coefficients passed F64 on all 45 rows (peak 3.31e-4)
    but failed historical replay (1.24e-3). Only this probe passed
    [correction adjudication](../benchmarks/glimmer-reference.md#adjudicating-long-prefill-corrections)
-   on archived captures. Next reproduce both fixtures on one resident
-   decoder, check short replay, physical KV and 2,048+2. Report strict
+   on both archived captures and one resident decoder. Short replay,
+   physical KV and 2,048+2 passed, but the [accurate control](../benchmarks/glimmer-reference.md#cost-of-the-accurate-control)
+   slowed long prefill 12–13%. Keep it as a numerical reference.
+   Next screen faster dense projections with bounded partial sums and
+   accurate rotary coefficients before endpoint work. Report strict
    replay separately. For intentional long-prefill corrections require
    every historical miss to improve against F64, <1e-3 on both full
    fixtures and identical greedy choices. No silent rebaseline or

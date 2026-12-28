@@ -657,13 +657,46 @@ Here `PADDED_DIR` and `OBS_DIR` are the two reference directories from
 the preceding checks. The candidate must be a fresh file. Keep the
 original CUDA capture and the short decode replay unchanged.
 
-Retrospectively pairing the two archived captures per configuration
-above, only shorter sums throughout plus F64-derived coefficients
-passed this check. Strict historical replay still failed. These
-offline results (`benchmarks/results/qualification/glimmer-judge-cdfc5c45/`)
-do not verify the single-run capture path or qualify serving. Require
-a new device run, short replay, physical KV, 2,048+2 and endpoint
-qualification before promotion.
+Only shorter sums throughout plus F64-derived coefficients passed
+when pairing the two archived captures per configuration above.
+On RTX 4090 the same probe applied to `a23d642b` reproduced all 45
+rows byte for byte in **one** resident decoder (candidate SHA-256
+`1f65436dae7a85a41f1e696f9368cf6cabaa2a8c261c88e559dd29a839384d32`).
+The correction check passed. The separate strict long replay still
+failed at 1.24e-3; the 129-row short replay passed at 1.16e-4.
+`resident_long` passed physical KV, dispatch boundaries and 2,048+2
+with a peak of 2.32e-5 on the three long rows. This qualifies the
+numerical probe, not a change to the serving default.
+
+Local receipts under `benchmarks/results/qualification/`:
+`glimmer-judge-cdfc5c45/` (offline) and `glimmer-check-a23d642b/`
+(`checks.log`, `candidate.f32`, `decision.log`; use `seg.rs` with
+`FULLCHUNK=1` and `rotary.cuh` from the layer controls, keeping
+the committed test module).
+
+#### Cost of the accurate control
+
+On the same RTX 4090, compare unmodified `a23d642b` to the probe
+without taps or environment dispatch. This timing build also reproduced
+the 45-row capture byte for byte. Run separate release test
+processes in baseline/probe/probe/baseline order. Per process, warm
+one cycle, then time three cycles of 168, 1,064 and 1,800 prompt
+tokens, resetting before each prompt. The short control is the first
+168 IDs of the 552-token fixture; the other two are complete padded
+chats. Time resident `Decoder::append` through host logits, then 32
+greedy singleton appends including host selection. Generated sequence
+fingerprints matched. Medians across six warm samples per variant:
+
+| Prompt tokens | First row ms, baseline → probe | Decode ms/token, baseline → probe |
+| ---: | ---: | ---: |
+| 168 | 365 → 367 | 19.77 → 20.05 |
+| 1,064 | 1,346 → 1,517 | 20.21 → 20.52 |
+| 1,800 | 2,217 → 2,488 | 20.56 → 20.85 |
+
+Long prefill took 12–13% **more** time in both orders. Keep this
+as an accuracy control, not a faster default. These are decoder
+measurements, not engine or HTTP latency. See `cost.rs`, `perf.rs`
+and `times.log` in the same receipt directory.
 
 ## Resident execution
 
