@@ -1,5 +1,93 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Mixed projection attribution (2026-12-29)
+
+At `53aa7418` use the [fixed-cohort setup](#fixed-cohort-mixed-load-2026-12-29)
+on the RTX 4090 with the same smoke and 128 warmup offers but only the
+first 256 measured pairs at 48/s. This is a **diagnostic capture**, not
+another capacity result. Save each ordered plan's initial input slices,
+absolute positions, actual page mappings, emission flags and a digest of
+the sampled decisions. For continuation rows feed the preceding replay
+decision back, checking the digest at every step. Start from cold KV
+including smoke and warmup. Their 1,153 decisions occupy the first 137
+calls. Compare a separate digest over the full emitting FP32 rows across
+all 657 calls (6,138 rows). Exclude logit downloads and hashing from
+runner wall time.
+
+Of 468 measured mixed calls, 282 had 9–16 already emitting streams
+(observed 9–15) alongside new inputs. They processed 63,993 input rows,
+of which 2,962 were advances of existing streams. Total width ranged
+from 25 to 758, median 181.5. Only 10–16 rows emitted per call. The
+KV owners processed all rows; the sharing layers and vocabulary used
+only emitters. These are costs of **joint** execution, not independent
+prefill and decode timings.
+
+In a separate direct-dispatch pass bracket each queued operation with
+CUDA events and group the linears by backend and shape. Include staging
+and any fallback in the originating interval. Mean ms per target call:
+
+| Group | Event ms |
+| --- | ---: |
+| Owner FFN gate + up / down | 5.317 / 2.695 |
+| Other owner and packed input projections | 3.018 |
+| Sharing FFN gate + up / remaining sharing projections | 2.549 / 2.359 |
+| Vocabulary projection | 1.668 |
+| Paged attention + split reduction | 2.757 |
+| RMS norm / residual / narrow copy | 1.677 / 0.660 / 0.607 |
+| All events | 24.265 |
+
+Projections accounted for 17.606 ms (73%); 11.030 ms covered all-row
+work and 6.576 ms covered only emitters. Mean wall time rose from 22.79
+to 25.98 ms with instrumentation. Absolute event durations are not
+uninstrumented cost or achievable savings.
+
+For attribution only, label `linear_cublas` by input/output width
+(2,560 → 10,240 for gate/up, reverse for down), and GEMV by output
+width (10,240 for gate/up and 262,144 for vocabulary). Sum all other
+linears in their respective groups. These labels rely on the observed
+dispatch shapes; they are not general layer classifiers. Use
+`RIBN_STEP_TIMING=1` for aggregate launch totals, not the shape split.
+Timing bypasses graphs. The pool now retains one pair of events per
+launch through synchronization and readback, growing to the largest
+drain seen instead of wrapping after 2,048 launches. A CUDA regression
+test exercises 2,049 launches followed by a shorter drain:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib timing_events_are_unique -- --ignored
+```
+
+After the timing fix and removal of eager error-message formatting from
+successful direct launches, replay matched the same decisions and rows
+with and without events. The uninstrumented target calls took 6.425 s:
+no measurable wall-time gain over the group A controls below.
+
+### Arithmetic-preserving screens
+
+Fresh processes, table order then reverse **within each group**. Sum
+uninstrumented target-call seconds. All decision and full-row digests
+matched. No candidate saved 3% on either the target subset or all mixed
+calls. Keep production kernels; no live QA, recovery or independent CPU
+qualification for these variants.
+
+| Group | Variant | Forward / reverse seconds |
+| --- | --- | ---: |
+| A | Production | 6.426 / 6.426 |
+| A | Warp-final paired softmax | 6.441 / 6.441 |
+| B | Variable block, one warp | 6.696 / 6.684 |
+| B | Four warps | 6.680 / 6.685 |
+| B | Eight warps | 6.675 / 6.680 |
+| C | Production | 6.415 / 6.423 |
+| C | Exact active-row specialization | 6.637 / 6.634 |
+
+A: let warp zero fold the 128 scores in the same 64, 32, 16, 8, 4, 2, 1
+tree for max and sum, then broadcast through separate shared scalars.
+B: give each warp one output column in batched GEMV through 16 rows.
+Use compact grids and warp-local fallback reductions. Multiple warps
+barely improved on the modified one-warp kernel, itself slower than
+production in the other groups. C: compile one specialization per
+active width 2–16, preserving the original power-of-two reduction
+bucket and zero padding. This did not improve on runtime row guards.
+
 ## Fixed-cohort mixed load (2026-12-29)
 
 At `958c74c9` on one RTX 4090 use the [sustained QA protocol](README.md#fixed-cohort-sustained-qa)

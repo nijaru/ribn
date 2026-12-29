@@ -29,8 +29,11 @@ controls and safe retirement as constraints, not the current step API.
    still need shorter decode spans. At 48/s the 11 additional misses
    needed a median 11.4% cut with first content held fixed. Target
    [mixed calls with 9–16 existing streams](../benchmarks/gemma4-cuda-serving.md#runner-profile-at-48s)
-   first: they took 43.7 of 64.3 runner seconds. Separate prefill and
-   decode costs within these calls before changing scheduling. Preserve stable sequence ownership
+   first: they took 43.7 of 64.3 runner seconds. [Projection attribution](../benchmarks/gemma4-cuda-serving.md#mixed-projection-attribution-2026-12-29)
+   puts all-row projections at 11.0 ms and emitter-only projections at
+   6.6 ms per instrumented target call. Test reducing all-row FFN work
+   and intermediate traffic against the same histories before changing
+   scheduling. Preserve stable sequence ownership
    across batch reorder, cancellation and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
