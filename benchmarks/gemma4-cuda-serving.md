@@ -1,5 +1,103 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Shared-head attention and warp reduce-scatter (2026-12-29)
+
+At `75039bfc`, use the [fixed 48/s plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)
+on the RTX 4090. Run the following variants in order, then reverse.
+Each run starts a fresh process. Sum wall time through greedy readback
+on the 359 mixed steps, excluding full-logit downloads and hashing.
+
+| Path | Forward / reverse seconds | Saving vs control |
+| --- | ---: | ---: |
+| Production | 9.868 / 9.878 | — |
+| Full block, one head | 8.942 / 8.918 | 9.55% |
+| Two heads | 8.831 / 8.812 | 10.65% |
+| Four heads | 8.972 / 8.967 | 9.15% |
+| Warp reduce-scatter only | 9.496 / 9.489 | 3.85% |
+| Two heads + reduce-scatter | 8.454 / 8.436 | 14.46% |
+
+For aligned BF16 paged attention of width 256 or 512, share each K/V
+load across neighboring query heads of **one token** in the same KV
+group when the query/KV ratio is even. Keep the original grid,
+returning early on redundant blocks.
+Use all 128 threads for V, two or four adjacent channels per thread,
+and process only the valid chunk length. Keep the original FP32 dot
+product order, softmax trees, split boundaries and position order.
+The one-head control uses the same new loop structure; most of the
+saving does not require sharing reads across heads.
+
+For aligned BF16 GEMV with vectorizable FP32 activations and row buckets
+through 16, exchange half the remaining accumulators at each warp split.
+The two partners own disjoint output rows but still add the lower lane
+to the upper lane in the same tree. Finish within each lane group.
+Do not change the vendor projection crossover.
+
+Every run matched all 5,089 measured decisions plus the prime, and the
+SHA-256 of emitting FP32 rows per plan (5,090 rows in 418 plans). That
+establishes agreement on identical histories, not batch invariance.
+The combined path passed graph and direct cold starts and the separate
+eight-step full E4B CPU greedy and KL < 0.001 gate. The first shared
+window timed out during the CPU check; the isolated check took 121 s.
+The synthetic ragged test uses 131- and 67-token prompts, then adds
+one token from a third request: this leaves an empty global split for
+the new peer and one padded row in the four-row projection bucket.
+
+### Live mixed QA, 64 clients
+
+Use the [mixed sweep](README.md#gemma-qa-mixed-sweep) and [same server
+settings and smoke request](#mixed-qa-and-physical-execution-2026-12-29).
+Set `--max-inflight 64` for capture and audit, **not** server concurrency:
+keep c32. Run fresh processes in control A, combined A, combined B,
+control B order. Reaudit combined A with `--baseline control-a --repeat
+control-b combined-b`. The two runs per variant reuse the same questions.
+
+| Offers/s | Passes / 128 control → combined (A,B) | Good/s control → combined (A,B) |
+| ---: | ---: | ---: |
+| 16 | 128,128 → 128,128 | 15.58,15.58 → 15.62,15.62 |
+| 32 | 127,127 → 127,127 | 28.75,28.75 → 29.89,29.90 |
+| 48 | 121,121 → 127,127 | 32.94,33.06 → 36.10,36.15 |
+| 64 | 120,122 → 126,126 | 52.67,53.46 → 56.81,56.95 |
+
+All four runs completed every offer with identical answer text, EM and
+F1 across runs. No client refusals. Peak in flight reached 35 in the
+control. At 48/s p95 first content fell from 79–80 to 63 ms, p95
+request-mean ITL from 36.6 to 26.1–26.3 ms. At 64/s p95 first content
+fell from 93–94 to 60–61 ms and p95 request-mean ITL from 43–44 to
+30–31 ms. Both combined runs passed every short offer; long misses
+were last-content deadlines. No visible-gap or mean-ITL failures.
+Different rates use different questions. These finite bursts do not
+establish sustained capacity or resolve historical batch-dependent drift.
+
+Keep the combined path for these eligible CUDA layouts. The final rebuild
+produced an identical CUDA module. All nine synthetic CUDA tests passed,
+including ragged BF16 (also checked directly without graphs). In a fresh
+c32 server, repeat the same 16 concurrent prompts three times, dropping
+eight connections on first content per round. All 24 peers finished;
+cancellations reached 8, 16 and 24. After each round admission, active,
+waiting and pending-free gauges returned to zero, with 26,530 free plus
+2,142 prefix-cache pages accounting for all 28,672 pages. A fresh request
+then completed. This checks recovery, not a cancellation latency bound.
+
+### External comparison, 64 clients
+
+One fresh vLLM 0.34.0 sweep at the same client cap and c32 settings
+completed all offers (peak 36 in flight). Compare with combined A;
+combined B had the same pass counts and answers. Exclude warmup.
+
+| Offers/s | Passes / 128 Ribn : vLLM | Good/s | p95 first content ms | p95 mean ITL ms | Paired QA |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 16 | 128 : 128 | 15.62 : 15.62 | 37.0 : 56.4 | 15.5 : 14.0 | pass |
+| 32 | 127 : 127 | 29.89 : 30.50 | 41.6 : 55.2 | 19.7 : 17.2 | fail, one loss and one gain |
+| 48 | 127 : 127 | 36.10 : 37.18 | 63.1 : 81.5 | 26.1 : 23.4 | pass |
+| 64 | 126 : 122 | 56.81 : 54.00 | 61.2 : 140.0 | 30.3 : 40.8 | pass, two gains |
+
+At 48/s each engine missed one long deadline. The goodput difference
+comes from the time to retire the cohort. At 64/s vLLM missed two short
+and four long last-content deadlines; Ribn missed two long. The 32/s
+short-answer loss against vLLM also occurs in the unchanged controls.
+It blocks an across-rate quality claim, not the internal no-regression
+gate. Do not pool these results with the 32-client screen below.
+
 ## Mixed QA and physical execution (2026-12-29)
 
 At `f1b98a43`, compare the [mixed QA sweep](README.md#gemma-qa-mixed-sweep)

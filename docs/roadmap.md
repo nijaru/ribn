@@ -22,17 +22,21 @@ controls and safe retirement as constraints, not the current step API.
 
 1. **Improve execution across requests.** Use [host scheduler scaling](../benchmarks/README.md#host-scheduler-scaling)
    to isolate planning and settlement. The [mixed QA screen](../benchmarks/gemma4-cuda-serving.md#mixed-qa-and-physical-execution-2026-12-29)
-   found small inter-step gaps and slow mixed runner calls. Compare physical
-   projection, attention and state traffic on matched plans before adding
-   another outstanding step. Test bounded overlap where work can be hidden. Preserve stable sequence ownership
+   found small inter-step gaps and slow mixed runner calls. [Shared-head
+   attention and warp reduce-scatter](../benchmarks/gemma4-cuda-serving.md#shared-head-attention-and-warp-reduce-scatter-2026-12-29)
+   cut mixed replay time 14.46% and recovered six long deadlines at 48/s.
+   Reprofile the remaining decode cost under sustained load. Test bounded
+   overlap where work can be hidden. Preserve stable sequence ownership
    across batch reorder, cancellation and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
    with heterogeneous prompts and output budgets. Compare
    isolated classes with the same population interleaved. Freeze quality,
    visible latency, stall and failure objectives before running. Repeat
-   Gemma BF16 vs vLLM through overload without client saturation, cross-check
-   SGLang and repeat on a second architecture before generalizing. Count every
+   the [64-client comparison](../benchmarks/gemma4-cuda-serving.md#external-comparison-64-clients)
+   with longer cohorts through overload. Investigate the 32/s QA loss and
+   48/s retirement gap against vLLM. Cross-check SGLang and repeat on a
+   second architecture before generalizing. Count every
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
    missed quality and completion deadlines; it is not a current baseline.
@@ -474,8 +478,10 @@ These checks remain open. They do not block Qwen4 integration.
   answer text. With tokens and TTFT fixed, the [paired misses](../benchmarks/gemma4-cuda-serving.md#paired-deadline-budget-at-48-offers-per-second-2026-12-14)
   need a median 14.2% shorter decode span. [Combined attention and staging](../benchmarks/gemma4-cuda-serving.md#full-block-attention-with-fused-staging-2026-12-19)
   cut mixed replay time 10.29% and reached 471/480 passes at 48/s, but
-  failed live quality at 16 and 64/s. Resolve batch-dependent answer drift
-  before further kernel tuning. Repeat longer arrival runs before inferring
+  failed live quality at 16 and 64/s. Keep that variant rejected. The
+  [64-client mixed sweep](../benchmarks/gemma4-cuda-serving.md#live-mixed-qa-64-clients)
+  uses different prompts and budgets; passing it does not resolve drift
+  on the original population. Repeat longer arrival runs before inferring
   sustained capacity.
 - **Device coverage.** Keep [cold starts and parity](../benchmarks/runtime-contract.md#current-workspace)
   green. Extend common histories to longer and mixed batches, verify served
