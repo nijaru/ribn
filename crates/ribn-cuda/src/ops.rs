@@ -244,9 +244,10 @@ const ARGMAX_MAX_SPLITS: usize = 32;
 /// Choose the split-K factor for one `sdpa_paged` launch. One block per
 /// (token, qhead) starves the GPU at decode (8 blocks for a single token);
 /// when the longest attended length exceeds one 128-position chunk, split
-/// the KV range across grid.z blocks targeting ~384 blocks, bounded by the
-/// persistent partials capacity. Partials merge in `sdpa_reduce` with exact
-/// online-softmax rescaling per split.
+/// the KV range across grid.z targeting ~384 launched blocks, bounded by
+/// persistent partials capacity. Paired attention skips odd blocks but
+/// keeps the same split boundaries. Partials merge in `sdpa_reduce` with
+/// exact online-softmax rescaling per split.
 fn sdpa_splits(meta: &AttnMeta, window: u32) -> usize {
     let max_kv = meta
         .token_positions

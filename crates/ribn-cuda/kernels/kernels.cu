@@ -633,6 +633,31 @@ extern "C" __global__ void linear_gemv(const unsigned char* x,
 // L2-resident, and slices are coalesced across lanes.
 // ---------------------------------------------------------------------------
 
+// Fold the lane tree (16, 8, 4, 2, 1) while splitting row ownership.
+// At each split, partners exchange only the half they won't keep. Both
+// compute lower-lane + upper-lane, but for disjoint rows. Once each lane
+// owns one row, finish the tree within its contiguous group of lanes.
+template <uint32_t N, uint32_t D>
+__device__ __forceinline__ float gemv_reduce_scatter(float* acc, uint32_t lane) {
+  if constexpr (N > 1u) {
+    const bool upper = (lane & D) != 0u;
+#pragma unroll
+    for (uint32_t i = 0; i < N / 2u; ++i) {
+      const float a = acc[i], b = acc[i + N / 2u];
+      const float peer = __shfl_xor_sync(0xffffffffu, upper ? a : b, D);
+      acc[i] = (upper ? peer : a) + (upper ? b : peer);
+    }
+    return gemv_reduce_scatter<N / 2u, D / 2u>(acc, lane);
+  } else {
+    float sum = acc[0];
+#pragma unroll
+    for (uint32_t d = D; d > 0u; d >>= 1u) {
+      sum += __shfl_down_sync(0xffffffffu, sum, d);
+    }
+    return sum;
+  }
+}
+
 template <uint32_t R>
 __device__ __forceinline__ void linear_gemv_b_impl(const unsigned char* x,
                                                    const unsigned char* w,
@@ -734,6 +759,19 @@ __device__ __forceinline__ void linear_gemv_b_impl(const unsigned char* x,
           acc[r] += xbase[static_cast<size_t>(r) * K + k] * wv;
         }
       }
+    }
+  }
+
+  if constexpr (R <= 16u) {
+    if (bf16_fast && xvec) {
+      // All lanes participate, including zero-filled bucket padding.
+      constexpr uint32_t group = 32u / R;
+      const uint32_t r = lane / group;
+      const float total = gemv_reduce_scatter<R, 16u>(acc, lane);
+      if (lane % group == 0u && r < rows) {
+        reinterpret_cast<float*>(out)[static_cast<size_t>(r) * m->out_features + col] = total;
+      }
+      return;
     }
   }
 
@@ -1024,6 +1062,8 @@ extern "C" __global__ void kv_scatter(const unsigned char* k,
 }
 
 // ---------------------------------------------------------------------------
+#include "paired.cuh"
+
 // sdpa_paged: batched online-softmax paged FlashAttention over one block
 //   per (token, query head, split): blockIdx.x = token, blockIdx.y = qh,
 //   blockIdx.z = split-K index, 128 threads. Splits>1 write unnormalized
@@ -1062,13 +1102,6 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
   uint32_t first = (m->window > 0u) ? (p + 1u > m->window ? p + 1u - m->window : 0u) : 0u;
   uint32_t seq = seq_idx[token];
 
-  for (uint32_t d = tid; d < hd; d += 128u) {
-    qsh[d] = reinterpret_cast<const float*>(q + static_cast<size_t>(token) * m->num_q_heads * hd *
-                                                 4u +
-                                             static_cast<size_t>(qh) * hd * 4u)[d];
-  }
-  __syncthreads();
-
   // Vectorized KV loads need 16B-aligned K/V rows. Every loop-invariant part is
   // checkable once: kv base, page multiples (page_size, bytes_per_token,
   // slot_off), and head offsets (hd-multiples of the element size).
@@ -1080,6 +1113,28 @@ extern "C" __global__ void sdpa_paged(const unsigned char* q,
   const size_t out_off = (static_cast<size_t>(token) * m->num_q_heads + qh) * hd * 4u;
   const bool vvec = (qvec_bf16 || qvec_f32) &&
                     (((reinterpret_cast<size_t>(out) + out_off) & 15u) == 0u);
+
+  // Keep the generic grid for all layouts. Both heads in a pair use
+  // the same sequence, split and KV head, so the odd block can return.
+  if (qvec_bf16 && vvec && (hd == 256u || hd == 512u) && group % 2u == 0u &&
+      m->num_q_heads % m->num_kv_heads == 0u) {
+    if (qh % 2u != 0u) return;
+    auto query = reinterpret_cast<const float*>(q);
+    auto dest = reinterpret_cast<float*>(out);
+    if (hd == 256u) {
+      paired_sdpa<256>(query, seq, p, kv, dest, partials, maxsums, m);
+    } else {
+      paired_sdpa<512>(query, seq, p, kv, dest, partials, maxsums, m);
+    }
+    return;
+  }
+
+  for (uint32_t d = tid; d < hd; d += 128u) {
+    qsh[d] = reinterpret_cast<const float*>(q + static_cast<size_t>(token) * m->num_q_heads * hd *
+                                                 4u +
+                                             static_cast<size_t>(qh) * hd * 4u)[d];
+  }
+  __syncthreads();
 
   float acc[8];
   for (uint32_t j = 0; j < 8u; j++) {

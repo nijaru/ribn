@@ -221,13 +221,17 @@ fn pair(value: &Value) -> Pair {
 }
 
 fn pair_with_dtype(value: &Value, dtype: DType) -> Pair {
+    pair_with_storage(value, dtype, DType::Fp32)
+}
+
+fn pair_with_storage(value: &Value, dtype: DType, kv_dtype: DType) -> Pair {
     let config = Gemma4Config::from_value(value).expect("test config parses");
     let specs = config.layer_specs().expect("layer specs resolve");
     let provider = MetaProvider::new(&config, &specs);
     let arch: Arc<dyn ModelArchitecture> = Arc::new(
         Gemma4Architecture::new(BLOCK_TOKENS)
             .expect("test architecture builds")
-            .with_kv_dtype(DType::Fp32),
+            .with_kv_dtype(kv_dtype),
     );
     let plan = arch
         .inspect(value, &provider)
@@ -456,6 +460,47 @@ fn bf16_short_prefill_cuda_matches_cpu_greedy() {
         &logits.expect("first-step logits recorded"),
         "bf16 short prefill",
     );
+}
+
+/// Real head widths with a small synthetic checkpoint. Three independent
+/// emitters exercise a partially filled GEMV bucket. Global attention splits
+/// the long history on decode, leaving empty splits for the shortest peer.
+#[test]
+fn ragged_bf16_attention_matches_cpu_across_split_boundary() {
+    let mut config = dense_hybrid_long_json();
+    config["head_dim"] = json!(256);
+    config["global_head_dim"] = json!(512);
+    config["sliding_window"] = json!(64);
+    let mut pair = pair_with_storage(&config, DType::Bf16, DType::Bf16);
+    let mut scheduler = scheduler_for_len(pair.cpu.state_layout(), 160, 3);
+    for (id, length) in [(1, 131), (2, 67)] {
+        let prompt: Vec<_> = (0..length).map(|i| (i + id * 11) % 96).collect();
+        scheduler
+            .enqueue(request(u64::from(id), &prompt, 4))
+            .unwrap();
+    }
+    for step in 0..4 {
+        if step == 1 {
+            scheduler.enqueue(request(3, &[33], 3)).unwrap();
+        }
+        let plan = scheduler.plan_step().unwrap().unwrap();
+        assert_eq!(plan.seqs.len(), if step == 0 { 2 } else { 3 });
+        let (cpu, reference) = pair.cpu.execute_step_with_logits(&plan).unwrap();
+        let (cuda, actual) = pair.cuda.execute_step_with_logits(&plan).unwrap();
+        assert_eq!(cuda.sampled_tokens, cpu.sampled_tokens);
+        let reference = pair.cpu.backend().read_tensor_f32(&reference.view).unwrap();
+        let actual = pair.cuda.backend().read_f32(&actual.view).unwrap();
+        assert_eq!(reference.len(), plan.seqs.len() * pair.vocab);
+        assert_eq!(actual.len(), reference.len());
+        for (a, b) in reference
+            .chunks_exact(pair.vocab)
+            .zip(actual.chunks_exact(pair.vocab))
+        {
+            assert_logits_parity(&(a.to_vec(), b.to_vec()), "ragged BF16");
+        }
+        scheduler.complete_step(cuda).unwrap();
+    }
+    assert!(scheduler.plan_step().unwrap().is_none());
 }
 
 /// The same gate over the 3-layer KV-shared routed-`MoE` configuration.
