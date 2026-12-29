@@ -21,18 +21,18 @@ prevent a better implementation. Keep the shared Rust owner, numerical
 controls and safe retirement as constraints, not the current step API.
 
 1. **Improve execution across requests.** Use [host scheduler scaling](../benchmarks/README.md#host-scheduler-scaling)
-   to isolate planning and settlement. Trace runnable host gaps and
-   scheduled versus physically batched rows on a multi-request backend.
-   Compare persistent workspace, packed mixed execution and bounded
-   host/device overlap independently. Preserve stable sequence ownership
+   to isolate planning and settlement. The [mixed QA screen](../benchmarks/gemma4-cuda-serving.md#mixed-qa-and-physical-execution-2026-12-29)
+   found small inter-step gaps and slow mixed runner calls. Compare physical
+   projection, attention and state traffic on matched plans before adding
+   another outstanding step. Test bounded overlap where work can be hidden. Preserve stable sequence ownership
    across batch reorder, cancellation and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
    with heterogeneous prompts and output budgets. Compare
    isolated classes with the same population interleaved. Freeze quality,
-   visible latency, stall and failure objectives before running. Start with
-   a fresh Gemma BF16 vs vLLM sweep through overload, cross-check SGLang
-   and repeat on a second architecture before generalizing. Count every
+   visible latency, stall and failure objectives before running. Repeat
+   Gemma BF16 vs vLLM through overload without client saturation, cross-check
+   SGLang and repeat on a second architecture before generalizing. Count every
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
    missed quality and completion deadlines; it is not a current baseline.

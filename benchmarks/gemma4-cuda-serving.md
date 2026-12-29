@@ -1,5 +1,55 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Mixed QA and physical execution (2026-12-29)
+
+At `f1b98a43`, compare the [mixed QA sweep](README.md#gemma-qa-mixed-sweep)
+against vLLM 0.34.0 on one RTX 4090. Use the [c32 server settings](#reproduce-the-c32-screen)
+with the same pinned E4B BF16 snapshot, Python 3.12, one fresh server
+at a time and a greedy eight-token Paris smoke request before each run.
+Build Ribn with `cargo build --locked --release -p ribn-cli --features cuda,step-trace`.
+Use 32 client slots, no client queue. Exclude warmup. Each rate uses
+**different** questions; compare engines within a row, not rates across
+rows. The denominator runs through final retirement. This is one paired
+diagnostic, not sustained capacity or a statistical ranking.
+
+| Offers/s | Passes / 128 Ribn : vLLM | Good/s | p95 first content ms | p95 mean ITL ms | Paired QA |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 16 | 128 : 128 | 15.56 : 15.63 | 44.6 : 53.0 | 18.1 : 13.8 | pass |
+| 32 | 127 : 127 | 28.74 : 30.46 | 50.3 : 60.1 | 25.0 : 16.9 | fail, one loss |
+| 48 | 121 : 127 | 33.07 : 37.21 | 81.9 : 90.8 | 36.7 : 24.7 | pass |
+| 64 | 121 : 121 | 52.70 : 54.26 | 90.7 : 129.4 | 41.0 : 37.5 | incomplete, 121 pairs |
+
+At 48/s both engines passed all 64 short offers. Ribn missed seven long
+last-content deadlines and vLLM missed one. Neither missed a first-content,
+mean-ITL or visible-gap limit. Isolating the same Ribn populations at
+their original relative offsets gave 64/64 short and 63/64 long passes
+(release build before a debug-only assertion). At 32/s one short QA loss
+fails the gate despite a gain elsewhere. At 64/s the client refused three
+Ribn and four vLLM offers. Do not infer server rejection or a quality win.
+
+Two `540237c5` controls achieved 33.08 and 33.10 good/s at 48/s with
+the same seven misses. Sharing per-group batch metadata, inlining kernel
+arguments and recycling host launch storage before synchronization remove
+allocations but show **no material endpoint speedup**. They do not change
+the number of outstanding steps. Direct and graph-enabled cold-start
+checks and synthetic CUDA parity passed.
+
+The bounded Ribn trace truncated at 4,096 sequence entries. Drop the last
+possibly partial step, group by step ID and count runner time once. For
+adjacent steps sharing a request, subtract its earlier entry age and runner
+duration from its later entry age. The 830 such gaps had median 8 µs and
+p95 69 µs, including settlement and planning. In this prefix, 336 calls
+contained both a first-token-pending request and a previously emitting
+request (median 263 input rows, 25.65 ms through sampling). Decode-only
+calls had median 14.40 ms. These are host intervals, not device idle
+measurements. Prioritize the physical cost **inside** the runner over
+overlapping the small observed inter-step gaps.
+
+Do not default to `--prefill-cap-when-decoding 256`. At 48/s it reduced
+p95 mean ITL to 29.5 ms but pushed p95 first content to 575.6 ms, with
+59 first-content misses and seven client refusals. Only 58/128 passed
+(14.03 good/s). At 64/s only 51 passed and the client refused 23.
+
 ## Clean-cache replay (2026-12-12)
 
 The [original sweep](#planned-arrivals-2026-12-12) exposed 15 questions
