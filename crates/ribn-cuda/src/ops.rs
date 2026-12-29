@@ -558,7 +558,10 @@ fn device_ptr_of(buf: &CudaSlice<u8>, stream: &CudaStream) -> u64 {
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-fn check_result(result: cudarc::driver::sys::CUresult, context: &str) -> Result<()> {
+fn check_result(
+    result: cudarc::driver::sys::CUresult,
+    context: impl std::fmt::Display,
+) -> Result<()> {
     if result != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
         return Err(RibnError::Execution(format!(
             "{context}: CUDA error {result:?}"
@@ -630,16 +633,14 @@ pub struct CudaGpuOps {
     /// the caller, because the direct path is not independently qualified.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     graphs_disabled: bool,
-    /// Env-gated (`RIBN_STEP_TIMING`) per-kernel event timing for step-cost
-    /// attribution. When on, drains bypass graph replay (direct launches,
-    /// proven ITL-neutral) and bracket every kernel with pooled CUDA events;
+    /// Env-gated (`RIBN_STEP_TIMING`) per-launch timing. Direct dispatch
+    /// brackets each queued operation (including any vendor staging and
+    /// fallback) with CUDA events. Recording can perturb launch timing;
     /// aggregates print to stderr every 16 steps. Diagnostic only.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     step_timing: bool,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     timing_events: Vec<usize>,
-    #[cfg(all(feature = "cuda", target_os = "linux"))]
-    timing_cursor: usize,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     timing_steps: u64,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -967,7 +968,6 @@ impl CudaGpuOps {
                 graphs_disabled: std::env::var_os("RIBN_NO_CUDA_GRAPHS").is_some(),
                 step_timing: std::env::var_os("RIBN_STEP_TIMING").is_some(),
                 timing_events: Vec::new(),
-                timing_cursor: 0,
                 timing_steps: 0,
                 timing_host_ns: 0,
                 timing_sync_ns: 0,
@@ -1589,7 +1589,7 @@ impl CudaGpuOps {
                 };
                 check_result(
                     result,
-                    &format!("HtoD copy of scratch slice at {}", slice.offset),
+                    format_args!("HtoD copy of scratch slice at {}", slice.offset),
                 )?;
             }
             Ok(())
@@ -1620,27 +1620,26 @@ impl CudaGpuOps {
         hasher.finish()
     }
 
-    /// Next pair of pooled timing events (created lazily, reused cyclically;
-    /// reuse is safe because elapsed times are read after the step's sync).
+    /// A drain reads elapsed times only after its final sync. Each launch
+    /// therefore owns two distinct events until then, even past 2,048
+    /// launches. Grow before submitting any work and reuse on later drains.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn next_timing_event_pair(&mut self) -> Result<(usize, usize)> {
+    fn prepare_timing_events(&mut self, launches: usize) -> Result<()> {
         use cudarc::driver::sys;
-        if self.timing_events.is_empty() {
-            for _ in 0..4096 {
-                let mut ev: sys::CUevent = std::ptr::null_mut();
-                // SAFETY: creates one timing-enabled event owned by this backend.
-                check_result(
-                    unsafe { sys::cuEventCreate(std::ptr::from_mut(&mut ev), 0) },
-                    "timing event create",
-                )?;
-                self.timing_events.push(ev as usize);
-            }
+        let needed = launches
+            .checked_mul(2)
+            .ok_or_else(|| RibnError::OutOfMemory("CUDA timing event count overflow".into()))?;
+        while self.timing_events.len() < needed {
+            let mut ev: sys::CUevent = std::ptr::null_mut();
+            // SAFETY: the caller bound the context. Store each created
+            // event immediately so Drop also handles partial allocation.
+            check_result(
+                unsafe { sys::cuEventCreate(std::ptr::from_mut(&mut ev), 0) },
+                "timing event create",
+            )?;
+            self.timing_events.push(ev as usize);
         }
-        let n = self.timing_events.len();
-        let i = self.timing_cursor % n;
-        let j = (i + 1) % n;
-        self.timing_cursor = (i + 2) % n;
-        Ok((self.timing_events[i], self.timing_events[j]))
+        Ok(())
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -2421,7 +2420,7 @@ impl CudaGpuOps {
                 std::ptr::null_mut(),
             )
         };
-        check_result(result, &format!("launch of kernel {name}"))
+        check_result(result, format_args!("launch of kernel {name}"))
     }
 
     /// Immediate WMMA `linear_gemm` for a prefill shape (cuBLAS fallback).
@@ -2521,30 +2520,21 @@ impl CudaGpuOps {
 
     /// Submit every launch on the stream without synchronizing. Used for ordinary
     /// drains and inside CUDA-graph capture (where kernels are recorded, not run).
-    /// When `timed`, brackets each launch with pooled CUDA events and returns
-    /// `(kernel, start, end)` handles for post-sync elapsed queries.
+    /// Timed drains reserve an event pair per launch before submission.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     #[allow(clippy::too_many_lines)]
-    fn launch_all(
-        &mut self,
-        pending: &[PendingLaunch],
-        timed: bool,
-    ) -> Result<Vec<(&'static str, usize, usize)>> {
+    fn launch_all(&mut self, pending: &[PendingLaunch], timed: bool) -> Result<()> {
         use cudarc::driver::sys;
         use std::ffi::c_void;
-        let mut events = Vec::new();
-        for launch in pending {
-            let bracket = if timed {
-                let (start, end) = self.next_timing_event_pair()?;
+        for (index, launch) in pending.iter().enumerate() {
+            if timed {
+                let start = self.timing_events[2 * index];
                 // SAFETY: pooled timing events created by this backend on this stream.
                 check_result(
                     unsafe { sys::cuEventRecord(start as sys::CUevent, self.stream.cu_stream()) },
                     "timing start event record",
                 )?;
-                Some((start, end))
-            } else {
-                None
-            };
+            }
             match &launch.kind {
                 LaunchKind::Kernel { args, count } => {
                     let mut argv: [*mut c_void; MAX_KERNEL_ARGS] =
@@ -2582,7 +2572,7 @@ impl CudaGpuOps {
                             std::ptr::null_mut(),
                         )
                     };
-                    check_result(result, &format!("launch of kernel {}", launch.name))?;
+                    check_result(result, format_args!("launch of kernel {}", launch.name))?;
                 }
                 LaunchKind::BlasGemm {
                     x,
@@ -2681,16 +2671,16 @@ impl CudaGpuOps {
                     }
                 }
             }
-            if let Some((start, end)) = bracket {
+            if timed {
+                let end = self.timing_events[2 * index + 1];
                 // SAFETY: pooled timing events created by this backend on this stream.
                 check_result(
                     unsafe { sys::cuEventRecord(end as sys::CUevent, self.stream.cu_stream()) },
                     "timing end event record",
                 )?;
-                events.push((launch.name, start, end));
             }
         }
-        Ok(events)
+        Ok(())
     }
 
     /// Evict least-recently-used captured graphs until the cache is within
@@ -2734,7 +2724,7 @@ impl CudaGpuOps {
             self.ctx.bind_to_thread().map_err(|err| {
                 RibnError::Execution(format!("failed to bind CUDA context: {err}"))
             })?;
-            let pending = std::mem::take(&mut self.pending);
+            let mut pending = std::mem::take(&mut self.pending);
             let stream = self.stream.cu_stream();
             // cuBLAS/cuBLASLt launches always run direct: capturing vendor
             // calls into graphs is not qualified (heuristic queries may sync).
@@ -2833,42 +2823,50 @@ impl CudaGpuOps {
                 }
             }
             let timed = self.step_timing;
-            let t0 = std::time::Instant::now();
-            let events = self.launch_all(&pending, timed)?;
-            self.recycle_launches(pending);
             if timed {
-                self.timing_host_ns += t0.elapsed().as_nanos();
+                self.prepare_timing_events(pending.len())?;
             }
-            let t1 = std::time::Instant::now();
+            let t0 = timed.then(std::time::Instant::now);
+            self.launch_all(&pending, timed)?;
+            if let Some(start) = t0 {
+                self.timing_host_ns += start.elapsed().as_nanos();
+            } else {
+                // Only timing needs the launch names after submission.
+                pending.clear();
+            }
+            let t1 = timed.then(std::time::Instant::now);
             // SAFETY: `cu_stream()` is the stream created in `new`, owned by `self.stream`
             // for this call's duration; synchronizing it waits for every launch above.
             let result = unsafe { sys::cuStreamSynchronize(stream) };
-            if timed {
-                self.timing_sync_ns += t1.elapsed().as_nanos();
+            if let Some(start) = t1 {
+                self.timing_sync_ns += start.elapsed().as_nanos();
             }
             check_result(result, "stream synchronize after launches")?;
             if timed {
-                for (name, start, end) in &events {
+                for (index, launch) in pending.iter().enumerate() {
+                    let name = launch.name;
+                    let start = self.timing_events[2 * index];
+                    let end = self.timing_events[2 * index + 1];
                     let mut ms: f32 = 0.0;
                     // SAFETY: both events were recorded on this stream before the sync.
                     let r = unsafe {
                         sys::cuEventElapsedTime_v2(
                             std::ptr::from_mut(&mut ms),
-                            *start as sys::CUevent,
-                            *end as sys::CUevent,
+                            start as sys::CUevent,
+                            end as sys::CUevent,
                         )
                     };
-                    if r == sys::CUresult::CUDA_SUCCESS {
-                        let ent = self.timing_kernels.entry(name).or_insert((0, 0.0));
-                        ent.0 += 1;
-                        ent.1 += ms;
-                    }
+                    check_result(r, format_args!("elapsed time for {name}"))?;
+                    let ent = self.timing_kernels.entry(name).or_insert((0, 0.0));
+                    ent.0 += 1;
+                    ent.1 += ms;
                 }
                 self.timing_steps += 1;
                 if self.timing_steps.is_multiple_of(16) {
                     self.report_step_timing();
                 }
             }
+            self.recycle_launches(pending);
             Ok(())
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
@@ -3692,4 +3690,54 @@ impl GpuOps for CudaGpuOps {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn timing_events_are_unique_until_drain_and_reused_afterward() -> Result<()> {
+    let mut ops = CudaGpuOps::new(StateLayout::new(vec![], 16)?, 4096, 1)?;
+    ops.step_timing = true;
+    let ptr = KernelPtr(device_ptr_of(&ops.scratch_dev, &ops.stream));
+    let mut total = 0;
+    let mut first_pool = None;
+    for (step, launches) in [(1, 2049), (2, 3)] {
+        ops.begin_step(step)?;
+        let offset = ops.stage_struct(&NarrowCopyMeta {
+            rows: 1,
+            src_cols: 1,
+            out_cols: 1,
+            col_offset: 0,
+            scale: 1.0,
+        })?;
+        for _ in 0..launches {
+            ops.push(
+                "narrow_copy",
+                (1, 1, 1),
+                (256, 1, 1),
+                [ptr, ptr, ops.meta_ptr_arg(offset)],
+            )?;
+        }
+        ops.sync_scratch()?;
+        ops.drain_pending()?;
+        ops.finish_step();
+        total += launches;
+        assert_eq!(ops.timing_kernels["narrow_copy"].0, total);
+        assert!(ops.pending.is_empty());
+        // The elapsed-time reads above also require every queried event
+        // to have been recorded; a skipped pair fails on the first drain.
+        assert_eq!(ops.timing_events.len(), 4098);
+        assert_eq!(
+            *first_pool.get_or_insert_with(|| ops.timing_events.clone()),
+            ops.timing_events
+        );
+        assert_eq!(
+            ops.timing_events
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            4098
+        );
+    }
+    Ok(())
 }
