@@ -40,12 +40,16 @@ static __device__ __forceinline__ unsigned glimmer_codes(uint4 h, unsigned c) {
     return h.w >> 8;
 }
 
-static __device__ __forceinline__ float4 glimmer_values(unsigned dm, unsigned codes,
-                                                         unsigned bytes, unsigned j) {
+static __device__ __forceinline__ float2 glimmer_factors4(unsigned dm, unsigned codes, unsigned j) {
     const float d = __half2float(__ushort_as_half(dm & 65535));
     const float m = __half2float(__ushort_as_half(dm >> 16));
-    const float a = d * ((codes >> (12*j)) & 63);
-    const float b = m * ((codes >> (12*j+6)) & 63);
+    return make_float2(d * ((codes >> (12 * j)) & 63), m * ((codes >> (12 * j + 6)) & 63));
+}
+
+static __device__ __forceinline__ float4 glimmer_values(unsigned dm, unsigned codes,
+                                                         unsigned bytes, unsigned j) {
+    const float2 f = glimmer_factors4(dm, codes, j);
+    const float a = f.x, b = f.y;
     const unsigned q = bytes >> (4*j);
     return make_float4(a*(q&15)-b, a*((q>>8)&15)-b, a*((q>>16)&15)-b, a*((q>>24)&15)-b);
 }
@@ -110,10 +114,9 @@ void glimmer_verify4(const uint4 *__restrict__ weights, const float4 *__restrict
 }
 
 // Expand one quartet per warp directly into the existing cuBLAS workspace.
-// first is the first output column of the F32 tile; split uses the full matrix.
-extern "C" __global__ void glimmer_expand4(const uint4 *weights, void *out,
-                                           unsigned blocks, unsigned cols,
-                                           unsigned first, unsigned split) {
+// first is the first output column of the F32 tile, aligned to a quartet.
+extern "C" __global__ void glimmer_expand4(const uint4 *weights, float4 *out,
+                                           unsigned blocks, unsigned cols, unsigned first) {
     const unsigned lane = threadIdx.x % 32;
     const unsigned local = blockIdx.x * 8 + threadIdx.x / 32;
     const unsigned quartet = first/4 * blocks + local;
@@ -128,17 +131,32 @@ extern "C" __global__ void glimmer_expand4(const uint4 *weights, void *out,
         for (unsigned j = 0; j < 2; ++j) {
             const float4 w = glimmer_values(dm, glimmer_codes(h,c), bytes[c], j);
             const unsigned offset = (row * blocks + local%blocks)*64 + (lane/8*2+j)*8 + lane%8;
-            if (split) {
-                half *hi = static_cast<half *>(out) + offset*4 + row*blocks*256;
-                half *lo = hi + blocks*256;
-                glimmer_split(w.x, hi[0], lo[0]);
-                glimmer_split(w.y, hi[1], lo[1]);
-                glimmer_split(w.z, hi[2], lo[2]);
-                glimmer_split(w.w, hi[3], lo[3]);
-            } else {
-                static_cast<float4 *>(out)[offset] = w;
-            }
+            out[offset] = w;
         }
+    }
+}
+
+// Same launch and output as g255_unpack: 256 threads cover two quartets.
+// Each warp reads the eight interleaved payload words per column for a
+// group pair. Half-warps select low/high nibbles of the same words.
+extern "C" __global__ void g255_unpack4(const unsigned char *weights, uint2 *packed,
+                                         float2 *factors, int k, int n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned quartet = i / 128, pair = i / 32 % 4;
+    const unsigned j = i / 16 % 2, c = i / 4 % 4, t = i % 4;
+    const unsigned blocks = k / 256;
+    const unsigned col = quartet / blocks * 4 + c;
+    const unsigned group = (quartet % blocks) * 8 + pair * 2 + j;
+    const unsigned index = group * n + col;
+
+    const uint4 *headers = reinterpret_cast<const uint4 *>(weights);
+    const unsigned *payload = reinterpret_cast<const unsigned *>(headers + blocks * n);
+    const unsigned word = ((quartet * 4 + pair) * 8 + t) * 4 + c;
+    packed[index * 4 + t] = glimmer_fragment(payload[word], payload[word + 16], j);
+    if (!t) {
+        const unsigned dm = headers[quartet * 4 + c].x;
+        const unsigned codes = glimmer_codes(headers[quartet * 4 + pair], c);
+        factors[index] = glimmer_center(glimmer_factors4(dm, codes, j));
     }
 }
 

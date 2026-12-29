@@ -1,7 +1,7 @@
 # Glimmer: single-lane chat baseline
 
-[Resident prefill](#reuse-split-activations) reduced the 1,064+1 median
-from 22.14 s to 1.35 s. In the [mixed chat test](#mixed-chat-arrivals),
+[Grouped prefill](#integrated-grouped-prefill) reduced the 1,064+1 median
+from 1.35 s with split FP16 to 0.67 s. In the [mixed chat test](#mixed-chat-arrivals),
 a short answer took 1.41 s alone and 7.93 s behind a longer generation.
 The original measurements below are the packed-dot baseline.
 
@@ -1298,8 +1298,68 @@ Local receipts: `benchmarks/results/qualification/glimmer-overlap-74cb558e/`
 (`serial.events`, `pipe.events`, `post.events`, `analyze.py`, `times.log`,
 `reverse.log`, `post.rs`, `post.cuh`, `host.rs`, `full.judge`, `fullgates.log`,
 `endpoint.log`, `decode.log`, `pressure.log`, `visible.log`, `visible.json`, `hashes`).
-Experimental only. Repeat on the integrated build before any
-default change; the scratch host implementation assumes Unix.
+These are probe results only. The integration below repeats the gates
+with portable embedding reads and no run-time tuning flags.
+
+## Integrated grouped prefill
+
+Compare the release build at `15951c2d` with the integrated
+[resident path](../crates/ribn-cuda/src/glimmer/prefill.rs) using
+the [matched protocol](#matched-fused-probe). The baseline is the
+shipping split FP16 path, not the slower accurate control. Use
+`cuda,step-trace` for both. Each server ran one warm and three measured
+cycles using the comparison client's `sweep` on an idle RTX 4090.
+First / reverse median loopback latency in ms, raw greedy +1:
+
+| Prompt | Split FP16 | Grouped | Speedup |
+| ---: | ---: | ---: | ---: |
+| 168 | 363.82 / 363.91 | 364.54 / 365.58 | 0.998× / 0.995× |
+| 552 | 790.94 / 790.96 | 378.76 / 379.74 | 2.088× / 2.083× |
+| 1,064 | 1,345.79 / 1,347.60 | 667.50 / 667.44 | 2.016× / 2.019× |
+| 1,800 | 2,229.63 / 2,227.78 | 1,109.60 / 1,108.52 | 2.009× / 2.010× |
+| 2,047 | 2,414.45 / 2,414.19 | 1,244.63 / 1,241.82 | 1.940× / 1.944× |
+
+All 80 responses passed usage and length checks. The 2× gate
+passed at both specified lengths in both orders, by as little as
+5.2 ms. Do not extrapolate to all prompts. At 168 the difference
+was under 2 ms in favor of the baseline.
+
+The fixed-date counting chat passed all 64 requests (32 pairs). Incremental
+throughput in tokens/s (split → grouped) was 51.73 → 50.99 and
+51.70 → 50.96 at 168, 49.83 → 49.16 and 49.79 → 49.13 at 1,800.
+Decode lost 1.33–1.44%, within the 2% limit.
+
+The fixed 6,300 ms pressure run again failed `peer missed visible
+stream` before disconnect testing. In the separate `--on-visible`
+run all 17 workload requests passed and the late peers arrived inside
+visible output at 5,065–5,068 ms. All three disconnect rounds passed
+with 227 active steps each and runner tail bounds below 18.6 ms.
+Sampled process memory reached 15,502 MiB in mixed and disconnect
+phases, 15,918 MiB at 2,047+1 and 14,894 MiB on return to idle.
+The maximum sample gap was 13 ms. These are not allocation peaks.
+The [admission test](glimmer-reference.md#resident-execution) checked
+capacity separately.
+
+Local receipts: `benchmarks/results/qualification/glimmer-fused-15951c2d/`
+(`hashes`, `qualify.log`, `prefill.jsonl`, `decode.jsonl`, `pressure.log`,
+`visible.json`). The earlier one-order `screen.jsonl` used a different
+build and is not part of the comparison.
+
+The decoder uses [centered three-byte products](#three-byte-projections-with-precise-rotary-coefficients)
+from 193 rows on the resident cuBLAS path. Initial prompts use
+[128-row causal attention tiles](#tiled-causal-attention-and-horizontal-products);
+cached chunks keep offset-aware attention. The post-projection
+normalization and residual addition share a kernel. FFN-down
+quantization consumes the gate and up projection directly. Scratch
+stays on one stream. Accurate rotary coefficients also apply to
+decode and streamed weights. Short F32 tiles, packed small projections
+and the packed output head keep their previous dispatch.
+
+Unix embedding lookup uses at most four scoped workers from 193
+tokens. Each reads disjoint output rows by file offset; the caller
+handles unstarted chunks if thread creation fails. Other platforms
+keep serial reads. Each row retains the same F64 normalization sum.
+See the [independent checks and separate strict replay result](glimmer-reference.md#integrated-long-prefill-correction).
 
 ## DFlash width and rejection
 

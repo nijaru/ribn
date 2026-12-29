@@ -15,36 +15,25 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
 
 ### Next decisions
 
-1. **Halve long prefill latency without losing accuracy.** The
-   [layer controls and fresh chats](../benchmarks/glimmer-reference.md#long-chat-results-across-both-fixtures)
-   implicate both GEMM reduction error and rotary phase precision.
-   Shorter high-product sums throughout prefill plus F64-derived
-   rotary coefficients passed F64 on all 45 rows (peak 3.31e-4)
-   but failed historical replay (1.24e-3). This control passed
-   [correction adjudication](../benchmarks/glimmer-reference.md#adjudicating-long-prefill-corrections)
-   on both archived captures and one resident decoder. Short replay,
-   physical KV and 2,048+2 passed, but the [accurate control](../benchmarks/glimmer-reference.md#cost-of-the-accurate-control)
-   slowed long prefill 12–13%. Keep it as a numerical reference.
-   [The fused probe](../benchmarks/glimmer-serving.md#matched-fused-probe)
-   cleared 2× in both orders at 1,064 and 1,800. Keep one CUDA stream:
-   overlapping unpack did not improve wall time. Reuse rotary phases,
-   fuse activation quantization and residual updates, and parallelize
-   host embedding reads. Correction, short replay, 2,048+2 and physical
-   KV passed; strict long replay failed. Decode lost at most 1.65%.
-   Triggered pressure passed; the fixed-offset peer missed visible
-   output. Next qualify a maintainable implementation against current
-   before replacing the default. Preserve
-   the 18 GiB admission threshold, bound host work and keep the portable
-   embedding path. Repeat the matched gates: the smaller margin was
-   only 4.6 ms. Keep strict replay separate. For intentional long-prefill
-   corrections require every historical miss to improve against F64,
-   <1e-3 on both full fixtures and identical greedy choices. No silent
-   rebaseline or
-   per-prompt switches. Preserve reduction accuracy when optimizing;
-   restoring the low × low term alone misses the dominant local error.
-   For a faster default require ≥2× at 1,064+1 and 1,800+1 on matched
-   warm endpoints, short controls, decode within 2%, pressure and
-   memory checks.
+1. **Recheck the user-visible bottleneck with grouped prefill.**
+   The [integrated decoder](../benchmarks/glimmer-serving.md#integrated-grouped-prefill)
+   halved warm raw 1,064+1 and 1,800+1 latency versus split FP16 in
+   both orders. The smaller margin was only 5.2 ms. At 2,047+1 the
+   gain was 1.94×, and incremental decode lost up to 1.44%. Measure
+   complete mixed chats on the new baseline before selecting more
+   kernel work. Separate time to first visible answer, active gaps,
+   hidden generation and peer queue time. Keep fixed arrival and
+   output-triggered pressure results distinct. Do not pursue another
+   small prefill gain at the expense of decode.
+
+   Keep [strict replay and correction adjudication](../benchmarks/glimmer-reference.md#adjudicating-long-prefill-corrections)
+   separate. The [integrated correction](../benchmarks/glimmer-reference.md#integrated-long-prefill-correction)
+   failed historical long replay but improved every miss against F64.
+   Require finite error <1e-3 on both full fixtures and identical
+   greedy choices. Preserve the short replay, physical KV, 2,048+2,
+   admission, cancellation and pressure gates. No silent rebaseline
+   or per-prompt switches. Keep [shorter sums](../benchmarks/glimmer-reference.md#cost-of-the-accurate-control)
+   as an accuracy control, not a timing denominator.
 2. **Keep speculation test-only.** The [four-column resident pair](../benchmarks/glimmer-serving.md#four-column-resident-rounds)
    reached ~26 ms/round but missed 1.5× on a fresh 69-round chat.
    Score-based forks needed 66 rounds before tree overhead. [Longer
@@ -96,8 +85,8 @@ not reference equivalence.
    projections took 98% of the long prefill trace. Resident F32 SGEMM cut
    1,064+1 from 22.14 s to 1.73 s on RTX 4090; ordinary NInfer took 150 ms.
    Four-head attention cut 1.74 s to 1.61 s. Split FP16 projections from
-   512 rows cut 1.61 s to 1.38 s in a second matched Ribn sweep. GEMMs still
-   take 75% of the long prefill trace. [Eight-warp packed dots](../benchmarks/glimmer-serving.md#packed-decode)
+   512 rows cut 1.61 s to 1.38 s in a second matched Ribn sweep. GEMMs took
+   75% of that long prefill trace. [Eight-warp packed dots](../benchmarks/glimmer-serving.md#packed-decode)
    raised incremental decode from 24.38 to 44.75 tokens/s. [Launch and
    attention changes](../benchmarks/glimmer-serving.md#decode-launch-and-attention-costs)
    reached 50.38 tokens/s after 168 input tokens and 48.37 after 1,800.

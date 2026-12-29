@@ -159,7 +159,8 @@ fn check_decoder(mut decoder: Decoder, mut ids: Vec<usize>, case: Case, resident
         reference::compare(&dir.join("long.f32"), &teacher_forced, VOCAB, 1e-3);
         if resident {
             check_tiled_outputs(&mut decoder);
-            for boundary in [SGEMM_ROWS, SPLIT_KEYS, 160, SPLIT_ROWS, 512] {
+            check_cached_prefill(&mut decoder);
+            for boundary in [SGEMM_ROWS, SPLIT_KEYS, 160, PREFILL_ROWS, 512] {
                 check_split_boundary(&mut decoder, boundary);
             }
         }
@@ -187,6 +188,41 @@ fn resident_reload() {
         let decoder = Decoder::load(weights, None).unwrap();
         assert_eq!(decoder.retained.tensors.len(), 730);
     }
+}
+
+#[test]
+#[ignore = "requires exclusive 24 GiB CUDA GPU, pinned GGUF and --full --long reference"]
+fn resident_admission() {
+    const FLOOR: usize = 18 << 30;
+    let (weights, ids) = input(Case::Long);
+    let gpu = Device::new().unwrap();
+    let free = || {
+        gpu.stream.synchronize().unwrap();
+        gpu.stream.context().mem_get_info().unwrap().0
+    };
+    // Leave a small allowance for allocator granularity. Refuse to fill
+    // arbitrary larger devices just to reproduce the 24 GiB admission gate.
+    let reserve = free().checked_sub(FLOOR + (16 << 20)).unwrap();
+    assert!((1..=6 << 30).contains(&reserve));
+    let pressure = gpu.stream.alloc_zeros::<u8>(reserve).unwrap();
+    let available = free();
+    eprintln!("free before automatic load: {} MiB", available >> 20);
+    assert!((FLOOR..=FLOOR + (32 << 20)).contains(&available));
+    let mut decoder = Decoder::load(weights, None).unwrap();
+    assert_eq!(decoder.retained.tensors.len(), 730);
+    assert!(decoder.gpu.blas.is_some());
+    let mut rows = Vec::new();
+    rows.push(
+        decoder
+            .append(&ids.into_iter().map(|id| id as u32).collect::<Vec<_>>())
+            .unwrap(),
+    );
+    for pos in WINDOW..CONTEXT {
+        rows.push(decoder.append(&[long_id(pos) as u32]).unwrap());
+    }
+    let dir = PathBuf::from(std::env::var_os("RIBN_GLIMMER_REFERENCE").unwrap());
+    reference::compare(&dir.join("long.f32"), &rows, VOCAB, 1e-3);
+    drop(pressure);
 }
 
 // Check the full strided destination, including partial FFN tiles. The
@@ -242,6 +278,26 @@ fn check_tiled_outputs(decoder: &mut Decoder) {
         for (a, b) in tiled.iter().flatten().zip(packed.iter().flatten()) {
             assert!((a - b).abs() < 1e-3, "{name}: {a} vs {b}");
         }
+    }
+}
+
+// A cached chunk uses grouped projections with the offset-aware attention
+// kernel, not the zero-based tiled path. Compare both it and the next query.
+fn check_cached_prefill(decoder: &mut Decoder) {
+    let ids: Vec<_> = (0..=2 * PREFILL_ROWS).map(|i| long_id(i) as u32).collect();
+    let (prompt, last) = ids.split_at(ids.len() - 1);
+    decoder.reset().unwrap();
+    let full = decoder.append(prompt).unwrap();
+    let next = decoder.append(last).unwrap();
+    decoder.reset().unwrap();
+    decoder.append(&prompt[..PREFILL_ROWS]).unwrap();
+    let chunk = decoder.append(&prompt[PREFILL_ROWS..]).unwrap();
+    let after = decoder.append(last).unwrap();
+    for (a, b) in [(full, chunk), (next, after)] {
+        assert_eq!(reference::greedy(&a), reference::greedy(&b));
+        assert_eq!(a.len(), VOCAB);
+        assert_eq!(b.len(), VOCAB);
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3));
     }
 }
 

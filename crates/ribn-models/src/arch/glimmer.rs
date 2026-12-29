@@ -152,35 +152,34 @@ impl Checkpoint {
         Ok((Self { file, entries }, header))
     }
 
+    #[cfg(any(test, feature = "reference-gates"))]
     fn raw_embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        if ids.iter().any(|&id| id >= VOCAB) {
-            return Err(RibnError::InvalidArgument(
-                "invalid Glimmer token ID".into(),
-            ));
-        }
-        let start = self.entries["token_embd.weight"].start;
-        let mut buf = vec![0; H / 256 * 144];
-        let mut result = vec![0.; ids.len() * H];
-        for (&id, row) in ids.iter().zip(result.as_chunks_mut::<H>().0) {
-            self.file
-                .seek(SeekFrom::Start(start + (id * buf.len()) as u64))?;
-            self.file.read_exact(&mut buf)?;
-            unpack(&buf, row);
-        }
-        Ok(result)
+        self.load_embeddings(ids, false)
     }
 
     /// Row-major, unit-weight RMS-normalized input for the text decoder.
     pub fn embeddings(&mut self, ids: &[usize]) -> Result<Vec<f32>> {
-        let mut result = self.raw_embeddings(ids)?;
-        for row in result.as_chunks_mut::<H>().0 {
-            let sum = row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
-            let scale = (sum as f32 / H as f32 + 1e-5).sqrt().recip();
-            for x in row {
-                *x *= scale;
+        self.load_embeddings(ids, true)
+    }
+
+    fn load_embeddings(&mut self, ids: &[usize], normalize: bool) -> Result<Vec<f32>> {
+        let start = self.entries["token_embd.weight"].start;
+        let file = &self.file;
+        embedding_rows(ids, normalize, |id, buf| {
+            let offset = start + (id * buf.len()) as u64;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                file.read_exact_at(buf, offset)
             }
-        }
-        Ok(result)
+            #[cfg(not(unix))]
+            {
+                // Only the serial path runs on platforms without positional reads.
+                let mut reader = file;
+                reader.seek(SeekFrom::Start(offset))?;
+                reader.read_exact(buf)
+            }
+        })
     }
 
     /// Decoder and output tensors in file order. Token embedding rows are
@@ -207,6 +206,80 @@ impl Checkpoint {
         self.file.read_exact(&mut data)?;
         Ok(data)
     }
+}
+
+fn embedding_rows(
+    ids: &[usize],
+    normalize: bool,
+    read: impl Fn(usize, &mut [u8]) -> std::io::Result<()> + Sync,
+) -> Result<Vec<f32>> {
+    if ids.iter().any(|&id| id >= VOCAB) {
+        return Err(RibnError::InvalidArgument(
+            "invalid Glimmer token ID".into(),
+        ));
+    }
+    let len = ids
+        .len()
+        .checked_mul(H)
+        .ok_or_else(|| RibnError::CapacityExceeded("Glimmer embedding size overflow".into()))?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(len)
+        .map_err(|e| RibnError::OutOfMemory(e.to_string()))?;
+    result.resize(len, 0.);
+    let rows = result.as_chunks_mut::<H>().0;
+    let fill = |tokens: &[usize], rows: &mut [[f32; H]]| -> Result<()> {
+        let mut buf = [0; H / 256 * 144];
+        for (&id, row) in tokens.iter().zip(rows) {
+            read(id, &mut buf)?;
+            unpack(&buf, row);
+            if normalize {
+                let sum = row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+                let scale = (sum as f32 / H as f32 + 1e-5).sqrt().recip();
+                for x in row {
+                    *x *= scale;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    #[cfg(unix)]
+    if ids.len() >= 193 {
+        const WORKERS: usize = 4;
+        let chunk = ids.len().div_ceil(WORKERS);
+        let completed = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(WORKERS);
+            let mut completed = 0;
+            for (tokens, output) in ids.chunks(chunk).zip(rows.chunks_mut(chunk)) {
+                match std::thread::Builder::new().spawn_scoped(scope, move || fill(tokens, output))
+                {
+                    Ok(handle) => {
+                        handles.push(handle);
+                        completed += tokens.len();
+                    }
+                    // Thread capacity is optional. Finish the unstarted suffix
+                    // on the caller after the existing workers release their rows.
+                    Err(_) => break,
+                }
+            }
+            // Join every started worker even after a spawn, read or join failure.
+            // Leaving a panicked worker to scope's implicit join would unwind.
+            let mut status = Ok(());
+            for handle in handles {
+                status = status.and(handle.join().unwrap_or_else(|_| {
+                    Err(RibnError::Execution(
+                        "Glimmer embedding worker panicked".into(),
+                    ))
+                }));
+            }
+            status.map(|()| completed)
+        })?;
+        fill(&ids[completed..], &mut rows[completed..])?;
+        return Ok(result);
+    }
+    fill(ids, rows)?;
+    Ok(result)
 }
 
 fn verify_digest(file: &mut File, expected: [u8; 32]) -> Result<()> {
@@ -255,6 +328,85 @@ pub mod reference;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embeddings_match_serial_rows_across_parallel_threshold() {
+        use std::io::Write;
+
+        let path = std::env::temp_dir().join(format!("ribn-glimmer-{}.gguf", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(&[0; 32]).unwrap();
+        let mut expected = Vec::new();
+        for id in 0..3 {
+            let mut packed = [0; H / 256 * 144];
+            for (i, block) in packed.as_chunks_mut::<144>().0.iter_mut().enumerate() {
+                block[..4].copy_from_slice(&[0, 0x38, 0, 0x34]);
+                block[4..16].fill(0x11);
+                block[16..].fill((i + id * 37) as u8);
+            }
+            file.write_all(&packed).unwrap();
+            let mut row = vec![0.; H];
+            unpack(&packed, &mut row);
+            expected.push(row);
+        }
+        let entry = gguf::Entry {
+            start: 32,
+            kind: 12,
+            shape: vec![H, VOCAB],
+            bytes: H / 256 * 144 * VOCAB,
+        };
+        let mut model = Checkpoint {
+            file,
+            entries: [("token_embd.weight".into(), entry)].into(),
+        };
+        assert_eq!(
+            model.raw_embeddings(&[2, 0]).unwrap(),
+            [&expected[2][..], &expected[0]].concat()
+        );
+        for row in &mut expected {
+            let sum = row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+            let scale = (sum as f32 / H as f32 + 1e-5).sqrt().recip();
+            for x in row {
+                *x *= scale;
+            }
+        }
+        for count in [0, 1, 192, 193, 196] {
+            let ids: Vec<_> = [2, 0, 1, 2, 1].into_iter().cycle().take(count).collect();
+            let output = model.embeddings(&ids).unwrap();
+            assert_eq!(output.len(), count * H);
+            for (row, id) in output.as_chunks::<H>().0.iter().zip(ids) {
+                assert_eq!(row.as_slice(), expected[id]);
+            }
+        }
+        let mut ids = [3; 193]; // All reads would hit EOF; validate the last ID first.
+        ids[192] = VOCAB;
+        assert!(matches!(
+            model.embeddings(&ids),
+            Err(RibnError::InvalidArgument(_))
+        ));
+        ids[192] = 0;
+        assert!(
+            matches!(model.embeddings(&ids), Err(RibnError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+        );
+        drop(model);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn embedding_worker_panics_are_joined_and_reported() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Each worker fails on its first read, including those joined after the first error.
+        let started = AtomicUsize::new(0);
+        let result = embedding_rows(&[0; 193], true, |_, _| {
+            started.fetch_add(1, Ordering::Relaxed);
+            panic!("worker failed");
+        });
+        assert!(matches!(result, Err(RibnError::Execution(_))));
+        assert_eq!(started.into_inner(), 4);
+    }
+
     #[test]
     fn positive_winner_preserves_softcap_ties_and_fallback() {
         for (prefix, expected) in [

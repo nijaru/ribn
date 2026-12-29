@@ -1,17 +1,10 @@
 //! Synchronous, single-sequence packed Glimmer decoder for Linux CUDA.
 use cudarc::cublas::{
     CudaBlas, Gemm, GemmConfig,
-    result::gemm_ex,
     sys::cublasOperation_t::{CUBLAS_OP_N, CUBLAS_OP_T},
-    sys::{
-        cublasComputeType_t::CUBLAS_COMPUTE_32F,
-        cublasGemmAlgo_t,
-        cudaDataType_t::{CUDA_R_16F, CUDA_R_32F},
-    },
 };
 use cudarc::driver::{
-    CudaContext, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DriverError,
-    LaunchConfig, PushKernelArg,
+    CudaContext, CudaModule, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
 };
 use ribn_core::{Result, RibnError};
 use ribn_models::arch::glimmer::{Checkpoint, OutputRow};
@@ -30,8 +23,8 @@ type Tensor = CudaSlice<f32>;
 const H: usize = 6656;
 const VOCAB: usize = 202_048;
 const SGEMM_ROWS: usize = 32;
-// Measured crossover between tiled F32 and split FP16 on RTX 4090.
-const SPLIT_ROWS: usize = 193;
+mod prefill;
+const PREFILL_ROWS: usize = 193;
 const SGEMM_TILE_BYTES: usize = 52 << 20;
 const SPLIT_KEYS: usize = 128;
 
@@ -74,7 +67,7 @@ impl Device {
         self.projections(x, width)(packed)
     }
     // Bind the scratch lifetime to one activation, not to the decoder. The
-    // vocabulary head and small or streamed projections never need a split.
+    // vocabulary head and small or streamed projections never need activation planes.
     fn projections<'a>(
         &'a self,
         x: &'a Tensor,
@@ -86,14 +79,21 @@ impl Device {
         assert!((1..=2048).contains(&rows) && x.len() == rows * width);
         let blocks = width / 256;
         let stride = blocks * 144;
-        let mut split = None;
+        let mut grouped = None;
         move |packed| {
             assert!(packed.len().is_multiple_of(stride));
             let cols = packed.len() / stride;
             assert!((1..=VOCAB).contains(&cols));
 
-            // SAFETY: packed dots write every element. Both GEMM paths start
-            // with beta=0, so they initialize the full output without reading it.
+            if self.long_prefill(rows) && cols.is_multiple_of(256) && width * cols <= H * 19968 {
+                let input = match &grouped {
+                    Some(input) => input,
+                    None => grouped.insert(self.quantize(x, width, None)?),
+                };
+                return self.grouped_product(input, packed);
+            }
+            // SAFETY: packed dots write every element. SGEMM starts with
+            // beta=0, so it initializes the full output without reading it.
             let mut y = unsafe { self.stream.alloc::<f32>(rows * cols) }.map_err(cuda_error)?;
             // Amortize expansion across prompt rows, never across requests. Exclude
             // the vocabulary head so expanded weights use at most 19968 * H floats.
@@ -102,15 +102,7 @@ impl Device {
                 && width * cols <= H * 19968
                 && (blocks * cols).is_multiple_of(8)
             {
-                if rows >= SPLIT_ROWS {
-                    let input = match &split {
-                        Some(input) => input,
-                        None => split.insert(self.split_input(x, width)?),
-                    };
-                    self.split_gemm(blas, packed, input, &mut y, width)?;
-                    return Ok(y);
-                }
-                let expand = self.expansion::<f32>(packed, blocks)?;
+                let expand = self.expansion(packed, blocks)?;
                 let [outputs, tokens, inputs] =
                     [cols, rows, width].map(|d| i32::try_from(d).unwrap());
                 // Bound the expanded weights without partitioning the reduction.
@@ -180,43 +172,30 @@ impl Device {
         }
     }
 
-    // The two dense workspaces each need four bytes per element: F32
-    // tiles, or the full high and residual FP16 planes.
-    fn expansion<'a, T: cudarc::driver::DeviceRepr>(
+    fn expansion<'a>(
         &'a self,
         packed: &'a CudaSlice<u8>,
         blocks: usize,
-    ) -> Result<impl Fn(&mut CudaSlice<T>, usize, usize) -> Result<()> + 'a> {
+    ) -> Result<impl Fn(&mut Tensor, usize, usize) -> Result<()> + 'a> {
         let stride = blocks * 144;
-        assert!(matches!(size_of::<T>(), 2 | 4));
-        let split = size_of::<T>() == 2;
-        let name = if split {
-            "glimmer_q4k_split"
-        } else {
-            "glimmer_q4k_expand"
-        };
+        let name = "glimmer_q4k_expand";
         #[cfg(test)]
         let name = if self.planes { "glimmer_expand4" } else { name };
         let kernel = self.module.load_function(name).map_err(cuda_error)?;
-        Ok(move |out: &mut CudaSlice<T>, first: usize, count: usize| {
-            assert!(!split || (first == 0 && count * stride == packed.len()));
+        Ok(move |out: &mut Tensor, first: usize, count: usize| {
             assert!((count * blocks).is_multiple_of(8));
-            assert!(out.len() * size_of::<T>() >= count * blocks * 256 * 4);
+            assert!(out.len() >= count * blocks * 256);
             #[cfg(test)]
             if self.planes {
                 return self.expand_planes(&kernel, packed, out, blocks, first, count);
             }
             let part = packed.slice(first * stride..(first + count) * stride);
-            let width = (blocks * 256) as u32;
-            // SAFETY: eight full blocks per CTA, all output stores fit the
-            // checked workspace. Only the split kernel takes the row width.
+            // SAFETY: eight full blocks per CTA; all stores fit the tile.
             unsafe {
-                let mut launch = self.stream.launch_builder(&kernel);
-                launch.arg(&part).arg(out);
-                if split {
-                    launch.arg(&width);
-                }
-                launch
+                self.stream
+                    .launch_builder(&kernel)
+                    .arg(&part)
+                    .arg(out)
                     .launch(grid(blocks * count / 8, 1, 256))
                     .map_err(cuda_error)?;
             }
@@ -224,90 +203,6 @@ impl Device {
         })
     }
 
-    fn split_input(&self, x: &Tensor, width: usize) -> Result<CudaSlice<u16>> {
-        assert!(matches!(width, 4096 | H | 19968));
-        assert!(x.len().is_multiple_of(width) && x.len() <= 2048 * width);
-        let split = self
-            .module
-            .load_function("glimmer_split_input")
-            .map_err(cuda_error)?;
-        // SAFETY: validated projection widths are multiples of 256. One
-        // thread per element writes both halves within that element's row.
-        unsafe {
-            let mut input = self.stream.alloc::<u16>(2 * x.len()).map_err(cuda_error)?;
-            self.stream
-                .launch_builder(&split)
-                .arg(x)
-                .arg(&mut input)
-                .arg(&(width as u32))
-                .launch(grid(x.len() / 256, 1, 256))
-                .map_err(cuda_error)?;
-            Ok(input)
-        }
-    }
-    fn split_gemm(
-        &self,
-        blas: &CudaBlas,
-        packed: &CudaSlice<u8>,
-        input: &CudaSlice<u16>,
-        y: &mut Tensor,
-        width: usize,
-    ) -> Result<()> {
-        assert!(matches!(width, 4096 | H | 19968));
-        let rows = input.len() / (2 * width);
-        let blocks = width / 256;
-        let cols = packed.len() / (blocks * 144);
-        assert!((SPLIT_ROWS..=2048).contains(&rows) && input.len() == 2 * rows * width);
-        assert!(width * cols <= H * 19968 && (blocks * cols).is_multiple_of(8));
-        assert_eq!(y.len(), rows * cols);
-        let [outputs, tokens, inputs] = [cols, rows, width].map(|d| i32::try_from(d).unwrap());
-        let stride = 2 * inputs;
-        // SAFETY: eight complete Q4_K blocks per expansion CTA, two halves
-        // per weight. The split input contains two halves per activation.
-        // The stream orders both initializations, both GEMMs and the frees.
-        unsafe {
-            let mut weights = self
-                .stream
-                .alloc::<u16>(2 * width * cols)
-                .map_err(cuda_error)?;
-            self.expansion::<u16>(packed, blocks)?(&mut weights, 0, cols)?;
-            let (wp, _weights) = weights.device_ptr(&self.stream);
-            let (xp, _input) = input.device_ptr(&self.stream);
-            let (yp, _output) = y.device_ptr_mut(&self.stream);
-            // Column-major W^T X writes row-major [rows,cols]. First
-            // [Wh,Wl] dot [Xl,Xh], then add Wh dot Xh from the second
-            // half of each input row. X is scaled by 1/32, residuals by
-            // 2048. Restore both scales in F32; omit only Wl dot Xl.
-            for (depth, offset, alpha, beta) in [
-                (stride, 0, 1.0_f32 / 64., 0.0_f32),
-                (inputs, 2 * width as u64, 32., 1.),
-            ] {
-                gemm_ex(
-                    *blas.handle(),
-                    CUBLAS_OP_T,
-                    CUBLAS_OP_N,
-                    outputs,
-                    tokens,
-                    depth,
-                    (&raw const alpha).cast(),
-                    wp as *const _,
-                    CUDA_R_16F,
-                    stride,
-                    (xp + offset) as *const _,
-                    CUDA_R_16F,
-                    stride,
-                    (&raw const beta).cast(),
-                    yp as *mut _,
-                    CUDA_R_32F,
-                    outputs,
-                    CUBLAS_COMPUTE_32F,
-                    cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
-                )
-                .map_err(|e| RibnError::Execution(format!("Glimmer split GEMM: {e:?}")))?;
-            }
-        }
-        Ok(())
-    }
     fn norm(&self, x: &Tensor, weights: &CudaSlice<u8>, eps: f32) -> Result<Tensor> {
         let width = weights.len() / 4;
         assert!(matches!(width, H | 128) && weights.len() == width * 4);
@@ -416,6 +311,13 @@ impl Device {
                 .arg(&(cap as u32))
                 .launch(grid(rows + extra, 1, 128))
                 .map_err(cuda_error)?;
+            if base == 0
+                && extra == 0
+                && rows >= PREFILL_ROWS
+                && let Some(blas) = &self.blas
+            {
+                return self.prefill_attention(blas, cache, q, gate, out);
+            }
             // Cached verification must reduce each query like one-token
             // decode. Limit the split workspace to one Glimmer draft block.
             if rows <= 16 && base + 1 >= SPLIT_KEYS {
@@ -531,7 +433,7 @@ fn block(
     let key = gpu.norm(&k, &*weight("attn_k_norm")?, 1e-5)?;
     let attn = gpu.attention(step, cache, &query, &key, &values, &gate)?;
     let out = gpu.project(&*weight("attn_output")?, &attn, 4096)?;
-    gpu.add(x, &gpu.norm(&out, &*weight("post_attention_norm")?, 1e-8)?)?;
+    gpu.post_norm_add(x, &out, &*weight("post_attention_norm")?)?;
     let normalized = gpu.norm(x, &*weight("ffn_norm")?, 1e-5)?;
     let (gate, up) = {
         let mut project = gpu.projections(&normalized, H);
@@ -540,8 +442,14 @@ fn block(
             project(&*weight("ffn_up")?)?,
         )
     };
-    let down = gpu.project(&*weight("ffn_down")?, &gpu.silu(&gate, &up)?, 19968)?;
-    gpu.add(x, &gpu.norm(&down, &*weight("post_ffw_norm")?, 1e-8)?)?;
+    let weights = weight("ffn_down")?;
+    let down = if gpu.long_prefill(step.rows) {
+        let input = gpu.quantize(&gate, 19968, Some(&up))?;
+        gpu.grouped_product(&input, &weights)?
+    } else {
+        gpu.project(&weights, &gpu.silu(&gate, &up)?, 19968)?
+    };
+    gpu.post_norm_add(x, &down, &*weight("post_ffw_norm")?)?;
     Ok(())
 }
 

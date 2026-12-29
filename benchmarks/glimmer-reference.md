@@ -321,10 +321,14 @@ Interleave the payload by 32-bit word. The
 [verification kernel](../crates/ribn-cuda/kernels/glimmer_verify.cuh)
 shares activation loads across columns while preserving the original
 eight-warp reduction order. Pad incomplete four-row tiles and discard
-padding. Expand directly into the existing SGEMM or split FP16 workspace
-for dense prefill. No request-time conversion back to GGUF. Check
-the second 128-column tile of layer zero's K projection and both FP16
-components of the full matrix bit for bit against native expansion.
+padding. Expand directly into the F32 SGEMM tile or grouped integer
+workspace for dense prefill. No request-time conversion back to GGUF.
+Check the second 128-column tile of layer zero's K projection and
+the full matrix's centered bytes and group factors bit for bit against
+native expansion. To isolate MMA fragment ordering, signed recombination
+and the partial final row tile without a checkpoint, run the ignored
+`glimmer::tests::draft::packed::grouped_projection` test. It checks
+both layouts against exact integer products rounded once to F32.
 Run the usual partial-tile, prefill boundary and physical cache checks.
 
 Only the assistant readback changes. A stable radix sort returns 16
@@ -454,8 +458,8 @@ through the first divergent choice. On divergence fail the gate and
 use the trusted history for subsequent attribution. This checks
 arithmetic, not tokenization, answer quality or endpoint latency.
 
-**The current resident path fails this independent gate** on RTX 4090.
-It still matches the trusted CUDA replay exactly. Of 30 rows, three
+**The split FP16 baseline failed this independent gate** on RTX 4090.
+It matched the trusted CUDA replay exactly. Of 30 rows, three
 in the 1,064-token case and one in the 1,557-token case exceeded the
 limit (109 logits in all). All greedy choices matched. Recomputing
 the 1,064-token case alone with the earlier dense causal mask
@@ -585,7 +589,7 @@ check: across the five projections the median local errors were
 
 | Dense prefill | Rotary coefficients | Padded | Observations |
 | --- | --- | ---: | ---: |
-| Split (current) | F32 | 1.56e-3 | 3.87e-3 |
+| Split (baseline) | F32 | 1.56e-3 | 3.87e-3 |
 | F32 attention projections | F32 | 9.95e-4 | 2.21e-3 |
 | Shorter attention sums | F32 | 1.51e-3 | 2.80e-3 |
 | Shorter sums throughout | F32 | 1.29e-3 | 1.71e-3 |
@@ -602,7 +606,7 @@ error below half the tolerance. The historical and F64 bounds overlap
 on every padded logit; the problem there is not mathematical
 incompatibility.
 
-On the observation logs the current decoder missed F64 on three rows,
+On the observation logs the split decoder missed F64 on three rows,
 including the final prompt row at 1,662 tokens. At 19 logits of the
 1,494-token case and two of the 1,662-token case, its error exceeded
 2e-3. **Do not add this new teacher as a second numerical bound** on
@@ -698,15 +702,34 @@ as an accuracy control, not a faster default. These are decoder
 measurements, not engine or HTTP latency. See `cost.rs`, `perf.rs`
 and `times.log` in the same receipt directory.
 
+## Integrated long-prefill correction
+
+The [grouped decoder](../crates/ribn-cuda/src/glimmer/prefill.rs)
+reproduced the fused probe's 45-row capture byte for byte on RTX 4090
+(SHA-256 `4d71e2a90366be3aa54e167552eaa58ba1ae153b080ccbe5f5848c2b213c9880`).
+The independent maxima were 4.12e-4 across the six padded chats and
+4.58e-4 across three observation logs (rounded up). All greedy choices
+matched both teachers and F64.
+
+**Strict historical replay failed** at step 25, peak 1.5790462e-3.
+Of 367 misses, 93 already exceeded the independent bound in the
+teacher. All 367 moved closer to F64. This passes the
+[correction rule](#adjudicating-long-prefill-corrections) without
+changing any capture or tolerance. Keep running both checks. The
+separate 129-row short replay passed at 1.16e-4.
+
+Local receipts: `benchmarks/results/qualification/glimmer-fused-15951c2d/`
+(`candidate.f32`, `candidate.judge`, `gates.log`, `hashes`).
+
 ## Resident execution
 
 With at least 18 GiB free on RTX 4090, substitute
 `glimmer::tests::resident_long` in the long gate. The test checks all 730
 decoder and output tensors are resident before prefill and after each step.
 Embedding lookup remains on the host. The resident gate requires cuBLAS
-to exercise [split prefill](glimmer-serving.md#split-fp16-prefill).
-Maximum absolute errors at positions 2047–2049 were 1.49e-4, 1.03e-4 and
-1.53e-4 (rounded up). Greedy IDs and physical slot checks passed. The
+to exercise grouped prefill and tiled attention.
+Maximum absolute errors at positions 2047–2049 were 1.29e-5, 6.68e-6 and
+8.51e-6 (rounded up). Greedy IDs and physical slot checks passed. The
 same decoder compares every element of 33-row [tiled F32](glimmer-serving.md#tiled-short-prefill)
 attention-output, FFN-up and FFN-down projections against packed dots,
 including the partial final tiles. For the same three projection widths,
@@ -715,11 +738,19 @@ at 2–7 rows must match independent one-row calls bit for bit in every
 column, including partial final tiles of one, two and three rows.
 It also compares one-shot prefixes with
 single-token appends across 31–33, 127–129, 159–161, 192–194 and 511–513
-rows. All greedy IDs matched. Worst absolute logit error was 1.28e-4
-(rounded up) at the new 193-row split boundary. The 168-token common-history
-replay matched all 129 choices within 3.96e-5. These comparisons supplement
-the long independent oracle. Without a loadable cuBLAS library, resident serving retains
-packed projections.
+rows. All greedy IDs matched. Worst absolute logit error across those
+boundaries was 2.08e-5 (rounded up). Two successive 193-row appends
+and the next singleton also matched a one-shot 386-row prompt and
+continuation within 1e-3. This exercises grouped projections with
+offset-aware attention. Without a loadable cuBLAS library, resident
+serving retains packed projections.
+
+On an exclusive 24 GiB device, `glimmer::tests::resident_admission`
+reserves device memory before automatic placement, verifies free
+memory is within 32 MiB above the 18 GiB floor and holds the reservation
+through the 2,048+2 oracle. On RTX 4090 it passed at 18,446 MiB free
+(14 MiB above the floor). This is a capacity check for one decoder,
+not a measurement of peak memory.
 
 Run `glimmer::tests::resident_reload` separately or with `resident_long`
 using `--test-threads=1`. It requires two successive automatic loads to

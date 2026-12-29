@@ -52,10 +52,13 @@ the engine preloads all decoder and output tensors before reporting ready.
 Otherwise it streams most weights on every step, which can take seconds per
 token. Placement stays fixed until reload. Embeddings stay on the host.
 
-The resident CUDA decoder matched all 45 greedy choices in the
-[long-chat numerical checks](../benchmarks/glimmer-reference.md#long-chat-results-across-both-fixtures),
-but seven rows exceeded the 1e-3 logit error limit against F64
-(peak 3.87e-3).
+With cuBLAS available, the resident decoder uses
+[grouped integer projections](../benchmarks/glimmer-serving.md#integrated-grouped-prefill)
+from 193 rows and tiled attention for initial prompts of that size.
+Without cuBLAS it keeps packed projections. On RTX 4090 the grouped
+path passed all 45 [independent long-chat checks](../benchmarks/glimmer-reference.md#integrated-long-prefill-correction)
+(peak logit error below 4.58e-4). Strict historical replay failed;
+every out-of-tolerance difference moved closer to F64.
 
 ```sh
 target/release/ribn generate "$RIBN_GLIMMER_GGUF" --prompt 'The capital of France is' --max-tokens 3 --json

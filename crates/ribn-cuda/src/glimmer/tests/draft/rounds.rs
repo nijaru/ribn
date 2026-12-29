@@ -158,7 +158,7 @@ fn greedy_rounds() {
     let mut decoder = Decoder::new(target, Placement::Resident).unwrap();
     let mut draft = Context::load(&decoder.gpu);
     draft.reset(&decoder.gpu);
-    // Exercise SGEMM, split prefill, singleton and cached verification.
+    // Exercise SGEMM, grouped prefill, singleton and cached verification.
     for (n, model) in [(168, None), (224, Some(&mut draft))] {
         run(&mut decoder, model, &vec![42; n], &[], 6);
     }
