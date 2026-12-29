@@ -372,6 +372,20 @@ versus chunk-size 2/4/8 timing matrix for the RTX 4090. The qualified scope and 
 need their own device gates. CPU CI and CUDA-feature compilation are not performance
 or numerical evidence.
 
+## Mixed planned-arrival scoring
+
+Use [`endpoint_arrivals.verify_by_class`](endpoint_arrivals.py) to score a
+single open-loop ledger with different first- and last-content deadlines
+per workload class. Freeze one class per offer ID and one pair of positive
+millisecond limits per class before dispatch. Supply the same audited
+response parser as for `verify`. Include every scheduled offer, even a
+client refusal. Completed deadline misses, failed attempts and refusals are
+disjoint. Each class contributes passes divided by the **whole** run window
+through final retirement, not its isolated service rate. Report per-class
+pass fractions alongside aggregate goodput. These two deadlines alone do
+not qualify quality, stream stalls or sustainable capacity. Keep this
+planned clock distinct from AIPerf's issued-request clocks.
+
 ## Audited endpoint runner
 
 `endpoint.py` runs **AIPerf 0.13.0** against an already running

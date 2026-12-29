@@ -13,6 +13,17 @@ from endpoint_config import count, require
 NS_PER_MS = 1_000_000
 
 
+def _check_schedule(offsets_ms):
+    require(
+        1 <= len(offsets_ms) <= 4096
+        and all(isinstance(key, str) and key for key in offsets_ms)
+        and all(count(offset) for offset in offsets_ms.values())
+        and list(offsets_ms.values()) == sorted(offsets_ms.values())
+        and next(iter(offsets_ms.values())) == 0,
+        "expected 1..4096 sorted integer millisecond offsets starting at zero",
+    )
+
+
 def replay(offsets_ms, max_inflight, send, *, max_queued=0):
     """Run send(id) once per accepted offer; return rows in declared order."""
     require(
@@ -23,14 +34,7 @@ def replay(offsets_ms, max_inflight, send, *, max_queued=0):
         type(max_queued) is int and 0 <= max_queued <= 4096,
         "invalid client queue limit",
     )
-    require(
-        1 <= len(offsets_ms) <= 4096
-        and all(isinstance(key, str) and key for key in offsets_ms)
-        and all(count(offset) for offset in offsets_ms.values())
-        and list(offsets_ms.values()) == sorted(offsets_ms.values())
-        and next(iter(offsets_ms.values())) == 0,
-        "expected 1..4096 sorted integer millisecond offsets starting at zero",
-    )
+    _check_schedule(offsets_ms)
 
     def dispatch(key):
         result = send(key)
@@ -81,6 +85,21 @@ def verify(ledger, offsets_ms, parse, limits_ms):
     clock covers the entire declared schedule and successful drain; for failed
     attempts the request's actual retirement time also extends the window.
     """
+    _check_limits(limits_ms)
+    return _verify(ledger, offsets_ms, parse, dict.fromkeys(offsets_ms, limits_ms))
+
+
+def _check_limits(limits_ms):
+    require(
+        isinstance(limits_ms, dict)
+        and limits_ms.keys() == {"first_content", "last_content"}
+        and all(type(v) is int and v > 0 for v in limits_ms.values()),
+        "invalid diagnostic limits",
+    )
+
+
+def _verify(ledger, offsets_ms, parse, limits_by_id):
+    _check_schedule(offsets_ms)
     origin = ledger["origin_ns"]
     arrives = ledger["arrivals"]
     worker_limit, queue_limit = ledger["max_inflight"], ledger["max_queued"]
@@ -94,12 +113,6 @@ def verify(ledger, offsets_ms, parse, limits_ms):
     require(
         count(origin) and list(arrives) == list(offsets_ms), "wrong arrival coverage"
     )
-    require(bool(arrives), "empty arrival ledger")
-    require(
-        limits_ms.keys() == {"first_content", "last_content"}
-        and all(type(v) is int and v > 0 for v in limits_ms.values()),
-        "invalid diagnostic limits",
-    )
     rows = []
     retirement = origin
     previous_offer = origin
@@ -110,7 +123,8 @@ def verify(ledger, offsets_ms, parse, limits_ms):
         planned = entry["planned_ns"]
         offer = entry["offered_ns"]
         require(
-            planned == origin + offset * NS_PER_MS
+            count(planned)
+            and planned == origin + offset * NS_PER_MS
             and count(offer)
             and offer >= max(planned, previous_offer),
             "offer clock differs from schedule",
@@ -154,6 +168,7 @@ def verify(ledger, offsets_ms, parse, limits_ms):
             last_content_ns=start - planned + last,
             done_receipt_ns=start - planned + done,
         )
+        limits_ms = limits_by_id[key]
         row["within_limits"] = all(
             row[f"{name}_ns"] <= limit * NS_PER_MS for name, limit in limits_ms.items()
         )
@@ -164,15 +179,58 @@ def verify(ledger, offsets_ms, parse, limits_ms):
         "client reservation limit exceeded",
     )
     window = retirement - origin
-    passes = sum(row.get("within_limits", False) for row in rows)
+    totals = _counts(rows)
     return {
         "window_ns": window,
-        "offered": len(rows),
         "peak_inflight": peak,
+        **totals,
+        "goodput_hz": totals["passes"] * 1e9 / window if window else 0.0,
+        "rows": rows,
+    }
+
+
+def _counts(rows):
+    return {
+        "offered": len(rows),
         "completed": sum(row["outcome"] == "complete" for row in rows),
         "failed": sum(row["outcome"] == "failed" for row in rows),
         "client_refused": sum(row["outcome"] == "client_refused" for row in rows),
-        "passes": passes,
-        "goodput_hz": passes * 1e9 / window if window else 0.0,
-        "rows": rows,
+        "passes": sum(row.get("within_limits", False) for row in rows),
     }
+
+
+def verify_by_class(ledger, offsets_ms, parse, class_by_id, limits_by_class):
+    """Verify one mixed schedule with explicit ID -> class -> limits_ms coverage.
+
+    Deadlines run from planned arrival. Only completed requests can miss them.
+    Class contributions use the entire run window, not isolated class rates.
+    """
+    require(
+        isinstance(class_by_id, dict)
+        and class_by_id.keys() == offsets_ms.keys()
+        and all(isinstance(c, str) and c.strip() for c in class_by_id.values())
+        and isinstance(limits_by_class, dict)
+        and set(class_by_id.values()) == limits_by_class.keys(),
+        "wrong workload class coverage",
+    )
+    for limits in limits_by_class.values():
+        _check_limits(limits)
+    limits_by_id = {key: limits_by_class[c] for key, c in class_by_id.items()}
+    report = _verify(ledger, offsets_ms, parse, limits_by_id)
+    groups = {c: [] for c in limits_by_class}
+    for row in report["rows"]:
+        row["workload_class"] = class_by_id[row["id"]]
+        groups[row["workload_class"]].append(row)
+
+    window = report["window_ns"]
+    report["by_class"] = {}
+    for name, rows in groups.items():
+        counts = _counts(rows)
+        counts["goodput_contribution_hz"] = (
+            counts["passes"] * 1e9 / window if window else 0.0
+        )
+        report["by_class"][name] = counts
+    for counts in [report, *report["by_class"].values()]:
+        counts["deadline_misses"] = counts["completed"] - counts["passes"]
+        counts["pass_fraction"] = counts["passes"] / counts["offered"]
+    return report

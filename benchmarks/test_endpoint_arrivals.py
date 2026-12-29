@@ -2,7 +2,7 @@ import threading
 import time
 import unittest
 
-from endpoint_arrivals import replay, verify
+from endpoint_arrivals import NS_PER_MS, replay, verify, verify_by_class
 
 LIMITS = {"first_content": 500, "last_content": 2000}
 
@@ -24,7 +24,9 @@ class Arrivals(unittest.TestCase):
         def send(key):
             calls.append(key)
             start = time.perf_counter_ns()
-            self.assertTrue(offered_all.wait(5), "arrival loop blocked on an active request")
+            self.assertTrue(
+                offered_all.wait(5), "arrival loop blocked on an active request"
+            )
             return {
                 "id": key,
                 "start_perf_ns": start,
@@ -73,6 +75,97 @@ class Arrivals(unittest.TestCase):
         ledger["arrivals"]["late"]["planned_ns"] += 1
         with self.assertRaisesRegex(ValueError, "offer clock"):
             verify(ledger, trace, clock, LIMITS)
+
+    def test_mixed_deadlines_and_all_offers_share_one_drain_window(self):
+        trace = {"a": 0, "b": 10, "c": 20, "d": 30, "e": 40}
+        classes = {
+            "e": "blocked",
+            "d": "blocked",
+            "c": "short",
+            "b": "long",
+            "a": "short",
+        }
+        limits = {
+            "short": {"first_content": 10, "last_content": 15},
+            "long": {"first_content": 20, "last_content": 30},
+            "blocked": LIMITS,
+        }
+        entries = {}
+        ledger = {
+            "origin_ns": 0,
+            "max_inflight": 3,
+            "max_queued": 0,
+            "arrivals": entries,
+        }
+        for key, offset in trace.items():
+            due = offset * NS_PER_MS
+            offer = due + (5 * NS_PER_MS if key in "bc" else 0)
+            entries[key] = {"planned_ns": due, "offered_ns": offer, "request": None}
+            if key == "e":
+                continue
+            start = offer + (5 * NS_PER_MS if key in "bc" else 0)
+            request = {
+                "id": key,
+                "start_perf_ns": start,
+                "retired_perf_ns": 1_000_000_000,
+            }
+            entries[key]["request"] = request
+            if key != "d":
+                request.update(
+                    retired_perf_ns=start + 25 * NS_PER_MS,
+                    clock={
+                        "first_content": 5 * NS_PER_MS,
+                        "last_content": 15 * NS_PER_MS,
+                        "done_receipt": 20 * NS_PER_MS,
+                    },
+                )
+        result = verify_by_class(ledger, trace, clock, classes, limits)
+        self.assertEqual(result["window_ns"], 1_000_000_000)
+        self.assertEqual(result["goodput_hz"], 2)
+        self.assertEqual(result["pass_fraction"], 2 / 5)
+        self.assertEqual(result["deadline_misses"], 1)  # c misses both, counted once
+        self.assertEqual(result["rows"][2]["last_content_ns"], 25 * NS_PER_MS)
+        self.assertEqual(result["rows"][4]["workload_class"], "blocked")
+        groups = result["by_class"]
+        self.assertEqual(groups["short"]["pass_fraction"], 0.5)
+        self.assertEqual(groups["long"]["goodput_contribution_hz"], 1)
+        self.assertNotIn("goodput_hz", groups["long"])
+        self.assertEqual(groups["blocked"]["failed"], 1)
+        self.assertEqual(groups["blocked"]["client_refused"], 1)
+        self.assertEqual(groups["blocked"]["deadline_misses"], 0)
+        for field in (
+            "offered",
+            "passes",
+            "completed",
+            "deadline_misses",
+            "failed",
+            "client_refused",
+        ):
+            self.assertEqual(result[field], sum(g[field] for g in groups.values()))
+        entries["d"]["request"]["id"] = "a"
+        with self.assertRaisesRegex(ValueError, "identity"):
+            verify_by_class(ledger, trace, clock, classes, limits)
+
+    def test_class_coverage_includes_refusals_and_unused_limits_are_rejected(self):
+        ledger = {
+            "origin_ns": 0,
+            "max_inflight": 1,
+            "max_queued": 0,
+            "arrivals": {"a": {"planned_ns": 0, "offered_ns": 1, "request": None}},
+        }
+        for classes, limits in (
+            ({}, {}),
+            ({"a": "x", "extra": "x"}, {"x": LIMITS}),
+            ({"a": " "}, {" ": LIMITS}),
+            ({"a": "x"}, {}),
+            ({"a": "x"}, {"x": LIMITS, "unused": LIMITS}),
+            ({"a": "x"}, {"x": dict(LIMITS, last_content=True)}),
+        ):
+            with (
+                self.subTest(classes=classes, limits=limits),
+                self.assertRaises(ValueError),
+            ):
+                verify_by_class(ledger, {"a": 0}, clock, classes, limits)
 
     def test_wrong_capacity_and_missing_attempt_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "attempt record"):
