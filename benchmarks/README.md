@@ -411,6 +411,11 @@ uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" candi
 uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" candidate --workload mixed --baseline control
 ```
 
+For the 64-client screen, append `--max-inflight 64` to all three commands.
+The client defaults to 32 in flight with no queue. Every ledger, including
+both sides of each `--repeat`, must match the selected cap. Keep the server
+at c32; the client flag does not change server concurrency.
+
 After 16 warmup pairs at 48 offers/s, each 16/32/48/64 offers/s phase
 alternates 64 fresh pairs in question-hash order within each prompt band:
 

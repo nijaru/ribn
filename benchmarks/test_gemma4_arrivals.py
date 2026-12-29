@@ -1,5 +1,6 @@
 import json
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from gemma4_arrivals import (
@@ -143,6 +144,62 @@ class MixedArrivals(unittest.TestCase):
         data["arrivals"]["r"]["planned_ns"] += 1
         with self.assertRaisesRegex(ValueError, "offer clock"):
             self.score(data)
+
+    def test_cli_rejects_unsupported_client_cap(self):
+        argv = ["gemma4_arrivals.py", "data", "tok", "run", "--baseline", "base"]
+        with (
+            patch("sys.argv", [*argv, "--max-inflight", "48"]),
+            patch("sys.stderr"),
+            self.assertRaises(SystemExit) as error,
+        ):
+            main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_cli_client_cap_binds_capture_and_every_comparison(self):
+        def run(directory, *options):
+            argv = [
+                "gemma4_arrivals.py",
+                "data",
+                "tok",
+                directory,
+                "--workload",
+                "mixed",
+            ]
+            with patch("sys.argv", [*argv, *options]):
+                main()
+
+        with (
+            TemporaryDirectory() as root,
+            patch("gemma4_arrivals.corpus", return_value=self.cases),
+            patch(
+                "gemma4_arrivals.schedules",
+                return_value=[("mixed-48", self.offsets, self.classes)],
+            ),
+            patch("gemma4_arrivals.replay") as replay,
+            patch("builtins.print") as output,
+        ):
+            wide = ("--max-inflight", "64")
+            narrow = f"{root}/default"
+            runs = [f"{root}/{i}" for i in range(4)]
+            replay.return_value = self.mixed()
+            run(narrow, "--capture-port", "8000")
+            self.assertEqual(replay.call_args.args[1], 32)
+            replay.return_value = self.mixed() | {"max_inflight": 64}
+            for path in runs:
+                run(path, "--capture-port", "8000", *wide)
+                self.assertEqual(replay.call_args.args[1], 64)
+            with self.assertRaisesRegex(ValueError, "wrong client cap"):
+                run(runs[0], "--baseline", runs[1])
+            run(runs[0], "--baseline", runs[1], "--repeat", *runs[2:], *wide)
+            self.assertEqual(json.loads(output.call_args.args[0])["max_inflight"], 64)
+            for i in range(4):
+                paths = runs.copy()
+                paths[i] = narrow
+                with (
+                    self.subTest(index=i),
+                    self.assertRaisesRegex(ValueError, "wrong client cap"),
+                ):
+                    run(paths[0], "--baseline", paths[1], "--repeat", *paths[2:], *wide)
 
     def test_cli_reaudits_both_ledgers_and_scores_missing_by_class(self):
         candidate = self.mixed()

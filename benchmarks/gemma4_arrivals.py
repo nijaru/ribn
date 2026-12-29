@@ -19,6 +19,7 @@ from endpoint_overload import capture, classify
 from gemma4_decode_quality import DATASET_SHA256, answer_score
 
 # Disjoint paragraphs, including warmup. No selection on answer or engine output.
+DEFAULT_MAX_INFLIGHT = 32
 PHASES = [("warm", 48, 128)] + [(str(hz), hz, 480) for hz in (16, 32, 48, 64)]
 LIMITS_MS = {"first_content": 500, "last_content": 1000}
 ITL_NS = 50 * NS_PER_MS
@@ -121,9 +122,10 @@ def p95_ms(values):
     return ordered[ceil(0.95 * len(ordered)) - 1] / 1e6 if ordered else None
 
 
-def audit(ledger, offsets, cases, classes=None):
+def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFLIGHT):
     require(
-        ledger["max_inflight"] == 32 and ledger["max_queued"] == 0, "wrong client cap"
+        ledger["max_inflight"] == max_inflight and ledger["max_queued"] == 0,
+        "wrong client cap",
     )
     answers = {}
     visible_gaps = {}
@@ -154,6 +156,7 @@ def audit(ledger, offsets, cases, classes=None):
     else:
         limits = {label: DEADLINES[label] for label in dict.fromkeys(classes.values())}
         report = verify_by_class(ledger, offsets, parse, classes, limits)
+    report["max_inflight"] = max_inflight
     rows = report.pop("rows")
     window = report["window_ns"]
     summarize(report, rows, answers, visible_gaps, window, "goodput_hz")
@@ -321,6 +324,13 @@ def main():
         default="standard",
         help="original sweep, interleaved QA, or one isolated half of that sweep",
     )
+    parser.add_argument(
+        "--max-inflight",
+        type=int,
+        choices=(32, 64),
+        default=DEFAULT_MAX_INFLIGHT,
+        help="client request cap for capture and audit (default: %(default)s), independent of server concurrency",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--capture-port", type=int)
     mode.add_argument("--baseline", type=Path)
@@ -361,12 +371,13 @@ def run_phase(args, cases, name, offsets, classes):
                 offsets,
                 cases,
                 None if args.workload == "standard" else classes,
+                max_inflight=args.max_inflight,
             )
 
     if args.capture_port:
         ledger = replay(
             offsets,
-            32,
+            args.max_inflight,
             lambda k: capture(args.capture_port, k, payload(cases[k][0], classes[k])),
         )
         with gzip.open(path, "xt", compresslevel=1) as out:
