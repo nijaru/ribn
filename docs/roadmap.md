@@ -20,9 +20,15 @@ Advance these tracks in parallel. Replace existing boundaries when they
 prevent a better implementation. Keep the shared Rust owner, numerical
 controls and safe retirement as constraints, not the current step API.
 
-1. **Measure competitive capacity.** Extend the [open-loop ledger](../benchmarks/endpoint_arrivals.py)
-   beyond its [per-class deadline scoring](../benchmarks/README.md#mixed-planned-arrival-scoring)
-   to run heterogeneous prompt and output budgets. Compare
+1. **Improve execution across requests.** Use [host scheduler scaling](../benchmarks/README.md#host-scheduler-scaling)
+   to isolate planning and settlement. Trace runnable host gaps and
+   scheduled versus physically batched rows on a multi-request backend.
+   Compare persistent workspace, packed mixed execution and bounded
+   host/device overlap independently. Preserve stable sequence ownership
+   across batch reorder, cancellation and failed submission. Promote by
+   quality-qualified goodput and active-stream tails, not batch size.
+2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
+   with heterogeneous prompts and output budgets. Compare
    isolated classes with the same population interleaved. Freeze quality,
    visible latency, stall and failure objectives before running. Start with
    a fresh Gemma BF16 vs vLLM sweep through overload, cross-check SGLang
@@ -30,19 +36,13 @@ controls and safe retirement as constraints, not the current step API.
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
    missed quality and completion deadlines; it is not a current baseline.
-2. **Operate under pressure.** [Permit occupancy and rejection causes](serving.md)
+3. **Operate under pressure.** [Permit occupancy and rejection causes](serving.md)
    are exposed. Next reconcile terminal outcomes and measure queue, preparation,
    execution and delivery distributions. Distinguish sampled tokens from
    visible text. Exercise slow consumers, full command and connection
    queues, execution-owner failure and shutdown deadlines. Require probe
    availability, bounded recovery and explicit failure when physical drain
    cannot be proved. Never release state merely because a timer expired.
-3. **Improve execution across requests.** Trace runnable host gaps and
-   scheduled versus physically batched rows on a multi-request backend.
-   Compare persistent workspace, packed mixed execution and bounded
-   host/device overlap independently. Preserve stable sequence ownership
-   across batch reorder, cancellation and failed submission. Promote by
-   quality-qualified goodput and active-stream tails, not batch size.
 4. **Make continuation reusable.** Test repeated, branching and unrelated
    histories across paged and hybrid runners. Charge retained bytes,
    restore work and scratch. Require cold-equivalent results under eviction

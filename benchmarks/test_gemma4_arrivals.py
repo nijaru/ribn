@@ -1,10 +1,19 @@
 import json
 import unittest
+from unittest.mock import patch
 
-from gemma4_arrivals import Answer, audit, compare, compare_repeats, payload
+from gemma4_arrivals import (
+    Answer,
+    audit,
+    compare,
+    compare_repeats,
+    main,
+    payload,
+    schedules,
+)
 
 
-def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0):
+def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0, prompt_tokens=4):
     def frame(at, value):
         return {
             "perf_ns": dispatch_ns + at,
@@ -18,9 +27,9 @@ def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0):
         }
         if finish:
             event["usage"] = {
-                "prompt_tokens": 4,
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": tokens,
-                "total_tokens": 4 + tokens,
+                "total_tokens": prompt_tokens + tokens,
             }
         return frame(at, json.dumps(event))
 
@@ -50,6 +59,120 @@ def ledger(tokens=3, gap_ns=100_000_000, dispatch_ns=0):
             "r": {"planned_ns": 0, "offered_ns": 0, "request": None},
         },
     }
+
+
+class MixedArrivals(unittest.TestCase):
+    def setUp(self):
+        self.cases = {
+            "q": ("prompt", 4, [{"text": "yes"}]),
+            "r": ("long", 300, [{"text": "yes"}]),
+        }
+        self.offsets = {"q": 0, "r": 20}
+        self.classes = {"q": "short", "r": "long"}
+
+    def mixed(self, tokens=3):
+        data = ledger(tokens=tokens)
+        rows = data["arrivals"]
+        rows["q"]["request"]["payload"] = payload("prompt", "short")
+        raw = ledger(dispatch_ns=20_000_000, prompt_tokens=300)["arrivals"]["q"][
+            "request"
+        ]
+        raw.update(id="r", payload=payload("long", "long"))
+        rows["r"].update(planned_ns=20_000_000, offered_ns=20_000_000, request=raw)
+        return data
+
+    def score(self, data):
+        return audit(data, self.offsets, self.cases, self.classes)[0]
+
+    def test_same_population_and_relative_offsets_in_isolation(self):
+        cases = {f"{n}-{i}": ("", n, []) for i in range(272) for n in (192, 257)}
+        mixed = list(schedules(cases, "mixed"))
+        self.assertEqual(len(mixed), 5)
+        self.assertEqual([k for _, offsets, _ in mixed for k in offsets], list(cases))
+        for label in ("short", "long"):
+            for (_, offsets, classes), (_, isolated, labels) in zip(
+                mixed, schedules(cases, label), strict=True
+            ):
+                times = {k: t for k, t in offsets.items() if classes[k] == label}
+                start = next(iter(times.values()))
+                self.assertEqual(isolated, {k: t - start for k, t in times.items()})
+                self.assertEqual(set(labels.values()), {label})
+        cases.pop("257-0")
+        with self.assertRaisesRegex(ValueError, "strata"):
+            list(schedules(cases, "mixed"))
+
+    def test_joint_passes_use_class_deadlines_and_whole_window(self):
+        data = self.mixed()
+        report = self.score(data)
+        short, long = (report["by_class"][c] for c in ("short", "long"))
+        self.assertEqual(short["ttft_misses"], 1)
+        self.assertEqual(short["pass_fraction"], 0)
+        self.assertEqual(long["passes"], 1)
+        self.assertEqual(report["pass_fraction"], 0.5)
+        self.assertAlmostEqual(long["goodput_contribution_hz"], 1 / 1.1)
+        data["arrivals"]["r"]["request"] = None
+        self.assertEqual(self.score(data)["by_class"]["long"]["client_refused"], 1)
+        data = self.mixed()
+        data["arrivals"]["r"]["request"]["responses"][0]["perf_ns"] -= 1
+        report = self.score(data)
+        self.assertEqual(report["deadline_passes"], 1)
+        self.assertEqual(report["by_class"]["long"]["itl_misses"], 1)
+        self.assertEqual(report["goodput_hz"], 0)
+
+    def test_visible_stall_hidden_by_mean_itl(self):
+        data = self.mixed()
+        raw = data["arrivals"]["r"]["request"]
+        usage = json.loads(raw["responses"][-2]["packets"][0]["value"])
+        usage["usage"].update(completion_tokens=4, total_tokens=304)
+        raw["responses"][-2]["packets"][0]["value"] = json.dumps(usage)
+        raw["responses"][0]["perf_ns"] -= 1  # 100 ms + 1 ns between visible chunks
+        long = self.score(data)["by_class"]["long"]
+        self.assertEqual(long["deadline_passes"], 1)
+        self.assertEqual(long["itl_misses"], 0)
+        self.assertEqual(long["visible_gap_misses"], 1)
+        self.assertEqual(long["passes"], 0)
+
+    def test_reaudit_binds_caps_usage_and_planned_clock(self):
+        data = self.mixed()
+        data["arrivals"]["q"]["request"]["payload"]["max_tokens"] = 64
+        with self.assertRaisesRegex(ValueError, "wrong request"):
+            self.score(data)
+        with self.assertRaisesRegex(ValueError, "exceeded requested cap"):
+            self.score(self.mixed(tokens=17))
+        data = self.mixed()
+        data["arrivals"]["r"]["planned_ns"] += 1
+        with self.assertRaisesRegex(ValueError, "offer clock"):
+            self.score(data)
+
+    def test_cli_reaudits_both_ledgers_and_scores_missing_by_class(self):
+        candidate = self.mixed()
+        candidate["arrivals"]["q"]["request"] = None
+        argv = [
+            "gemma4_arrivals.py",
+            "data",
+            "tokenizer",
+            "run",
+            "--workload",
+            "mixed",
+            "--baseline",
+            "base",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("gemma4_arrivals.corpus", return_value=self.cases),
+            patch(
+                "gemma4_arrivals.schedules",
+                return_value=[("mixed-48", self.offsets, self.classes)],
+            ),
+            patch("gzip.open"),
+            patch("json.load", side_effect=[candidate, self.mixed()]),
+            patch("builtins.print") as output,
+        ):
+            main()
+        report = json.loads(output.call_args.args[0])
+        self.assertFalse(report["quality_sample_pass"])
+        self.assertEqual(report["by_class"]["short"]["baseline_only"], ["q"])
+        self.assertTrue(report["by_class"]["long"]["quality_sample_pass"])
 
 
 class GemmaArrivals(unittest.TestCase):

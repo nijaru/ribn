@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tokenizers==0.23.3"]
+# ///
 """Matched finite Gemma QA offers; audit raw streams independently of collection."""
 
 import argparse
@@ -9,7 +13,7 @@ from fractions import Fraction
 from math import ceil
 from pathlib import Path
 
-from endpoint_arrivals import NS_PER_MS, replay, verify
+from endpoint_arrivals import NS_PER_MS, replay, verify, verify_by_class
 from endpoint_config import require
 from endpoint_overload import capture, classify
 from gemma4_decode_quality import DATASET_SHA256, answer_score
@@ -18,7 +22,49 @@ from gemma4_decode_quality import DATASET_SHA256, answer_score
 PHASES = [("warm", 48, 128)] + [(str(hz), hz, 480) for hz in (16, 32, 48, 64)]
 LIMITS_MS = {"first_content": 500, "last_content": 1000}
 ITL_NS = 50 * NS_PER_MS
-POLICY = {"model": {"id": "gemma"}, "workload": {"output_tokens_mean": 64}}
+MAX_GAP_NS = 100 * NS_PER_MS
+OUTPUT_CAP = {"standard": 64, "short": 16, "long": 64}
+DEADLINES = {
+    "standard": LIMITS_MS,
+    "short": {"first_content": 250, "last_content": 750},
+    "long": LIMITS_MS,
+}
+
+
+def schedules(cases, workload):
+    if workload == "standard":
+        require(
+            len(cases) >= sum(p[2] for p in PHASES), "insufficient eligible paragraphs"
+        )
+        keys = iter(cases)
+        for name, rate, size in PHASES:
+            offsets = {next(keys): round(i * 1000 / rate) for i in range(size)}
+            yield name, offsets, dict.fromkeys(offsets, "standard")
+        return
+
+    # Keep hash order within each stratum; select before filtering for isolation.
+    short = [k for k, (_, n, _) in cases.items() if n <= 192]
+    long = [k for k, (_, n, _) in cases.items() if 256 < n <= 960]
+    phases = [("warm", 48, 16)] + [(str(hz), hz, 64) for hz in (16, 32, 48, 64)]
+    require(
+        min(len(short), len(long)) >= sum(size for _, _, size in phases),
+        "insufficient mixed prompt strata",
+    )
+    offers = (
+        offer for a, b in zip(short, long) for offer in ((a, "short"), (b, "long"))
+    )
+    for name, rate, size in phases:
+        offsets, classes = {}, {}
+        for i in range(2 * size):
+            key, label = next(offers)
+            if workload not in ("mixed", label):
+                continue
+            due = round(i * 1000 / rate)
+            if not offsets:
+                origin = due
+            offsets[key] = due - origin
+            classes[key] = label
+        yield f"{workload}-{name}", offsets, classes
 
 
 @dataclass(frozen=True)
@@ -56,19 +102,16 @@ def corpus(dataset, tokenizer):
         n = len(encoder.encode(prompt, add_special_tokens=False).ids)
         if n <= 960:
             result[q["id"]] = (prompt, n, q["answers"])
-    require(
-        len(result) >= sum(p[2] for p in PHASES), "insufficient eligible paragraphs"
-    )
     return result
 
 
-def payload(prompt):
+def payload(prompt, label="standard"):
     return {
-        "model": POLICY["model"]["id"],
+        "model": "gemma",
         "prompt": prompt,
         "stream": True,
         "temperature": 0,
-        "max_tokens": POLICY["workload"]["output_tokens_mean"],
+        "max_tokens": OUTPUT_CAP[label],
         "stream_options": {"include_usage": True},
     }
 
@@ -78,17 +121,24 @@ def p95_ms(values):
     return ordered[ceil(0.95 * len(ordered)) - 1] / 1e6 if ordered else None
 
 
-def audit(ledger, offsets, cases):
+def audit(ledger, offsets, cases, classes=None):
     require(
         ledger["max_inflight"] == 32 and ledger["max_queued"] == 0, "wrong client cap"
     )
     answers = {}
+    visible_gaps = {}
 
     def parse(raw):
         key = raw["id"]
         prompt, n, aliases = cases[key]
-        require(raw["payload"] == payload(prompt), "wrong request")
-        reply = classify(raw, POLICY, {})
+        label = classes[key] if classes is not None else "standard"
+        expected = payload(prompt, label)
+        require(raw["payload"] == expected, "wrong request")
+        policy = {
+            "model": {"id": expected["model"]},
+            "workload": {"output_tokens_mean": expected["max_tokens"]},
+        }
+        reply = classify(raw, policy, {})
         if reply["outcome"] != "complete":
             return None
         signature = reply["signature"]
@@ -96,39 +146,64 @@ def audit(ledger, offsets, cases):
         require(usage["prompt_tokens"] == n, f"prompt count mismatch: {key}")
         em, f1 = answer_score(signature["text"], aliases)
         answers[key] = Answer(em, f1, usage["completion_tokens"], signature["text"])
+        visible_gaps[key] = max(reply["inter_content_ns"], default=0)
         return reply["clock_ns"]
 
-    report = verify(ledger, offsets, parse, LIMITS_MS)
+    if classes is None:
+        report = verify(ledger, offsets, parse, LIMITS_MS)
+    else:
+        limits = {label: DEADLINES[label] for label in dict.fromkeys(classes.values())}
+        report = verify_by_class(ledger, offsets, parse, classes, limits)
+    rows = report.pop("rows")
+    window = report["window_ns"]
+    summarize(report, rows, answers, visible_gaps, window, "goodput_hz")
+    for label, counts in report.get("by_class", {}).items():
+        group = [r for r in rows if r["workload_class"] == label]
+        summarize(
+            counts, group, answers, visible_gaps, window, "goodput_contribution_hz"
+        )
+        counts.update(max_tokens=OUTPUT_CAP[label], limits_ms=DEADLINES[label])
+    return report, answers
+
+
+def summarize(report, rows, answers, visible_gaps, window, rate_key):
+    def missed(row, clock):
+        limits = DEADLINES[row.get("workload_class", "standard")]
+        return row[f"{clock}_ns"] > limits[clock] * NS_PER_MS
+
+    mixed_policy = "deadline_misses" in report
     good = 0
     itls = []
-    rows = report.pop("rows")
     completed = [row for row in rows if row["outcome"] == "complete"]
     for row in completed:
         tokens = answers[row["id"]].tokens
         span = row["last_content_ns"] - row["first_content_ns"]
         if tokens > 1:
             itls.append(span / (tokens - 1))
-            good += row["within_limits"] and span <= ITL_NS * (tokens - 1)
+            good += (
+                row["within_limits"]
+                and span <= ITL_NS * (tokens - 1)
+                and (not mixed_policy or visible_gaps[row["id"]] <= MAX_GAP_NS)
+            )
     # Replace the two-clock counters, not the full offer-to-retirement window.
+    if mixed_policy:
+        gaps = [visible_gaps[r["id"]] for r in completed]
+        report["visible_gap_misses"] = sum(g > MAX_GAP_NS for g in gaps)
+        report["p95_max_visible_gap_ms"] = p95_ms(gaps)
+        report["deadline_passes"] = report["passes"]
+        report["pass_fraction"] = good / report["offered"]
+    report[rate_key] = good * 1e9 / window if window else 0.0
     report.update(
         passes=good,
-        goodput_hz=good * 1e9 / report["window_ns"] if good else 0.0,
         p95_offer_lag_ms=p95_ms(r["offer_lag_ns"] for r in rows),
         p95_ttft_ms=p95_ms(r["first_content_ns"] for r in completed),
-        ttft_misses=sum(
-            r["first_content_ns"] > LIMITS_MS["first_content"] * NS_PER_MS
-            for r in completed
-        ),
-        last_content_misses=sum(
-            r["last_content_ns"] > LIMITS_MS["last_content"] * NS_PER_MS
-            for r in completed
-        ),
+        ttft_misses=sum(missed(r, "first_content") for r in completed),
+        last_content_misses=sum(missed(r, "last_content") for r in completed),
         itl_misses=sum(itl > ITL_NS for itl in itls),
-        completion_tokens=sum(answer.tokens for answer in answers.values()),
+        completion_tokens=sum(answers[r["id"]].tokens for r in completed),
         p95_itl_ms=p95_ms(itls),
-        undefined_itl=len(answers) - len(itls),
+        undefined_itl=len(completed) - len(itls),
     )
-    return report, answers
 
 
 def compare(baseline, candidate, offered):
@@ -225,11 +300,27 @@ def compare_repeats(pairs, offsets):
     }
 
 
+def quality(pairs, offsets):
+    def subset(run):
+        return {k: run[k] for k in offsets if k in run}
+
+    selected = [(subset(a), subset(b)) for a, b in pairs]
+    if len(selected) == 1:
+        return compare(*selected[0], len(offsets))
+    return compare_repeats(selected, offsets)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument(
+        "--workload",
+        choices=("standard", "mixed", "short", "long"),
+        default="standard",
+        help="original sweep, interleaved QA, or one isolated half of that sweep",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--capture-port", type=int)
     mode.add_argument("--baseline", type=Path)
@@ -251,39 +342,46 @@ def main():
         if len({p.resolve() for p in paths}) != len(paths):
             parser.error("each repeat needs distinct run directories")
     cases = corpus(args.dataset, args.tokenizer)
-    keys = iter(cases)
+    plan = list(schedules(cases, args.workload))
     if args.capture_port is not None:
         require(1 <= args.capture_port <= 65535, "invalid port")
         args.directory.mkdir()
-    for name, rate, size in PHASES:
-        offsets = {next(keys): round(i * 1000 / rate) for i in range(size)}
-        path = args.directory / f"{name}.json.gz"
-        if args.capture_port:
-            ledger = replay(
-                offsets,
-                32,
-                lambda k: capture(args.capture_port, k, payload(cases[k][0])),
-            )
-            with gzip.open(path, "xt", compresslevel=1) as out:
-                json.dump(ledger, out)
-        with gzip.open(path) as source:
-            report, answers = audit(json.load(source), offsets, cases)
-        if args.baseline:
-            with gzip.open(args.baseline / path.name) as source:
-                baseline_report, baseline = audit(json.load(source), offsets, cases)
-            report["baseline"] = baseline_report
-            if args.repeat:
-                pairs = [(baseline, answers)]
-                for control, candidate in args.repeat:
-                    with gzip.open(control / path.name) as source:
-                        _, a = audit(json.load(source), offsets, cases)
-                    with gzip.open(candidate / path.name) as source:
-                        _, b = audit(json.load(source), offsets, cases)
-                    pairs.append((a, b))
-                report.update(compare_repeats(pairs, offsets))
-            else:
-                report.update(compare(baseline, answers, size))
+    for name, offsets, classes in plan:
+        report = run_phase(args, cases, name, offsets, classes)
         print(json.dumps({"phase": name, **report}), flush=True)
+
+
+def run_phase(args, cases, name, offsets, classes):
+    path = args.directory / f"{name}.json.gz"
+
+    def load(directory):
+        with gzip.open(directory / path.name) as source:
+            return audit(
+                json.load(source),
+                offsets,
+                cases,
+                None if args.workload == "standard" else classes,
+            )
+
+    if args.capture_port:
+        ledger = replay(
+            offsets,
+            32,
+            lambda k: capture(args.capture_port, k, payload(cases[k][0], classes[k])),
+        )
+        with gzip.open(path, "xt", compresslevel=1) as out:
+            json.dump(ledger, out)
+    report, answers = load(args.directory)
+    if args.baseline:
+        report["baseline"], baseline = load(args.baseline)
+        pairs = [(baseline, answers)]
+        for control, candidate in args.repeat or []:
+            pairs.append((load(control)[1], load(candidate)[1]))
+        report.update(quality(pairs, offsets))
+        for label, counts in report.get("by_class", {}).items():
+            group = {k: t for k, t in offsets.items() if classes[k] == label}
+            counts.update(quality(pairs, group))
+    return report
 
 
 if __name__ == "__main__":

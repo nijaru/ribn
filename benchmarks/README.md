@@ -96,6 +96,19 @@ acceptance, MoE routing or output quality; use content-real cases for those comp
 The [target design's research basis](../docs/inference-engine-design.md#research-basis)
 records the primary sources and their scope.
 
+### Host scheduler scaling
+
+```sh
+cargo test --locked --release -p ribn-core --test core_invariants host_dispatch -- --ignored --nocapture
+```
+
+Compare identical release builds on an idle host. Each case reports the median
+of nine runs of 256 decode steps after untimed prompt settlement. Requests
+have distinct namespaces; batch sizes 1, 16 and 128 exercise 16- and
+2,048-token histories. Timing includes planning, synthetic one-token
+receipts, completion and disposal. It excludes the model, GPU, adapters
+and request teardown. Do not interpret it as serving throughput.
+
 ## Qualification evidence
 
 Raw qualification artifacts on each host live in the canonical checkout under
@@ -385,6 +398,36 @@ through final retirement, not its isolated service rate. Report per-class
 pass fractions alongside aggregate goodput. These two deadlines alone do
 not qualify quality, stream stalls or sustainable capacity. Keep this
 planned clock distinct from AIPerf's issued-request clocks.
+
+### Gemma QA mixed sweep
+
+Use the script’s pinned `tokenizers==0.23.3`, SQuAD v1.1 dev file and Gemma 4
+E4B tokenizer. Capture once per running `gemma` endpoint in a fresh directory,
+then compare offline (one JSON report per phase):
+
+```sh
+uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" control --workload mixed --capture-port 8000
+uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" candidate --workload mixed --capture-port 8001
+uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" candidate --workload mixed --baseline control
+```
+
+After 16 warmup pairs at 48 offers/s, each 16/32/48/64 offers/s phase
+alternates 64 fresh pairs in question-hash order within each prompt band:
+
+| Class | Prompt tokens | Output cap | First / last content (ms) |
+| --- | ---: | ---: | ---: |
+| short | ≤192 | 16 | 250 / 750 |
+| long | 257–960 | 64 | 500 / 1000 |
+
+Use `--workload short` or `long` in separate directories to isolate the same
+IDs at half the phase rate, preserving relative offsets. Omit `--workload`
+for the original sweep. `deadline_passes` counts both content deadlines;
+`passes` and goodput also require defined mean ITL ≤50 ms and, for these
+new workloads, no gap over 100 ms between nonempty text events. A single
+visible event has no intervening gap. Compare paired
+EM/F1 and missing answers overall and under `by_class`; `--repeat CONTROL
+CANDIDATE` adds a matched pair. Caps do not guarantee output lengths, and
+these finite phases do not establish sustained capacity or bound every stall.
 
 ## Audited endpoint runner
 
