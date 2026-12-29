@@ -13,12 +13,17 @@ TASK = "Write every integer from 1 through 200 in order, separated by commas."
 CHECK = "Reply with just the number 7."
 
 
-def request(port, engine, text, limit, trace=False):
+def request(port, engine, text, limit, trace=False, *, system_date=None):
     # NInfer inserts the local date. Supply the equivalent system paragraph
     # to Ribn, whose renderer otherwise has no clock.
     messages = []
     if engine == "ribn":
-        messages.append({"role": "system", "content": f"Current date: {date.today()}."})
+        messages.append(
+            {
+                "role": "system",
+                "content": f"Current date: {system_date or date.today()}.",
+            }
+        )
     messages.append({"role": "user", "content": text})
     body = {
         "model": "glimmer",
