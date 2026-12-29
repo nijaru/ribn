@@ -3,8 +3,8 @@
 //! Mirrors `MetalGpuOps` in `ribn-metal`: ops never launch kernels or synchronize. Each op
 //! resolves its operands to `(device_ptr, byte_offset)` pairs, stages its `#[repr(C)]` metadata
 //! (plus host-built index arrays) into a shared host meta buffer, and appends a
-//! [`PendingLaunch`]. [`CudaGpuOps::sync_scratch`] copies scratch + meta to the device once per
-//! step and [`CudaGpuOps::drain_pending`] launches every pending kernel on the stream and
+//! [`PendingLaunch`]. `sync_scratch` copies scratch + meta to the device once per
+//! step and `drain_pending` launches every pending kernel on the stream and
 //! synchronizes.
 //!
 //! The module compiles on every host so [`CudaGpuOps`] always exists, but construction only
@@ -365,27 +365,13 @@ struct SampleMeta {
 // Deferred launches
 // ---------------------------------------------------------------------------
 
-/// One owned kernel argument, stored in declaration order for a [`PendingLaunch`].
-///
-/// Every kernel in `kernels/kernels.cu` currently takes only device pointers, so ops only
-/// construct [`LaunchArg::Ptr`]; the scalar variants keep the launch encoding complete for
-/// kernels that grow scalar parameters (all `kernels.cu` signatures pass metadata by pointer).
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub enum LaunchArg {
-    /// A device pointer (already base + byte offset applied).
-    Ptr(u64),
-    /// A `u32` scalar argument.
-    U32(u32),
-    /// An `i32` scalar argument.
-    I32(i32),
-    /// An `f32` scalar argument.
-    F32(f32),
-}
+// The cubin ABI passes every scalar via device metadata. Store its pointer
+// arguments inline in the same space as the larger vendor launch variants.
+const MAX_KERNEL_ARGS: usize = 12;
 
-/// One encoded kernel launch: function handle, grid/block, and owned arguments in declaration
-/// order. The function handle is only present on Linux + `cuda` builds (where launches can
-/// actually be constructed); elsewhere [`CudaGpuOps::new`] fails before any launch is pushed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+struct KernelPtr(u64);
+
 #[allow(dead_code)]
 /// What a [`PendingLaunch`] executes at drain time: a cubin kernel, or a
 /// cuBLAS GEMM (vendor kernel qualified faster than the hand batched-GEMV
@@ -393,7 +379,10 @@ pub enum LaunchArg {
 /// the WMMA GEMM for prefill rows > 64 at 2.3-4.4x on the 4090).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LaunchKind {
-    Kernel,
+    Kernel {
+        args: [KernelPtr; MAX_KERNEL_ARGS],
+        count: usize,
+    },
     BlasGemm {
         x: (u64, u64),
         w: (u64, u64),
@@ -451,7 +440,6 @@ pub struct PendingLaunch {
     name: &'static str,
     grid: (u32, u32, u32),
     block: (u32, u32, u32),
-    args: Vec<LaunchArg>,
     kind: LaunchKind,
 }
 
@@ -555,8 +543,8 @@ fn grid1d(total: usize) -> (u32, u32, u32) {
 }
 
 /// Wrap a resolved `(base_ptr, byte_offset)` pair as a pointer launch argument.
-fn ptr_arg(pair: (u64, u64)) -> LaunchArg {
-    LaunchArg::Ptr(pair.0.saturating_add(pair.1))
+fn ptr_arg(pair: (u64, u64)) -> KernelPtr {
+    KernelPtr(pair.0.saturating_add(pair.1))
 }
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -593,7 +581,7 @@ fn unavailable() -> RibnError {
 ///
 /// Ops encode only: metadata is staged into `meta_host`, operands resolve to
 /// `(device_ptr, byte_offset)` pairs, and each launch appends a [`PendingLaunch`]. The runner
-/// calls [`Self::sync_scratch`] once per step, then [`Self::drain_pending`] submits every
+/// calls `sync_scratch` once per step, then `drain_pending` submits every
 /// pending launch and synchronizes the stream.
 #[allow(dead_code)]
 pub struct CudaGpuOps {
@@ -627,6 +615,7 @@ pub struct CudaGpuOps {
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     meta_dev: CudaSlice<u8>,
     pending: Vec<PendingLaunch>,
+    active_step: Option<u64>,
     /// Captured CUDA graphs keyed by launch-sequence signature; exec handles are
     /// stored as `usize` (raw `CUgraphExec` pointers) and destroyed in `Drop`
     /// (or at eviction time once the cache exceeds `MAX_CACHED_GRAPHS`).
@@ -730,6 +719,12 @@ struct Fp8Weight {
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 impl Drop for CudaGpuOps {
     fn drop(&mut self) {
+        // A failed launch can leave an earlier prefix in flight. Attempt
+        // retirement before tearing down vendor handles; never report a
+        // successful step or permit reuse on this path.
+        if self.active_step.is_some() {
+            let _ = self.stream.synchronize();
+        }
         if self.graphs.is_empty()
             && self.timing_events.is_empty()
             && self.cublas.is_none()
@@ -832,7 +827,7 @@ impl CudaGpuOps {
                 kernel,
                 (dim1(out_features), 1, 1),
                 (32, 1, 1),
-                vec![
+                [
                     ptr_arg((
                         x_pair.0,
                         x_pair.1 + start as u64 * in_features as u64 * x_elem,
@@ -965,6 +960,7 @@ impl CudaGpuOps {
                 meta_dev,
                 blas_x_bf16,
                 pending: Vec::new(),
+                active_step: None,
                 graphs: HashMap::new(),
                 graph_order: VecDeque::new(),
                 graphs_disabled: std::env::var_os("RIBN_NO_CUDA_GRAPHS").is_some(),
@@ -1280,28 +1276,28 @@ impl CudaGpuOps {
         not(all(feature = "cuda", target_os = "linux")),
         allow(clippy::unused_self)
     )]
-    fn meta_ptr_arg(&self, off: u64) -> LaunchArg {
+    fn meta_ptr_arg(&self, off: u64) -> KernelPtr {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            LaunchArg::Ptr(device_ptr_of(&self.meta_dev, &self.stream).saturating_add(off))
+            KernelPtr(device_ptr_of(&self.meta_dev, &self.stream).saturating_add(off))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             // Unreachable in practice: no instance can be constructed off Linux + `cuda`.
-            LaunchArg::Ptr(off)
+            KernelPtr(off)
         }
     }
 
     /// Base device pointer of the persistent split-K partials buffer, plus `extra` bytes.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn sdpa_partials_ptr_arg(&self, extra: u64) -> LaunchArg {
-        LaunchArg::Ptr(device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra))
+    fn sdpa_partials_ptr_arg(&self, extra: u64) -> KernelPtr {
+        KernelPtr(device_ptr_of(&self.sdpa_partials, &self.stream).saturating_add(extra))
     }
 
     /// Base device pointer of the persistent split-argmax partials buffer.
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    fn argmax_partials_ptr_arg(&self) -> LaunchArg {
-        LaunchArg::Ptr(device_ptr_of(&self.argmax_partials, &self.stream))
+    fn argmax_partials_ptr_arg(&self) -> KernelPtr {
+        KernelPtr(device_ptr_of(&self.argmax_partials, &self.stream))
     }
 
     /// Device pointer argument for the base of the unified KV/state arena.
@@ -1309,14 +1305,14 @@ impl CudaGpuOps {
         not(all(feature = "cuda", target_os = "linux")),
         allow(clippy::unused_self)
     )]
-    fn kv_ptr_arg(&self) -> LaunchArg {
+    fn kv_ptr_arg(&self) -> KernelPtr {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
-            LaunchArg::Ptr(device_ptr_of(&self.kv_dev, &self.stream))
+            KernelPtr(device_ptr_of(&self.kv_dev, &self.stream))
         }
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
-            LaunchArg::Ptr(0)
+            KernelPtr(0)
         }
     }
 
@@ -1461,13 +1457,18 @@ impl CudaGpuOps {
         not(all(feature = "cuda", target_os = "linux")),
         allow(clippy::unnecessary_wraps)
     )]
-    fn push(
+    fn push<const N: usize>(
         &mut self,
         name: &'static str,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
-        args: Vec<LaunchArg>,
+        args: [KernelPtr; N],
     ) -> Result<()> {
+        const {
+            assert!(N <= MAX_KERNEL_ARGS);
+        }
+        let mut slots = [KernelPtr::default(); MAX_KERNEL_ARGS];
+        slots[..N].copy_from_slice(&args);
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let function = self
             .functions
@@ -1480,19 +1481,39 @@ impl CudaGpuOps {
             name,
             grid,
             block,
-            args,
-            kind: LaunchKind::Kernel,
+            kind: LaunchKind::Kernel {
+                args: slots,
+                count: N,
+            },
         });
         Ok(())
     }
 
     // -- step lifecycle ----------------------------------------------------
 
-    /// Reset the host scratch bump pointer, the meta staging buffer, and the launch list.
-    pub fn begin_step(&mut self) {
+    // Only the runner may open and settle a step. Leave it open on any
+    // failure, including failed encoding after queuing FP8 initialization.
+    pub(crate) fn begin_step(&mut self, step_id: u64) -> Result<()> {
+        if let Some(previous) = self.active_step {
+            return Err(RibnError::Execution(format!(
+                "CUDA runner has an unsettled step {previous}"
+            )));
+        }
+        self.active_step = Some(step_id);
         self.scratch.reset();
         self.meta_host.clear();
         self.pending.clear();
+        Ok(())
+    }
+
+    pub(crate) fn finish_step(&mut self) {
+        self.active_step = None;
+    }
+
+    /// Peak scratch usage across steps, in bytes.
+    #[must_use]
+    pub fn scratch_high_water_mark(&self) -> usize {
+        self.scratch.high_water_mark()
     }
 
     /// Number of captured CUDA graphs currently cached (0 when graphing is disabled
@@ -1528,7 +1549,8 @@ impl CudaGpuOps {
     ///
     /// # Errors
     /// Propagates scratch range and device copy failures.
-    pub fn sync_scratch(&mut self) -> Result<()> {
+    pub(crate) fn sync_scratch(&mut self) -> Result<()> {
+        debug_assert!(self.active_step.is_some());
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             use cudarc::driver::sys;
@@ -1587,79 +1609,12 @@ impl CudaGpuOps {
         pending.len().hash(&mut hasher);
         for launch in pending {
             launch.name.hash(&mut hasher);
-            match &launch.kind {
-                LaunchKind::Kernel => 0u8.hash(&mut hasher),
-                LaunchKind::BlasGemm {
-                    rows,
-                    out_features,
-                    in_features,
-                    w_dtype,
-                    x_dtype,
-                    cast_metas,
-                    prefill,
-                    fallback_metas,
-                    ..
-                } => {
-                    4u8.hash(&mut hasher);
-                    (
-                        rows,
-                        out_features,
-                        in_features,
-                        dtype_tag(*w_dtype).unwrap_or(u32::MAX),
-                        dtype_tag(*x_dtype).unwrap_or(u32::MAX),
-                        cast_metas,
-                        prefill,
-                        fallback_metas,
-                    )
-                        .hash(&mut hasher);
-                }
-                LaunchKind::BlasLtFp8 {
-                    w_key,
-                    out,
-                    rows,
-                    out_features,
-                    in_features,
-                    prefill,
-                    post_meta,
-                    fallback_metas,
-                    ..
-                } => {
-                    5u8.hash(&mut hasher);
-                    (
-                        w_key,
-                        out,
-                        rows,
-                        out_features,
-                        in_features,
-                        prefill,
-                        post_meta,
-                        fallback_metas,
-                    )
-                        .hash(&mut hasher);
-                }
-            }
+            let LaunchKind::Kernel { args, count } = &launch.kind else {
+                unreachable!("vendor launches bypass graph capture");
+            };
             launch.grid.hash(&mut hasher);
             launch.block.hash(&mut hasher);
-            for arg in &launch.args {
-                match arg {
-                    LaunchArg::Ptr(v) => {
-                        0u8.hash(&mut hasher);
-                        v.hash(&mut hasher);
-                    }
-                    LaunchArg::U32(v) => {
-                        1u8.hash(&mut hasher);
-                        v.hash(&mut hasher);
-                    }
-                    LaunchArg::I32(v) => {
-                        2u8.hash(&mut hasher);
-                        v.hash(&mut hasher);
-                    }
-                    LaunchArg::F32(v) => {
-                        3u8.hash(&mut hasher);
-                        v.to_bits().hash(&mut hasher);
-                    }
-                }
-            }
+            args[..*count].hash(&mut hasher);
         }
         hasher.finish()
     }
@@ -1822,7 +1777,6 @@ impl CudaGpuOps {
             name: "linear_cublas",
             grid: (1, 1, 1),
             block: (1, 1, 1),
-            args: Vec::new(),
             kind: LaunchKind::BlasGemm {
                 x,
                 w,
@@ -1921,11 +1875,7 @@ impl CudaGpuOps {
                 let meta = cast_metas.get(tile_idx).ok_or_else(|| {
                     RibnError::Execution("cuBLAS cast queued without cast meta".into())
                 })?;
-                let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(*meta) else {
-                    return Err(RibnError::Execution(
-                        "cast meta arg must be a pointer".into(),
-                    ));
-                };
+                let KernelPtr(meta_ptr) = self.meta_ptr_arg(*meta);
                 let function = self.functions.get("cast_f32_bf16").ok_or_else(|| {
                     RibnError::Execution("kernel cast_f32_bf16 is missing".into())
                 })?;
@@ -2081,7 +2031,7 @@ impl CudaGpuOps {
                 "quantize_w_fp8",
                 (dim1(out_features), 1, 1),
                 (256, 1, 1),
-                vec![
+                [
                     ptr_arg(w),
                     ptr_arg(data_pair),
                     ptr_arg(scales_pair),
@@ -2101,7 +2051,7 @@ impl CudaGpuOps {
             "quantize_act_fp8",
             (dim1(rows), 1, 1),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(x),
                 ptr_arg(staging),
                 ptr_arg(act_scales),
@@ -2150,7 +2100,6 @@ impl CudaGpuOps {
             name: "linear_cublaslt_fp8",
             grid: (1, 1, 1),
             block: (1, 1, 1),
-            args: Vec::new(),
             kind: LaunchKind::BlasLtFp8 {
                 x,
                 w,
@@ -2280,11 +2229,7 @@ impl CudaGpuOps {
             )));
         }
         // Post-scale epilogue at the same stream position (pre-staged meta).
-        let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(post_meta) else {
-            return Err(RibnError::Execution(
-                "FP8 post-scale meta arg must be a pointer".into(),
-            ));
-        };
+        let KernelPtr(meta_ptr) = self.meta_ptr_arg(post_meta);
         let total = u64::from(rows) * u64::from(out_features);
         let grid_x = total.div_ceil(256).max(1);
         let mut argv: [*mut c_void; 4] = [
@@ -2492,11 +2437,7 @@ impl CudaGpuOps {
         meta_off: u64,
     ) -> Result<()> {
         use std::ffi::c_void;
-        let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta_off) else {
-            return Err(RibnError::Execution(
-                "gemm fallback meta arg must be a pointer".into(),
-            ));
-        };
+        let KernelPtr(meta_ptr) = self.meta_ptr_arg(meta_off);
         let x_ptr = x.0.wrapping_add(x.1);
         let w_ptr = w.0.wrapping_add(w.1);
         let out_ptr = out.0.wrapping_add(out.1);
@@ -2557,11 +2498,7 @@ impl CudaGpuOps {
                     RibnError::Execution("cuBLAS fallback queued without chunk-2 meta".into())
                 })?
             };
-            let LaunchArg::Ptr(meta_ptr) = self.meta_ptr_arg(meta) else {
-                return Err(RibnError::Execution(
-                    "linear meta arg must be a pointer".into(),
-                ));
-            };
+            let KernelPtr(meta_ptr) = self.meta_ptr_arg(meta);
             let x_ptr = x_pair
                 .0
                 .wrapping_add(x_pair.1 + start as u64 * in_features as u64 * x_elem);
@@ -2608,35 +2545,18 @@ impl CudaGpuOps {
                 None
             };
             match &launch.kind {
-                LaunchKind::Kernel => {
-                    // Build the C argv on the stack (the common case; every
-                    // kernel takes <= 12 args): one pointer per declared
-                    // kernel parameter, each pointing at the owned `LaunchArg`
-                    // payload inside this launch.
-                    let raw_of = |arg: &LaunchArg| -> *mut c_void {
-                        match arg {
-                            LaunchArg::Ptr(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                            LaunchArg::U32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                            LaunchArg::I32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                            LaunchArg::F32(v) => std::ptr::from_ref(v).cast_mut().cast(),
-                        }
-                    };
-                    let mut argv_buf: [*mut c_void; 12] = [std::ptr::null_mut(); 12];
-                    let mut argv_vec: Vec<*mut c_void>;
-                    let params: *mut *mut c_void = if launch.args.len() <= argv_buf.len() {
-                        for (slot, arg) in argv_buf.iter_mut().zip(&launch.args) {
-                            *slot = raw_of(arg);
-                        }
-                        argv_buf.as_mut_ptr()
-                    } else {
-                        argv_vec = launch.args.iter().map(&raw_of).collect();
-                        argv_vec.as_mut_ptr()
-                    };
+                LaunchKind::Kernel { args, count } => {
+                    let mut argv: [*mut c_void; MAX_KERNEL_ARGS] =
+                        [std::ptr::null_mut(); MAX_KERNEL_ARGS];
+                    for (slot, arg) in argv.iter_mut().zip(&args[..*count]) {
+                        *slot = std::ptr::from_ref(&arg.0).cast_mut().cast();
+                    }
+                    let params = argv.as_mut_ptr();
                     // SAFETY:
                     // - `launch.function` was loaded from the cubin in `new` and owns its module,
                     //   so the handle is valid for the launch; grid/block come from the `push`
                     //   helpers (nonzero, and each kernel guards threads past its logical range).
-                    // - `argv` points into `launch.args`, owned by `pending`, which outlives this
+                    // - `argv` points into `args`, owned by `pending`, which outlives this
                     //   call and is not mutated while the launch is being submitted. During graph
                     //   capture the driver copies the argument values into the graph.
                     // - No dynamic shared memory (0) and no extra args (null), matching every
@@ -2792,12 +2712,21 @@ impl CudaGpuOps {
         }
     }
 
+    // cuLaunchKernel consumes the argument values during submission. Only
+    // recycle host descriptors here: the backend still owns the module,
+    // allocations and graphs until after stream completion.
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn recycle_launches(&mut self, mut submitted: Vec<PendingLaunch>) {
+        submitted.clear();
+        self.pending = submitted;
+    }
+
     /// Launch every pending kernel on the stream in encode order, then synchronize the stream.
     ///
     /// # Errors
     /// Returns the first launch/bind/synchronize failure, naming the offending kernel.
     #[allow(clippy::too_many_lines)]
-    pub fn drain_pending(&mut self) -> Result<()> {
+    pub(crate) fn drain_pending(&mut self) -> Result<()> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
             use cudarc::driver::sys;
@@ -2826,6 +2755,7 @@ impl CudaGpuOps {
                     // destroyed only in `Drop`, after which no launch can reference it.
                     let result = unsafe { sys::cuGraphLaunch(exec as sys::CUgraphExec, stream) };
                     check_result(result, "CUDA graph launch")?;
+                    self.recycle_launches(pending);
                     let result = unsafe { sys::cuStreamSynchronize(stream) };
                     check_result(result, "stream synchronize after graph launch")?;
                     return Ok(());
@@ -2895,6 +2825,7 @@ impl CudaGpuOps {
                     self.evict_graphs_if_needed();
                     let result = unsafe { sys::cuGraphLaunch(exec, stream) };
                     check_result(result, "CUDA graph launch")?;
+                    self.recycle_launches(pending);
                     let result = unsafe { sys::cuStreamSynchronize(stream) };
                     check_result(result, "stream synchronize after graph launch")?;
                     return Ok(());
@@ -2903,6 +2834,7 @@ impl CudaGpuOps {
             let timed = self.step_timing;
             let t0 = std::time::Instant::now();
             let events = self.launch_all(&pending, timed)?;
+            self.recycle_launches(pending);
             if timed {
                 self.timing_host_ns += t0.elapsed().as_nanos();
             }
@@ -2984,7 +2916,7 @@ impl CudaGpuOps {
             kernel,
             grid1d(rows * n_half),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(gate_pair),
                 ptr_arg(up_pair),
                 ptr_arg(out_pair),
@@ -3024,7 +2956,7 @@ impl GpuOps for CudaGpuOps {
             "embed_gather",
             grid1d(ids.len * hidden),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg((w_buf, w_off)),
                 ptr_arg(ids_pair),
                 ptr_arg(out_pair),
@@ -3064,7 +2996,7 @@ impl GpuOps for CudaGpuOps {
             "rms_norm",
             (dim1(rows), 1, 1),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(x_pair),
                 ptr_arg(w_pair),
                 ptr_arg(out_pair),
@@ -3105,7 +3037,7 @@ impl GpuOps for CudaGpuOps {
             "add_rms_norm",
             (dim1(rows), 1, 1),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(x_pair),
                 ptr_arg(res_pair),
                 ptr_arg(w_pair),
@@ -3124,7 +3056,7 @@ impl GpuOps for CudaGpuOps {
             "residual_add",
             grid1d(n),
             (256, 1, 1),
-            vec![ptr_arg(x_pair), ptr_arg(res_pair), self.meta_ptr_arg(base)],
+            [ptr_arg(x_pair), ptr_arg(res_pair), self.meta_ptr_arg(base)],
         )
     }
 
@@ -3160,7 +3092,7 @@ impl GpuOps for CudaGpuOps {
             "narrow_copy",
             grid1d(rows * out_cols),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(src_pair),
                 ptr_arg(out_pair),
                 self.meta_ptr_arg(base),
@@ -3266,7 +3198,7 @@ impl GpuOps for CudaGpuOps {
             kernel,
             grid,
             block,
-            vec![
+            [
                 ptr_arg(x_pair),
                 ptr_arg((w_buf, w_off)),
                 ptr_arg(out_pair),
@@ -3307,7 +3239,7 @@ impl GpuOps for CudaGpuOps {
             "rope",
             grid1d(tokens * heads * n_half as usize),
             (256, 1, 1),
-            vec![ptr_arg(qk_pair), ptr_arg(pos_pair), self.meta_ptr_arg(base)],
+            [ptr_arg(qk_pair), ptr_arg(pos_pair), self.meta_ptr_arg(base)],
         )
     }
 
@@ -3323,7 +3255,7 @@ impl GpuOps for CudaGpuOps {
         let kv_width = (meta.num_kv_heads * meta.head_dim) as usize;
         let num_seqs = meta.seq_page_tables.len();
         let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
-        let table = padded_table(&meta.seq_page_tables, page_stride);
+        let table = padded_table(meta.seq_page_tables, page_stride);
         // The kernel reads the page table immediately after the struct: `(uint*)(m + 1)`.
         let base = self.stage_struct(&KvScatterMeta {
             tokens: tokens as u32,
@@ -3341,8 +3273,8 @@ impl GpuOps for CudaGpuOps {
         })?;
         let table_off = self.stage_u32s(&table)?;
         debug_assert_eq!(table_off, base + size_of::<KvScatterMeta>() as u64);
-        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
-        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let seq_off = self.stage_u32s(meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(meta.token_positions)?;
         let k_pair = self.resolve(&k.buffer)?;
         let v_pair = match v {
             Some(v_view) => self.resolve(&v_view.buffer)?,
@@ -3353,7 +3285,7 @@ impl GpuOps for CudaGpuOps {
             "kv_scatter",
             grid1d(tokens * kv_width),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(k_pair),
                 ptr_arg(v_pair),
                 self.meta_ptr_arg(seq_off),
@@ -3375,7 +3307,7 @@ impl GpuOps for CudaGpuOps {
         let num_tokens = meta.token_positions.len();
         let num_seqs = meta.seq_page_tables.len();
         let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
-        let table = padded_table(&meta.seq_page_tables, page_stride);
+        let table = padded_table(meta.seq_page_tables, page_stride);
         let window = meta.window.unwrap_or(0);
         let splits = sdpa_splits(meta, window);
         let table_off = size_of::<SdpaMeta>().next_multiple_of(META_ALIGN);
@@ -3399,8 +3331,8 @@ impl GpuOps for CudaGpuOps {
         })?;
         let staged_table = self.stage_u32s(&table)?;
         debug_assert_eq!(staged_table, base + table_off as u64);
-        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
-        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let seq_off = self.stage_u32s(meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(meta.token_positions)?;
         let q_pair = self.resolve(&q.buffer)?;
         let out_pair = self.resolve(&out.buffer)?;
         #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -3414,7 +3346,7 @@ impl GpuOps for CudaGpuOps {
             self.sdpa_partials_ptr_arg(ms_off),
         );
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        let (partials_arg, ms_arg) = (LaunchArg::Ptr(0), LaunchArg::Ptr(0));
+        let (partials_arg, ms_arg) = (KernelPtr(0), KernelPtr(0));
         self.push(
             "sdpa_paged",
             (
@@ -3423,7 +3355,7 @@ impl GpuOps for CudaGpuOps {
                 dim1(splits),
             ),
             (128, 1, 1),
-            vec![
+            [
                 ptr_arg(q_pair),
                 self.meta_ptr_arg(seq_off),
                 self.meta_ptr_arg(pos_off),
@@ -3439,7 +3371,7 @@ impl GpuOps for CudaGpuOps {
                 "sdpa_reduce",
                 (dim1(num_tokens), dim1(meta.num_q_heads as usize), 1),
                 (128, 1, 1),
-                vec![
+                [
                     ms_arg,
                     partials_arg,
                     ptr_arg(out_pair),
@@ -3477,7 +3409,7 @@ impl GpuOps for CudaGpuOps {
             "rel_pos_bias",
             grid1d(rows * stride),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(scores_pair),
                 ptr_arg(table_pair),
                 ptr_arg(pos_pair),
@@ -3523,7 +3455,7 @@ impl GpuOps for CudaGpuOps {
             "gdn_step",
             grid1d(num_seqs * width),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(qkv_pair),
                 ptr_arg(out_pair),
                 self.kv_ptr_arg(),
@@ -3578,7 +3510,7 @@ impl GpuOps for CudaGpuOps {
             "short_conv_step",
             grid1d(num_seqs * channels),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(x_pair),
                 ptr_arg(w_pair),
                 ptr_arg(out_pair),
@@ -3627,7 +3559,7 @@ impl GpuOps for CudaGpuOps {
             "clear_u32",
             grid1d(num_experts as usize),
             (256, 1, 1),
-            vec![ptr_arg(counts_pair), self.meta_ptr_arg(clear_off)],
+            [ptr_arg(counts_pair), self.meta_ptr_arg(clear_off)],
         )?;
         let ids_pair = self.resolve(&routing_out.expert_ids)?;
         let weights_pair = self.resolve(&routing_out.expert_weights)?;
@@ -3641,7 +3573,7 @@ impl GpuOps for CudaGpuOps {
             "top_k_route",
             (dim1(num_tokens), 1, 1),
             (32, 1, 1),
-            vec![
+            [
                 ptr_arg(logits_pair),
                 ptr_arg(ids_pair),
                 ptr_arg(weights_pair),
@@ -3679,7 +3611,7 @@ impl GpuOps for CudaGpuOps {
             "moe_grouped_gemm",
             grid1d(routing.num_tokens * out_features),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(x_pair),
                 ptr_arg((experts_buf, experts_off)),
                 ptr_arg(ids_pair),
@@ -3737,12 +3669,12 @@ impl GpuOps for CudaGpuOps {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let partials_arg = self.argmax_partials_ptr_arg();
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        let partials_arg = LaunchArg::Ptr(0);
+        let partials_arg = KernelPtr(0);
         self.push(
             "sample_greedy",
             (dim1(rows), dim1(splits), 1),
             (256, 1, 1),
-            vec![
+            [
                 ptr_arg(logits_pair),
                 ptr_arg(out_pair),
                 partials_arg,
@@ -3754,7 +3686,7 @@ impl GpuOps for CudaGpuOps {
                 "argmax_reduce",
                 (dim1(rows), 1, 1),
                 (32, 1, 1),
-                vec![partials_arg, ptr_arg(out_pair), self.meta_ptr_arg(base)],
+                [partials_arg, ptr_arg(out_pair), self.meta_ptr_arg(base)],
             )?;
         }
         Ok(())

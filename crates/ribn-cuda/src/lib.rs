@@ -22,7 +22,7 @@ fn kernels() -> Result<cudarc::nvrtc::Ptx> {
     Ok(cudarc::nvrtc::Ptx::from_binary(bytes.to_vec()))
 }
 
-pub use ops::{CudaGpuOps, LaunchArg, PendingLaunch};
+pub use ops::{CudaGpuOps, PendingLaunch};
 pub use ribn_core::{
     DType, FenceId, ModelRunner, Result, RibnError, SamplingParams, SeqStep, StateLayout,
     StateSlotSpec, StepOutput, StepPlan,

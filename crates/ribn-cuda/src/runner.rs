@@ -300,11 +300,6 @@ impl CudaModelRunner {
         &self.backend
     }
 
-    /// Mutably borrow the CUDA backend.
-    pub fn backend_mut(&mut self) -> &mut CudaGpuOps {
-        &mut self.backend
-    }
-
     /// Borrow the wrapped model instance.
     #[must_use]
     pub fn instance(&self) -> &dyn ModelInstance {
@@ -318,12 +313,12 @@ impl CudaModelRunner {
     /// arena and is only valid until the next step.
     ///
     /// # Errors
-    /// Propagates forward execution, submission, and sampling failures.
+    /// Any forward execution, submission, or sampling failure faults this runner permanently.
     pub fn execute_step_with_logits(
         &mut self,
         plan: &StepPlan,
     ) -> Result<(StepOutput, DeviceTensor)> {
-        self.backend.begin_step();
+        self.backend.begin_step(plan.step_id)?;
         let logits = self.instance.forward_step(plan, &mut self.backend)?;
 
         // Device-side greedy argmax over every logit row: `sample_greedy` applies the
@@ -412,6 +407,7 @@ impl CudaModelRunner {
             )));
         }
 
+        self.backend.finish_step();
         let fence = FenceId(self.next_fence);
         self.next_fence = self.next_fence.saturating_add(1);
         Ok((

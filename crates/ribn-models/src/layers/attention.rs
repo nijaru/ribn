@@ -125,13 +125,13 @@ impl PagedAttention {
     /// `seq_page_tables` holds, per sequence, that sequence's page table for *this* attention's KV
     /// group; sequences sharing a flattened multi-group table must be de-interleaved by the caller.
     #[must_use]
-    pub fn meta(
+    pub fn meta<'a>(
         &self,
-        token_seq_indices: Vec<u32>,
-        token_positions: Vec<u32>,
-        seq_page_tables: Vec<Vec<PageId>>,
+        token_seq_indices: &'a [u32],
+        token_positions: &'a [u32],
+        seq_page_tables: &'a [Vec<PageId>],
         block_tokens: u32,
-    ) -> AttnMeta {
+    ) -> AttnMeta<'a> {
         AttnMeta {
             num_q_heads: self.num_q_heads,
             num_kv_heads: self.num_kv_heads,

@@ -11,9 +11,9 @@
 use std::sync::Arc;
 
 use ribn_core::{
-    DType, GpuOps, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace,
-    RequestId, RequestSpec, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent,
-    StepPlan, StoredWeight, TensorMeta, TensorProvider, WeightFormat, WeightStore, kl_divergence,
+    DType, MemoryRegionId, ModelRunner, PAGE_SIZE_64K, PageArena, PrefixNamespace, RequestId,
+    RequestSpec, SamplingParams, Scheduler, SchedulerConfig, StateLayout, StepEvent, StepPlan,
+    StoredWeight, TensorMeta, TensorProvider, WeightFormat, WeightStore, kl_divergence,
     max_top_k_logprob_diff,
 };
 use ribn_cuda::CudaModelRunner;
@@ -577,6 +577,21 @@ fn dense_hybrid_long_context_splitk_matches_cpu_greedy() {
     );
 }
 
+#[test]
+fn failed_sampling_prevents_reusing_written_kv() {
+    let mut pair = pair(&dense_hybrid_json());
+    let mut scheduler = scheduler_for(pair.cuda.state_layout());
+    scheduler.enqueue(request(0, &[7, 3], 2)).unwrap();
+    let plan = scheduler.plan_step().unwrap().unwrap();
+    assert!(plan.seqs[0].emit_token);
+    let mut invalid = (*plan).clone();
+    invalid.seqs[0].grammar_mask = Some(ribn_core::GrammarMaskHandle(1));
+    let error = pair.cuda.execute_step(&invalid).unwrap_err();
+    assert!(error.to_string().contains("mask"), "{error}");
+    let retry = pair.cuda.execute_step(&plan).unwrap_err();
+    assert!(retry.to_string().contains("unsettled step"), "{retry}");
+}
+
 /// Repeated step shapes must not grow the CUDA scratch arena after warmup.
 #[test]
 fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
@@ -596,7 +611,7 @@ fn cuda_scratch_high_water_mark_is_flat_after_warmup() {
             break;
         };
         let output = pair.cuda.execute_step(&plan).expect("step executes");
-        marks.push(pair.cuda.backend_mut().scratch().high_water_mark());
+        marks.push(pair.cuda.backend().scratch_high_water_mark());
         scheduler.complete_step(output).expect("step commits");
     }
 

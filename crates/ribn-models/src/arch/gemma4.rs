@@ -1240,9 +1240,6 @@ impl ModelArchitecture for Gemma4Architecture {
     }
 }
 
-/// Per-sequence page tables, de-interleaved into one table per KV group.
-type GroupedPages = Vec<Vec<PageId>>;
-
 /// Host-side descriptors for one step: which tokens run, where they sit, and which pages they read.
 ///
 /// These describe device page ownership; they are never activation memory and stay out of the
@@ -1254,8 +1251,8 @@ struct StepDescriptors {
     tokens: Vec<u32>,
     positions: Vec<u32>,
     seq_indices: Vec<u32>,
-    /// `[sequence index][KV group index]`.
-    tables: Vec<GroupedPages>,
+    /// [KV group][sequence][logical block], shared by all layers of the group.
+    tables: Vec<Vec<Vec<PageId>>>,
 }
 
 /// Scratch activation buffers reused by every layer of one step.
@@ -1298,15 +1295,20 @@ impl Gemma4Instance {
         let mut tokens = Vec::with_capacity(rows);
         let mut positions = Vec::with_capacity(rows);
         let mut seq_indices = Vec::with_capacity(rows);
-        let mut tables = Vec::with_capacity(plan.seqs.len());
+        let mut tables: Vec<Vec<Vec<PageId>>> = (0..groups)
+            .map(|_| Vec::with_capacity(plan.seqs.len()))
+            .collect();
+        let total_ppb: usize = self.kv_group_pages.iter().sum();
         for (seq_idx, seq) in plan.seqs.iter().enumerate() {
             let flat = seq.kv_page_tables.as_slice();
             // The scheduler flattens pages per logical block as
             // [group0 pages, group1 pages, ...]; groups whose block footprint
             // exceeds one page contribute several pages per block.
-            let total_ppb: usize = self.kv_group_pages.iter().sum();
-            let (blocks, per_seq) = if total_ppb == 0 {
-                (0, vec![Vec::new(); groups])
+            let blocks = if total_ppb == 0 {
+                for group in &mut tables {
+                    group.push(Vec::new());
+                }
+                0
             } else {
                 if !flat.len().is_multiple_of(total_ppb) {
                     return Err(RibnError::InvalidArgument(format!(
@@ -1315,24 +1317,18 @@ impl Gemma4Instance {
                         flat.len()
                     )));
                 }
-                let blocks = flat.len() / total_ppb;
-                let mut offsets = Vec::with_capacity(groups);
-                let mut acc = 0usize;
-                for &ppb in &self.kv_group_pages {
-                    offsets.push(acc);
-                    acc += ppb;
+                // A multi-page group uses the first page and byte offsets
+                // into its contiguous run. Transpose once, not per layer.
+                let mut offset = 0;
+                for (group, &width) in tables.iter_mut().zip(&self.kv_group_pages) {
+                    group.push(
+                        flat.chunks_exact(total_ppb)
+                            .map(|block| block[offset])
+                            .collect(),
+                    );
+                    offset += width;
                 }
-                // One table entry per logical block: the group's first page for
-                // that block. Remaining pages of a multi-page group block are
-                // reached by byte-offset overflow within the contiguous run.
-                let per_seq = (0..groups)
-                    .map(|g| {
-                        (0..blocks)
-                            .map(|b| flat[b * total_ppb + offsets[g]])
-                            .collect()
-                    })
-                    .collect();
-                (blocks, per_seq)
+                flat.len() / total_ppb
             };
             let last_pos = seq
                 .position_offset
@@ -1343,7 +1339,6 @@ impl Gemma4Instance {
                     seq.req_id
                 )));
             }
-            tables.push(per_seq);
             for (offset, &token) in seq.token_ids.iter().enumerate() {
                 tokens.push(token);
                 positions.push(seq.position_offset + offset as u32);
@@ -1456,36 +1451,6 @@ impl Gemma4Instance {
         ))
     }
 
-    /// One attention metadata record per KV slot; KV-sharing tail layers reuse their donor's.
-    ///
-    /// # Errors
-    /// Propagates attention geometry validation failures.
-    fn slot_metas(&self, desc: &StepDescriptors) -> Result<Vec<Option<AttnMeta>>> {
-        let block_tokens = self.state_layout.kv_block_tokens;
-        let mut metas: Vec<Option<AttnMeta>> = vec![None; self.state_layout.slots.len()];
-        for (index, spec) in self.specs.iter().enumerate() {
-            let Some(slot) = spec.kv_slot else { continue };
-            let slot_idx = usize::from(slot.0);
-            if metas[slot_idx].is_some() {
-                continue;
-            }
-            let attn = self.attention_for(index)?;
-            let group = self.group_of_slot[slot_idx];
-            let seq_tables: Vec<Vec<PageId>> = desc
-                .tables
-                .iter()
-                .map(|per_seq| per_seq[group].clone())
-                .collect();
-            metas[slot_idx] = Some(attn.meta(
-                desc.seq_indices.clone(),
-                desc.positions.clone(),
-                seq_tables,
-                block_tokens,
-            ));
-        }
-        Ok(metas)
-    }
-
     /// Diagnostic readback: when `RIBN_DUMP_HIDDEN_PREFIX` is set, dump the
     /// last logical row as little-endian f32 to `{prefix}-{stage}.bin`.
     fn dump_row(
@@ -1506,7 +1471,7 @@ impl Gemma4Instance {
         let row = meta
             .token_seq_indices
             .iter()
-            .zip(&meta.token_positions)
+            .zip(meta.token_positions)
             .enumerate()
             .max_by_key(|(_, key)| *key)
             .map_or(0, |(i, _)| i);
@@ -1866,7 +1831,6 @@ impl ModelInstance for Gemma4Instance {
                 *chunk = 1.0f32.to_le_bytes();
             }
         }
-        let mut metas = self.slot_metas(&desc)?;
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
 
@@ -1920,16 +1884,15 @@ impl ModelInstance for Gemma4Instance {
                     break;
                 }
                 positions.len = desc.emit;
-                for meta in metas.iter_mut().flatten() {
-                    meta.token_positions.truncate(desc.emit);
-                    meta.token_seq_indices.truncate(desc.emit);
-                }
             }
             let slot = usize::from(layer.attention.slot().0);
-            let meta = metas[slot].as_ref().ok_or_else(|| {
-                RibnError::Execution(format!("layer {index} has no attention metadata"))
-            })?;
-            self.run_layer(&mut ctx, &buffers, positions, meta, index)?;
+            let meta = layer.attention.meta(
+                &desc.seq_indices[..positions.len],
+                &desc.positions[..positions.len],
+                &desc.tables[self.group_of_slot[slot]],
+                self.state_layout.kv_block_tokens,
+            );
+            self.run_layer(&mut ctx, &buffers, positions, &meta, index)?;
         }
 
         let shape = vec![desc.emit, self.config.vocab_size];

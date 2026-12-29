@@ -65,6 +65,11 @@ publishing the drain receipt.
   advancing state. Retire the completion fence, publish eligible full blocks
   and release finished state. Fence IDs do not authorize overlapping steps.
   On execution or settlement failure stop the owner, not just the affected row.
+  The generic CUDA runner guards a step from forward encoding through
+  sampling. A failed step cannot retry with partial KV writes or a cached
+  FP8 allocation whose initialization may not have run. Host launch
+  descriptors can be recycled once submitted; the backend retains all
+  referenced device storage and modules through synchronization.
 - Drain closes admission and waits for worker teardown. Flush unpinned cache
   entries and check full page recovery before reporting success. Observers
   share the terminal result. Drain does not wait for a client to consume

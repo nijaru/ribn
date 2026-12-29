@@ -518,7 +518,7 @@ impl GpuOps for CpuRefBackend {
         for (t, (&seq_idx, &pos)) in meta
             .token_seq_indices
             .iter()
-            .zip(&meta.token_positions)
+            .zip(meta.token_positions)
             .enumerate()
         {
             let page_idx = (pos as usize) / block_tokens;

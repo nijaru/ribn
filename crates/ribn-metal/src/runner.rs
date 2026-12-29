@@ -960,7 +960,7 @@ impl GpuOps for MetalGpuOps {
         let kv_width = (meta.num_kv_heads * meta.head_dim) as usize;
         let num_seqs = meta.seq_page_tables.len();
         let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
-        let table = padded_table(&meta.seq_page_tables, page_stride);
+        let table = padded_table(meta.seq_page_tables, page_stride);
         // The kernel reads the page table immediately after the struct: `(uint*)(m + 1)`.
         let base = self.stage_struct(&KvScatterMeta {
             tokens: tokens as u32,
@@ -978,8 +978,8 @@ impl GpuOps for MetalGpuOps {
         })?;
         let table_off = self.stage_u32s(&table)?;
         debug_assert_eq!(table_off, base + size_of::<KvScatterMeta>());
-        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
-        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let seq_off = self.stage_u32s(meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(meta.token_positions)?;
         let (k_buf, k_off) = self.resolve(&k.buffer)?;
         let (v_buf, v_off) = match v {
             Some(v_view) => self.resolve(&v_view.buffer)?,
@@ -1012,7 +1012,7 @@ impl GpuOps for MetalGpuOps {
         let num_tokens = meta.token_positions.len();
         let num_seqs = meta.seq_page_tables.len();
         let page_stride = meta.seq_page_tables.iter().map(Vec::len).max().unwrap_or(0);
-        let table = padded_table(&meta.seq_page_tables, page_stride);
+        let table = padded_table(meta.seq_page_tables, page_stride);
         let table_off = size_of::<SdpaMeta>().next_multiple_of(META_ALIGN);
         let base = self.stage_struct(&SdpaMeta {
             num_tokens: num_tokens as u32,
@@ -1033,8 +1033,8 @@ impl GpuOps for MetalGpuOps {
         })?;
         let staged_table = self.stage_u32s(&table)?;
         debug_assert_eq!(staged_table, base + table_off);
-        let seq_off = self.stage_u32s(&meta.token_seq_indices)?;
-        let pos_off = self.stage_u32s(&meta.token_positions)?;
+        let seq_off = self.stage_u32s(meta.token_seq_indices)?;
+        let pos_off = self.stage_u32s(meta.token_positions)?;
         let (q_buf, q_off) = self.resolve(&q.buffer)?;
         let (out_buf, out_off) = self.resolve(&out.buffer)?;
         self.push(

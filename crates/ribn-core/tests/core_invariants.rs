@@ -1250,9 +1250,9 @@ fn cpu_ref_backend_prefix_hit_vs_cold_recompute_parity_and_zero_alloc_scratch() 
             scale: 0.5,
             window: None,
             unified_k_as_v: true,
-            token_seq_indices: vec![0; n],
-            token_positions: positions,
-            seq_page_tables: vec![pages],
+            token_seq_indices: &vec![0; n],
+            token_positions: &positions,
+            seq_page_tables: &[pages],
             block_tokens: 4,
         };
         backend

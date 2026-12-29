@@ -185,7 +185,7 @@ pub struct RopeSpec {
 
 /// Attention execution metadata for paged ragged SDPA / SWA / QSA.
 #[derive(Clone, Debug, PartialEq)]
-pub struct AttnMeta {
+pub struct AttnMeta<'a> {
     pub num_q_heads: u32,
     pub num_kv_heads: u32,
     pub head_dim: u32,
@@ -193,10 +193,10 @@ pub struct AttnMeta {
     pub window: Option<u32>,
     pub unified_k_as_v: bool,
     /// Per-token sequence index and logical position within that sequence.
-    pub token_seq_indices: Vec<u32>,
-    pub token_positions: Vec<u32>,
-    /// Per-sequence KV page tables and sequence lengths.
-    pub seq_page_tables: Vec<Vec<PageId>>,
+    pub token_seq_indices: &'a [u32],
+    pub token_positions: &'a [u32],
+    /// One page table per sequence for this KV group.
+    pub seq_page_tables: &'a [Vec<PageId>],
     pub block_tokens: u32,
 }
 
