@@ -28,8 +28,11 @@ alongside performance. Broad coverage is a long-term goal. A change can target
 one model and device without introducing a general abstraction or requiring
 every kernel to be written in Rust.
 
-Qwen GGUF/CUDA and the development RTX 4090 are qualification workloads, not the
-product boundary. Establish a matched competitive baseline now, expand qualified
+Target state-of-the-art performance across the engine, including sustained
+mixed serving, local generation and recovery under pressure. Test the same
+execution contracts with paged attention, hybrid state and whole-lane
+runners. No single checkpoint or development GPU defines the product.
+Establish a matched competitive baseline now, expand qualified
 workloads and support, and report gaps. Pin hardware, artifacts, quality policy,
 competitor versions, protocol semantics and arrival distributions. Neither internal
 speedups nor a feature checklist establishes competitiveness or optimality.

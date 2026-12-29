@@ -8,14 +8,55 @@ open implementation choices and acceptance gates. All v0 interfaces may change.
 ## Current execution order
 
 **Active: [Sprint 6 — competitive inference](#decision-milestones).**
-Packed Qwen4 on RTX 4090 reached 207–208 tokens/s decode and 49.8 ms
-225-token delivery TTFT ([down-weight layout](../benchmarks/qwen4-execution.md#in-place-routed-q4_k-layout)).
-**Muse Glimmer 1.5 30B is the integration target.** Use Gemma for faster
-shared checks and Qwen4 for regression coverage, not as prerequisites.
+The shared engine is the priority. Aim for state-of-the-art sustained
+serving and local inference, judged against the [competitive matrix](#first-competitive-acceptance-matrix)
+and [product gates](#product-acceptance). Gemma BF16 exercises paged
+batching, packed Qwen4 tests hybrid state and paired decode, and Glimmer
+tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-1. **Recheck the user-visible bottleneck with grouped prefill.**
+Advance these tracks in parallel. Replace existing boundaries when they
+prevent a better implementation. Keep the shared Rust owner, numerical
+controls and safe retirement as constraints, not the current step API.
+
+1. **Measure competitive capacity.** Extend the [open-loop ledger](../benchmarks/endpoint_arrivals.py)
+   beyond its [per-class deadline scoring](../benchmarks/README.md#mixed-planned-arrival-scoring)
+   to run heterogeneous prompt and output budgets. Compare
+   isolated classes with the same population interleaved. Freeze quality,
+   visible latency, stall and failure objectives before running. Start with
+   a fresh Gemma BF16 vs vLLM sweep through overload, cross-check SGLang
+   and repeat on a second architecture before generalizing. Count every
+   offer, including client refusals, and report the highest sustained
+   rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
+   missed quality and completion deadlines; it is not a current baseline.
+2. **Operate under pressure.** [Permit occupancy and rejection causes](serving.md)
+   are exposed. Next reconcile terminal outcomes and measure queue, preparation,
+   execution and delivery distributions. Distinguish sampled tokens from
+   visible text. Exercise slow consumers, full command and connection
+   queues, execution-owner failure and shutdown deadlines. Require probe
+   availability, bounded recovery and explicit failure when physical drain
+   cannot be proved. Never release state merely because a timer expired.
+3. **Improve execution across requests.** Trace runnable host gaps and
+   scheduled versus physically batched rows on a multi-request backend.
+   Compare persistent workspace, packed mixed execution and bounded
+   host/device overlap independently. Preserve stable sequence ownership
+   across batch reorder, cancellation and failed submission. Promote by
+   quality-qualified goodput and active-stream tails, not batch size.
+4. **Make continuation reusable.** Test repeated, branching and unrelated
+   histories across paged and hybrid runners. Charge retained bytes,
+   restore work and scratch. Require cold-equivalent results under eviction
+   and pressure. Distinguish allocated, computed, committed and reusable
+   progress. Design speculative settlement around accepted progress and
+   suffix recovery; a prefix hit alone does not establish rollback safety.
+5. **Keep optimizing the whole path.** Pursue kernel generation, fusion,
+   quantization and verification where they move the end-to-end result.
+   Preserve portable authoring, local use and the CLI/HTTP execution path.
+   Test client compatibility and model integration cost alongside speed.
+
+### Glimmer qualification controls
+
+1. **Recheck the user-visible bottleneck1. **Recheck the user-visible bottleneck with grouped prefill.**
    The [integrated decoder](../benchmarks/glimmer-serving.md#integrated-grouped-prefill)
    halved warm raw 1,064+1 and 1,800+1 latency versus split FP16 in
    both orders. The smaller margin was only 5.2 ms. At 2,047+1 the
@@ -45,7 +86,7 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    code and retrieval, full finite logits, greedy agreement, physical KV
    and suffix recovery before extending the one-token receipt. Check
    visible latency, cancellation, drain and memory before exposure.
-3. **Defer scheduling and launch tuning.** Keep one lane. At 1,064 cached
+3. **Keep one Glimmer lane as the control.** At 1,064 cached
    positions a solo call took 20.29 ms; a separate CUPTI run measured
    16.1 ms of non-head projection activity. That suggests only about
    1.26× even if all other work disappeared, not a measured bound. Revisit
@@ -168,7 +209,7 @@ decision that changes what we build next.
 | 3. NVIDIA tensor execution (fixed fixtures verified) | Shared scoring composition over ndarray and CUDA. | Keep explicit device bindings private. No general portability or performance claim. |
 | 4. Embedding and local CLI (packed Qwen4 verified) | One engine for Rust, local CLI and HTTP. | Verified interruption, reuse, input rejection and downstream dependencies. Compare only fields exposed by each adapter. |
 | 5. Model authoring (CPU and synthetic CUDA verified) | Compose a dense gated residual and verify routed expert semantics. | Compare the shared layer with a native region. Repair or reject incorrect routed paths before reuse. Keep model-specific precision rules local. |
-| 6. Competitive qualification | Replay matched mixed arrivals through Rust and HTTP on NVIDIA. | Attribute stalls before changing policy. Take one identified bottleneck through an end-to-end comparison against the [competitive matrix](#first-competitive-acceptance-matrix). Report regressions and rejected changes. |
+| 6. Competitive qualification | Qualify sustained mixed serving through Rust and HTTP on NVIDIA. | Compare quality, per-class goodput, resource recovery and client behavior against the [competitive matrix](#first-competitive-acceptance-matrix). Repeat across runner strategies. |
 | 7. Apple development and local inference | Run the numerical example on Metal, then one supported local generation path. | Check the same application code, numerical policy, cancellation, memory use and installation on an actual Mac. State precisely which models and operations work. |
 
 **Portability gate.** For the next backend, run the [same scoring function](tensor-design.md#what-should-be-portable)
@@ -335,8 +376,8 @@ showed no hits when alternating two files. Even a 1,024-token hit waited
 1.30 s behind generation. Prioritize cold prefill work shared by misses
 and active-stream stalls before reserving more entries. The down layout cut two-lane
 peer first text from 276 to 264 ms but active gaps still reach 56 ms.
-Further packed Qwen4 micro-kernel tuning is paused while Glimmer integration
-takes priority. If packed Qwen4 kernel work reopens, refresh the profile on full
+Further packed Qwen4 micro-kernel tuning is paused in favor of shared
+serving work. If packed Qwen4 kernel work reopens, refresh the profile on full
 chunks, restored tails and sustained decode before choosing the next
 kernel, and check pair completion and isolated generation alongside exact
 scores.
@@ -516,8 +557,7 @@ traverse serialization or distributed-worker layers.
 
 ### Product acceptance
 
-After the first matched Glimmer baseline, test the same artifact through a
-real client. These checks complement the performance matrix; they don't
+Test each claimed serving configuration through a real client. These checks complement the performance matrix; they don't
 block first-block parity or require a new frontend.
 
 - **Client compatibility:** Pin one unmodified coding client and its provider

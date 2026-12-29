@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B qualification
 
-Qwen4-35B-A3B is Ribn's lead integration workload. Serving is limited to
+Qwen4-35B-A3B exercises hybrid state and paired decode. Serving is limited to
 raw completions and [single-turn text chat](#single-turn-chat) on the pinned UD-IQ4_XS pair.
 The [native CUDA decoder](#native-cuda-base-decoder) runs all 40 base blocks
 and generates tokens on the pinned packed checkpoint. Its full-vocabulary
