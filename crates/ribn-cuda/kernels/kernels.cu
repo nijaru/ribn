@@ -419,6 +419,82 @@ extern "C" __global__ void glimmer_rms_norm(
 }
 
 // ---------------------------------------------------------------------------
+// Residual merge with optional normalization of the updated stream.
+// All dimensions in metadata count scalar elements, not float4s.
+struct RmsMergeMeta {
+  uint32_t width, stride, offset, weight, next_weight;
+  float eps, x_scale, skip_scale, scale;
+};
+
+extern "C" __global__ void rms_merge(const float4* x, const unsigned char* weight,
+                                     const float4* skip, float4* out,
+                                     const unsigned char* next_weight, float4* next,
+                                     const RmsMergeMeta* m) {
+  __shared__ float red[256];
+  const unsigned tid = threadIdx.x;
+  const unsigned width = m->width / 4;
+  const unsigned src = (blockIdx.x * m->stride + m->offset) / 4;
+  const unsigned dst = blockIdx.x * width;
+  // Match rms_norm_impl's per-thread grouping and block reduction exactly.
+  float4 values[3];
+  float sum = 0.f;
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned j = tid + i * 256;
+    if (j < width) {
+      float4 v = x[src + j];
+#pragma unroll
+      for (unsigned k = 0; k < 4; ++k)
+        (&v.x)[k] = __fmul_rn((&v.x)[k], m->x_scale);
+      values[i] = v;
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  }
+  float inv = rsqrtf(block_sum(sum, red, tid, 256u) / float(m->width) + m->eps);
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned j = tid + i * 256;
+    if (j < width) {
+      float4 v = values[i], r = skip[src + j];
+#pragma unroll
+      for (unsigned k = 0; k < 4; ++k) {
+        float gain = load_elem(weight + (4 * j + k) * elem_size(m->weight), m->weight);
+        // The separate normalization and narrow copies round before addition.
+        float y = __fmul_rn((&v.x)[k] * inv, gain);
+        (&r.x)[k] = (__fmul_rn((&r.x)[k], m->skip_scale) + y) * m->scale;
+      }
+      out[dst + j] = r;
+      values[i] = r;
+    }
+  }
+  if (!next) return;
+  __syncthreads();  // All readers of the first reduction must finish before reuse.
+  sum = 0.f;
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    if (tid + i * 256 < width) {
+      float4 v = values[i];
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  }
+  inv = rsqrtf(block_sum(sum, red, tid, 256u) / float(m->width) + m->eps);
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned j = tid + i * 256;
+    if (j < width) {
+      float4 v = values[i];
+#pragma unroll
+      for (unsigned k = 0; k < 4; ++k) {
+        float gain = load_elem(next_weight + (4 * j + k) * elem_size(m->next_weight),
+                               m->next_weight);
+        (&v.x)[k] = (&v.x)[k] * inv * gain;
+      }
+      next[dst + j] = v;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // add_rms_norm: x (in/out) += res, then normalize into out
 // ---------------------------------------------------------------------------
 

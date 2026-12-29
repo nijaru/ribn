@@ -1,6 +1,35 @@
 //! RMS normalization layers.
 
-use ribn_core::{Result, TensorView, TensorViewMut};
+use ribn_core::ops::RmsMerge;
+use ribn_core::{GpuOps, Result, TensorView, TensorViewMut};
+
+/// Portable expansion uses one temporary the size of the output. It may
+/// reuse x for a full, unscaled input, or next for the final normalize.
+pub(crate) fn merge(ops: &mut dyn GpuOps, m: &RmsMerge<'_>, tmp: &TensorViewMut) -> Result<()> {
+    if ops.try_rms_merge(m)? {
+        return Ok(());
+    }
+    let read = |v: &TensorViewMut| TensorView {
+        buffer: v.buffer,
+        dtype: v.dtype,
+        shape: v.shape.clone(),
+    };
+    if m.out.buffer != m.skip.buffer {
+        ops.narrow_copy(m.skip, m.offset, m.skip_scale, m.out)?;
+    }
+    let normalized = read(tmp);
+    if m.offset == 0 && m.x.shape == m.out.shape && m.x_scale.to_bits() == 1.0f32.to_bits() {
+        ops.rms_norm(m.x, m.weight, m.eps, tmp)?;
+    } else {
+        ops.narrow_copy(m.x, m.offset, m.x_scale, tmp)?;
+        ops.rms_norm(&normalized, m.weight, m.eps, tmp)?;
+    }
+    ops.residual_add(m.out, &normalized, m.scale)?;
+    if let Some((weight, dst)) = m.next {
+        ops.rms_norm(&read(m.out), weight, m.eps, dst)?;
+    }
+    Ok(())
+}
 
 use crate::layers::LayerCtx;
 

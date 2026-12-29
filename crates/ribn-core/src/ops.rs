@@ -280,6 +280,28 @@ pub struct DeviceTensor {
     pub view: TensorView,
 }
 
+/// Row-wise residual update. Take matching column windows from two FP32
+/// matrices, then write `(skip * skip_scale + RMS(x * x_scale)) * scale`.
+/// Optionally normalize that new residual for the next projection as well.
+/// Both norms use the same epsilon. The output width selects the window.
+///
+/// Activations live in scratch, gains in external buffers. The output
+/// may overwrite a full, unscaled skip. The optional next destination
+/// may overwrite x only with identical row layout. No other input/output
+/// or output/output overlap is allowed.
+pub struct RmsMerge<'a> {
+    pub x: &'a TensorView,
+    pub skip: &'a TensorView,
+    pub offset: usize,
+    pub x_scale: f32,
+    pub skip_scale: f32,
+    pub weight: &'a TensorView,
+    pub eps: f32,
+    pub scale: f32,
+    pub out: &'a TensorViewMut,
+    pub next: Option<(&'a TensorView, &'a TensorViewMut)>,
+}
+
 /// Compact ~18-op portable execution surface implemented by `ribn-cuda`, `ribn-metal`, and
 /// `CpuRefBackend`.
 ///
@@ -320,6 +342,11 @@ pub trait GpuOps {
     ) -> Result<()>;
 
     fn residual_add(&mut self, x: &TensorViewMut, res: &TensorView, scale: f32) -> Result<()>;
+
+    /// Return false without enqueueing work if this merge needs the portable path.
+    fn try_rms_merge(&mut self, _merge: &RmsMerge<'_>) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Copy a column slice of a row-major `[rows, src_cols]` tensor into a
     /// contiguous `[rows, out_cols]` output (`out_cols` from `out.shape[1]`),

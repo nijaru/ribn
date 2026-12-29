@@ -59,7 +59,8 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 30] = [
+const KERNELS: [&str; 31] = [
+    "rms_merge",
     "embed_gather",
     "rms_norm",
     "add_rms_norm",
@@ -111,6 +112,21 @@ struct RmsNormMeta {
     d: u32,
     eps: f32,
     w_dtype: u32,
+}
+
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RmsMergeMeta {
+    width: u32,
+    stride: u32,
+    offset: u32,
+    weight: u32,
+    next_weight: u32,
+    eps: f32,
+    x_scale: f32,
+    skip_scale: f32,
+    scale: f32,
 }
 
 #[repr(C)]
@@ -790,6 +806,56 @@ impl Drop for CudaGpuOps {
 }
 
 impl CudaGpuOps {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn check_merge_buffers(
+        &self,
+        m: &ribn_core::ops::RmsMerge<'_>,
+        rows: usize,
+        stride: usize,
+        width: usize,
+    ) -> Result<()> {
+        // Blocks are independent. In-place updates require identical row
+        // layouts: a compact store could clobber a later strided input.
+        let range = |buf, cols| -> Result<std::ops::Range<usize>> {
+            let BufferRef::Scratch(slice) = buf else {
+                return Err(RibnError::InvalidArgument(
+                    "RMS merge requires scratch activations".into(),
+                ));
+            };
+            let bytes = rows * cols * 4;
+            if slice.len < bytes || slice.offset.saturating_add(bytes) > self.scratch.used() {
+                return Err(RibnError::InvalidArgument("short RMS merge buffer".into()));
+            }
+            Ok(slice.offset..slice.offset + bytes)
+        };
+        let src = range(m.x.buffer, stride)?;
+        let residual = range(m.skip.buffer, stride)?;
+        let output = range(m.out.buffer, width)?;
+        let overlaps = |a: &std::ops::Range<usize>, b: &std::ops::Range<usize>| {
+            a.start < b.end && b.start < a.end
+        };
+        if overlaps(&output, &src)
+            || (overlaps(&output, &residual)
+                && (output != residual || m.skip_scale.to_bits() != 1.0f32.to_bits()))
+        {
+            return Err(RibnError::InvalidArgument(
+                "overlapping RMS merge output".into(),
+            ));
+        }
+        if let Some((_, dst)) = m.next {
+            let target = range(dst.buffer, width)?;
+            if overlaps(&target, &residual)
+                || overlaps(&target, &output)
+                || (overlaps(&target, &src) && target != src)
+            {
+                return Err(RibnError::InvalidArgument(
+                    "overlapping RMS merge next output".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Push one `linear_gemv_b<bucket>` launch per ≤32-row chunk covering
     /// `rows` decode rows (see the dispatch note in [`linear`](Self::linear)).
     #[allow(clippy::too_many_arguments)]
@@ -3004,6 +3070,82 @@ impl GpuOps for CudaGpuOps {
         )
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn try_rms_merge(&mut self, m: &ribn_core::ops::RmsMerge<'_>) -> Result<bool> {
+        let [rows, width] = m.out.shape[..] else {
+            return Ok(false);
+        };
+        let [input_rows, stride] = m.x.shape[..] else {
+            return Ok(false);
+        };
+        // Match the vectorized RMS tree; retain at most three float4s per
+        // thread across the reduction. Other sizes use the portable path.
+        let gain = |w: &TensorView| {
+            let BufferRef::External(id) = w.buffer else {
+                return false;
+            };
+            w.shape == [width]
+                && matches!(w.dtype, DType::Bf16 | DType::Fp32)
+                && self
+                    .weights
+                    .get(&id)
+                    .is_some_and(|buf| buf.len() >= width * w.dtype.byte_size())
+        };
+        if !matches!(width, 256 | 2560)
+            || rows == 0
+            || rows != input_rows
+            || !stride.is_multiple_of(4)
+            || !m.offset.is_multiple_of(4)
+            || m.offset.saturating_add(width) > stride
+            || rows.saturating_mul(stride) > u32::MAX as usize
+            || m.skip.shape != m.x.shape
+            || m.x.dtype != DType::Fp32
+            || m.skip.dtype != DType::Fp32
+            || m.out.dtype != DType::Fp32
+            || !gain(m.weight)
+        {
+            return Ok(false);
+        }
+        self.check_merge_buffers(m, rows, stride, width)?;
+        let x = ptr_arg(self.resolve(&m.x.buffer)?);
+        let skip = ptr_arg(self.resolve(&m.skip.buffer)?);
+        let out = ptr_arg(self.resolve(&m.out.buffer)?);
+        let w = ptr_arg(self.resolve(&m.weight.buffer)?);
+        let (w2, next, next_weight) = if let Some((weight, dst)) = m.next {
+            if !gain(weight) || dst.shape != m.out.shape || dst.dtype != DType::Fp32 {
+                return Ok(false);
+            }
+            (
+                ptr_arg(self.resolve(&weight.buffer)?),
+                ptr_arg(self.resolve(&dst.buffer)?),
+                dtype_tag(weight.dtype)?,
+            )
+        } else {
+            (KernelPtr(0), KernelPtr(0), 0)
+        };
+        if [x, skip, out, next].iter().any(|p| !p.0.is_multiple_of(16)) {
+            return Ok(false);
+        }
+        let base = self.stage_struct(&RmsMergeMeta {
+            width: width as u32,
+            stride: stride as u32,
+            offset: m.offset as u32,
+            weight: dtype_tag(m.weight.dtype)?,
+            next_weight,
+            eps: m.eps,
+            x_scale: m.x_scale,
+            skip_scale: m.skip_scale,
+            scale: m.scale,
+        })?;
+        self.push(
+            "rms_merge",
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            [x, w, skip, out, w2, next, self.meta_ptr_arg(base)],
+        )?;
+        Ok(true)
+    }
+
     fn add_rms_norm(
         &mut self,
         x: &TensorViewMut,
@@ -3690,6 +3832,110 @@ impl GpuOps for CudaGpuOps {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn rms_merge_matches_separate_operations() -> Result<()> {
+    use ribn_core::ops::RmsMerge;
+    let mut ops = CudaGpuOps::new(StateLayout::new(vec![], 16)?, 1 << 20, 1)?;
+    for (step, width, offset, dtype) in [(1, 256, 512, DType::Bf16), (2, 2560, 0, DType::Fp32)] {
+        ops.begin_step(step)?;
+        let values = |i: usize| ((i * 37 % 101) as f32 - 49.0) / 13.0;
+        let mut bytes = Vec::new();
+        for i in 0..width {
+            let v = values(i);
+            if dtype == DType::Bf16 {
+                bytes.extend(ribn_core::dtype::f32_to_bf16(v).to_le_bytes());
+            } else {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        let gain = TensorView {
+            buffer: BufferRef::External(ops.register_weight(&bytes)?),
+            dtype,
+            shape: vec![width],
+        };
+        let mut matrix = |cols, seed| -> Result<TensorView> {
+            let slice = ops.scratch.alloc_range(3 * cols * 4)?;
+            for (i, item) in ops
+                .scratch
+                .bytes_mut(slice)?
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                item.copy_from_slice(&values(i + seed).to_le_bytes());
+            }
+            Ok(TensorView {
+                buffer: BufferRef::Scratch(slice),
+                dtype: DType::Fp32,
+                shape: vec![3, cols],
+            })
+        };
+        let writable = |v: &TensorView| TensorViewMut {
+            buffer: v.buffer,
+            dtype: v.dtype,
+            shape: v.shape.clone(),
+        };
+        let x = matrix(width + offset, 1)?;
+        let skip = matrix(width + offset, 7)?;
+        let out = if offset == 0 {
+            skip.clone()
+        } else {
+            matrix(width, 0)?
+        };
+        let expected = matrix(width, 0)?;
+        let tmp = matrix(width, 0)?;
+        let next = writable(&x);
+        let merge = RmsMerge {
+            x: &x,
+            skip: &skip,
+            offset,
+            weight: &gain,
+            eps: 1e-6,
+            x_scale: if offset == 0 { 1.0 } else { 0.0197 },
+            skip_scale: if offset == 0 { 1.0 } else { 16.0 },
+            scale: 0.731,
+            out: &writable(&out),
+            next: (offset == 0).then_some((&gain, &next)),
+        };
+        if offset != 0 {
+            let mut compact = next.clone();
+            compact.shape[1] = width;
+            assert!(
+                ops.try_rms_merge(&RmsMerge {
+                    next: Some((&gain, &compact)),
+                    ..merge
+                })
+                .is_err()
+            );
+            assert!(!ops.try_rms_merge(&RmsMerge { offset: 1, ..merge })?);
+            assert!(ops.pending.is_empty());
+        }
+        ops.narrow_copy(&skip, offset, merge.skip_scale, &writable(&expected))?;
+        ops.narrow_copy(&x, offset, merge.x_scale, &writable(&tmp))?;
+        ops.rms_norm(&tmp, &gain, merge.eps, &writable(&tmp))?;
+        ops.residual_add(&writable(&expected), &tmp, merge.scale)?;
+        if merge.next.is_some() {
+            ops.rms_norm(&expected, &gain, merge.eps, &writable(&tmp))?;
+        }
+        assert!(ops.try_rms_merge(&merge)?);
+        ops.sync_scratch()?;
+        ops.drain_pending()?;
+        let bits = |v| {
+            ops.read_f32(v)
+                .map(|data| data.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(bits(&expected)?, bits(&out)?);
+        if merge.next.is_some() {
+            assert_eq!(bits(&tmp)?, bits(&x)?);
+        }
+        ops.finish_step();
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "cuda", target_os = "linux"))]

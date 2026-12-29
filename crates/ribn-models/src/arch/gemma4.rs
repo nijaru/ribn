@@ -13,10 +13,11 @@ use ribn_core::{
 use crate::layers::attention::PagedAttention;
 use crate::layers::ffn::{ACTIVATION_DTYPE, GatedActivation, GeGluFfn, SwiGluFfn};
 use crate::layers::moe::{MoeBlock, PACKED_DOWN_SUFFIX, PACKED_GATE_UP_SUFFIX};
-use crate::layers::norm::RmsNorm;
+use crate::layers::norm::{RmsNorm, merge};
 use crate::layers::rope::{RopeLayer, RopeMode};
 use crate::layers::{LayerCtx, WeightBindings, view, view_mut};
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan, WeightResolver};
+use ribn_core::ops::RmsMerge;
 
 /// Checkpoint name prefix for the Gemma 4 text stack.
 pub const TEXT_PREFIX: &str = "model.language_model.";
@@ -1548,23 +1549,22 @@ impl Gemma4Instance {
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
         )?;
         dump(ctx, &tmp_view, "attnout")?;
-        layer.post_attn_norm.apply(
-            ctx,
-            &tmp_view,
-            &view_mut(buffers.ffn, dtype, vec![rows, hidden]),
-        )?;
-        ctx.ops().residual_add(
-            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
-            &ffn_view,
-            1.0,
-        )?;
-
-        layer.pre_ffn_norm.apply(
-            ctx,
-            &hidden_view,
-            &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
-        )?;
+        let hidden_mut = view_mut(buffers.hidden, dtype, vec![rows, hidden]);
+        let tmp_mut = view_mut(buffers.tmp, dtype, vec![rows, hidden]);
         let ffn_out = view_mut(buffers.ffn, dtype, vec![rows, hidden]);
+        let update = RmsMerge {
+            x: &tmp_view,
+            skip: &hidden_view,
+            offset: 0,
+            x_scale: 1.0,
+            skip_scale: 1.0,
+            weight: bindings.tensor(layer.post_attn_norm.weight_name())?,
+            eps: self.config.rms_norm_eps,
+            scale: 1.0,
+            out: &hidden_mut,
+            next: Some((bindings.tensor(layer.pre_ffn_norm.weight_name())?, &tmp_mut)),
+        };
+        merge(ctx.ops(), &update, &ffn_out)?;
         match &layer.ffn {
             FfnRuntime::DenseGeGlu(block) => {
                 let (g, u) = buffers
@@ -1583,46 +1583,23 @@ impl Gemma4Instance {
             FfnRuntime::Moe(block) => block.forward(ctx, &tmp_view, &ffn_out)?,
         }
         dump(ctx, &ffn_view, "ffn")?;
-        layer.post_ffn_norm.apply(ctx, &ffn_view, &ffn_out)?;
-        ctx.ops().residual_add(
-            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
-            &ffn_view,
-            1.0,
+        // Scale exactly once, at the last residual store of this layer.
+        let scalar = self.layer_scalars[index];
+        merge(
+            ctx.ops(),
+            &RmsMerge {
+                x: &ffn_view,
+                weight: bindings.tensor(layer.post_ffn_norm.weight_name())?,
+                scale: if layer.ple.is_some() { 1.0 } else { scalar },
+                next: None,
+                ..update
+            },
+            &ffn_out,
         )?;
         if let Some(ple) = &layer.ple {
-            self.ple_tail(ctx, buffers, ple, index, rows)?;
+            self.ple_tail(ctx, buffers, ple, scalar, rows)?;
         }
-        self.apply_layer_scalar(ctx, buffers, index, rows)?;
         dump(ctx, &hidden_view, "hidden")
-    }
-
-    /// Multiply the residual stream by this layer's checkpoint scalar.
-    ///
-    /// HF applies it at the end of every decoder layer, PLE or not; the
-    /// checkpoint scalars are far from 1.0 and shape how later layers mix
-    /// the stream (a per-row `RMSNorm` cannot absorb it once residuals sum).
-    fn apply_layer_scalar(
-        &self,
-        ctx: &mut LayerCtx<'_>,
-        buffers: &StepBuffers,
-        index: usize,
-        rows: usize,
-    ) -> Result<()> {
-        let dtype = ACTIVATION_DTYPE;
-        let hidden = self.config.hidden_size;
-        let scalar = self.layer_scalars[index];
-        ctx.ops().narrow_copy(
-            &view(buffers.hidden, dtype, vec![rows, hidden]),
-            0,
-            scalar,
-            &view_mut(buffers.ffn, dtype, vec![rows, hidden]),
-        )?;
-        ctx.ops().narrow_copy(
-            &view(buffers.ffn, dtype, vec![rows, hidden]),
-            0,
-            1.0,
-            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
-        )
     }
 
     /// Materialize one layer's per-layer embedding input into `ple_a`: the
@@ -1649,29 +1626,21 @@ impl Gemma4Instance {
         let a = buffers.ple_a.ok_or_else(missing)?;
         let b = buffers.ple_b.ok_or_else(missing)?;
         let bindings = ctx.weights();
-        ctx.ops().narrow_copy(
-            &view(identity, dtype, vec![rows, packed]),
-            offset,
-            (ple as f32).sqrt(),
-            &view_mut(a, dtype, vec![rows, ple]),
-        )?;
-        ctx.ops().narrow_copy(
-            &view(projection, dtype, vec![rows, packed]),
-            offset,
-            1.0 / (hidden as f32).sqrt(),
+        merge(
+            ctx.ops(),
+            &RmsMerge {
+                x: &view(projection, dtype, vec![rows, packed]),
+                skip: &view(identity, dtype, vec![rows, packed]),
+                offset,
+                x_scale: 1.0 / (hidden as f32).sqrt(),
+                skip_scale: (ple as f32).sqrt(),
+                weight: bindings.tensor(&self.ple_projection_norm_name)?,
+                eps: self.config.rms_norm_eps,
+                scale: std::f32::consts::FRAC_1_SQRT_2,
+                out: &view_mut(a, dtype, vec![rows, ple]),
+                next: None,
+            },
             &view_mut(b, dtype, vec![rows, ple]),
-        )?;
-        let norm_weight = bindings.tensor(&self.ple_projection_norm_name)?;
-        ctx.ops().rms_norm(
-            &view(b, dtype, vec![rows, ple]),
-            norm_weight,
-            self.config.rms_norm_eps,
-            &view_mut(b, dtype, vec![rows, ple]),
-        )?;
-        ctx.ops().residual_add(
-            &view_mut(a, dtype, vec![rows, ple]),
-            &view(b, dtype, vec![rows, ple]),
-            std::f32::consts::FRAC_1_SQRT_2,
         )
     }
 
@@ -1686,7 +1655,7 @@ impl Gemma4Instance {
         ctx: &mut LayerCtx<'_>,
         buffers: &StepBuffers,
         ple: &PleBlock,
-        _index: usize,
+        scalar: f32,
         rows: usize,
     ) -> Result<()> {
         let dtype = ACTIVATION_DTYPE;
@@ -1714,17 +1683,22 @@ impl Gemma4Instance {
             bindings.get(&ple.projection)?,
             &ffn_mut,
         )?;
-        ple.post_norm.apply(
-            ctx,
-            &ffn_view,
+        merge(
+            ctx.ops(),
+            &RmsMerge {
+                x: &ffn_view,
+                skip: &hidden_view,
+                offset: 0,
+                x_scale: 1.0,
+                skip_scale: 1.0,
+                weight: bindings.tensor(ple.post_norm.weight_name())?,
+                eps: self.config.rms_norm_eps,
+                scale: scalar,
+                out: &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
+                next: None,
+            },
             &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
-        )?;
-        ctx.ops().residual_add(
-            &view_mut(buffers.hidden, dtype, vec![rows, hidden]),
-            &view(buffers.tmp, dtype, vec![rows, hidden]),
-            1.0,
-        )?;
-        Ok(())
+        )
     }
 
     /// Project keys/values for a KV-owner layer and scatter them into its slot pages.
