@@ -1,5 +1,81 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Residual merge across mixed batches (2026-12-29)
+
+Against `532896a4`, keep the projection shapes, FP32 activation storage,
+KV layout and dispatch thresholds unchanged. Instead of materializing
+each normalized branch and reading it back for addition, compute
+`(skip * skip_scale + RMS(x * x_scale)) * scale` in one CUDA block per
+row. Read matching column windows directly for packed per-layer inputs.
+For the attention residual, also normalize the sum for the FFN before
+discarding the block's values. Fold the checkpoint scalar into the last
+residual store, after the per-layer branch when present.
+
+This removes nine launches per complete E4B layer: three for packed
+inputs, two before FFN, one after FFN, one after the per-layer projection
+and two for scaling. The sum-of-squares tree and intermediate FP32
+rounding match separate launches. Unlike the [earlier chain](#residual-stream-traffic-2026-12-19),
+the caller specifies both results and their lifetimes. No lookback over
+pending launches or assumption that identical addresses imply reuse.
+The CUDA path covers aligned widths 256 and 2,560 with BF16 or FP32
+gains. A compact destination cannot overwrite a wider input: different
+blocks could otherwise race. Other shapes retain the portable sequence.
+
+Replay the [same histories](#mixed-projection-attribution-2026-12-29)
+in fresh control A, candidate A, candidate B, control B processes.
+Sum uninstrumented runner seconds through greedy readback:
+
+| Calls | Control A / B | Candidate A / B | Saving |
+| --- | ---: | ---: | ---: |
+| All 468 mixed | 10.413 / 10.406 | 10.008 / 10.005 | 3.87% |
+| 282 with 9–15 existing streams | 6.418 / 6.414 | 6.174 / 6.172 | 3.79% |
+| 186 with 1–8 existing streams | 3.995 / 3.991 | 3.834 / 3.833 | 4.00% |
+
+All 6,138 full FP32 rows and decisions matched. Check the fused path
+against separate CUDA operations, including offset windows, both allowed
+in-place updates, nonunit scales and rejection of unsafe overlap:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib rms_merge_matches -- --ignored
+```
+
+The operation test passed with and without graphs, as did the real
+checkpoint cold checks. All nine synthetic CUDA tests and the separate
+full-model CPU greedy and KL < 0.001 check passed.
+
+### Live residual merge gate
+
+Use the [mixed sweep and smoke request](#live-mixed-qa-64-clients) with
+32 server slots and 64 clients in the same ABBA order. Each server sees
+32 warmup offers followed by four disjoint 128-offer phases. Values
+below are control A,B → candidate A,B. ITL is the p95 of request means.
+
+| Offers/s | Passes / 128 on every run | Good/s | ITL (ms) |
+| ---: | ---: | --- | --- |
+| 16 | 128 | 15.62,15.62 → 15.64,15.64 | 15.28,15.36 → 14.40,14.35 |
+| 32 | 127 | 29.97,29.94 → 30.28,30.34 | 19.34,19.55 → 18.34,17.69 |
+| 48 | 127 | 36.15,36.18 → 36.59,36.61 | 26.19,26.29 → 23.73,23.24 |
+| 64 | 126 | 57.05,57.03 → 57.26,57.22 | 30.78,30.33 → 27.74,28.00 |
+
+All offers completed. Compare each candidate to **both** controls:
+no individual EM or F1 differences at any rate, including warmup. At
+64/s one text varied between candidate runs; the controls agreed with
+one candidate. Fixed-plan equivalence does not establish deterministic
+answers under arrivals. All short requests passed. All misses were long
+last-content deadlines. At 48/s p95 streaming span fell from 694–695 to
+634–638 ms. Among same-text, same-count responses with 9–16 completion
+tokens, median paired span fell by 22.4 and 26.1 ms.
+
+After candidate B's sweep, disconnect eight of 16 concurrent requests
+at first content in each of three rounds. All peers and a follow-up
+request completed. Cancellation deltas reached 8, 16 and 24. Admission,
+waiting, active and pending-free gauges returned to zero each round;
+free plus prefix-cache pages accounted for all 28,672 pages.
+
+Keep the eligible path for lower streaming latency. No extra requests
+met deadlines in these bursts. This is neither a sustained-capacity
+comparison nor a resolution of the external QA losses.
+
 ## Mixed projection attribution (2026-12-29)
 
 At `53aa7418` use the [fixed-cohort setup](#fixed-cohort-mixed-load-2026-12-29)
