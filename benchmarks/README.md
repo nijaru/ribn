@@ -434,6 +434,39 @@ EM/F1 and missing answers overall and under `by_class`; `--repeat CONTROL
 CANDIDATE` adds a matched pair. Caps do not guarantee output lengths, and
 these finite phases do not establish sustained capacity or bound every stall.
 
+### Fixed-cohort sustained QA
+
+In the three [mixed sweep commands](#gemma-qa-mixed-sweep), replace
+`--workload mixed` with `--workload sustained --rate 48 --max-inflight 64`.
+Use fresh servers and capture directories per rate. Repeat at 64 and 80
+offers/s. The rate is required and applies only to the measured phase.
+Keep the server at c32. Compare within a rate with identical arguments.
+
+Use every SQuAD question as a candidate instead of just the first per
+paragraph. Preserve the same prompt bands, output caps and deadlines.
+In question-hash order within each band, alternate 64 short/long pairs
+at 48/s for warmup, drain, then alternate the next 1,536 pairs at the
+selected rate. The measured questions are identical across rates, not
+independent samples. Different questions can share context, even across
+warmup and measurement. This is a prefix-reuse workload, not a cold-cache
+test. Run time varies with rate; one sweep does not establish capacity.
+
+`drain_ms` runs from the final **planned** arrival through the last
+retirement or offer. `p95_stream_ms` measures first-to-last visible
+content, excluding setup and terminal cleanup. `http_rejected` counts
+valid HTTP 503 refusals within `failed`; `client_refused` is separate.
+`matched_latency` restricts diagnostics to paired completions with equal
+text and token counts. It reports last-content misses and median paired
+timing differences (candidate minus baseline) by completion length. Equal
+counts do not prove identical token IDs. Quality still uses all pairs;
+goodput still counts all offers.
+
+For `step-trace` builds, inspect the JSON after clean server drain:
+`calls` records up to 16,384 successful runner invocations independently
+of the first 4,096 per-sequence `entries`. Check `calls_truncated` and
+`truncated` separately. Count `runner_us` once per call. `gap_us` includes
+idle time, and first-token status follows dispatch history, not row length.
+
 ## Audited endpoint runner
 
 `endpoint.py` runs **AIPerf 0.13.0** against an already running
