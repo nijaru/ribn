@@ -10,6 +10,7 @@ from contextlib import closing
 from http.client import HTTPConnection
 from itertools import pairwise
 from tempfile import TemporaryFile
+from threading import Event
 from time import monotonic, sleep
 
 from glimmer_endpoint import serve
@@ -20,7 +21,7 @@ COUNT_TASK = "Write every integer from 1 through 20 in order, separated by comma
 COUNT_USAGE = {168: 369, 552: 294, 1064: 278}
 
 
-def receive(response, sent):
+def receive(response, sent, visible=None):
     # Ribn emits one data line per SSE event. Never serialize response text.
     request = finish = usage = None
     arrivals, pieces = [], []
@@ -59,6 +60,8 @@ def receive(response, sent):
             else:
                 assert set(delta) == {"content"}
                 if delta["content"]:
+                    if not arrivals and visible is not None:
+                        visible.set()
                     arrivals.append(now)
                     pieces.append(delta["content"])
     assert done and arrivals and finish and usage
@@ -92,11 +95,15 @@ def payload(spec):
     )
 
 
-def measure(port, origin, offset, name, prompt=1064):
+def measure(port, origin, offset, name, prompt=1064, visible=None):
     spec = case(name == "count", prompt)
     body = payload(spec)
     with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
-        sleep(max(0, origin + offset / 1000 - monotonic()))
+        if visible is not None and name == "late":
+            if not visible.wait(timeout=60):
+                raise TimeoutError("no visible count frame")
+        else:
+            sleep(max(0, origin + offset / 1000 - monotonic()))
         sent = monotonic()
         conn.request(
             "POST", "/v1/chat/completions", body, {"Content-Type": "application/json"}
@@ -104,7 +111,9 @@ def measure(port, origin, offset, name, prompt=1064):
         with conn.getresponse() as response:
             assert response.status == 200, response.status
             assert response.headers.get_content_type() == "text/event-stream"
-            request, usage, finish, arrivals, text = receive(response, sent)
+            request, usage, finish, arrivals, text = receive(
+                response, sent, visible if name == "count" else None
+            )
         elapsed = (monotonic() - sent) * 1000
     prompt = usage["prompt_tokens"]
     generated = usage["completion_tokens"]
@@ -145,7 +154,7 @@ def schedule(overlap=False, pair_prompt=None):
             yield ("visible", repeat, [(0, "count"), (6300, "late")])
 
 
-def audit(rows, overlap=False, pair_prompt=None):
+def audit(rows, overlap=False, pair_prompt=None, *, on_visible=False):
     it = iter(rows)
     prompt = pair_prompt or 1064
     for phase, repeat, group in schedule(overlap, pair_prompt):
@@ -156,6 +165,8 @@ def audit(rows, overlap=False, pair_prompt=None):
                 (prompt, COUNT_USAGE[prompt]) if name == "count" else (160, 53)
             )
             assert row["finish"] == "stop"
+            if on_visible and phase == "mixed" and name == "late":
+                offset = burst[0]["sent_ms"] + burst[0]["visible_ttft_ms"]
             assert 0 <= row["sent_ms"] - offset < 10, "late dispatch"
             arrivals = row.pop("arrivals")
             assert 0 < arrivals[0] <= arrivals[-1] <= row["elapsed_ms"]
@@ -181,12 +192,15 @@ def audit(rows, overlap=False, pair_prompt=None):
     assert next(it, None) is None
 
 
-def bursts(port, overlap=False, pair_prompt=None):
+def bursts(port, overlap=False, pair_prompt=None, *, on_visible=False):
     with ThreadPoolExecutor(max_workers=3) as pool:
         for phase, repeat, group in schedule(overlap, pair_prompt):
+            visible = Event() if on_visible and phase == "mixed" else None
             origin = monotonic() + 0.05
             jobs = [
-                pool.submit(measure, port, origin, offset, name, pair_prompt or 1064)
+                pool.submit(
+                    measure, port, origin, offset, name, pair_prompt or 1064, visible
+                )
                 for offset, name in group
             ]
             yield phase, repeat, [job.result() for job in jobs]

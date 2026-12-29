@@ -462,6 +462,14 @@ cargo build --release --locked -p ribn-cli --features cuda,step-trace
 python3 benchmarks/glimmer_pressure.py > pressure.json
 ```
 
+The default keeps the historical 6,300 ms late arrival. For a
+separate check independent of absolute decode speed, use
+`--on-visible`. Dispatch the late peer within 10 ms of receiving
+the first nonempty count answer frame. Still require it strictly
+between first and last visible frames. The early peer, admission,
+disconnects, answers, usage, trace and sampling checks are unchanged.
+Do not compare fixed-offset and triggered timing as the same workload.
+
 On 2026-12-26 at `a9b9b53b`, all 17 warmup, serial and mixed SSE
 requests passed the same answer, usage, timing-window and trace checks.
 Three additional rounds each opened a count stream, waited for its first
@@ -1179,6 +1187,119 @@ Local receipts: `benchmarks/results/qualification/glimmer-products-64e623c8/`
 (`p.cu`, `regs.cu`, per-grid event results, `att.rs`, `att.cuh`, per-tile
 captures and reports, `combo.rs`, `combo.cuh`, `combo.log`, `endpoint.log`,
 `final.log`). The horizontal launch is for radix 255 only.
+
+#### Expansion overlap and prefill fusion
+
+On `74cb558e`, trace the T=128 probe with CUPTI concurrent-kernel
+and memcpy activity. Use one warm cycle then three timed cycles of
+the 1,064 and 1,800 padded chats, resetting a resident decoder per
+prompt. Count 416 unpacks and 416 products per append. The device
+span runs from embedding upload through logit download; it excludes
+host embedding work. Report medians in ms, not summed wall time.
+
+| Activity | Serial 1,064 / 1,800 | Two streams 1,064 / 1,800 |
+| --- | ---: | ---: |
+| Device span | 665 / 1,116 | 664 / 1,117 |
+| Grouped products | 509 / 857 | 524 / 875 |
+| Weight expansion | 53 / 53 | 59 / 59 |
+| Expansion concurrent with products | 0 / 0 | 25 / 23 |
+| Expansion concurrent with any other activity | 0 / 0 | 28 / 27 |
+
+The second stream alternates two preallocated expansion slots
+(317 MiB together). Each product waits for its unpack; each slot's
+next write waits for its prior reader. Measure overlap by intersecting
+unions of activity intervals. The products and unpacks both took
+longer, offsetting the concurrency. No counter-based cause inferred.
+
+Without tracing, run serial, two streams and two streams with an
+extra wait before each unpack, then reverse. The last control keeps
+the slots and event tracking but prevents overlap. Warm median
+decoder times at 1,800 were 1,150/1,152, 1,150/1,153 and 1,155/1,154 ms
+respectively. All six 1,064 medians were 684–688 ms. Reject overlap
+on cost alone; this timing screen did not compare logits.
+
+Instead remove repeated work on the original stream. At 1,800,
+query rotation took 39 ms, SiLU times up 24 ms and residual adds
+16 ms. For the tiled path compute a table of 64 sine/cosine pairs
+per position once per layer, retaining the same F64 calculation and
+F32 rounding, then reuse across 32 heads. Feed SiLU times up directly
+into the down projection's activation quantizer. Combine each
+post-projection RMS norm and residual add, explicitly rounding the
+weighted term before addition. The device span fell to 640/1,071 ms.
+For a separate host change, read and normalize disjoint embedding
+rows in four bounded chunks with positional reads for prompts of
+193 or more tokens. Preserve the reduction order within every row.
+
+The fused probe with and without parallel embedding reads matched
+the T=128 capture byte for byte across 45 rows. Both passed short
+replay, 2,048+2, physical KV and dispatch boundaries. Strict long
+replay still failed (1.58e-3); all 367 misses moved closer to F64.
+
+#### Matched fused probe
+
+Compare current against the single-stream fused probe **including**
+parallel host embedding reads on RTX 4090. Build both release binaries
+with `cuda,step-trace`, point `RIBN_GLIMMER_GGUF` at the pinned file
+and use an idle device. [Comparison client](glimmer_compare.py) for
+repeating the two separate loopback sweeps:
+
+```sh
+python3 benchmarks/glimmer_compare.py prefill ./current ./candidate
+python3 benchmarks/glimmer_compare.py decode ./current ./candidate --system-date 2026-12-28
+```
+
+Each sweep starts fresh servers in current/candidate/candidate/current
+order. Discard one warm cycle per server and compare the next three
+cycles by median, pairing adjacent runs without pooling orders.
+For prefill send the [raw prefix](#split-fp16-prefill) at each length
+with one greedy output. All 80 requests reached their caps with the
+expected usage. First / reverse medians in ms:
+
+| Prompt | Current | Fused + parallel reads |
+| ---: | ---: | ---: |
+| 168 | 363.33 / 363.14 | 364.54 / 364.87 |
+| 552 | 790.72 / 790.29 | 380.35 / 380.61 |
+| 1,064 | 1,344.59 / 1,344.62 | 667.31 / 667.71 |
+| 1,800 | 2,225.42 / 2,227.62 | 1,101.47 / 1,101.35 |
+| 2,047 | 2,412.15 / 2,412.52 | 1,233.18 / 1,235.73 |
+
+The probe cleared both targets: **2.015× / 2.014×** at 1,064 and
+**2.020× / 2.023×** at 1,800. The smaller margin at 1,064 is only
+4.6 ms. This does not establish 2× for arbitrary lengths: 2,047
+reached 1.95–1.96× and 168 was slightly slower.
+
+For incremental decode use the low-effort counting chat at 168 and
+1,800, not raw IDs. An initial raw 168+65 control failed the length
+check and was discarded. Pair 1 and 129 outputs for the same chat;
+divide 128 by the latency difference in seconds before taking medians.
+All 64 requests passed the paired checks. Throughput in tokens/s:
+
+| Prompt | Current | Fused + parallel reads |
+| ---: | ---: | ---: |
+| 168 | 51.73 / 51.68 | 50.96 / 50.88 |
+| 1,800 | 49.85 / 49.85 | 49.08 / 49.03 |
+
+Decode lost 1.50–1.65%, within the 2% budget. The client reports
+timing gates only; check short controls and numerical and resource
+gates separately.
+
+The [pressure run](#http-disconnects-and-sampled-vram) with the
+historical 6,300 ms offset failed `peer missed visible stream` before
+the disconnect rounds. In a separate `--on-visible` run, late peers
+arrived at 5,066–5,069 ms, all inside visible output. All 17 workload
+requests and three disconnect rounds passed. Abandoned count streams
+ran 227 steps each; the largest runner tail bound was 20.2 ms. Sampled
+process memory peaked at 15,566 MiB in mixed and disconnect phases and
+15,950 MiB at 2,047+1, returning to 14,894 MiB at idle. Maximum sample
+gap was 11 ms. These are not allocation peaks or a test at exactly
+18 GiB free.
+
+Local receipts: `benchmarks/results/qualification/glimmer-overlap-74cb558e/`
+(`serial.events`, `pipe.events`, `post.events`, `analyze.py`, `times.log`,
+`reverse.log`, `post.rs`, `post.cuh`, `host.rs`, `full.judge`, `fullgates.log`,
+`endpoint.log`, `decode.log`, `pressure.log`, `visible.log`, `visible.json`, `hashes`).
+Experimental only. Repeat on the integrated build before any
+default change; the scratch host implementation assumes Unix.
 
 ## DFlash width and rejection
 

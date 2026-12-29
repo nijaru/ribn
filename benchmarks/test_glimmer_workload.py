@@ -1,5 +1,6 @@
 import json
 import unittest
+from threading import Event
 from time import monotonic
 
 from glimmer_workload import audit, check_recovery, join_trace, receive, schedule
@@ -61,6 +62,51 @@ class GlimmerWorkload(unittest.TestCase):
         self.assertEqual(replay(False), [False, True] * 3)
         with self.assertRaisesRegex(AssertionError, "missed visible stream"):
             replay(True)
+
+    def test_trigger_only_on_first_nonempty_content(self):
+        visible = Event()
+        events = stream(
+            choice({"role": "assistant"}),
+            choice({"content": ""}),
+            choice({"content": "7"}),
+            choice({}, "stop"),
+            {"choices": [], "usage": {"completion_tokens": 1}},
+            None,
+        )
+
+        def checked():
+            for i, event in enumerate(events):
+                self.assertEqual(visible.is_set(), i > 2)
+                yield event
+
+        receive(checked(), monotonic(), visible)
+
+    def test_pressure_trigger_window(self):
+        def replay(delay, on_visible=True):
+            rows = []
+            for _, _, group in schedule():
+                for offset, name in group:
+                    count = name == "count"
+                    rows.append(
+                        {
+                            "sent_ms": 5002 + delay if name == "late" else offset + 2,
+                            "finish": "stop",
+                            "prompt": 1064 if count else 160,
+                            "generated": 278 if count else 53,
+                            "arrivals": [5000, 6100] if count else [1400],
+                            "elapsed_ms": 7000,
+                        }
+                    )
+            audit(rows, on_visible=on_visible)
+
+        replay(1)
+        for delay in (-1, 10):
+            with self.assertRaisesRegex(AssertionError, "late dispatch"):
+                replay(delay)
+        with self.assertRaisesRegex(AssertionError, "late dispatch"):
+            replay(1, on_visible=False)
+        with self.assertRaisesRegex(AssertionError, "missed visible stream"):
+            replay(1300, on_visible=False)
 
     def test_pair_offsets_and_shape_specific_usage(self):
         for prompt, generated in [(168, 369), (552, 294), (1064, 278)]:

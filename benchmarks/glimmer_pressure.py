@@ -1,5 +1,6 @@
 """Glimmer HTTP/1 disconnect and sampled VRAM checks; not a latency run."""
 
+import argparse
 import json
 import socket
 import subprocess
@@ -214,7 +215,7 @@ def sampler(output):
             process.terminate()
 
 
-def pressure(port):
+def pressure(port, on_visible=False):
     phases, rows, checks = [], [], []
     start = time()
 
@@ -226,7 +227,7 @@ def pressure(port):
 
     sleep(0.2)
     mark("ready")
-    for phase, repeat, group in bursts(port):
+    for phase, repeat, group in bursts(port, on_visible=on_visible):
         rows.extend(group)
         label = (
             phase
@@ -234,7 +235,7 @@ def pressure(port):
             else f"{phase}-{'count' if group[0]['prompt'] == 1064 else 'digit'}"
         )
         mark(f"{label}-{repeat}")
-    audit(rows)
+    audit(rows, on_visible=on_visible)
     for repeat in range(3):
         checks.append(disconnects(port, 2 * repeat))
         mark(f"disconnect-{repeat + 1}")
@@ -250,9 +251,16 @@ def pressure(port):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("run without -O to enforce checks")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--on-visible",
+        action="store_true",
+        help="Send the late mixed peer on the first count answer frame instead of at 6300 ms.",
+    )
+    args = parser.parse_args()
     with TemporaryFile() as output, TemporaryFile(mode="w+t") as samples:
         with server(output) as (port, pid), sampler(samples):
-            phases, rows, checks = pressure(port)
+            phases, rows, checks = pressure(port, args.on_visible)
         samples.seek(0)
         memory = summarize(samples, pid, phases)
         output.seek(0)
@@ -263,4 +271,14 @@ if __name__ == "__main__":
     last = trace["entries"].pop()
     assert last["rows"] == 2047 and last["emit"]
     join_trace(rows, trace)
-    print(json.dumps({"memory": memory, "disconnects": checks}))
+    late = [row["sent_ms"] for row in rows if row.get("name") == "late"]
+    print(
+        json.dumps(
+            {
+                "memory": memory,
+                "disconnects": checks,
+                "on_visible": args.on_visible,
+                "late_ms": late,
+            }
+        )
+    )

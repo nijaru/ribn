@@ -20,21 +20,26 @@ shared checks and Qwen4 for regression coverage, not as prerequisites.
    implicate both GEMM reduction error and rotary phase precision.
    Shorter high-product sums throughout prefill plus F64-derived
    rotary coefficients passed F64 on all 45 rows (peak 3.31e-4)
-   but failed historical replay (1.24e-3). Only this probe passed
+   but failed historical replay (1.24e-3). This control passed
    [correction adjudication](../benchmarks/glimmer-reference.md#adjudicating-long-prefill-corrections)
    on both archived captures and one resident decoder. Short replay,
    physical KV and 2,048+2 passed, but the [accurate control](../benchmarks/glimmer-reference.md#cost-of-the-accurate-control)
    slowed long prefill 12–13%. Keep it as a numerical reference.
-   [Tiled causal attention and horizontal products](../benchmarks/glimmer-serving.md#tiled-causal-attention-and-horizontal-products)
-   raised centered three-byte prefill to 1.94× / 1.92–1.93× over
-   current. Correction, short replay, 2,048+2 and physical KV passed;
-   strict long replay failed. Next measure the combined critical path.
-   Need another 23/46 ms at 1,064/1,800. Test whether weight expansion
-   can overlap useful work within the existing memory budget before
-   changing layouts. Keep strict replay separate. For intentional
-   long-prefill corrections require
-   every historical miss to improve against F64, <1e-3 on both full
-   fixtures and identical greedy choices. No silent rebaseline or
+   [The fused probe](../benchmarks/glimmer-serving.md#matched-fused-probe)
+   cleared 2× in both orders at 1,064 and 1,800. Keep one CUDA stream:
+   overlapping unpack did not improve wall time. Reuse rotary phases,
+   fuse activation quantization and residual updates, and parallelize
+   host embedding reads. Correction, short replay, 2,048+2 and physical
+   KV passed; strict long replay failed. Decode lost at most 1.65%.
+   Triggered pressure passed; the fixed-offset peer missed visible
+   output. Next qualify a maintainable implementation against current
+   before replacing the default. Preserve
+   the 18 GiB admission threshold, bound host work and keep the portable
+   embedding path. Repeat the matched gates: the smaller margin was
+   only 4.6 ms. Keep strict replay separate. For intentional long-prefill
+   corrections require every historical miss to improve against F64,
+   <1e-3 on both full fixtures and identical greedy choices. No silent
+   rebaseline or
    per-prompt switches. Preserve reduction accuracy when optimizing;
    restoring the low × low term alone misses the dominant local error.
    For a faster default require ≥2× at 1,064+1 and 1,800+1 on matched
