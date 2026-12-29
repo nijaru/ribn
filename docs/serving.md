@@ -222,6 +222,15 @@ These are text subsets, not full vendor API implementations:
 - `GET /v1/models` and `GET /v1/models/{model}`: model discovery.
   `GET /healthz`, `GET /readyz` and `GET /metrics`: liveness, readiness
   and Prometheus metrics. Readiness is not a free-slot count.
+  Compare `ribn_admission_in_use` with `ribn_admission_limit` for actual
+  request permit occupancy. Preparation and retained responses can hold
+  all permits while scheduler gauges are zero. The counters
+  `ribn_admission_slots_exhausted_total`, `ribn_admission_queue_full_total`
+  and `ribn_admission_unavailable_total` separate permit pressure, a full
+  execution command queue and drain or worker closure. They exclude invalid
+  inputs and transport limits. `ribn_requests_total` counts successful
+  publication, not every attempt. Embedded callers can read the same
+  fields via `engine.metrics().snapshot()`; each engine owns its metrics.
 
 See the [request types](../crates/ribn-server/src/api.rs) for exact fields.
 Unknown fields and invalid controls are rejected. Generation requires a

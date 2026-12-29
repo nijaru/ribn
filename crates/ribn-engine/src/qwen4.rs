@@ -72,6 +72,6 @@ impl Qwen4Options {
             model_fingerprint: 0x9ac1_d6d2_0765_6af4,
         };
         let weights = plan.load(checkpoint, plan.device_bytes()?, plan.pinned_bytes()?)?;
-        ServingEngine::with_local_runner(options, Arc::default(), weights, ServingWeights::bind)
+        ServingEngine::with_local_runner(options, weights, ServingWeights::bind)
     }
 }

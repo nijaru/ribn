@@ -37,9 +37,7 @@ impl GlimmerOptions {
             model_name: self.model_name,
             model_fingerprint: 0x638b_ff03_d01a_73b9,
         };
-        ServingEngine::with_local_runner(options, Arc::default(), (), move |()| {
-            Ok(Box::new(Runner::new(source)?))
-        })
+        ServingEngine::with_local_runner(options, (), move |()| Ok(Box::new(Runner::new(source)?)))
     }
 }
 

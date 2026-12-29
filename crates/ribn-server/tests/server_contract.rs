@@ -231,17 +231,16 @@ async fn local_runner_startup_and_teardown_bracket_readiness() {
         model_name: MODEL.to_owned(),
         model_fingerprint: 0,
     };
-    let failed = ServingEngine::with_local_runner(options(), Arc::default(), (), |()| {
+    let failed = ServingEngine::with_local_runner(options(), (), |()| {
         Err(ribn_core::RibnError::InvalidConfig("bind failed".into()))
     });
     assert!(matches!(failed,Err(ribn_core::RibnError::InvalidConfig(msg)) if msg=="bind failed"));
 
     let layout = Arc::new(test_layout());
-    let engine =
-        ServingEngine::with_local_runner(options(), Arc::default(), layout.clone(), |owner| {
-            Ok(Box::new(Local(owner, std::rc::Rc::new(()))))
-        })
-        .unwrap();
+    let engine = ServingEngine::with_local_runner(options(), layout.clone(), |owner| {
+        Ok(Box::new(Local(owner, std::rc::Rc::new(()))))
+    })
+    .unwrap();
     assert!(engine.is_ready());
     engine.drain().await.unwrap();
     assert_eq!(Arc::strong_count(&layout), 1);
@@ -375,6 +374,10 @@ async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
     }
     assert_eq!(engine.drain().await.unwrap().completed_requests, 2);
     assert!(engine.generate("hi", 2).await.is_err());
+    let snap = engine.metrics().snapshot();
+    assert_eq!(snap.unavailable, 1);
+    assert_eq!(snap.slots_exhausted, 0);
+    assert_eq!(snap.admission_in_use, 0);
 }
 
 #[tokio::test]
@@ -401,10 +404,38 @@ async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
     })
     .await
     .unwrap();
+    // Wait for the worker to settle, independently of consuming the stream.
+    state.engine.flush_and_arena_stats().await.unwrap();
+    let held = state.engine.metrics().snapshot();
+    assert_eq!((held.active_requests, held.waiting_requests), (0, 0));
+    assert_eq!((held.admission_in_use, held.admission_limit), (1, 1));
     let blocked = post(&app, "/v1/chat/completions", chat_body(false, json!({}))).await;
     assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rejected = state.engine.metrics().snapshot();
+    assert_eq!(rejected.requests_total, 1);
+    assert_eq!(rejected.slots_exhausted, 1);
+    assert_eq!((rejected.queue_full, rejected.unavailable), (0, 0));
+    let metrics = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics = String::from_utf8(body_bytes(metrics).await).unwrap();
+    for sample in [
+        "ribn_admission_limit 1",
+        "ribn_admission_in_use 1",
+        "ribn_admission_slots_exhausted_total 1",
+    ] {
+        assert!(metrics.lines().any(|line| line == sample));
+    }
     let events = stream.collect::<Vec<_>>().await;
     assert_eq!(events.len(), 66);
+    assert_eq!(state.engine.metrics().snapshot().admission_in_use, 0);
     assert!(matches!(
         &events[64],
         ribn_engine::StreamEvent::Token { token_id: None, text, logprobs: None } if text == "a"

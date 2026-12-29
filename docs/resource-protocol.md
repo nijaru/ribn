@@ -15,6 +15,12 @@ lease; cancelling a caller cannot release capacity still held by a blocking
 job. Publication and drain are serialized. A prepared request that loses the
 race to drain cannot enter the worker.
 
+Measure admission occupancy from the permit pool, not the scheduler.
+A permit remains occupied until its last holder releases it, even after
+worker completion. Count a rejection once at the failed reservation or
+publication boundary. Invalid input and HTTP transport limits are not
+engine admission rejections. Readiness does not imply available permits.
+
 The execution thread owns the scheduler, runner and active streams. It services
 a bounded number of commands between steps. Each mailbox allows 64 ordinary
 events and reserves two slots for final output and termination. A closed

@@ -49,134 +49,8 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 /// Capacity of the worker command channel.
 const COMMAND_CHANNEL_CAPACITY: usize = 256;
 
-/// Atomic server-wide counters sampled by `/metrics` and verification receipts.
-#[derive(Debug, Default)]
-pub struct ServerMetrics {
-    pub requests_total: AtomicU64,
-    pub cancelled_total: AtomicU64,
-    pub active_requests: AtomicU64,
-    pub waiting_requests: AtomicU64,
-    pub arena_free_pages: AtomicU64,
-    pub arena_total_pages: AtomicU64,
-    pub arena_pending_free_pages: AtomicU64,
-    pub prefix_cache_pages: AtomicU64,
-    pub ttft_ms_sum: AtomicU64,
-    pub ttft_count: AtomicU64,
-    pub itl_ms_sum: AtomicU64,
-    pub itl_count: AtomicU64,
-}
-
-/// Point-in-time [`ServerMetrics`] snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct MetricsSnapshot {
-    pub requests_total: u64,
-    pub cancelled_total: u64,
-    pub active_requests: u64,
-    pub waiting_requests: u64,
-    pub arena_free_pages: u64,
-    pub arena_total_pages: u64,
-    pub arena_pending_free_pages: u64,
-    pub prefix_cache_pages: u64,
-    pub avg_ttft_ms: Option<f64>,
-    pub avg_itl_ms: Option<f64>,
-}
-
-impl ServerMetrics {
-    /// Take a point-in-time snapshot of all counters.
-    #[must_use]
-    pub fn snapshot(&self) -> MetricsSnapshot {
-        let ttft_count = self.ttft_count.load(Ordering::Relaxed);
-        let itl_count = self.itl_count.load(Ordering::Relaxed);
-        MetricsSnapshot {
-            requests_total: self.requests_total.load(Ordering::Relaxed),
-            cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
-            active_requests: self.active_requests.load(Ordering::Relaxed),
-            waiting_requests: self.waiting_requests.load(Ordering::Relaxed),
-            arena_free_pages: self.arena_free_pages.load(Ordering::Relaxed),
-            arena_total_pages: self.arena_total_pages.load(Ordering::Relaxed),
-            arena_pending_free_pages: self.arena_pending_free_pages.load(Ordering::Relaxed),
-            prefix_cache_pages: self.prefix_cache_pages.load(Ordering::Relaxed),
-            avg_ttft_ms: (ttft_count > 0)
-                .then(|| self.ttft_ms_sum.load(Ordering::Relaxed) as f64 / ttft_count as f64),
-            avg_itl_ms: (itl_count > 0)
-                .then(|| self.itl_ms_sum.load(Ordering::Relaxed) as f64 / itl_count as f64),
-        }
-    }
-
-    /// Render a Prometheus text exposition (version 0.0.4).
-    #[must_use]
-    pub fn render_prometheus(&self) -> String {
-        let snap = self.snapshot();
-        let mut out = String::new();
-        let mut metric = |name: &str, help: &str, kind: &str, value: f64| {
-            use std::fmt::Write;
-            let _ = writeln!(out, "# HELP ribn_{name} {help}");
-            let _ = writeln!(out, "# TYPE ribn_{name} {kind}");
-            let _ = writeln!(out, "ribn_{name} {value}");
-        };
-        metric(
-            "requests_total",
-            "Total admitted requests.",
-            "counter",
-            snap.requests_total as f64,
-        );
-        metric(
-            "cancelled_total",
-            "Total cancelled requests.",
-            "counter",
-            snap.cancelled_total as f64,
-        );
-        metric(
-            "active_requests",
-            "Requests currently executing.",
-            "gauge",
-            snap.active_requests as f64,
-        );
-        metric(
-            "waiting_requests",
-            "Requests waiting in the scheduler queue.",
-            "gauge",
-            snap.waiting_requests as f64,
-        );
-        metric(
-            "arena_free_pages",
-            "Free physical pages in the KV arena.",
-            "gauge",
-            snap.arena_free_pages as f64,
-        );
-        metric(
-            "arena_total_pages",
-            "Total physical pages in the KV arena.",
-            "gauge",
-            snap.arena_total_pages as f64,
-        );
-        metric(
-            "arena_pending_free_pages",
-            "Pages awaiting fence retirement.",
-            "gauge",
-            snap.arena_pending_free_pages as f64,
-        );
-        metric(
-            "prefix_cache_pages",
-            "Pages held by the prefix (radix) cache.",
-            "gauge",
-            snap.prefix_cache_pages as f64,
-        );
-        metric(
-            "ttft_ms",
-            "Average time to first token.",
-            "gauge",
-            snap.avg_ttft_ms.unwrap_or(0.0),
-        );
-        metric(
-            "itl_ms",
-            "Average inter-token latency.",
-            "gauge",
-            snap.avg_itl_ms.unwrap_or(0.0),
-        );
-        out
-    }
-}
+mod metrics;
+pub use metrics::{MetricsSnapshot, ServerMetrics};
 
 /// Engine admission request handed to [`ServingEngine::submit`].
 #[derive(Clone, Debug)]
@@ -444,27 +318,13 @@ impl ServingEngine {
     /// # Errors
     /// Returns an error if the scheduler fails capacity validation against the arena.
     pub fn new(options: EngineOptions, runner: Box<dyn ModelRunner + Send>) -> Result<Self> {
-        let metrics = Arc::new(ServerMetrics::default());
-        Self::with_metrics(options, runner, metrics)
-    }
-
-    /// Spawn the worker task with externally supplied metrics.
-    ///
-    /// # Errors
-    /// Returns an error if the scheduler fails capacity validation against the arena.
-    pub fn with_metrics(
-        options: EngineOptions,
-        runner: Box<dyn ModelRunner + Send>,
-        metrics: Arc<ServerMetrics>,
-    ) -> Result<Self> {
-        Self::with_local_runner(options, metrics, (), move |()| Ok(runner))
+        Self::with_local_runner(options, (), move |()| Ok(runner))
     }
 
     /// Prepare a thread-local runner borrowing an owner transferred to the
     /// execution thread. Startup is synchronous; no request can race binding.
     pub fn with_local_runner<W: Send + 'static>(
         options: EngineOptions,
-        metrics: Arc<ServerMetrics>,
         mut owner: W,
         prepare: impl for<'a> FnOnce(&'a mut W) -> Result<Box<dyn ModelRunner + 'a>> + Send + 'static,
     ) -> Result<Self> {
@@ -488,6 +348,7 @@ impl ServingEngine {
         let worker_tokenizer = Arc::clone(&tokenizer);
         let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (report, drained) = watch::channel(None);
+        let admission = Arc::new(Semaphore::new(max_requests));
         let engine = Self {
             cmd_tx,
             tokenizer,
@@ -496,12 +357,12 @@ impl ServingEngine {
             next_req_id: AtomicU64::new(1),
             max_model_len,
             max_output_tokens,
-            admission: Arc::new(Semaphore::new(max_requests)),
             publication: Mutex::new(()),
             drained,
             #[cfg(feature = "step-trace")]
             trace: Arc::default(),
-            metrics,
+            metrics: Arc::new(ServerMetrics::new(&admission, max_requests)),
+            admission,
         };
         #[cfg(feature = "step-trace")]
         let trace = Arc::clone(&engine.trace);
@@ -586,18 +447,21 @@ impl ServingEngine {
     }
 
     fn reserve_request(&self) -> Result<Arc<OwnedSemaphorePermit>> {
-        if !self.is_ready() {
-            return Err(RibnError::CapacityExceeded(
-                "execution owner unavailable".into(),
-            ));
+        use tokio::sync::TryAcquireError;
+        let unavailable =
+            || ServerMetrics::reject(&self.metrics.unavailable, "execution owner unavailable");
+        if self.cmd_tx.is_closed() {
+            return Err(unavailable());
         }
-        let lease = Arc::new(
-            self.admission
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| RibnError::CapacityExceeded("request slots exhausted".into()))?,
-        );
-        Ok(lease)
+        Arc::clone(&self.admission)
+            .try_acquire_owned()
+            .map(Arc::new)
+            .map_err(|error| match error {
+                TryAcquireError::Closed => unavailable(),
+                TryAcquireError::NoPermits => {
+                    ServerMetrics::reject(&self.metrics.slots_exhausted, "request slots exhausted")
+                }
+            })
     }
 
     /// Share the model's exact processor with an adapter.
@@ -793,11 +657,20 @@ impl ServingEngine {
     fn publish(&self, msg: Box<SubmitMsg>) -> Result<()> {
         let _guard = self.publication.lock().expect("publication lock");
         if self.is_draining() {
-            return Err(RibnError::CapacityExceeded("server draining".into()));
+            return Err(ServerMetrics::reject(
+                &self.metrics.unavailable,
+                "server draining",
+            ));
         }
         self.cmd_tx
             .try_send(EngineCommand::Submit(msg))
-            .map_err(|_| RibnError::CapacityExceeded("execution queue unavailable".into()))?;
+            .map_err(|error| {
+                let counter = match error {
+                    mpsc::error::TrySendError::Full(_) => &self.metrics.queue_full,
+                    mpsc::error::TrySendError::Closed(_) => &self.metrics.unavailable,
+                };
+                ServerMetrics::reject(counter, "execution queue unavailable")
+            })?;
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
