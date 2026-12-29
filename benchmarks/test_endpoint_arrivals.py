@@ -142,6 +142,12 @@ class Arrivals(unittest.TestCase):
             "client_refused",
         ):
             self.assertEqual(result[field], sum(g[field] for g in groups.values()))
+        # b delivers first content on time but finishes 1 ms past its new limit.
+        limits["long"]["last_content"] = 24
+        late = verify_by_class(ledger, trace, clock, classes, limits)
+        self.assertEqual(late["by_class"]["long"]["deadline_misses"], 1)
+        self.assertEqual(late["goodput_hz"], 1)
+
         entries["d"]["request"]["id"] = "a"
         with self.assertRaisesRegex(ValueError, "identity"):
             verify_by_class(ledger, trace, clock, classes, limits)
