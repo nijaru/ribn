@@ -12,13 +12,14 @@ from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil
 from pathlib import Path
+from statistics import median
 
 from endpoint_arrivals import NS_PER_MS, replay, verify, verify_by_class
 from endpoint_config import require
 from endpoint_overload import capture, classify
 from gemma4_decode_quality import DATASET_SHA256, answer_score
 
-# Disjoint paragraphs, including warmup. No selection on answer or engine output.
+# Disjoint questions, including warmup. No selection on answer or engine output.
 DEFAULT_MAX_INFLIGHT = 32
 PHASES = [("warm", 48, 128)] + [(str(hz), hz, 480) for hz in (16, 32, 48, 64)]
 LIMITS_MS = {"first_content": 500, "last_content": 1000}
@@ -32,7 +33,11 @@ DEADLINES = {
 }
 
 
-def schedules(cases, workload):
+def schedules(cases, workload, sustained_rate=None):
+    require(
+        (workload == "sustained") == (sustained_rate is not None),
+        "sustained workload and rate must be specified together",
+    )
     if workload == "standard":
         require(
             len(cases) >= sum(p[2] for p in PHASES), "insufficient eligible paragraphs"
@@ -46,7 +51,12 @@ def schedules(cases, workload):
     # Keep hash order within each stratum; select before filtering for isolation.
     short = [k for k, (_, n, _) in cases.items() if n <= 192]
     long = [k for k, (_, n, _) in cases.items() if 256 < n <= 960]
-    phases = [("warm", 48, 16)] + [(str(hz), hz, 64) for hz in (16, 32, 48, 64)]
+    # Fresh server per sustained rate, with identical warmup and measured IDs.
+    if workload == "sustained":
+        require(1 <= sustained_rate <= 1000, "invalid sustained rate")
+        phases = [("warm", 48, 64), (str(sustained_rate), sustained_rate, 1536)]
+    else:
+        phases = [("warm", 48, 16)] + [(str(hz), hz, 64) for hz in (16, 32, 48, 64)]
     require(
         min(len(short), len(long)) >= sum(size for _, _, size in phases),
         "insufficient mixed prompt strata",
@@ -58,7 +68,7 @@ def schedules(cases, workload):
         offsets, classes = {}, {}
         for i in range(2 * size):
             key, label = next(offers)
-            if workload not in ("mixed", label):
+            if workload not in ("mixed", "sustained", label):
                 continue
             due = round(i * 1000 / rate)
             if not offsets:
@@ -74,9 +84,12 @@ class Answer:
     f1: Fraction
     tokens: int
     text: str
+    first_ns: int
+    last_ns: int
+    missed_last: bool
 
 
-def corpus(dataset, tokenizer):
+def corpus(dataset, tokenizer, *, all_questions=False):
     from tokenizers import Tokenizer
 
     data = dataset.read_bytes()
@@ -88,9 +101,10 @@ def corpus(dataset, tokenizer):
     )
     encoder = Tokenizer.from_file(str(tokenizer))
     pairs = [
-        (p["qas"][0], p["context"])
+        (question, p["context"])
         for article in json.loads(data)["data"]
         for p in article["paragraphs"]
+        for question in (p["qas"] if all_questions else p["qas"][:1])
     ]
     pairs.sort(key=lambda pair: hashlib.sha256(pair[0]["id"].encode()).digest())
     result = {}
@@ -127,8 +141,9 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
         ledger["max_inflight"] == max_inflight and ledger["max_queued"] == 0,
         "wrong client cap",
     )
-    answers = {}
+    scores = {}
     visible_gaps = {}
+    rejected = set()
 
     def parse(raw):
         key = raw["id"]
@@ -141,13 +156,15 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
             "workload": {"output_tokens_mean": expected["max_tokens"]},
         }
         reply = classify(raw, policy, {})
+        if reply["outcome"] == "rejected":
+            rejected.add(key)
         if reply["outcome"] != "complete":
             return None
         signature = reply["signature"]
         usage = signature["usage"]
         require(usage["prompt_tokens"] == n, f"prompt count mismatch: {key}")
         em, f1 = answer_score(signature["text"], aliases)
-        answers[key] = Answer(em, f1, usage["completion_tokens"], signature["text"])
+        scores[key] = (em, f1, usage["completion_tokens"], signature["text"])
         visible_gaps[key] = max(reply["inter_content_ns"], default=0)
         return reply["clock_ns"]
 
@@ -158,22 +175,41 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
         report = verify_by_class(ledger, offsets, parse, classes, limits)
     report["max_inflight"] = max_inflight
     rows = report.pop("rows")
+    answers = {
+        row["id"]: Answer(
+            *scores[row["id"]],
+            row["first_content_ns"],
+            row["last_content_ns"],
+            missed(row, "last_content"),
+        )
+        for row in rows
+        if row["outcome"] == "complete"
+    }
     window = report["window_ns"]
+    # Measure the tail after the final planned arrival, including scheduling
+    # lag, not just time from the final dispatch to the end of that request.
+    report["drain_ms"] = (window - max(offsets.values()) * NS_PER_MS) / NS_PER_MS
+    report["http_rejected"] = len(rejected)
     summarize(report, rows, answers, visible_gaps, window, "goodput_hz")
     for label, counts in report.get("by_class", {}).items():
         group = [r for r in rows if r["workload_class"] == label]
         summarize(
             counts, group, answers, visible_gaps, window, "goodput_contribution_hz"
         )
-        counts.update(max_tokens=OUTPUT_CAP[label], limits_ms=DEADLINES[label])
+        counts.update(
+            max_tokens=OUTPUT_CAP[label],
+            limits_ms=DEADLINES[label],
+            http_rejected=sum(r["id"] in rejected for r in group),
+        )
     return report, answers
 
 
-def summarize(report, rows, answers, visible_gaps, window, rate_key):
-    def missed(row, clock):
-        limits = DEADLINES[row.get("workload_class", "standard")]
-        return row[f"{clock}_ns"] > limits[clock] * NS_PER_MS
+def missed(row, clock):
+    limits = DEADLINES[row.get("workload_class", "standard")]
+    return row[f"{clock}_ns"] > limits[clock] * NS_PER_MS
 
+
+def summarize(report, rows, answers, visible_gaps, window, rate_key):
     mixed_policy = "deadline_misses" in report
     good = 0
     itls = []
@@ -200,6 +236,10 @@ def summarize(report, rows, answers, visible_gaps, window, rate_key):
         passes=good,
         p95_offer_lag_ms=p95_ms(r["offer_lag_ns"] for r in rows),
         p95_ttft_ms=p95_ms(r["first_content_ns"] for r in completed),
+        p95_last_content_ms=p95_ms(r["last_content_ns"] for r in completed),
+        p95_stream_ms=p95_ms(
+            r["last_content_ns"] - r["first_content_ns"] for r in completed
+        ),
         ttft_misses=sum(missed(r, "first_content") for r in completed),
         last_content_misses=sum(missed(r, "last_content") for r in completed),
         itl_misses=sum(itl > ITL_NS for itl in itls),
@@ -207,6 +247,38 @@ def summarize(report, rows, answers, visible_gaps, window, rate_key):
         p95_itl_ms=p95_ms(itls),
         undefined_itl=len(completed) - len(itls),
     )
+
+
+def matched_latency(pairs):
+    """Candidate minus control on equal text and token count, not token identity."""
+    matched = [(a, b) for a, b in pairs if a.tokens == b.tokens and a.text == b.text]
+    bands = {}
+    for low, high in ((1, 8), (9, 16), (17, 32), (33, 64)):
+        group = [(a, b) for a, b in matched if low <= a.tokens <= high]
+        if group:
+            bands[f"{low}-{high}"] = {
+                "pairs": len(group),
+                "median_first_delta_ms": median(
+                    b.first_ns - a.first_ns for a, b in group
+                )
+                / NS_PER_MS,
+                "median_stream_delta_ms": median(
+                    (b.last_ns - b.first_ns) - (a.last_ns - a.first_ns)
+                    for a, b in group
+                )
+                / NS_PER_MS,
+            }
+    return {
+        "pairs": len(matched),
+        "both_missed_last": sum(a.missed_last and b.missed_last for a, b in matched),
+        "baseline_only_missed_last": sum(
+            a.missed_last and not b.missed_last for a, b in matched
+        ),
+        "candidate_only_missed_last": sum(
+            b.missed_last and not a.missed_last for a, b in matched
+        ),
+        "by_completion_tokens": bands,
+    }
 
 
 def compare(baseline, candidate, offered):
@@ -242,6 +314,7 @@ def compare(baseline, candidate, offered):
     gains = sorted(k for k in common if worse(baseline[k], candidate[k]))
     return {
         "paired": len(common),
+        "matched_latency": matched_latency((baseline[k], candidate[k]) for k in common),
         "baseline_only": sorted(baseline.keys() - common),
         "candidate_only": sorted(candidate.keys() - common),
         "neither": offered - seen,
@@ -320,9 +393,14 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument(
         "--workload",
-        choices=("standard", "mixed", "short", "long"),
+        choices=("standard", "mixed", "short", "long", "sustained"),
         default="standard",
-        help="original sweep, interleaved QA, or one isolated half of that sweep",
+        help="original sweep, interleaved QA, one isolated half, or fixed-cohort load",
+    )
+    parser.add_argument(
+        "--rate",
+        type=int,
+        help="offers/s for one sustained run on a fresh server",
     )
     parser.add_argument(
         "--max-inflight",
@@ -351,8 +429,13 @@ def main():
         ]
         if len({p.resolve() for p in paths}) != len(paths):
             parser.error("each repeat needs distinct run directories")
-    cases = corpus(args.dataset, args.tokenizer)
-    plan = list(schedules(cases, args.workload))
+    sustained = args.workload == "sustained"
+    if sustained != (args.rate is not None) or (
+        sustained and not 1 <= args.rate <= 1000
+    ):
+        parser.error("--rate 1..1000 is required only for --workload sustained")
+    cases = corpus(args.dataset, args.tokenizer, all_questions=sustained)
+    plan = list(schedules(cases, args.workload, args.rate))
     if args.capture_port is not None:
         require(1 <= args.capture_port <= 65535, "invalid port")
         args.directory.mkdir()

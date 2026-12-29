@@ -102,6 +102,43 @@ class MixedArrivals(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "strata"):
             list(schedules(cases, "mixed"))
 
+    def test_sustained_keeps_cohort_and_warmup_fixed_across_rates(self):
+        cases = {f"{n}-{i}": ("", n, []) for i in range(1600) for n in (192, 257)}
+        warm, (name, offsets, classes) = schedules(cases, "sustained", 48)
+        other, (_, faster, labels) = schedules(cases, "sustained", 80)
+        self.assertEqual(warm, other)
+        self.assertEqual(name, "sustained-48")
+        self.assertEqual(len(warm[1]), 128)
+        self.assertTrue(warm[1].keys().isdisjoint(offsets))
+        self.assertEqual(list(offsets), list(faster))
+        self.assertEqual(classes, labels)
+        self.assertEqual(list(classes.values()), ["short", "long"] * 1536)
+        self.assertEqual(max(offsets.values()), 63979)
+        self.assertEqual(max(faster.values()), 38388)
+        for workload, rate in [("sustained", None), ("sustained", 0), ("mixed", 48)]:
+            with self.assertRaisesRegex(ValueError, "rate"):
+                list(schedules(cases, workload, rate))
+
+    def test_rejection_and_drain_include_earlier_slow_request(self):
+        data = self.mixed()
+        raw = data["arrivals"]["r"]["request"]
+        raw.update(
+            status=503,
+            content_type="application/json",
+            responses=[],
+            body=json.dumps({"error": {"message": "busy"}}),
+            retired_perf_ns=21_000_000,
+        )
+        report = self.score(data)
+        self.assertEqual(report["failed"], 1)
+        self.assertEqual(report["http_rejected"], 1)
+        self.assertEqual(report["by_class"]["long"]["http_rejected"], 1)
+        self.assertEqual(report["by_class"]["short"]["http_rejected"], 0)
+        self.assertEqual(report["client_refused"], 0)
+        self.assertEqual(report["drain_ms"], 1080)
+        self.assertEqual(report["p95_last_content_ms"], 500)
+        self.assertEqual(report["p95_stream_ms"], 100)
+
     def test_joint_passes_use_class_deadlines_and_whole_window(self):
         data = self.mixed()
         report = self.score(data)
@@ -144,6 +181,51 @@ class MixedArrivals(unittest.TestCase):
         data["arrivals"]["r"]["planned_ns"] += 1
         with self.assertRaisesRegex(ValueError, "offer clock"):
             self.score(data)
+
+    def test_cli_sustained_reaudits_the_selected_rate(self):
+        cases = {f"{n}-{i}": ("", n, []) for i in range(1600) for n in (192, 257)}
+
+        def refused(offsets):
+            return {
+                "origin_ns": 0,
+                "max_inflight": 32,
+                "max_queued": 0,
+                "arrivals": {
+                    k: {
+                        "planned_ns": ms * 1_000_000,
+                        "offered_ns": ms * 1_000_000,
+                        "request": None,
+                    }
+                    for k, ms in offsets.items()
+                },
+            }
+
+        warm, measure = schedules(cases, "sustained", 64)
+        argv = [
+            "gemma4_arrivals.py",
+            "data",
+            "tok",
+            "run",
+            "--baseline",
+            "base",
+            "--workload",
+            "sustained",
+            "--rate",
+            "48",
+        ]
+        with (
+            patch("sys.argv", argv),
+            patch("gemma4_arrivals.corpus", return_value=cases) as corpus,
+            patch("gzip.open"),
+            patch(
+                "json.load",
+                side_effect=[refused(warm[1]), refused(warm[1]), refused(measure[1])],
+            ),
+            patch("builtins.print"),
+            self.assertRaisesRegex(ValueError, "offer clock"),
+        ):
+            main()
+        self.assertTrue(corpus.call_args.kwargs["all_questions"])
 
     def test_cli_rejects_unsupported_client_cap(self):
         argv = ["gemma4_arrivals.py", "data", "tok", "run", "--baseline", "base"]
@@ -232,24 +314,58 @@ class MixedArrivals(unittest.TestCase):
         self.assertTrue(report["by_class"]["long"]["quality_sample_pass"])
 
 
+def scored(em, f1, tokens, text):
+    return Answer(em, f1, tokens, text, 0, 0, False)
+
+
 class GemmaArrivals(unittest.TestCase):
+    def test_matched_latency_uses_paired_deltas_and_equal_outputs(self):
+        a = Answer(True, 1, 9, "yes", 20_000_000, 900_000_000, False)
+        b = Answer(True, 1, 9, "yes", 10_000_000, 1_100_000_000, True)
+        result = compare(
+            {"a": a, "b": b, "c": b, "d": b},
+            {
+                "a": b,
+                "b": b,
+                "c": scored(True, 1, 8, "yes"),
+                "d": scored(True, 1, 9, "Yes"),
+            },
+            4,
+        )["matched_latency"]
+        self.assertEqual(result["pairs"], 2)
+        self.assertEqual(result["candidate_only_missed_last"], 1)
+        self.assertEqual(result["both_missed_last"], 1)
+        self.assertEqual(result["baseline_only_missed_last"], 0)
+        self.assertEqual(
+            result["by_completion_tokens"],
+            {
+                "9-16": {
+                    "pairs": 2,
+                    "median_first_delta_ms": -5,
+                    "median_stream_delta_ms": 105,
+                },
+            },
+        )
+
     def score(self, data):
         return audit(data, {"q": 0, "r": 0}, {"q": ("prompt", 4, [{"text": "yes"}])})
 
     def test_partial_pair_is_not_quality_acceptance(self):
         result, answers = self.score(ledger())
-        self.assertEqual(answers["q"], Answer(True, 1, 3, "yes"))
+        self.assertEqual(
+            answers["q"], Answer(True, 1, 3, "yes", 400_000_000, 500_000_000, False)
+        )
         self.assertEqual(result["client_refused"], 1)
         self.assertEqual(result["passes"], 1)
         self.assertAlmostEqual(result["goodput_hz"], 1 / 1.1)
         self.assertFalse(compare(answers, answers, 2)["quality_sample_pass"])
         self.assertTrue(compare(answers, answers, 1)["quality_sample_pass"])
         self.assertEqual(
-            compare(answers, {"q": Answer(True, 0, 3, "yes")}, 1)["losses"], ["q"]
+            compare(answers, {"q": scored(True, 0, 3, "yes")}, 1)["losses"], ["q"]
         )
 
     def test_missing_scores_bound_the_offered_cohort(self):
-        yes, partial = Answer(True, 1, 3, "yes"), Answer(False, 0.5, 2, "partial")
+        yes, partial = scored(True, 1, 3, "yes"), scored(False, 0.5, 2, "partial")
         result = compare({"a": yes, "b": partial}, {"a": partial, "c": yes}, 4)
         self.assertEqual(result["baseline_only"], ["b"])
         self.assertEqual(result["candidate_only"], ["c"])
@@ -264,7 +380,7 @@ class GemmaArrivals(unittest.TestCase):
             compare({"a": yes}, {"b": yes}, 1)
 
     def test_control_variation_does_not_excuse_a_scheduled_loss(self):
-        yes, partial = Answer(True, 1, 3, "yes"), Answer(False, 0.5, 2, "partial")
+        yes, partial = scored(True, 1, 3, "yes"), scored(False, 0.5, 2, "partial")
         first = {"q": partial, "r": yes}
         second = {"q": yes, "r": yes}
         candidate = {"q": partial, "r": partial}
@@ -281,8 +397,8 @@ class GemmaArrivals(unittest.TestCase):
         self.assertTrue(changes["r"]["f1"]["below_all_controls"])
 
     def test_repeat_keeps_partial_losses_and_counts_questions_once(self):
-        yes = {"q": Answer(True, 1, 3, "yes")}
-        no = {"q": Answer(False, 0, 2, "no")}
+        yes = {"q": scored(True, 1, 3, "yes")}
+        no = {"q": scored(False, 0, 2, "no")}
         result = compare_repeats([(yes, no), ({}, no)], {"q": 0})
         self.assertEqual(result["pairs"][0]["losses"], ["q"])
         self.assertEqual(result["missing_in_any_run"], ["q"])
@@ -299,9 +415,9 @@ class GemmaArrivals(unittest.TestCase):
             compare_repeats([(no, yes), (no, yes)], {"r": 0})
 
     def test_text_drift_is_independent_of_quality_and_usage(self):
-        original = {"q": Answer(True, 1, 3, "yes")}
-        changed = {"q": Answer(True, 1, 3, "Yes!")}
-        same = {"q": Answer(True, 1, 2, "yes")}
+        original = {"q": scored(True, 1, 3, "yes")}
+        changed = {"q": scored(True, 1, 3, "Yes!")}
+        same = {"q": scored(True, 1, 2, "yes")}
         result = compare_repeats([(original, changed), (same, changed)], {"q": 0})
         self.assertTrue(result["quality_sample_pass"])
         self.assertEqual(result["score_differences"], {})
