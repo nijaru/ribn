@@ -295,8 +295,8 @@ pub struct SeqStep {
     pub token_ids: Vec<u32>,
     /// Starting sequence position for `token_ids[0]`.
     pub position_offset: u32,
-    /// Flattened physical page table for this sequence's KV blocks.
-    pub kv_page_tables: Vec<PageId>,
+    /// Shared physical KV mapping at plan time. Does not pin pages after settlement.
+    pub kv_page_tables: std::sync::Arc<Vec<PageId>>,
     /// Absolute byte-stream page table for compressed index entries.
     pub index_pages: Vec<PageId>,
     /// Physical pages backing this sequence's recurrent state slots.

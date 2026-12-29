@@ -141,7 +141,7 @@ mod tests {
             token_ids: vec![1],
             position_offset: 5,
             recurrent_pages: (0..PAGES as u32).map(PageId).collect(),
-            kv_page_tables: vec![],
+            kv_page_tables: std::sync::Arc::default(),
             index_pages: vec![],
             adapter_id: None,
             checkpoint: None,

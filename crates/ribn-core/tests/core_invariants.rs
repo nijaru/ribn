@@ -960,7 +960,7 @@ fn host_sampling_keeps_masked_model_distribution_and_bounded_reports() {
         req_id: 7,
         token_ids: vec![1, 2],
         position_offset: 3,
-        kv_page_tables: vec![],
+        kv_page_tables: Arc::default(),
         index_pages: vec![],
         recurrent_pages: vec![],
         adapter_id: None,
@@ -1435,6 +1435,158 @@ fn admission_and_logprob_contracts_hold_before_commit() {
             ..receipt
         })
         .unwrap();
+}
+
+#[test]
+#[ignore = "release-only scheduler timing; no runner or device"]
+fn host_dispatch() {
+    for (n, prompt) in [
+        (1, 16),
+        (1, 2048),
+        (16, 16),
+        (16, 2048),
+        (128, 16),
+        (128, 2048),
+    ] {
+        let mut samples = Vec::new();
+        for _ in 0..9 {
+            let cfg = SchedulerConfig {
+                max_tokens_per_step: n * prompt,
+                max_concurrency: n,
+                max_model_len: 4096,
+                ..Default::default()
+            };
+            let mut s = Scheduler::new(
+                cfg,
+                simple_kv_layout(16, 2, 64),
+                PageArena::new(
+                    MemoryRegionId(0),
+                    PAGE_SIZE_64K,
+                    u32::try_from(n * 512).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            for id in 0..n as u64 {
+                s.enqueue(RequestSpec {
+                    req_id: RequestId(id),
+                    namespace: ns(id),
+                    prompt: vec![1; prompt],
+                    sampling: SamplingParams {
+                        max_tokens: 400,
+                        ..Default::default()
+                    },
+                    eos_token_ids: vec![],
+                    grammar_mask: None,
+                })
+                .unwrap();
+            }
+            let mut step = || {
+                let plan = s.plan_step().unwrap().unwrap();
+                assert_eq!(plan.seqs.len(), n);
+                let events = s
+                    .complete_step(StepOutput {
+                        step_id: plan.step_id,
+                        fence_id: FenceId(plan.step_id),
+                        sampled_tokens: plan.seqs.iter().map(|r| (r.req_id, vec![2])).collect(),
+                        top_logprobs: None,
+                    })
+                    .unwrap();
+                assert_eq!(events.len(), n);
+                std::hint::black_box(events);
+            };
+            step();
+            let start = std::time::Instant::now();
+            for _ in 0..256 {
+                step();
+            }
+            samples.push(start.elapsed().as_nanos() / 256);
+        }
+        samples.sort_unstable();
+        println!("batch={n} prompt={prompt} ns/step={}", samples[4]);
+    }
+}
+
+#[test]
+fn reordered_receipts_survive_cancellation_and_kv_deduplication() {
+    let mut sched = Scheduler::new(
+        SchedulerConfig {
+            max_concurrency: 3,
+            max_model_len: 16,
+            ..SchedulerConfig::default()
+        },
+        simple_kv_layout(4, 2, 64),
+        PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 12).unwrap(),
+    )
+    .unwrap();
+    for id in 1..=3 {
+        sched
+            .enqueue(RequestSpec {
+                req_id: RequestId(id),
+                namespace: ns(1),
+                prompt: vec![10; 5],
+                sampling: SamplingParams {
+                    max_tokens: 6,
+                    top_logprobs: Some(1),
+                    ..SamplingParams::default()
+                },
+                eos_token_ids: vec![],
+                grammar_mask: None,
+            })
+            .unwrap();
+    }
+    let first = sched.plan_step().unwrap().unwrap();
+    let ids: Vec<_> = first.seqs.iter().map(|s| s.req_id).collect();
+    let report = |id: u64| {
+        (
+            id,
+            ribn_core::TokenLogprobs {
+                sampled_logprob: -1.0,
+                top: vec![(id as u32, -1.0)],
+            },
+        )
+    };
+    let mut receipt = StepOutput {
+        step_id: first.step_id,
+        fence_id: FenceId(1),
+        sampled_tokens: ids.iter().rev().map(|&id| (id, vec![id as u32])).collect(),
+        top_logprobs: Some(vec![report(ids[1]), report(ids[2]), report(ids[2])]),
+    };
+    assert!(sched.complete_step(receipt.clone()).is_err());
+    assert_eq!(sched.arena().retired_fence(), FenceId(0));
+    // Shift both surviving positions after a failed join. Leave the cancelled
+    // sample in the receipt, but omit its logprob report.
+    sched.cancel_request(RequestId(ids[0])).unwrap().unwrap();
+    receipt.top_logprobs.as_mut().unwrap().pop();
+    let events = sched.complete_step(receipt).unwrap();
+    assert_eq!(events.len(), 2);
+    for (event, &id) in events.iter().zip(&ids[1..]) {
+        let StepEvent::Token {
+            req_id,
+            token_id,
+            logprobs: Some(lp),
+        } = event
+        else {
+            panic!("missing token report")
+        };
+        assert_eq!(
+            (*req_id, *token_id, lp),
+            (RequestId(id), id as u32, &report(id).1)
+        );
+    }
+    let next = sched.plan_step().unwrap().unwrap();
+    let canonical = &first.seqs[1].kv_page_tables;
+    let duplicate = &first.seqs[2].kv_page_tables;
+    assert_ne!(canonical[0], duplicate[0]);
+    assert!(Arc::ptr_eq(canonical, &next.seqs[0].kv_page_tables));
+    assert_eq!(next.seqs[1].kv_page_tables[0], canonical[0]);
+    assert_eq!(next.seqs[1].kv_page_tables[1], duplicate[1]);
+    for (seq, &id) in next.seqs.iter().zip(&ids[1..]) {
+        assert_eq!(
+            (seq.req_id, seq.position_offset, seq.token_ids.as_slice()),
+            (id, 5, &[id as u32][..])
+        );
+    }
 }
 
 #[test]

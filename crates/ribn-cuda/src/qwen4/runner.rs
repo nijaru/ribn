@@ -653,7 +653,7 @@ mod tests {
                 grammar_mask: None,
                 emit_token: true,
                 sampling: ribn_core::SamplingParams::default(),
-                kv_page_tables: vec![],
+                kv_page_tables: Arc::default(),
                 index_pages: vec![],
                 recurrent_pages: (0..pages as u32).map(PageId).collect(),
             };

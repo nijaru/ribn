@@ -54,6 +54,9 @@ publishing the drain receipt.
   to be cacheable and no recurrent or sparse-index state. Pin a matched prefix before pressure
   eviction. Leave at least one prompt token to produce logits. On failed
   admission, release temporary allocations and pins without losing the waiter.
+- KV page IDs are a shared snapshot, not a lease. Extend the table on
+  growth and redirect deduplicated blocks to the canonical pages before
+  the next plan. Retaining an old plan preserves its IDs, not page validity.
 - The scheduler retains the immutable plan through settlement. Filter rows
   cancelled before execution; abandon an entirely cancelled, unexecuted plan
   explicitly. Never submit a cancelled row after its storage can be reused.

@@ -120,6 +120,7 @@ struct RunningRequest {
     pinned_nodes: Vec<RadixNodeId>,
     /// Uncached KV blocks owned exclusively by this request (covering `[cached_prefix_tokens..]`).
     owned_kv_blocks: VecDeque<Vec<PageId>>,
+    kv_pages: Arc<Vec<PageId>>,
     index_pages: Vec<PageId>,
     lane_start: Option<u32>,
     /// Pages backing this request's recurrent slots.
@@ -136,18 +137,25 @@ impl RunningRequest {
         self.pinned_nodes.len() + self.owned_kv_blocks.len()
     }
 
-    fn flattened_kv_pages(&self, radix: &RadixCache) -> Vec<PageId> {
-        let mut pages = Vec::new();
-        for &node_id in &self.pinned_nodes {
-            if let Some(node_pages) = radix.node_pages(node_id) {
-                pages.extend_from_slice(node_pages);
-            }
-        }
-        for block_set in &self.owned_kv_blocks {
-            pages.extend_from_slice(block_set);
-        }
-        pages
+    fn push_owned_block(&mut self, pages: Vec<PageId>) {
+        Arc::make_mut(&mut self.kv_pages).extend_from_slice(&pages);
+        self.owned_kv_blocks.push_back(pages);
     }
+}
+
+/// Plan-order join scratch. Keep indices only: failed receipts cannot retain
+/// runner payloads, and cancellation may shift running positions between attempts.
+#[derive(Default, Clone, Copy)]
+struct CompletionRow {
+    running: Option<usize>,
+    sample: Option<usize>,
+    logprob: Option<usize>,
+}
+
+#[derive(Default)]
+struct CompletionIndex {
+    by_id: HashMap<u64, usize>,
+    rows: Vec<CompletionRow>,
 }
 
 /// Deterministic, single-worker LPM + aging chunked-prefill scheduler.
@@ -165,6 +173,7 @@ pub struct Scheduler {
     waiting: Vec<WaitingRequest>,
     running: Vec<RunningRequest>,
     in_flight_plan: Option<Arc<StepPlan>>,
+    completion: CompletionIndex,
     step_id: u64,
     last_fence: FenceId,
 }
@@ -249,6 +258,7 @@ impl Scheduler {
             waiting: Vec::new(),
             running: Vec::new(),
             in_flight_plan: None,
+            completion: CompletionIndex::default(),
             step_id: 0,
             last_fence: FenceId(0),
         })
@@ -404,13 +414,11 @@ impl Scheduler {
         let current_step = self.step_id;
         let mut remaining_budget = self.config.max_tokens_per_step;
         let mut seqs: Vec<SeqStep> = Vec::new();
-        let mut scheduled_req_ids: Vec<RequestId> = Vec::new();
-
-        self.schedule_running_decodes(&mut remaining_budget, &mut seqs, &mut scheduled_req_ids)?;
+        self.schedule_running_decodes(&mut remaining_budget, &mut seqs)?;
         if !seqs.is_empty() && self.config.prefill_cap_when_decoding > 0 {
             remaining_budget = remaining_budget.min(self.config.prefill_cap_when_decoding);
         }
-        self.schedule_running_prefills(&mut remaining_budget, &mut seqs, &mut scheduled_req_ids)?;
+        self.schedule_running_prefills(&mut remaining_budget, &mut seqs)?;
         self.admit_waiting_requests(
             current_step,
             &mut remaining_budget,
@@ -446,7 +454,6 @@ impl Scheduler {
         &mut self,
         remaining_budget: &mut usize,
         seqs: &mut Vec<SeqStep>,
-        scheduled_req_ids: &mut Vec<RequestId>,
     ) -> Result<()> {
         for idx in 0..self.running.len() {
             if *remaining_budget == 0 {
@@ -455,7 +462,6 @@ impl Scheduler {
             if !self.running[idx].is_decoding() {
                 continue;
             }
-            let req_id = self.running[idx].spec.req_id;
             self.grow_request(idx, 1)?;
             let req = &self.running[idx];
             let pos = req.computed_tokens as u32;
@@ -465,7 +471,7 @@ impl Scheduler {
                 checkpoint: None,
                 token_ids: vec![token_id],
                 position_offset: pos,
-                kv_page_tables: req.flattened_kv_pages(&self.radix),
+                kv_page_tables: Arc::clone(&req.kv_pages),
                 index_pages: req.index_pages.clone(),
                 recurrent_pages: req.recurrent_pages.clone(),
                 adapter_id: req.spec.namespace.adapter_id,
@@ -473,7 +479,6 @@ impl Scheduler {
                 sampling: req.spec.sampling.clone(),
                 emit_token: true,
             });
-            scheduled_req_ids.push(req_id);
             *remaining_budget -= 1;
         }
         Ok(())
@@ -491,14 +496,12 @@ impl Scheduler {
         &mut self,
         remaining_budget: &mut usize,
         seqs: &mut Vec<SeqStep>,
-        scheduled_req_ids: &mut Vec<RequestId>,
     ) -> Result<()> {
         for r_idx in 0..self.running.len() {
             if *remaining_budget == 0 {
                 break;
             }
-            let req_id = self.running[r_idx].spec.req_id;
-            if scheduled_req_ids.contains(&req_id) {
+            if self.running[r_idx].is_decoding() {
                 continue;
             }
             let uncomputed = self.running[r_idx]
@@ -523,7 +526,7 @@ impl Scheduler {
                 checkpoint: None,
                 token_ids: req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
-                kv_page_tables: req.flattened_kv_pages(&self.radix),
+                kv_page_tables: Arc::clone(&req.kv_pages),
                 index_pages: req.index_pages.clone(),
                 recurrent_pages: req.recurrent_pages.clone(),
                 adapter_id: req.spec.namespace.adapter_id,
@@ -531,7 +534,6 @@ impl Scheduler {
                 sampling: req.spec.sampling.clone(),
                 emit_token,
             });
-            scheduled_req_ids.push(req_id);
             *remaining_budget -= chunk;
         }
         Ok(())
@@ -588,12 +590,20 @@ impl Scheduler {
                 generated_tokens: 0,
                 computed_tokens: prefix.matched_tokens,
                 cached_prefix_tokens: prefix.matched_tokens,
+                kv_pages: Arc::new(Vec::with_capacity(
+                    total_after_chunk.div_ceil(self.layout.kv_block_tokens as usize)
+                        * self.pages_per_block,
+                )),
                 pinned_nodes: prefix.nodes,
                 owned_kv_blocks: VecDeque::new(),
                 recurrent_pages: Vec::new(),
                 lane_start,
                 index_pages: Vec::new(),
             };
+            for &node in &running_req.pinned_nodes {
+                Arc::make_mut(&mut running_req.kv_pages)
+                    .extend_from_slice(self.radix.node_pages(node).expect("pinned prefix"));
+            }
             if let Err(err) = self.reserve_state(&mut running_req, total_after_chunk) {
                 self.radix.unpin_nodes(&running_req.pinned_nodes)?;
                 self.waiting.insert(
@@ -619,7 +629,7 @@ impl Scheduler {
                 checkpoint: restore.map(|key| CheckpointOp::Restore(Arc::clone(key))),
                 token_ids: running_req.all_tokens[start..end].to_vec(),
                 position_offset: start as u32,
-                kv_page_tables: running_req.flattened_kv_pages(&self.radix),
+                kv_page_tables: Arc::clone(&running_req.kv_pages),
                 index_pages: running_req.index_pages.clone(),
                 recurrent_pages: running_req.recurrent_pages.clone(),
                 adapter_id: running_req.spec.namespace.adapter_id,
@@ -656,31 +666,41 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Validate a completion receipt against the in-flight plan without mutating
-    /// any state. A sequence cancelled after planning (no longer in `running`)
-    /// may legitimately be absent from the receipt, or present (the runner may
-    /// have executed the unfiltered plan); every other emitting sequence must
-    /// have exactly one non-empty row, and no other rows may appear.
-    fn validate_receipt(&self, plan: &StepPlan, output: &StepOutput) -> Result<()> {
-        let sampled = &output.sampled_tokens;
-        let logprobs = output.top_logprobs.as_deref();
-        let is_running = |req_id: u64| self.running.iter().any(|r| r.spec.req_id.0 == req_id);
-        let expect_row = |seq: &SeqStep| seq.emit_token && !seq.token_ids.is_empty();
-        let mut seen: Vec<u64> = Vec::with_capacity(sampled.len());
-        for (req_id, tokens) in sampled {
-            if seen.contains(req_id) {
-                return Err(RibnError::Execution(format!(
-                    "duplicate completion row for request {req_id}"
-                )));
+    /// Index and validate all rows before advancing any request or fence.
+    /// Cancelled sequences may be absent or present in the runner output.
+    fn validate_receipt(
+        index: &mut CompletionIndex,
+        running: &[RunningRequest],
+        plan: &StepPlan,
+        output: &StepOutput,
+    ) -> Result<()> {
+        index.by_id.clear();
+        index.rows.clear();
+        for seq in &plan.seqs {
+            index.by_id.insert(seq.req_id, index.rows.len());
+            index.rows.push(CompletionRow::default());
+        }
+        for (pos, req) in running.iter().enumerate() {
+            if let Some(&i) = index.by_id.get(&req.spec.req_id.0) {
+                index.rows[i].running = Some(pos);
             }
-            seen.push(*req_id);
-            let Some(seq) = plan.seqs.iter().find(|s| s.req_id == *req_id) else {
+        }
+
+        let expect_row = |seq: &SeqStep| seq.emit_token && !seq.token_ids.is_empty();
+        for (j, (req_id, tokens)) in output.sampled_tokens.iter().enumerate() {
+            let Some(&i) = index.by_id.get(req_id) else {
                 return Err(RibnError::Execution(format!(
                     "unexpected completion row for request {req_id} not in plan {}",
                     plan.step_id
                 )));
             };
-            if !expect_row(seq) && is_running(*req_id) {
+            let row = &mut index.rows[i];
+            if row.sample.replace(j).is_some() {
+                return Err(RibnError::Execution(format!(
+                    "duplicate completion row for request {req_id}"
+                )));
+            }
+            if row.running.is_some() && !expect_row(&plan.seqs[i]) {
                 return Err(RibnError::Execution(format!(
                     "unexpected completion row for non-emitting request {req_id}"
                 )));
@@ -690,35 +710,27 @@ impl Scheduler {
                     "expected one sampled token per emitting sequence".into(),
                 ));
             }
-            if tokens.is_empty() && expect_row(seq) && is_running(*req_id) {
+            if tokens.is_empty() && row.running.is_some() {
                 return Err(RibnError::Execution(format!(
                     "malformed completion row for request {req_id}: empty token list"
                 )));
             }
         }
-        for seq in &plan.seqs {
-            if expect_row(seq) && is_running(seq.req_id) && !seen.contains(&seq.req_id) {
-                return Err(RibnError::Execution(format!(
-                    "missing completion row for emitting request {}",
-                    seq.req_id
-                )));
-            }
-        }
-        if let Some(rows) = logprobs {
-            let mut seen_lp: Vec<u64> = Vec::with_capacity(rows.len());
-            for (req_id, lps) in rows {
-                if seen_lp.contains(req_id) {
-                    return Err(RibnError::Execution(format!(
-                        "duplicate logprob row for request {req_id}"
-                    )));
-                }
-                seen_lp.push(*req_id);
-                let Some(seq) = plan.seqs.iter().find(|s| s.req_id == *req_id) else {
+        if let Some(rows) = &output.top_logprobs {
+            for (j, (req_id, lps)) in rows.iter().enumerate() {
+                let Some(&i) = index.by_id.get(req_id) else {
                     return Err(RibnError::Execution(format!(
                         "unexpected logprob row for request {req_id} not in plan {}",
                         plan.step_id
                     )));
                 };
+                let row = &mut index.rows[i];
+                if row.logprob.replace(j).is_some() {
+                    return Err(RibnError::Execution(format!(
+                        "duplicate logprob row for request {req_id}"
+                    )));
+                }
+                let seq = &plan.seqs[i];
                 if seq
                     .sampling
                     .top_logprobs
@@ -730,19 +742,24 @@ impl Scheduler {
                         "invalid logprob report for request {req_id}"
                     )));
                 }
-                if !expect_row(seq) && is_running(*req_id) {
+                if row.running.is_some() && !expect_row(seq) {
                     return Err(RibnError::Execution(format!(
                         "unexpected logprob row for non-emitting request {req_id}"
                     )));
                 }
             }
         }
-        for seq in &plan.seqs {
-            if expect_row(seq)
-                && is_running(seq.req_id)
-                && seq.sampling.top_logprobs.is_some()
-                && !logprobs.is_some_and(|rows| rows.iter().any(|(id, _)| *id == seq.req_id))
-            {
+        for (seq, row) in plan.seqs.iter().zip(&index.rows) {
+            if row.running.is_none() || !expect_row(seq) {
+                continue;
+            }
+            if row.sample.is_none() {
+                return Err(RibnError::Execution(format!(
+                    "missing completion row for emitting request {}",
+                    seq.req_id
+                )));
+            }
+            if seq.sampling.top_logprobs.is_some() && row.logprob.is_none() {
                 return Err(RibnError::Execution(format!(
                     "missing logprob report for request {}",
                     seq.req_id
@@ -777,7 +794,13 @@ impl Scheduler {
                     node_id,
                     duplicate_pages,
                 } => {
-                    self.running[pos].pinned_nodes.push(node_id);
+                    let req = &mut self.running[pos];
+                    let offset = req.pinned_nodes.len() * self.pages_per_block;
+                    Arc::make_mut(&mut req.kv_pages)[offset..offset + self.pages_per_block]
+                        .copy_from_slice(
+                            self.radix.node_pages(node_id).expect("deduplicated block"),
+                        );
+                    req.pinned_nodes.push(node_id);
                     self.arena.free_deferred(fence, duplicate_pages)?;
                 }
             }
@@ -805,7 +828,7 @@ impl Scheduler {
                     plan.step_id, output.step_id
                 )));
             }
-            self.validate_receipt(plan, &output)?;
+            Self::validate_receipt(&mut self.completion, &self.running, plan, &output)?;
         }
         let plan = self
             .in_flight_plan
@@ -816,52 +839,39 @@ impl Scheduler {
         self.last_fence = output.fence_id;
         self.arena.retire_fence(output.fence_id);
 
-        let mut sampled_map: HashMap<u64, Vec<u32>> = output.sampled_tokens.into_iter().collect();
-        let mut logprob_map: HashMap<u64, TokenLogprobs> = output
-            .top_logprobs
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-
-        let mut events = Vec::new();
-        let mut completed_ids: Vec<(RequestId, FinishReason)> = Vec::new();
-        for seq in &plan.seqs {
-            let req_id = RequestId(seq.req_id);
-            let Some(pos) = self.running.iter().position(|r| r.spec.req_id == req_id) else {
-                // Request was cancelled while step was in flight.
-                continue;
-            };
-
+        let mut reports = output.top_logprobs.unwrap_or_default();
+        let mut events = Vec::with_capacity(output.sampled_tokens.len());
+        let mut completed_ids = Vec::new();
+        for (i, seq) in plan.seqs.iter().enumerate() {
+            let row = self.completion.rows[i];
+            let Some(pos) = row.running else { continue };
             self.running[pos].computed_tokens += seq.token_ids.len();
-
             self.publish_blocks(pos, output.fence_id)?;
 
-            if seq.emit_token
-                && let Some(tokens) = sampled_map.remove(&seq.req_id)
-            {
-                let mut lps = logprob_map.remove(&seq.req_id);
-                for tok in tokens {
-                    let req = &mut self.running[pos];
-                    req.all_tokens.push(tok);
-                    req.generated_tokens += 1;
-                    events.push(StepEvent::Token {
-                        req_id,
-                        token_id: tok,
-                        logprobs: lps.take(),
-                    });
+            let Some(sample) = row.sample else { continue };
+            let tok = output.sampled_tokens[sample].1[0];
+            let req_id = RequestId(seq.req_id);
+            let req = &mut self.running[pos];
+            req.all_tokens.push(tok);
+            req.generated_tokens += 1;
+            events.push(StepEvent::Token {
+                req_id,
+                token_id: tok,
+                logprobs: row.logprob.map(|j| {
+                    let report = &mut reports[j].1;
+                    TokenLogprobs {
+                        sampled_logprob: report.sampled_logprob,
+                        top: std::mem::take(&mut report.top),
+                    }
+                }),
+            });
 
-                    let is_eos = req.spec.eos_token_ids.contains(&tok);
-                    let hit_max_gen = req.generated_tokens >= req.spec.sampling.max_tokens as usize;
-                    let hit_model_len = req.all_tokens.len() >= self.config.max_model_len as usize;
-                    if is_eos {
-                        completed_ids.push((req_id, FinishReason::Eos));
-                        break;
-                    }
-                    if hit_max_gen || hit_model_len {
-                        completed_ids.push((req_id, FinishReason::Length));
-                        break;
-                    }
-                }
+            if req.spec.eos_token_ids.contains(&tok) {
+                completed_ids.push((req_id, FinishReason::Eos));
+            } else if req.generated_tokens >= req.spec.sampling.max_tokens as usize
+                || req.all_tokens.len() >= self.config.max_model_len as usize
+            {
+                completed_ids.push((req_id, FinishReason::Length));
             }
         }
 
@@ -915,7 +925,7 @@ impl Scheduler {
         }
         for _ in 0..blocks {
             let pages = self.arena.alloc_pages(self.pages_per_block)?;
-            self.running[idx].owned_kv_blocks.push_back(pages);
+            self.running[idx].push_owned_block(pages);
         }
         Ok(())
     }
@@ -943,7 +953,7 @@ impl Scheduler {
         req.recurrent_pages = self.recurrent_pool.alloc_request(&mut self.arena)?;
         for _ in 0..blocks {
             match self.arena.alloc_pages(self.pages_per_block) {
-                Ok(pages) => req.owned_kv_blocks.push_back(pages),
+                Ok(pages) => req.push_owned_block(pages),
                 Err(err) => {
                     self.arena
                         .free_immediate(std::mem::take(&mut req.recurrent_pages))?;
@@ -982,8 +992,7 @@ impl Scheduler {
             .extend_from_slice(&pages[fixed..fixed + extra]);
         for block in 0..blocks {
             let base = fixed + extra + block * width;
-            req.owned_kv_blocks
-                .push_back(pages[base..base + width].to_vec());
+            req.push_owned_block(pages[base..base + width].to_vec());
         }
         Ok(())
     }
