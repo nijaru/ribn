@@ -1,5 +1,115 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Fixed-cohort mixed load (2026-12-29)
+
+At `958c74c9` on one RTX 4090 use the [sustained QA protocol](README.md#fixed-cohort-sustained-qa)
+and the [c32 servers](#reproduce-the-c32-screen), 64 client slots without
+a queue, fresh processes and the same eight-token Paris smoke request.
+Build Ribn in release mode with `cuda,step-trace`. Run Ribn then vLLM
+0.34.0 at 48/s, reverse at 64/s and Ribn first at 80/s. Drain the 128
+warmup offers separately. Each rate uses the **same** 3,072 question IDs
+(1,536 per class), 3,070 distinct prompts and 1,215 context strings,
+109 also present in warmup. Leave prefix reuse enabled. The short and
+long prompts average 156 and 327 tokens. This changes both cohort and
+prefix locality from the [earlier bursts](#live-mixed-qa-64-clients).
+
+| Offers/s | Passes Ribn : vLLM | Good/s | p95 first content ms | p95 mean ITL ms | QA losses / gains |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 48 | 3047 : 3058 | 47.36 : 47.56 | 55 : 69 | 23.9 : 19.5 | 12 / 21 |
+| 64 | 3021 : 3030 | 62.38 : 62.63 | 69 : 107 | 31.5 : 31.0 | 13 / 20 |
+| 80 | 2041 : 950 | 51.95 : 24.15 | 475 : 542 | 40.9 : 41.2 | 12 / 18 (partial) |
+
+At 48 and 64/s both engines completed every offer and passed every short
+request. All misses were long last-content deadlines. Peak client concurrency
+was 21 : 18 and 32 : 34. Ribn started earlier at p95 but took longer
+to finish streaming. Neither rate passes the strict paired EM/F1 gate:
+gains do not offset losses.
+
+At 80/s **both clients saturated**. The client refused 9 Ribn and 203
+vLLM offers; all other requests completed, with 2,863 shared completions.
+Neither server returned an HTTP refusal. Short passes fell to 719 : 34
+and long passes to 1,322 : 916. Ribn missed 823 first-content deadlines,
+787 on short offers. In consecutive quarters of 768 planned offers,
+median Ribn first content among completions was 118, 94, 379 and 386 ms,
+versus 415, 481, 477 and 461 ms on vLLM. No completed stream on either
+engine missed the mean ITL or visible-gap limit at any rate. This overload
+result measures two bounded client/server systems, not equal delivered
+load or an engine capacity win. Use a higher independently audited client
+limit before drawing a saturation curve. One run per engine and rate.
+
+### What costs deadlines at 48/s?
+
+On the earlier 128-offer screen the same long request determined final
+retirement for both Ribn runs and vLLM. All returned the same text in
+64 tokens. From planned arrival, Ribn started 21.8 ms earlier on average
+but spent 121.7 ms longer streaming. Terminal cleanup differed by less
+than 1 ms. That request passed its deadline. A single slow drain can
+move short-run goodput without changing the pass count.
+
+On the longer run 3,019 pairs matched in text and completion-token count.
+Within those pairs the median Ribn minus vLLM first-to-last content span
+grew with output length: +10, +41, +86 and +204 ms at 1–8, 9–16, 17–32
+and 33–64 tokens. Both missed the same 14 long deadlines; Ribn alone
+missed another 11. All 11 had matching text and counts. Eight started
+earlier on Ribn. Holding first content fixed, the 11 needed a median
+11.4% shorter stream (maximum 17.7%) to meet 1 s. This is a per-request
+budget, not a predicted system speedup. The comparison controls output
+length, not the batches seen during each stream.
+
+The earlier 32/s short-answer loss (F1 0 vs 0.857) is one of the [seven
+historical cases](#cpu-decisions-on-the-seven-shared-losses-2026-12-12).
+At the first differing decision the historical CPU margin favored Ribn
+by 0.097. That does not make the answer correct or establish the current
+server's token history. Keep numerical parity and scored quality separate.
+
+### Runner profile at 48/s
+
+Repeat Ribn separately with the [per-call trace](README.md#fixed-cohort-sustained-qa)
+at `9cf0fef5`. The sequence trace truncated; the invocation trace did
+not. Remove the smoke and warmup by counting their 8 + 1,145 emissions
+forward, including all calls through the last warmup emission. Verify
+129 distinct earlier requests, no overlap across the boundary in the
+sequence prefix and 30,982 remaining emissions matching measured usage.
+The boundary gap was 24 ms, the largest after smoke. Group by whether
+each sequence had dispatched its first token at runner entry.
+
+| Call type | Calls | Runner seconds | Median input rows | Median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Both pending and already emitting | 2821 | 62.767 | 177 | 20.10 |
+| Already emitting only | 91 | 1.501 | 8 | 17.26 |
+| Pending only | 1 | 0.016 | 113 | 16.33 |
+
+Mixed calls with 9–16 already emitting sequences alone took 43.733 s.
+Single-sequence decode took 0.194 s. Prioritize the cost of advancing
+existing streams **alongside prefill**, not isolated drain speed.
+Summed inter-call time was 68 ms, including idle and trace work. These
+are synchronous host intervals, not measured device utilization or an
+estimate of instrumentation overhead.
+
+This diagnostic passed 3,042 offers (47.27 good/s). Against the first
+Ribn run, six answers changed, four lost quality and one gained. This
+is not a reproduction of strict live quality or a controlled attribution
+to tracing. Keep the expanded trace benchmark-only.
+
+### Single-row projection control
+
+Do not extend the batched reduction change to `linear_gemv` on this
+evidence. In a disposable build, for aligned BF16 weights and FP32
+inputs with K divisible by eight, load two activation `float4`s per
+eight weights. Keep the four pairwise FP32 additions and replace only
+the shared reduction with warp shuffle-down at 16, 8, 4, 2 and 1.
+Retain the 32-thread launch and scalar fallback.
+
+Use the CUDA cold-start fixture's prompt repeated 12 times and stream
+the full E4B checkpoint. In four fresh processes (control, candidate,
+candidate, control), execute one prefill and 160 greedy decode steps
+without early EOS termination. Time each decode runner call through
+sampling, excluding the subsequent logit readback and hashing. The
+joint SHA-256 over winners and full FP32 rows matched across all four
+runs including prefill. Mean decode ms/step in order: 12.770, 12.779,
+12.789, 12.753. No speedup. No live or independent CPU qualification
+of this candidate.
+
 ## Shared-head attention and warp reduce-scatter (2026-12-29)
 
 At `75039bfc`, use the [fixed 48/s plans](#mixed-step-replay-at-48-offers-per-second-2026-12-13)

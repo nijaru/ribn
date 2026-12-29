@@ -25,18 +25,23 @@ controls and safe retirement as constraints, not the current step API.
    found small inter-step gaps and slow mixed runner calls. [Shared-head
    attention and warp reduce-scatter](../benchmarks/gemma4-cuda-serving.md#shared-head-attention-and-warp-reduce-scatter-2026-12-29)
    cut mixed replay time 14.46% and recovered six long deadlines at 48/s.
-   Reprofile the remaining decode cost under sustained load. Test bounded
-   overlap where work can be hidden. Preserve stable sequence ownership
+   [Matched streams](../benchmarks/gemma4-cuda-serving.md#what-costs-deadlines-at-48s)
+   still need shorter decode spans. At 48/s the 11 additional misses
+   needed a median 11.4% cut with first content held fixed. Target
+   [mixed calls with 9–16 existing streams](../benchmarks/gemma4-cuda-serving.md#runner-profile-at-48s)
+   first: they took 43.7 of 64.3 runner seconds. Separate prefill and
+   decode costs within these calls before changing scheduling. Preserve stable sequence ownership
    across batch reorder, cancellation and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
    with heterogeneous prompts and output budgets. Compare
    isolated classes with the same population interleaved. Freeze quality,
    visible latency, stall and failure objectives before running. Repeat
-   the [64-client comparison](../benchmarks/gemma4-cuda-serving.md#external-comparison-64-clients)
-   with longer cohorts through overload. Investigate the 32/s QA loss and
-   48/s retirement gap against vLLM. Cross-check SGLang and repeat on a
-   second architecture before generalizing. Count every
+   the [fixed-cohort comparison](../benchmarks/gemma4-cuda-serving.md#fixed-cohort-mixed-load-2026-12-29)
+   between 64 and 80/s. Both clients saturated at 80/s. Separate queue
+   delay from execution and test overload recovery with independent
+   client headroom. Resolve paired QA losses against vLLM. Cross-check
+   SGLang and repeat on a second architecture before generalizing. Count every
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
    missed quality and completion deadlines; it is not a current baseline.
