@@ -1,5 +1,94 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Shared projection staging (2026-12-29)
+
+At `ea04bd68`, test eliminating repeated FP32 stores, reads and casts
+before BF16 projections. Keep every matrix dimension, projection count,
+weight and cuBLAS accumulation policy fixed. Unlike [joint gate and
+up](#joint-gate-and-up-projection-2026-12-13), each consumer gets its
+own GEMM. The producer writes one round-to-nearest-even BF16 tile for
+the whole group:
+
+- Input normalization → Q and any K/V projections.
+- Attention residual and next normalization → FFN gate and up.
+- Split GeGLU → down projection or per-layer projection.
+- FFN residual → per-layer gate. Both residual updates still publish
+  the full FP32 stream.
+
+The producer and all consumers are encoded together, not inferred
+from pointer equality. Reuse the existing 16 MiB staging buffer on
+one stream. Keep the original path through 16 rows, for FP8 policy,
+unsupported layouts and multi-tile inputs (e.g. over 819 rows at
+width 10,240). Decline before enqueue if the group cannot run. A
+vendor rejection after staging fails the step: the FP32 activation
+needed by the ordinary fallback was never produced.
+
+On the [same 657 calls](#mixed-projection-attribution-2026-12-29),
+all 6,138 FP32 rows and sampled decisions matched. Fresh processes,
+control A, candidate A, candidate B, control B; uninstrumented sums:
+
+| Calls | Control A / B (s) | Candidate A / B (s) | Saving |
+| --- | ---: | ---: | ---: |
+| 468 mixed | 10.012 / 10.003 | 9.699 / 9.703 | 3.06% |
+| 282 with 9–15 existing streams | 6.177 / 6.171 | 5.986 / 5.989 | 3.02% |
+| 186 with 1–8 existing streams | 3.836 / 3.832 | 3.713 / 3.715 | 3.13% |
+
+The target result barely clears the 3% screen. An earlier disposable
+probe also staged attention outputs; mixed totals were 9.689 / 9.679 s
+versus 9.695 / 9.690 s without it. Leave attention unchanged.
+
+### Live grouped projections
+
+Use the [same live ABBA gate](#live-residual-merge-gate) with 64
+clients and 32 server slots. Each cell compares the two controls to
+the two candidates. ITL is p95 request-mean inter-token latency.
+
+| Offers/s | Passes / 128 on every run | Good/s | ITL (ms) |
+| ---: | ---: | --- | --- |
+| 16 | 128 | 15.64,15.62 → 15.63,15.63 | 14.34,14.39 → 14.25,14.23 |
+| 32 | 127 | 30.32,30.37 → 30.44,30.48 | 17.71,17.67 → 17.18,17.16 |
+| 48 | 127 | 36.61,36.52 → 36.67,36.68 | 23.64,23.69 → 22.03,21.95 |
+| 64 | 126 | 57.26,57.30 → 57.22,57.20 | 27.95,27.79 → 26.01,26.03 |
+
+All 544 offers per run completed, including warmup. Every short offer
+passed. All misses were long last-content deadlines. No EM or F1
+differences in either paired or crossed comparisons. One text differed
+between builds at 32/s; another varied between controls at 64/s.
+At 48/s all texts and token counts agreed. There, p95 streaming span
+fell from 634–637 to 597–600 ms and p95 first content from 57–58 to
+50–51 ms. At 64/s p95 span fell from 491 to 468 ms but both paired
+goodput estimates decreased slightly. Keep grouped staging for lower
+streaming latency, not as evidence of higher capacity.
+
+The full-model CPU greedy and KL < 0.001 check, graph and direct cold
+checks, nine synthetic tests and the [same 24-disconnect recovery
+gate](#live-residual-merge-gate) passed. Check consecutive groups and
+pre-enqueue declines separately:
+
+```sh
+cargo test --release -p ribn-cuda --features cuda --lib projection_groups -- --ignored
+```
+
+### Per-shape vendor screen
+
+Before changing staging, test `cublasLtMatmul` at the 244 distinct
+mixed row counts (22–808), both directions of the 2,560 ↔ 10,240 FFN.
+Use BF16 inputs, FP32 accumulation and output, transposed weights,
+32 MiB workspace and a nonblocking stream. Of up to 16 requested
+heuristics per shape, eight returned. Compare all FP32 output bits
+against `cublasGemmEx` default for two synthetic input/weight pairs.
+Only 602 of 3,904 results matched both. These inputs use shifted
+sequences of the same deterministic generator; they are a filter,
+not independent accuracy tests.
+
+Time eight calls per eligible algorithm with CUDA events, rotating
+four weight/input banks. Keep default unless faster. Remeasure in
+default, selected, selected, default order, 16 calls each. Weight by
+actual width frequencies and 48 gate/up plus 24 down calls per step.
+The estimated projection total changed from 3.4735 to 3.4717 seconds
+(0.05%). This excludes casts and is not a runner measurement. No
+algorithm table, startup tuning or runtime search warranted.
+
 ## Residual merge across mixed batches (2026-12-29)
 
 Against `532896a4`, keep the projection shapes, FP32 activation storage,

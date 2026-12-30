@@ -33,10 +33,12 @@ controls and safe retirement as constraints, not the current step API.
    puts all-row projections at 11.0 ms and emitter-only projections at
    6.6 ms per instrumented target call. [Residual merging](../benchmarks/gemma4-cuda-serving.md#residual-merge-across-mixed-batches-2026-12-29)
    cut mixed replay time 3.87% and reduced streaming latency, but did
-   not recover more burst deadlines. Target the projections themselves:
-   remove redundant activation staging across consumers or reduce FFN
-   work without changing accumulation order. Preserve stable sequence
-   ownership across batch reorder, cancellation and failed submission. Promote by
+   not recover more burst deadlines. [Shared projection staging](../benchmarks/gemma4-cuda-serving.md#shared-projection-staging-2026-12-29)
+   saved another 3.06% on replay with the same deadline counts. Recheck
+   sustained streams before further kernel tuning. Test whether the
+   remaining misses follow long outputs, prefill interference or both.
+   Preserve stable sequence ownership across batch reorder, cancellation
+   and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
    with heterogeneous prompts and output budgets. Compare
