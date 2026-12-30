@@ -1,5 +1,85 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Avoiding prompt work and overlapping projections (2026-12-29)
+
+At `3b92cde4` on the same RTX 4090, compare the cost of independent
+projection calls with the effect of avoiding prompt rows entirely.
+Neither experiment qualified a change to default execution.
+
+### Gate and up concurrency
+
+Use all 468 and 517 measured mixed widths from the [48/s](#mixed-projection-attribution-2026-12-29)
+and [72/s](#wide-mixed-replay-and-batch-sensitivity-2026-12-29) replays.
+Run the two 2,560 → 10,240 projections on a shared BF16 input with
+FP32 accumulation and output. Compare:
+
+- Two consecutive default `cublasGemmEx` calls.
+- The same calls on separate nonblocking streams with private handles
+  and 32 MiB workspaces. Record readiness on the first stream, wait on
+  the second and join back before reusing any buffer.
+- One pointer-array `cublasGemmBatchedEx` call with two weight matrices
+  and separate outputs. Prepare the pointers outside the timer.
+
+Rotate eight synthetic banks. Check every output bit for both
+projections on all eight banks at each of 471 distinct widths.
+Time 24 pairs per variant with CUDA events including the join, repeat
+in reverse order and rotate the starting variant across the shuffled
+985 observations. Weight by actual frequency. Mean µs per pair:
+
+| Mixed plans | Serial | Fork/join | Batched |
+| --- | ---: | ---: | ---: |
+| 48/s, all | 214.34 | 205.98 | 267.11 |
+| 48/s, 9–16 existing streams | 216.65 | 208.37 | 268.57 |
+| 72/s, all | 327.87 | 317.34 | 380.55 |
+| 72/s, 17+ existing streams | 335.70 | 325.14 | 386.06 |
+
+Batched output differed at 392 widths. Fork/join matched throughout
+but saved only 8–11 µs per pair. Multiplying by 24 owners projects
+0.094 and 0.131 seconds across all mixed calls, under 1% of the
+respective 9.70 and 14.14 runner seconds. This is not an end-to-end
+measurement. Stop before adding stream lifetimes or failure recovery
+to the backend. No full-model variant was built.
+
+### KV budget at 72 offers per second
+
+Repeat the [sustained workload](#sustained-interference-after-projection-staging-2026-12-29)
+with 128 clients, c32 and context 1,024. In a disposable build change
+only the Gemma KV arena from 28,672 to 49,152 64 KiB pages. This
+matches the nominal 3 GiB vLLM cache allocation, not necessarily its
+usable capacity. Keep admission and the block size unchanged. Use fresh
+servers in table order. All 3,072 measured offers completed in every
+run, with all 1,536 short requests passing.
+
+| KV GiB | Evaluated prompt tokens | Reused | Passes | Good/s | p95 first / mean ITL ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1.75 A | 592,862 | 149,504 | 3025 | 70.18 | 68.6 / 31.1 |
+| 3 A | 526,190 | 216,176 | 3035 | 70.43 | 60.1 / 27.3 |
+| 3 B | 526,894 | 215,472 | 3036 | 70.45 | 60.0 / 27.2 |
+| 1.75 B | 592,638 | 149,728 | 3024 | 70.18 | 69.2 / 31.0 |
+
+Subtract already-emitting rows from total input rows in the complete
+call traces after smoke and warmup. Check those continuation counts
+against completion usage minus one decision per request. Subtract
+evaluated prompt rows from 742,366 logical prompt tokens to obtain
+reuse. This calculation assumes one-token continuation and complete
+delivery; occupancy alone cannot recover it.
+
+The extra 1.25 GiB cut evaluated prompt rows by 11.1–11.2%. On equal
+text/count pairs, ten and twelve long deadlines recovered with no
+reverse flips. Median spans fell 108 and 107 ms on 58 matched 33–64
+token outputs per pair. **The quality gate failed**: five and three
+individual losses in A and B, two and six when crossed. Each budget
+also lost one score on its own repeat. These runs do not distinguish
+reusing differently rounded KV from changing subsequent batch shapes.
+Do not increase the default allocation.
+
+In a separate run at the default budget, sample the new [engine
+counters](../docs/serving.md) before and after each drained phase.
+The measured deltas matched the independent trace and usage totals:
+592,318 evaluated prompt tokens, 150,048 reused and 27,906 decode
+inputs over 1,580 runner calls. All 3,072 requests completed. This
+checks the accounting, not a latency improvement.
+
 ## Wide mixed replay and batch sensitivity (2026-12-29)
 
 At `b30c5011`, freeze a second [chronological replay](#mixed-projection-attribution-2026-12-29)

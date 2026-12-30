@@ -41,9 +41,13 @@ controls and safe retirement as constraints, not the current step API.
    all-row FFN took 11.76 of 28.54 event ms per wide call. Keep joint
    execution: splitting prompt work from ongoing streams cost more and
    changed five decisions, one only after carrying forward KV changes.
-   Target all-row projection work on both frozen replays. Before changing
-   batch formation, separate projection arithmetic from attention splits
-   on common histories and check CPU agreement, not just repeatability.
+   [Concurrent gate and up](../benchmarks/gemma4-cuda-serving.md#gate-and-up-concurrency)
+   projected under 1% savings. [More KV space](../benchmarks/gemma4-cuda-serving.md#kv-budget-at-72-offers-per-second)
+   avoided 11% of evaluated prompt rows but failed paired quality.
+   Next separate prefix construction from suffix batch effects: hold
+   cached KV fixed while changing suffix peers, then hold suffix plans
+   fixed while changing prefix construction. Check CPU agreement before
+   changing cache policy or physical batching. Keep both frozen replays.
    Preserve stable sequence ownership across batch reorder, cancellation
    and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
