@@ -32,7 +32,8 @@ pub use runner::{
     top_logprobs_for_row,
 };
 pub use scheduler::{
-    CapacityReport, FinishReason, RequestId, RequestSpec, Scheduler, SchedulerConfig, StepEvent,
+    CapacityReport, FinishReason, RequestId, RequestSpec, Scheduler, SchedulerConfig,
+    SettledInputs, StepEvent,
 };
 pub use state::{
     KvBlock, KvBlockPool, KvGroupId, KvGroupLayout, RecurrentPool, StateLayout, StateSlotId,

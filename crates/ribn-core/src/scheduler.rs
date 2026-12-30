@@ -114,6 +114,9 @@ struct RunningRequest {
     generated_tokens: usize,
     /// Number of tokens whose KV/recurrent state is already computed in device pages.
     computed_tokens: usize,
+    /// Admission hit, charged once when the first slice settles. Unlike
+    /// `cached_prefix_tokens` this never includes newly published blocks.
+    pending_reuse: usize,
     /// Number of prefix tokens currently backed by pinned `RadixCache` nodes.
     cached_prefix_tokens: usize,
     /// Pinned `RadixCache` node chain covering `[0..cached_prefix_tokens]`.
@@ -158,6 +161,18 @@ struct CompletionIndex {
     rows: Vec<CompletionRow>,
 }
 
+/// Cumulative logical input counts for successfully settled, surviving rows.
+/// Counts tokens, not device operations or generated output.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettledInputs {
+    /// Prompt slices evaluated by the runner.
+    pub prefill: u64,
+    /// Continuation inputs following an emitted token.
+    pub decode: u64,
+    /// Prompt tokens skipped on first settlement via radix or checkpoint reuse.
+    pub reused: u64,
+}
+
 /// Deterministic, single-worker LPM + aging chunked-prefill scheduler.
 pub struct Scheduler {
     config: SchedulerConfig,
@@ -174,6 +189,7 @@ pub struct Scheduler {
     running: Vec<RunningRequest>,
     in_flight_plan: Option<Arc<StepPlan>>,
     completion: CompletionIndex,
+    settled_inputs: SettledInputs,
     step_id: u64,
     last_fence: FenceId,
 }
@@ -259,6 +275,7 @@ impl Scheduler {
             running: Vec::new(),
             in_flight_plan: None,
             completion: CompletionIndex::default(),
+            settled_inputs: SettledInputs::default(),
             step_id: 0,
             last_fence: FenceId(0),
         })
@@ -311,6 +328,11 @@ impl Scheduler {
     #[must_use]
     pub fn waiting_len(&self) -> usize {
         self.waiting.len()
+    }
+
+    #[must_use]
+    pub const fn settled_inputs(&self) -> SettledInputs {
+        self.settled_inputs
     }
 
     #[must_use]
@@ -589,6 +611,7 @@ impl Scheduler {
                 prompt_len: 0,
                 generated_tokens: 0,
                 computed_tokens: prefix.matched_tokens,
+                pending_reuse: prefix.matched_tokens,
                 cached_prefix_tokens: prefix.matched_tokens,
                 kv_pages: Arc::new(Vec::with_capacity(
                     total_after_chunk.div_ceil(self.layout.kv_block_tokens as usize)
@@ -839,13 +862,21 @@ impl Scheduler {
         self.last_fence = output.fence_id;
         self.arena.retire_fence(output.fence_id);
 
+        let mut inputs = self.settled_inputs;
         let mut reports = output.top_logprobs.unwrap_or_default();
         let mut events = Vec::with_capacity(output.sampled_tokens.len());
         let mut completed_ids = Vec::new();
         for (i, seq) in plan.seqs.iter().enumerate() {
             let row = self.completion.rows[i];
             let Some(pos) = row.running else { continue };
-            self.running[pos].computed_tokens += seq.token_ids.len();
+            let req = &mut self.running[pos];
+            if req.generated_tokens == 0 {
+                inputs.prefill += seq.token_ids.len() as u64;
+                inputs.reused += std::mem::take(&mut req.pending_reuse) as u64;
+            } else {
+                inputs.decode += seq.token_ids.len() as u64;
+            }
+            req.computed_tokens += seq.token_ids.len();
             self.publish_blocks(pos, output.fence_id)?;
 
             let Some(sample) = row.sample else { continue };
@@ -890,6 +921,7 @@ impl Scheduler {
             }
         }
 
+        self.settled_inputs = inputs;
         Ok(events)
     }
 

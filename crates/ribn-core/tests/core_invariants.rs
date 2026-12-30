@@ -1554,11 +1554,13 @@ fn reordered_receipts_survive_cancellation_and_kv_deduplication() {
     };
     assert!(sched.complete_step(receipt.clone()).is_err());
     assert_eq!(sched.arena().retired_fence(), FenceId(0));
+    assert_eq!(sched.settled_inputs(), ribn_core::SettledInputs::default());
     // Shift both surviving positions after a failed join. Leave the cancelled
     // sample in the receipt, but omit its logprob report.
     sched.cancel_request(RequestId(ids[0])).unwrap().unwrap();
     receipt.top_logprobs.as_mut().unwrap().pop();
     let events = sched.complete_step(receipt).unwrap();
+    assert_eq!(sched.settled_inputs().prefill, 10);
     assert_eq!(events.len(), 2);
     for (event, &id) in events.iter().zip(&ids[1..]) {
         let StepEvent::Token {
@@ -1722,6 +1724,7 @@ fn abandon_in_flight_step_settles_all_cancelled_plan() {
         }
     ));
     sched.abandon_in_flight_step().unwrap();
+    assert_eq!(sched.settled_inputs(), ribn_core::SettledInputs::default());
     // The scheduler plans again instead of wedging on the settled step.
     assert!(sched.plan_step().unwrap().is_none());
     // And the abandoned step can no longer be completed.
@@ -1959,9 +1962,7 @@ fn compressed_index_and_recurrent_state_follow_request_lifetimes() {
     assert_eq!(sched.arena().free_pages(), 14);
 }
 
-#[test]
-fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
-    use ribn_core::runner::{CheckpointOp, CheckpointView};
+fn checkpoint_scheduler() -> Scheduler {
     let layout = StateLayout::new(
         vec![StateSlotSpec::Recurrent {
             bytes_per_request: 256,
@@ -1971,7 +1972,7 @@ fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
     )
     .unwrap();
     let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_64K, 1).unwrap();
-    let mut sched = Scheduler::new(
+    Scheduler::new(
         SchedulerConfig {
             max_concurrency: 1,
             max_model_len: 64,
@@ -1983,7 +1984,13 @@ fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
         layout,
         arena,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
+    use ribn_core::runner::{CheckpointOp, CheckpointView};
+    let mut sched = checkpoint_scheduler();
     let request = |id| RequestSpec {
         req_id: RequestId(id),
         namespace: ns(1),
@@ -2048,10 +2055,32 @@ fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
         );
         assert_eq!(seq.position_offset, if id >= 7 { 16 } else { 0 });
         assert_eq!(seq.recurrent_pages.len(), 1);
-        sched.cancel_request(RequestId(id)).unwrap();
-        sched.abandon_in_flight_step().unwrap();
+        if id == 8 {
+            sched
+                .complete_step(StepOutput {
+                    step_id: plan.step_id,
+                    fence_id: FenceId(3),
+                    sampled_tokens: vec![(id, vec![42])],
+                    top_logprobs: None,
+                })
+                .unwrap();
+        } else {
+            sched.cancel_request(RequestId(id)).unwrap();
+            sched.abandon_in_flight_step().unwrap();
+            assert_eq!(sched.settled_inputs().reused, 0);
+        }
         assert_eq!(sched.arena().free_pages(), 1);
     }
+    // The cancelled checkpoint producer settled 16 inputs. Only the
+    // final restore settled, consuming four fresh suffix tokens.
+    assert_eq!(
+        sched.settled_inputs(),
+        ribn_core::SettledInputs {
+            prefill: 20,
+            decode: 0,
+            reused: 16,
+        }
+    );
 }
 
 #[test]

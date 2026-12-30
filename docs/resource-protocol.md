@@ -70,6 +70,12 @@ publishing the drain receipt.
   FP8 allocation whose initialization may not have run. Host launch
   descriptors can be recycled once submitted; the backend retains all
   referenced device storage and modules through synchronization.
+- `Scheduler::settled_inputs` counts surviving prompt and continuation
+  inputs only after successful settlement. Include the initial prefix
+  match once, separately from evaluated prompt rows. Newly published
+  blocks are not reuse. A later cancellation does not undo settled work.
+  The execution owner publishes the [aggregate counters](serving.md)
+  before delivering the step's events.
 - Drain closes admission and waits for worker teardown. Flush unpinned cache
   entries and check full page recovery before reporting success. Observers
   share the terminal result. Drain does not wait for a client to consume

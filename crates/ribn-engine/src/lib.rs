@@ -904,6 +904,7 @@ impl<'a> Worker<'a> {
         #[cfg(feature = "step-trace")]
         self.record_step(&exec_plan, start, Instant::now());
         let events = self.scheduler.complete_step(output)?;
+        self.metrics.publish_inputs(self.scheduler.settled_inputs());
         if track {
             for seq in &exec_plan.seqs {
                 let restored = matches!(

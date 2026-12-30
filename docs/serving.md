@@ -231,6 +231,17 @@ These are text subsets, not full vendor API implementations:
   inputs and transport limits. `ribn_requests_total` counts successful
   publication, not every attempt. Embedded callers can read the same
   fields via `engine.metrics().snapshot()`; each engine owns its metrics.
+  After successful scheduler settlement, `ribn_prefill_tokens_total`
+  and `ribn_decode_tokens_total` count input tokens in executed prompt
+  slices and continuation steps. `ribn_reused_prompt_tokens_total`
+  counts the prompt prefix skipped once at the first settled slice,
+  whether restored from radix pages or a runner checkpoint. These
+  aggregate counts include work before a later cancellation, exclude
+  abandoned rows and failed steps. Restrict `/metrics` to trusted
+  operators: differencing counters around an isolated request can reveal
+  prefix reuse even when the response omits it. Decode inputs are not
+  sampled outputs: the first decision comes
+  from prefill and the final output need not be fed back.
 
 See the [request types](../crates/ribn-server/src/api.rs) for exact fields.
 Unknown fields and invalid controls are rejected. Generation requires a

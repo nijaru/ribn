@@ -381,6 +381,38 @@ async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
 }
 
 #[tokio::test]
+async fn settled_inputs_distinguish_prompt_chunks_prefix_hits_and_decode() {
+    let (state, _, _) = setup(vec![97; 2], false);
+    let engine = &state.engine;
+    // Both the cold prompt and the branched suffix need two slices at
+    // a 512-row budget. An exact repeat still evaluates the last block.
+    let branch = "x".repeat(64) + &"y".repeat(576);
+    for (prompt, prefill, reused, decode) in [
+        ("x".repeat(640), 640, 0, 1),
+        (branch.clone(), 1216, 64, 2),
+        (branch, 1280, 640, 3),
+    ] {
+        let mut stream = engine.generate(prompt, 2).await.unwrap();
+        let mut finished = false;
+        while let Some(event) = stream.recv().await {
+            if let ribn_engine::StreamEvent::Finished { cached_tokens, .. } = event {
+                assert_eq!(cached_tokens, None, "radix hits are aggregate only");
+                finished = true;
+            }
+        }
+        assert!(finished);
+        let snap = engine.metrics().snapshot();
+        assert_eq!(snap.prefill_tokens_total, prefill);
+        assert_eq!(snap.reused_prompt_tokens_total, reused);
+        assert_eq!(snap.decode_tokens_total, decode);
+    }
+    let text = engine.metrics().render_prometheus();
+    assert!(text.contains("ribn_prefill_tokens_total 1280\n"));
+    assert!(text.contains("ribn_reused_prompt_tokens_total 640\n"));
+    assert!(text.contains("ribn_decode_tokens_total 3\n"));
+}
+
+#[tokio::test]
 async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
     let (state, _, _) = setup_with(vec![97; 64], false, 1, false);
     let app = build_router(state.clone());
@@ -474,6 +506,10 @@ async fn failed_execution_closes_readiness_and_admission() {
         .await
         .unwrap();
     assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let snap = state.engine.metrics().snapshot();
+    assert_eq!(snap.prefill_tokens_total, 0);
+    assert_eq!(snap.reused_prompt_tokens_total, 0);
+    assert_eq!(snap.decode_tokens_total, 0);
     assert!(state.engine.drain().await.is_err());
     assert_eq!(
         post(&app, "/v1/chat/completions", chat_body(false, json!({})))
