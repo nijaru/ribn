@@ -17,7 +17,7 @@ use crate::layers::norm::{RmsNorm, merge};
 use crate::layers::rope::{RopeLayer, RopeMode};
 use crate::layers::{LayerCtx, WeightBindings, view, view_mut};
 use crate::registry::{ModelArchitecture, ModelInstance, ModelPlan, WeightResolver};
-use ribn_core::ops::RmsMerge;
+use ribn_core::ops::{ProjectionInput, RmsMerge};
 
 /// Checkpoint name prefix for the Gemma 4 text stack.
 pub const TEXT_PREFIX: &str = "model.language_model.";
@@ -1485,6 +1485,74 @@ impl Gemma4Instance {
             .map_err(|e| RibnError::Execution(format!("hidden dump write failed: {e}")))
     }
 
+    fn project_qkv(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        buffers: &StepBuffers,
+        meta: &AttnMeta,
+        index: usize,
+        hidden_view: &TensorView,
+        q_mut: &ribn_core::TensorViewMut,
+    ) -> Result<()> {
+        let bindings = ctx.weights();
+        let layer = &self.layers[index];
+        let spec = layer.spec;
+        let dtype = ACTIVATION_DTYPE;
+        let rows = meta.token_positions.len();
+        let hidden = self.config.hidden_size;
+        let kv_width = spec.num_kv_heads as usize * spec.head_dim as usize;
+        let k_mut = view_mut(buffers.k, dtype, vec![rows, kv_width]);
+        let v_mut = view_mut(buffers.v, dtype, vec![rows, kv_width]);
+        let q = (bindings.get(&layer.q_proj)?, q_mut);
+        let projections = &mut [q; 3];
+        let mut count = 1;
+        if spec.is_kv_owner {
+            let key = layer
+                .k_proj
+                .as_deref()
+                .ok_or_else(|| RibnError::Execution("missing key projection".into()))?;
+            projections[1] = (bindings.get(key)?, &k_mut);
+            count += 1;
+            if !layer.attention.unified_k_as_v() {
+                let value = layer
+                    .v_proj
+                    .as_deref()
+                    .ok_or_else(|| RibnError::Execution("missing value projection".into()))?;
+                projections[2] = (bindings.get(value)?, &v_mut);
+                count += 1;
+            }
+        }
+        let outputs = &projections[..count];
+        if std::env::var_os("RIBN_DUMP_HIDDEN_PREFIX").is_some()
+            || !ctx.ops().try_project(
+                ProjectionInput::Norm {
+                    x: hidden_view,
+                    weight: bindings.tensor(layer.input_norm.weight_name())?,
+                    eps: layer.input_norm.eps(),
+                },
+                outputs,
+            )?
+        {
+            layer.input_norm.apply(
+                ctx,
+                hidden_view,
+                &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
+            )?;
+            Self::dump_row(
+                meta,
+                ctx,
+                &view(buffers.tmp, dtype, vec![rows, hidden]),
+                index,
+                "inputnorm",
+            )?;
+            let tmp_view = view(buffers.tmp, dtype, vec![rows, hidden]);
+            for &(weight, dst) in outputs {
+                ctx.ops().linear(&tmp_view, weight, dst)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Run one decoder layer over the residual stream in `buffers.hidden`.
     ///
     /// # Errors
@@ -1516,14 +1584,7 @@ impl Gemma4Instance {
         if layer.ple.is_some() {
             self.ple_combine(ctx, buffers, index, rows)?;
         }
-        layer.input_norm.apply(
-            ctx,
-            &hidden_view,
-            &view_mut(buffers.tmp, dtype, vec![rows, hidden]),
-        )?;
-        dump(ctx, &tmp_view, "inputnorm")?;
-        ctx.ops()
-            .linear(&tmp_view, bindings.get(&layer.q_proj)?, &q_mut)?;
+        self.project_qkv(ctx, buffers, meta, index, &hidden_view, &q_mut)?;
         layer.q_norm.apply(ctx, &q_view, &q_mut)?;
         dump(ctx, &q_view, "qnorm")?;
         layer.rope.apply(ctx, &q_mut, positions)?;
@@ -1564,14 +1625,16 @@ impl Gemma4Instance {
             out: &hidden_mut,
             next: Some((bindings.tensor(layer.pre_ffn_norm.weight_name())?, &tmp_mut)),
         };
-        merge(ctx.ops(), &update, &ffn_out)?;
+        if !matches!(layer.ffn, FfnRuntime::DenseGeGlu(_)) {
+            merge(ctx.ops(), &update, &ffn_out)?;
+        }
         match &layer.ffn {
             FfnRuntime::DenseGeGlu(block) => {
                 let (g, u) = buffers
                     .ffn_gate
                     .zip(buffers.ffn_up)
                     .ok_or_else(|| RibnError::Execution("FFN scratch not allocated".into()))?;
-                block.forward_with_scratch(ctx, &tmp_view, g, u, &ffn_out)?;
+                block.forward_after_merge(ctx, &update, g, u, &ffn_out)?;
             }
             FfnRuntime::DenseSwiGlu(block) => {
                 let (g, u) = buffers
@@ -1585,19 +1648,17 @@ impl Gemma4Instance {
         dump(ctx, &ffn_view, "ffn")?;
         // Scale exactly once, at the last residual store of this layer.
         let scalar = self.layer_scalars[index];
-        merge(
-            ctx.ops(),
-            &RmsMerge {
-                x: &ffn_view,
-                weight: bindings.tensor(layer.post_ffn_norm.weight_name())?,
-                scale: if layer.ple.is_some() { 1.0 } else { scalar },
-                next: None,
-                ..update
-            },
-            &ffn_out,
-        )?;
+        let post = RmsMerge {
+            x: &ffn_view,
+            weight: bindings.tensor(layer.post_ffn_norm.weight_name())?,
+            scale: if layer.ple.is_some() { 1.0 } else { scalar },
+            next: None,
+            ..update
+        };
         if let Some(ple) = &layer.ple {
-            self.ple_tail(ctx, buffers, ple, scalar, rows)?;
+            self.ple_tail(ctx, buffers, ple, scalar, &post)?;
+        } else {
+            merge(ctx.ops(), &post, &ffn_out)?;
         }
         dump(ctx, &hidden_view, "hidden")
     }
@@ -1656,8 +1717,9 @@ impl Gemma4Instance {
         buffers: &StepBuffers,
         ple: &PleBlock,
         scalar: f32,
-        rows: usize,
+        post: &RmsMerge<'_>,
     ) -> Result<()> {
+        let rows = post.out.shape[0];
         let dtype = ACTIVATION_DTYPE;
         let hidden = self.config.hidden_size;
         let width = self.config.hidden_size_per_layer_input;
@@ -1668,21 +1730,28 @@ impl Gemma4Instance {
         let hidden_view = view(buffers.hidden, dtype, vec![rows, hidden]);
         let ffn_view = view(buffers.ffn, dtype, vec![rows, hidden]);
         let ffn_mut = view_mut(buffers.ffn, dtype, vec![rows, hidden]);
-        ctx.ops().linear(
-            &hidden_view,
-            bindings.get(&ple.gate)?,
-            &view_mut(b, dtype, vec![rows, width]),
-        )?;
-        ctx.ops().geglu(
-            &view(b, dtype, vec![rows, width]),
-            Some(&view(a, dtype, vec![rows, width])),
-            &view_mut(b, dtype, vec![rows, width]),
-        )?;
-        ctx.ops().linear(
-            &view(b, dtype, vec![rows, width]),
-            bindings.get(&ple.projection)?,
-            &ffn_mut,
-        )?;
+        let gate = view_mut(b, dtype, vec![rows, width]);
+        let gate_weight = bindings.get(&ple.gate)?;
+        if !ctx
+            .ops()
+            .try_project(ProjectionInput::Merge(post), &[(gate_weight, &gate)])?
+        {
+            merge(ctx.ops(), post, &ffn_mut)?;
+            ctx.ops().linear(&hidden_view, gate_weight, &gate)?;
+        }
+        let gate_view = view(b, dtype, vec![rows, width]);
+        let up = view(a, dtype, vec![rows, width]);
+        let projection = bindings.get(&ple.projection)?;
+        if !ctx.ops().try_project(
+            ProjectionInput::GeGlu {
+                gate: &gate_view,
+                up: &up,
+            },
+            &[(projection, &ffn_mut)],
+        )? {
+            ctx.ops().geglu(&gate_view, Some(&up), &gate)?;
+            ctx.ops().linear(&gate_view, projection, &ffn_mut)?;
+        }
         merge(
             ctx.ops(),
             &RmsMerge {
@@ -1701,7 +1770,7 @@ impl Gemma4Instance {
         )
     }
 
-    /// Project keys/values for a KV-owner layer and scatter them into its slot pages.
+    /// Normalize the projected keys/values and scatter them into the owner's slot pages.
     ///
     /// # Errors
     /// Propagates unbound weights and backend execution failures.
@@ -1713,23 +1782,13 @@ impl Gemma4Instance {
         positions: DeviceSlice<u32>,
         meta: &AttnMeta,
     ) -> Result<()> {
-        let bindings = ctx.weights();
         let layer = &self.layers[index];
         let spec = layer.spec;
         let dtype = ACTIVATION_DTYPE;
         let rows = meta.token_positions.len();
-        let hidden = self.config.hidden_size;
         let kv_width = spec.num_kv_heads as usize * spec.head_dim as usize;
-        let hidden_view = view(buffers.tmp, dtype, vec![rows, hidden]);
         let k_view = view(buffers.k, dtype, vec![rows, kv_width]);
         let k_mut = view_mut(buffers.k, dtype, vec![rows, kv_width]);
-        ctx.ops().linear(
-            &hidden_view,
-            bindings.get(layer.k_proj.as_deref().ok_or_else(|| {
-                RibnError::Execution(format!("layer {} lacks a key projection", spec.index))
-            })?)?,
-            &k_mut,
-        )?;
         if let Some(k_norm) = &layer.k_norm {
             k_norm.apply(ctx, &k_view, &k_mut)?;
         }
@@ -1738,13 +1797,6 @@ impl Gemma4Instance {
         let mut v_view: Option<TensorView> = None;
         if !layer.attention.unified_k_as_v() {
             let v_mut = view_mut(buffers.v, dtype, vec![rows, kv_width]);
-            ctx.ops().linear(
-                &hidden_view,
-                bindings.get(layer.v_proj.as_deref().ok_or_else(|| {
-                    RibnError::Execution(format!("layer {} lacks a value projection", spec.index))
-                })?)?,
-                &v_mut,
-            )?;
             // Gemma 4 RMS-normalizes V per head with unit gains before caching.
             let ones = TensorView {
                 buffer: BufferRef::Scratch(buffers.ones),

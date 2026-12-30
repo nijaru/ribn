@@ -1,5 +1,6 @@
 //! Gated feed-forward layers (`GeGLU` and `SwiGLU`).
 
+use ribn_core::ops::{ProjectionInput, RmsMerge};
 use ribn_core::{BufferRef, DType, Result, RibnError, ScratchSlice, TensorView, TensorViewMut};
 
 use crate::layers::{LayerCtx, view, view_mut};
@@ -17,7 +18,8 @@ pub enum GatedActivation {
 #[cfg(test)]
 mod tests;
 
-struct Workspace {
+struct Workspace<'a> {
+    merge: Option<&'a RmsMerge<'a>>,
     gate: ScratchSlice,
     up: ScratchSlice,
     // A diagnostic that consumes the raw gate must supply a third destination.
@@ -56,6 +58,18 @@ fn check_buffers<const N: usize>(used: usize, buffers: [(BufferRef, usize); N]) 
     Ok(())
 }
 
+fn check_weight(weight: &ribn_core::WeightView, out: &TensorViewMut) -> Result<()> {
+    // Persistent model weights cannot be step scratch or a writable destination.
+    for buffer in [Some(weight.buffer), weight.scales].into_iter().flatten() {
+        if matches!(buffer, BufferRef::Scratch(_)) || buffer == out.buffer {
+            return Err(RibnError::InvalidConfig(
+                "FFN weights require immutable storage".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Shared gated MLP execution using caller-provided or freshly allocated `[rows, intermediate]`
 /// gate and up scratch buffers.
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +81,7 @@ fn gated_forward(
     down_name: &str,
     x: &TensorView,
     out: &TensorViewMut,
-    reuse: Option<Workspace>,
+    reuse: Option<Workspace<'_>>,
 ) -> Result<()> {
     let &[rows, hidden] = x.shape.as_slice() else {
         return Err(RibnError::InvalidArgument(
@@ -93,15 +107,8 @@ fn gated_forward(
             "expected FFN weights [I,H], [I,H], [H,I]".into(),
         ));
     }
-    // Persistent model weights cannot be step scratch or a writable destination.
     for weight in [gate_w, up_w, down_w] {
-        for buffer in [Some(weight.buffer), weight.scales].into_iter().flatten() {
-            if matches!(buffer, BufferRef::Scratch(_)) || buffer == out.buffer {
-                return Err(RibnError::InvalidConfig(
-                    "FFN weights require immutable storage".into(),
-                ));
-            }
-        }
+        check_weight(weight, out)?;
     }
     bytes(hidden, intermediate)?;
     let io = bytes(rows, hidden)?;
@@ -110,6 +117,7 @@ fn gated_forward(
     let input = (x.buffer, io);
     let output = (out.buffer, io);
     let Workspace {
+        merge,
         gate,
         up,
         activated,
@@ -118,6 +126,7 @@ fn gated_forward(
     } else {
         check_buffers(arena.used(), [input, output])?;
         Workspace {
+            merge: None,
             gate: arena.alloc_range(work)?,
             up: arena.alloc_range(work)?,
             activated: None,
@@ -135,11 +144,35 @@ fn gated_forward(
     }
     let gate_mut = view_mut(gate, dtype, vec![rows, intermediate]);
     let up_mut = view_mut(up, dtype, vec![rows, intermediate]);
-    ctx.ops().linear(x, gate_w, &gate_mut)?;
-    ctx.ops().linear(x, up_w, &up_mut)?;
+    let mut projected = false;
+    if let Some(update) = merge {
+        projected = ctx.ops().try_project(
+            ProjectionInput::Merge(update),
+            &[(gate_w, &gate_mut), (up_w, &up_mut)],
+        )?;
+        if !projected {
+            crate::layers::norm::merge(ctx.ops(), update, out)?;
+        }
+    }
+    if !projected {
+        ctx.ops().linear(x, gate_w, &gate_mut)?;
+        ctx.ops().linear(x, up_w, &up_mut)?;
+    }
 
     let gate_view = view(gate, dtype, vec![rows, intermediate]);
     let up_view = view(up, dtype, vec![rows, intermediate]);
+    if activation == GatedActivation::GeGlu
+        && activated.is_none()
+        && ctx.ops().try_project(
+            ProjectionInput::GeGlu {
+                gate: &gate_view,
+                up: &up_view,
+            },
+            &[(down_w, out)],
+        )?
+    {
+        return Ok(());
+    }
     // Only gate is a documented in-place destination for split activation.
     let dst = activated.map(|s| view_mut(s, dtype, vec![rows, intermediate]));
     let dst = dst.as_ref().unwrap_or(&gate_mut);
@@ -243,6 +276,40 @@ impl GeGluFfn {
             x,
             out,
             Some(Workspace {
+                merge: None,
+                gate,
+                up,
+                activated: None,
+            }),
+        )
+    }
+
+    pub(crate) fn forward_after_merge(
+        &self,
+        ctx: &mut LayerCtx<'_>,
+        update: &RmsMerge<'_>,
+        gate: ScratchSlice,
+        up: ScratchSlice,
+        out: &TensorViewMut,
+    ) -> Result<()> {
+        let (_, next) = update.next.ok_or_else(|| {
+            RibnError::InvalidArgument("FFN requires a normalized merge result".into())
+        })?;
+        let x = TensorView {
+            buffer: next.buffer,
+            dtype: next.dtype,
+            shape: next.shape.clone(),
+        };
+        gated_forward(
+            ctx,
+            GatedActivation::GeGlu,
+            &self.gate_name,
+            &self.up_name,
+            &self.down_name,
+            &x,
+            out,
+            Some(Workspace {
+                merge: Some(update),
                 gate,
                 up,
                 activated: None,
@@ -342,6 +409,7 @@ impl SwiGluFfn {
             x,
             out,
             Some(Workspace {
+                merge: None,
                 gate,
                 up,
                 activated: None,

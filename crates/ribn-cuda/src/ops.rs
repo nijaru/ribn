@@ -59,7 +59,10 @@ const META_ALIGN: usize = 4;
 
 /// The kernels compiled into the cubin by `build.rs` (`kernels/kernels.cu`).
 #[cfg(all(feature = "cuda", target_os = "linux"))]
-const KERNELS: [&str; 31] = [
+const KERNELS: [&str; 34] = [
+    "merge_stage",
+    "rms_stage",
+    "geglu_stage",
     "rms_merge",
     "embed_gather",
     "rms_norm",
@@ -399,6 +402,14 @@ enum LaunchKind {
     Kernel {
         args: [KernelPtr; MAX_KERNEL_ARGS],
         count: usize,
+    },
+    /// Reads one completed BF16 staging tile; no FP32 fallback input exists.
+    StagedGemm {
+        w: (u64, u64),
+        out: (u64, u64),
+        rows: u32,
+        cols: u32,
+        width: u32,
     },
     BlasGemm {
         x: (u64, u64),
@@ -2640,6 +2651,30 @@ impl CudaGpuOps {
                     };
                     check_result(result, format_args!("launch of kernel {}", launch.name))?;
                 }
+                LaunchKind::StagedGemm {
+                    w,
+                    out,
+                    rows,
+                    cols,
+                    width,
+                } => {
+                    let x = (device_ptr_of(&self.blas_x_bf16, &self.stream), 0);
+                    if !self.exec_blas_gemm(
+                        x,
+                        *w,
+                        *out,
+                        *rows,
+                        *cols,
+                        *width,
+                        DType::Bf16,
+                        DType::Bf16,
+                        &[],
+                    )? {
+                        return Err(RibnError::Execution(
+                            "cuBLAS refused a staged projection".into(),
+                        ));
+                    }
+                }
                 LaunchKind::BlasGemm {
                     x,
                     w,
@@ -2797,7 +2832,9 @@ impl CudaGpuOps {
             let has_blas = pending.iter().any(|l| {
                 matches!(
                     l.kind,
-                    LaunchKind::BlasGemm { .. } | LaunchKind::BlasLtFp8 { .. }
+                    LaunchKind::BlasGemm { .. }
+                        | LaunchKind::BlasLtFp8 { .. }
+                        | LaunchKind::StagedGemm { .. }
                 )
             });
             if !self.graphs_disabled && !self.step_timing && !has_blas && !pending.is_empty() {
@@ -2942,6 +2979,166 @@ impl CudaGpuOps {
         }
     }
 
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn enqueue_merge(
+        &mut self,
+        stage: Option<KernelPtr>,
+        m: &ribn_core::ops::RmsMerge<'_>,
+    ) -> Result<bool> {
+        let [rows, width] = m.out.shape[..] else {
+            return Ok(false);
+        };
+        let [input_rows, stride] = m.x.shape[..] else {
+            return Ok(false);
+        };
+        // Match the vectorized RMS tree; retain at most three float4s per
+        // thread across the reduction. Other sizes use the portable path.
+        let gain = |w: &TensorView| {
+            let BufferRef::External(id) = w.buffer else {
+                return false;
+            };
+            w.shape == [width]
+                && matches!(w.dtype, DType::Bf16 | DType::Fp32)
+                && self
+                    .weights
+                    .get(&id)
+                    .is_some_and(|buf| buf.len() >= width * w.dtype.byte_size())
+        };
+        if !matches!(width, 256 | 2560)
+            || rows == 0
+            || rows != input_rows
+            || !stride.is_multiple_of(4)
+            || !m.offset.is_multiple_of(4)
+            || m.offset.saturating_add(width) > stride
+            || rows.saturating_mul(stride) > u32::MAX as usize
+            || m.skip.shape != m.x.shape
+            || m.x.dtype != DType::Fp32
+            || m.skip.dtype != DType::Fp32
+            || m.out.dtype != DType::Fp32
+            || !gain(m.weight)
+        {
+            return Ok(false);
+        }
+        self.check_merge_buffers(m, rows, stride, width)?;
+        let x = ptr_arg(self.resolve(&m.x.buffer)?);
+        let skip = ptr_arg(self.resolve(&m.skip.buffer)?);
+        let out = ptr_arg(self.resolve(&m.out.buffer)?);
+        let w = ptr_arg(self.resolve(&m.weight.buffer)?);
+        let (w2, next, next_weight) = if let Some((weight, dst)) = m.next {
+            if !gain(weight) || dst.shape != m.out.shape || dst.dtype != DType::Fp32 {
+                return Ok(false);
+            }
+            (
+                ptr_arg(self.resolve(&weight.buffer)?),
+                ptr_arg(self.resolve(&dst.buffer)?),
+                dtype_tag(weight.dtype)?,
+            )
+        } else {
+            (KernelPtr(0), KernelPtr(0), 0)
+        };
+        if [x, skip, out, next].iter().any(|p| !p.0.is_multiple_of(16)) {
+            return Ok(false);
+        }
+        let base = self.stage_struct(&RmsMergeMeta {
+            width: width as u32,
+            stride: stride as u32,
+            offset: m.offset as u32,
+            weight: dtype_tag(m.weight.dtype)?,
+            next_weight,
+            eps: m.eps,
+            x_scale: m.x_scale,
+            skip_scale: m.skip_scale,
+            scale: m.scale,
+        })?;
+        self.push(
+            if stage.is_some() {
+                "merge_stage"
+            } else {
+                "rms_merge"
+            },
+            (dim1(rows), 1, 1),
+            (256, 1, 1),
+            [
+                x,
+                w,
+                skip,
+                out,
+                w2,
+                stage.unwrap_or(next),
+                self.meta_ptr_arg(base),
+            ],
+        )?;
+        Ok(true)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn stage_projection(
+        &mut self,
+        input: ribn_core::ops::ProjectionInput<'_>,
+        rows: usize,
+        width: usize,
+        stage: KernelPtr,
+    ) -> Result<bool> {
+        use ribn_core::ops::ProjectionInput;
+        let activation = |v: &TensorView| {
+            v.dtype == DType::Fp32
+                && v.shape == [rows, width]
+                && matches!(v.buffer,BufferRef::Scratch(s) if s.len>=rows*width*4 && s.offset.is_multiple_of(16) && s.offset.saturating_add(s.len)<=self.scratch.used())
+        };
+        match input {
+            ProjectionInput::Merge(m) => return self.enqueue_merge(Some(stage), m),
+            ProjectionInput::Norm { x, weight, eps } => {
+                if width != 2560
+                    || !activation(x)
+                    || weight.shape != [width]
+                    || !matches!(weight.dtype, DType::Bf16 | DType::Fp32)
+                    || !matches!(weight.buffer,BufferRef::External(id) if self.weights.get(&id).is_some_and(|buf|buf.len()>=width*weight.dtype.byte_size()))
+                {
+                    return Ok(false);
+                }
+                let meta = self.stage_struct(&RmsNormMeta {
+                    rows: rows as u32,
+                    d: width as u32,
+                    eps,
+                    w_dtype: dtype_tag(weight.dtype)?,
+                })?;
+                self.push(
+                    "rms_stage",
+                    (dim1(rows), 1, 1),
+                    (256, 1, 1),
+                    [
+                        ptr_arg(self.resolve(&x.buffer)?),
+                        ptr_arg(self.resolve(&weight.buffer)?),
+                        stage,
+                        self.meta_ptr_arg(meta),
+                    ],
+                )?;
+            }
+            ProjectionInput::GeGlu { gate, up } => {
+                if !activation(gate) || !activation(up) {
+                    return Ok(false);
+                }
+                let meta = self.stage_struct(&ActMeta {
+                    rows: rows as u32,
+                    cols: width as u32,
+                    split: 1,
+                })?;
+                self.push(
+                    "geglu_stage",
+                    grid1d(rows * width),
+                    (256, 1, 1),
+                    [
+                        ptr_arg(self.resolve(&gate.buffer)?),
+                        ptr_arg(self.resolve(&up.buffer)?),
+                        stage,
+                        self.meta_ptr_arg(meta),
+                    ],
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
     fn gated_activation(
         &mut self,
         kernel: &'static str,
@@ -3072,77 +3269,92 @@ impl GpuOps for CudaGpuOps {
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     fn try_rms_merge(&mut self, m: &ribn_core::ops::RmsMerge<'_>) -> Result<bool> {
-        let [rows, width] = m.out.shape[..] else {
+        self.enqueue_merge(None, m)
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn try_project(
+        &mut self,
+        input: ribn_core::ops::ProjectionInput<'_>,
+        outputs: &[(&WeightView, &TensorViewMut)],
+    ) -> Result<bool> {
+        use ribn_core::ops::ProjectionInput;
+        let shape = match &input {
+            ProjectionInput::Norm { x, .. } => &x.shape,
+            ProjectionInput::Merge(m) => &m.out.shape,
+            ProjectionInput::GeGlu { gate, .. } => &gate.shape,
+        };
+        let [rows, width] = shape[..] else {
             return Ok(false);
         };
-        let [input_rows, stride] = m.x.shape[..] else {
-            return Ok(false);
-        };
-        // Match the vectorized RMS tree; retain at most three float4s per
-        // thread across the reduction. Other sizes use the portable path.
-        let gain = |w: &TensorView| {
-            let BufferRef::External(id) = w.buffer else {
-                return false;
-            };
-            w.shape == [width]
-                && matches!(w.dtype, DType::Bf16 | DType::Fp32)
-                && self
-                    .weights
-                    .get(&id)
-                    .is_some_and(|buf| buf.len() >= width * w.dtype.byte_size())
-        };
-        if !matches!(width, 256 | 2560)
-            || rows == 0
-            || rows != input_rows
-            || !stride.is_multiple_of(4)
-            || !m.offset.is_multiple_of(4)
-            || m.offset.saturating_add(width) > stride
-            || rows.saturating_mul(stride) > u32::MAX as usize
-            || m.skip.shape != m.x.shape
-            || m.x.dtype != DType::Fp32
-            || m.skip.dtype != DType::Fp32
-            || m.out.dtype != DType::Fp32
-            || !gain(m.weight)
+        // Preserve the original small-row GEMV, FP8 and tiled cuBLAS
+        // policies. Only replace one-tile FP32-to-BF16 casts.
+        if rows <= 16
+            || self.fp8_quantize
+            || self.cublas.is_none()
+            || outputs.is_empty()
+            || !matches!(width, 256 | 2560 | 10240)
+            || rows > BLAS_X_STAGING_BYTES / (width * 2)
         {
             return Ok(false);
         }
-        self.check_merge_buffers(m, rows, stride, width)?;
-        let x = ptr_arg(self.resolve(&m.x.buffer)?);
-        let skip = ptr_arg(self.resolve(&m.skip.buffer)?);
-        let out = ptr_arg(self.resolve(&m.out.buffer)?);
-        let w = ptr_arg(self.resolve(&m.weight.buffer)?);
-        let (w2, next, next_weight) = if let Some((weight, dst)) = m.next {
-            if !gain(weight) || dst.shape != m.out.shape || dst.dtype != DType::Fp32 {
+        for (i, &(w, dst)) in outputs.iter().enumerate() {
+            let [cols, k] = w.shape[..] else {
+                return Ok(false);
+            };
+            if k != width
+                || cols == 0
+                || cols > i32::MAX as usize
+                || w.format != WeightFormat::Dense(DType::Bf16)
+                || !matches!(w.buffer,BufferRef::External(id) if self.weights.get(&id).is_some_and(|b| b.len()>=cols*k*2))
+                || dst.dtype != DType::Fp32
+                || dst.shape != [rows, cols]
+            {
                 return Ok(false);
             }
-            (
-                ptr_arg(self.resolve(&weight.buffer)?),
-                ptr_arg(self.resolve(&dst.buffer)?),
-                dtype_tag(weight.dtype)?,
-            )
-        } else {
-            (KernelPtr(0), KernelPtr(0), 0)
-        };
-        if [x, skip, out, next].iter().any(|p| !p.0.is_multiple_of(16)) {
+            let BufferRef::Scratch(s) = dst.buffer else {
+                return Ok(false);
+            };
+            let len = rows * cols * 4;
+            if s.len < len
+                || !s.offset.is_multiple_of(16)
+                || s.offset.saturating_add(s.len) > self.scratch.used()
+            {
+                return Ok(false);
+            }
+            let overlaps = |v: &TensorViewMut| {
+                matches!(v.buffer, BufferRef::Scratch(other)
+                if other.offset < s.offset + len && s.offset < other.offset.saturating_add(other.len))
+            };
+            if outputs[..i].iter().any(|(_, d)| overlaps(d))
+                || matches!(input,ProjectionInput::Merge(m) if overlaps(m.out))
+            {
+                return Err(RibnError::InvalidArgument(
+                    "overlapping projection outputs".into(),
+                ));
+            }
+        }
+        // Queue the complete group without yielding the staging buffer.
+        // Each consumer reads BF16 directly, so none can overwrite it.
+        let stage = device_ptr_of(&self.blas_x_bf16, &self.stream);
+        if !self.stage_projection(input, rows, width, KernelPtr(stage))? {
             return Ok(false);
         }
-        let base = self.stage_struct(&RmsMergeMeta {
-            width: width as u32,
-            stride: stride as u32,
-            offset: m.offset as u32,
-            weight: dtype_tag(m.weight.dtype)?,
-            next_weight,
-            eps: m.eps,
-            x_scale: m.x_scale,
-            skip_scale: m.skip_scale,
-            scale: m.scale,
-        })?;
-        self.push(
-            "rms_merge",
-            (dim1(rows), 1, 1),
-            (256, 1, 1),
-            [x, w, skip, out, w2, next, self.meta_ptr_arg(base)],
-        )?;
+        for &(w, dst) in outputs {
+            self.pending.push(PendingLaunch {
+                function: None,
+                name: "staged_cublas",
+                grid: (1, 1, 1),
+                block: (1, 1, 1),
+                kind: LaunchKind::StagedGemm {
+                    w: self.resolve(&w.buffer)?,
+                    out: self.resolve(&dst.buffer)?,
+                    rows: rows as u32,
+                    cols: w.shape[0] as u32,
+                    width: width as u32,
+                },
+            });
+        }
         Ok(true)
     }
 
@@ -3832,6 +4044,106 @@ impl GpuOps for CudaGpuOps {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, feature = "cuda", target_os = "linux"))]
+#[test]
+#[ignore = "requires a CUDA device and cuBLAS"]
+fn projection_groups_share_only_their_own_staging_tile() -> Result<()> {
+    use ribn_core::ops::ProjectionInput;
+    let mut ops = CudaGpuOps::new(StateLayout::new(vec![], 16)?, 1 << 22, 1)?;
+    ops.begin_step(1)?;
+    let value = |i: usize| ((i * 61 % 257) as f32 - 120.) / 71.;
+    let mut weight = |n| -> Result<WeightView> {
+        let bytes: Vec<_> = (0..n * 2560)
+            .flat_map(|i| ribn_core::dtype::f32_to_bf16(value(i + n)).to_le_bytes())
+            .collect();
+        Ok(WeightView {
+            buffer: BufferRef::External(ops.register_weight(&bytes)?),
+            format: WeightFormat::Dense(DType::Bf16),
+            scales: None,
+            shape: vec![n, 2560],
+        })
+    };
+    let gain = TensorView {
+        buffer: weight(1)?.buffer,
+        dtype: DType::Bf16,
+        shape: vec![2560],
+    };
+    let weights = [weight(256)?, weight(512)?, weight(128)?];
+    let mut matrix = |cols, seed| -> Result<TensorView> {
+        let slice = ops.scratch.alloc_range(17 * cols * 4)?;
+        for (i, v) in ops
+            .scratch
+            .bytes_mut(slice)?
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *v = value(i + seed).to_le_bytes();
+        }
+        Ok(TensorView {
+            buffer: BufferRef::Scratch(slice),
+            dtype: DType::Fp32,
+            shape: vec![17, cols],
+        })
+    };
+    let dst = |v: &TensorView| TensorViewMut {
+        buffer: v.buffer,
+        dtype: v.dtype,
+        shape: v.shape.clone(),
+    };
+    let x = matrix(2560, 2)?;
+    let up = matrix(2560, 14)?;
+    let tmp = matrix(2560, 0)?;
+    let mut pairs = Vec::new();
+    for w in weights.iter().chain(&weights[..1]) {
+        pairs.push((matrix(w.shape[0], 0)?, matrix(w.shape[0], 0)?));
+    }
+    let outputs: Vec<_> = pairs.iter().map(|p| dst(&p.1)).collect();
+    let norm = |x| ProjectionInput::Norm {
+        x,
+        weight: &gain,
+        eps: 1e-6,
+    };
+    let group = [
+        (&weights[0], &outputs[0]),
+        (&weights[1], &outputs[1]),
+        (&weights[2], &outputs[2]),
+    ];
+    assert!(ops.try_project(norm(&x), &[group[0], group[0]]).is_err());
+    for (rows, cols) in [(16, 2560), (820, 10240)] {
+        let mut v = x.clone();
+        v.shape = vec![rows, cols];
+        assert!(!ops.try_project(ProjectionInput::GeGlu { gate: &v, up: &v }, &group)?);
+    }
+    let mut invalid = weights[2].clone();
+    invalid.format = WeightFormat::Dense(DType::Fp32);
+    assert!(!ops.try_project(norm(&x), &[group[0], (&invalid, &outputs[2])])?);
+    assert!(ops.pending.is_empty());
+    assert!(ops.try_project(norm(&x), &group)?);
+    assert!(ops.try_project(
+        ProjectionInput::GeGlu { gate: &x, up: &up },
+        &[(&weights[0], &outputs[3])]
+    )?);
+    ops.rms_norm(&x, &gain, 1e-6, &dst(&tmp))?;
+    for (w, pair) in weights.iter().zip(&pairs) {
+        ops.linear(&tmp, w, &dst(&pair.0))?;
+    }
+    ops.geglu(&x, Some(&up), &dst(&tmp))?;
+    ops.linear(&tmp, &weights[0], &dst(&pairs[3].0))?;
+    ops.sync_scratch()?;
+    ops.drain_pending()?;
+    for (reference, actual) in pairs {
+        let bits = |v| {
+            ops.read_f32(v)
+                .map(|data| data.into_iter().map(f32::to_bits).collect::<Vec<_>>())
+        };
+        assert_eq!(bits(&reference)?, bits(&actual)?);
+    }
+    ops.finish_step();
+    Ok(())
 }
 
 #[cfg(all(test, feature = "cuda", target_os = "linux"))]

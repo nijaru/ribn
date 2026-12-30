@@ -103,6 +103,7 @@ fn ordinary_prepared_and_retained_gate_agree() -> Result<()> {
                     gate,
                     up,
                     activated,
+                    merge: None,
                 }),
             )?;
             assert_eq!(cpu.read_tensor_f32(&result)?, ordinary);
@@ -153,6 +154,7 @@ fn invalid_bindings_fail_before_any_write() -> Result<()> {
                     gate,
                     up,
                     activated,
+                    merge: None,
                 }),
             );
             assert!(matches!(

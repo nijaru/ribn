@@ -302,6 +302,24 @@ pub struct RmsMerge<'a> {
     pub next: Option<(&'a TensorView, &'a TensorViewMut)>,
 }
 
+/// A single-use activation shared by a group of dense projections.
+/// No intermediate activation escapes the group. A merge always publishes
+/// its residual (`out`); when `next` is present its normalized value feeds
+/// the projections and the next destination is disposable workspace.
+#[derive(Clone, Copy)]
+pub enum ProjectionInput<'a> {
+    Norm {
+        x: &'a TensorView,
+        weight: &'a TensorView,
+        eps: f32,
+    },
+    Merge(&'a RmsMerge<'a>),
+    GeGlu {
+        gate: &'a TensorView,
+        up: &'a TensorView,
+    },
+}
+
 /// Compact ~18-op portable execution surface implemented by `ribn-cuda`, `ribn-metal`, and
 /// `CpuRefBackend`.
 ///
@@ -360,6 +378,17 @@ pub trait GpuOps {
         scale: f32,
         out: &TensorViewMut,
     ) -> Result<()>;
+
+    /// Enqueue the producer and every projection together, or decline
+    /// without side effects. Destinations are disjoint from one another
+    /// and any live residual. Errors after submission are not retryable.
+    fn try_project(
+        &mut self,
+        _input: ProjectionInput<'_>,
+        _outputs: &[(&WeightView, &TensorViewMut)],
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     fn linear(&mut self, x: &TensorView, w: &WeightView, out: &TensorViewMut) -> Result<()>;
 

@@ -426,7 +426,47 @@ struct RmsMergeMeta {
   float eps, x_scale, skip_scale, scale;
 };
 
-extern "C" __global__ void rms_merge(const float4* x, const unsigned char* weight,
+__device__ __forceinline__ void store_bf16x4(void* dst, unsigned j, float4 v) {
+  auto* pairs = reinterpret_cast<__nv_bfloat162*>(dst) + 2 * j;
+  pairs[0] = __floats2bfloat162_rn(v.x, v.y);
+  pairs[1] = __floats2bfloat162_rn(v.z, v.w);
+}
+
+// Normalize straight into the cuBLAS input. The host checks width 2560.
+// Keep the float4 grouping and reduction order of rms_norm_impl.
+extern "C" __global__ void rms_stage(const float4* x, const unsigned char* weight,
+                                     void* dst, const RmsNormMeta* m) {
+  __shared__ float red[256];
+  unsigned tid = threadIdx.x;
+  float4 values[3];
+  float sum = 0.f;
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned j = tid + i * 256;
+    if (j < 640) {
+      float4 v = x[blockIdx.x * 640 + j];
+      values[i] = v;
+      sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+  }
+  float inv = rsqrtf(block_sum(sum, red, tid, 256u) / 2560.f + m->eps);
+#pragma unroll
+  for (unsigned i = 0; i < 3; ++i) {
+    unsigned j = tid + i * 256;
+    if (j < 640) {
+      float4 v = values[i];
+#pragma unroll
+      for (unsigned k = 0; k < 4; ++k) {
+        float gain = load_elem(weight + (4 * j + k) * elem_size(m->w_dtype), m->w_dtype);
+        (&v.x)[k] = (&v.x)[k] * inv * gain;
+      }
+      store_bf16x4(dst, blockIdx.x * 640 + j, v);
+    }
+  }
+}
+
+template<bool Stage>
+__device__ __forceinline__ void merge_impl(const float4* x, const unsigned char* weight,
                                      const float4* skip, float4* out,
                                      const unsigned char* next_weight, float4* next,
                                      const RmsMergeMeta* m) {
@@ -467,7 +507,16 @@ extern "C" __global__ void rms_merge(const float4* x, const unsigned char* weigh
       values[i] = r;
     }
   }
-  if (!next) return;
+  if (!next_weight) {
+    if constexpr (Stage) {
+#pragma unroll
+      for (unsigned i = 0; i < 3; ++i) {
+        unsigned j = tid + i * 256;
+        if (j < width) store_bf16x4(next, dst + j, values[i]);
+      }
+    }
+    return;
+  }
   __syncthreads();  // All readers of the first reduction must finish before reuse.
   sum = 0.f;
 #pragma unroll
@@ -489,9 +538,24 @@ extern "C" __global__ void rms_merge(const float4* x, const unsigned char* weigh
                                m->next_weight);
         (&v.x)[k] = (&v.x)[k] * inv * gain;
       }
-      next[dst + j] = v;
+      if constexpr (Stage) store_bf16x4(next, dst + j, v);
+      else next[dst + j] = v;
     }
   }
+}
+
+extern "C" __global__ void rms_merge(const float4* x, const unsigned char* weight,
+                                     const float4* skip, float4* out,
+                                     const unsigned char* next_weight, float4* next,
+                                     const RmsMergeMeta* m) {
+  merge_impl<false>(x, weight, skip, out, next_weight, next, m);
+}
+
+extern "C" __global__ void merge_stage(const float4* x, const unsigned char* weight,
+                                       const float4* skip, float4* out,
+                                       const unsigned char* next_weight, float4* stage,
+                                       const RmsMergeMeta* m) {
+  merge_impl<true>(x, weight, skip, out, next_weight, stage, m);
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,7 +1625,8 @@ extern "C" __global__ void glimmer_silu_mul(
 //   exactly in f32, matching the Metal NaN fix).
 // ---------------------------------------------------------------------------
 
-extern "C" __global__ void geglu(const unsigned char* gate,
+template<bool Stage>
+__device__ __forceinline__ void geglu_impl(const unsigned char* gate,
                                  const unsigned char* up,
                                  unsigned char* out,
                                  const unsigned char* meta_ptr) {
@@ -1587,7 +1652,18 @@ extern "C" __global__ void geglu(const unsigned char* gate,
   const float SQRT_2_OVER_PI = 0.7978846f;
   float inner = SQRT_2_OVER_PI * (x + 0.044715f * x * x * x);
   float gelu = 0.5f * x * (1.0f + tanhf(fminf(fmaxf(inner, -20.0f), 20.0f)));
-  reinterpret_cast<float*>(out)[tid] = gelu * u;
+  if constexpr (Stage) reinterpret_cast<__nv_bfloat16*>(out)[tid] = __float2bfloat16_rn(gelu * u);
+  else reinterpret_cast<float*>(out)[tid] = gelu * u;
+}
+
+extern "C" __global__ void geglu(const unsigned char* gate, const unsigned char* up,
+                                 unsigned char* out, const unsigned char* meta_ptr) {
+  geglu_impl<false>(gate, up, out, meta_ptr);
+}
+
+extern "C" __global__ void geglu_stage(const unsigned char* gate, const unsigned char* up,
+                                       unsigned char* out, const unsigned char* meta_ptr) {
+  geglu_impl<true>(gate, up, out, meta_ptr);
 }
 
 // ---------------------------------------------------------------------------
