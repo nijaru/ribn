@@ -120,13 +120,13 @@ def corpus(dataset, tokenizer, *, all_questions=False):
     return result
 
 
-def payload(prompt, label="standard"):
+def payload(prompt, label="standard", *, prefill_only=False):
     return {
         "model": "gemma",
         "prompt": prompt,
         "stream": True,
         "temperature": 0,
-        "max_tokens": OUTPUT_CAP[label],
+        "max_tokens": 1 if prefill_only else OUTPUT_CAP[label],
         "stream_options": {"include_usage": True},
     }
 
@@ -136,7 +136,16 @@ def p95_ms(values):
     return ordered[ceil(0.95 * len(ordered)) - 1] / 1e6 if ordered else None
 
 
-def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFLIGHT):
+def audit(
+    ledger,
+    offsets,
+    cases,
+    classes=None,
+    *,
+    max_inflight=DEFAULT_MAX_INFLIGHT,
+    allow_initial_delay=False,
+    prefill_class=None,
+):
     require(
         ledger["max_inflight"] == max_inflight and ledger["max_queued"] == 0,
         "wrong client cap",
@@ -149,7 +158,7 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
         key = raw["id"]
         prompt, n, aliases = cases[key]
         label = classes[key] if classes is not None else "standard"
-        expected = payload(prompt, label)
+        expected = payload(prompt, label, prefill_only=label == prefill_class)
         require(raw["payload"] == expected, "wrong request")
         policy = {
             "model": {"id": expected["model"]},
@@ -172,7 +181,14 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
         report = verify(ledger, offsets, parse, LIMITS_MS)
     else:
         limits = {label: DEADLINES[label] for label in dict.fromkeys(classes.values())}
-        report = verify_by_class(ledger, offsets, parse, classes, limits)
+        report = verify_by_class(
+            ledger,
+            offsets,
+            parse,
+            classes,
+            limits,
+            allow_initial_delay=allow_initial_delay,
+        )
     report["max_inflight"] = max_inflight
     rows = report.pop("rows")
     answers = {
@@ -197,7 +213,7 @@ def audit(ledger, offsets, cases, classes=None, *, max_inflight=DEFAULT_MAX_INFL
             counts, group, answers, visible_gaps, window, "goodput_contribution_hz"
         )
         counts.update(
-            max_tokens=OUTPUT_CAP[label],
+            max_tokens=1 if label == prefill_class else OUTPUT_CAP[label],
             limits_ms=DEADLINES[label],
             http_rejected=sum(r["id"] in rejected for r in group),
         )
@@ -235,6 +251,9 @@ def summarize(report, rows, answers, visible_gaps, window, rate_key):
     report.update(
         passes=good,
         p95_offer_lag_ms=p95_ms(r["offer_lag_ns"] for r in rows),
+        p95_dispatch_lag_ms=p95_ms(
+            r["dispatch_lag_ns"] for r in rows if "dispatch_lag_ns" in r
+        ),
         p95_ttft_ms=p95_ms(r["first_content_ns"] for r in completed),
         p95_last_content_ms=p95_ms(r["last_content_ns"] for r in completed),
         p95_stream_ms=p95_ms(
@@ -405,11 +424,26 @@ def main():
     parser.add_argument(
         "--max-inflight",
         type=int,
-        choices=(32, 64),
+        choices=(32, 64, 128),
         default=DEFAULT_MAX_INFLIGHT,
         help="client request cap for capture and audit (default: %(default)s), independent of server concurrency",
     )
+    parser.add_argument(
+        "--isolate",
+        choices=("short", "long"),
+        help="keep mixed sustained warmup, then offer only this class at its original offsets",
+    )
+    parser.add_argument(
+        "--keep-peer-prefill",
+        action="store_true",
+        help="with --isolate, keep the other class as one-token background traffic",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--mixed-reference",
+        type=Path,
+        help="audit an isolated sustained run against the same class in this full mixed run",
+    )
     mode.add_argument("--capture-port", type=int)
     mode.add_argument("--baseline", type=Path)
     parser.add_argument(
@@ -421,19 +455,29 @@ def main():
         help="additional scheduled pair of full sweeps, in comparison order",
     )
     args = parser.parse_args()
-    if args.repeat:
-        if not args.baseline:
-            parser.error("--repeat requires --baseline")
+    if args.repeat and not args.baseline:
+        parser.error("--repeat requires --baseline")
+    if args.baseline:
         paths = [args.baseline, args.directory] + [
-            p for pair in args.repeat for p in pair
+            p for pair in args.repeat or [] for p in pair
         ]
         if len({p.resolve() for p in paths}) != len(paths):
-            parser.error("each repeat needs distinct run directories")
+            parser.error("comparisons need distinct run directories")
     sustained = args.workload == "sustained"
     if sustained != (args.rate is not None) or (
         sustained and not 1 <= args.rate <= 1000
     ):
         parser.error("--rate 1..1000 is required only for --workload sustained")
+    if args.isolate and not sustained:
+        parser.error("--isolate requires --workload sustained")
+    if args.keep_peer_prefill and (not args.isolate or args.baseline):
+        parser.error(
+            "--keep-peer-prefill requires --isolate and capture or --mixed-reference"
+        )
+    if args.mixed_reference and (
+        not args.isolate or args.mixed_reference.resolve() == args.directory.resolve()
+    ):
+        parser.error("--mixed-reference requires --isolate and a distinct mixed run")
     cases = corpus(args.dataset, args.tokenizer, all_questions=sustained)
     plan = list(schedules(cases, args.workload, args.rate))
     if args.capture_port is not None:
@@ -445,32 +489,97 @@ def main():
 
 
 def run_phase(args, cases, name, offsets, classes):
-    path = args.directory / f"{name}.json.gz"
+    isolated = args.isolate is not None and name != "sustained-warm"
 
-    def load(directory):
-        with gzip.open(directory / path.name) as source:
+    peer = None
+    if isolated and args.keep_peer_prefill:
+        peer = "short" if args.isolate == "long" else "long"
+
+    def load(directory, offsets, classes, *, filtered=False, prefill_class=None):
+        with gzip.open(directory / f"{name}.json.gz") as source:
             return audit(
                 json.load(source),
                 offsets,
                 cases,
                 None if args.workload == "standard" else classes,
                 max_inflight=args.max_inflight,
+                allow_initial_delay=filtered,
+                prefill_class=prefill_class,
             )
 
+    # Audit the entire mixed ledger before restricting the paired answers.
+    if args.mixed_reference:
+        mixed, reference = load(args.mixed_reference, offsets, classes)
+        require(
+            mixed["completed"] == len(offsets),
+            "incomplete mixed reference" if isolated else "incomplete mixed warmup",
+        )
+    target = offsets
+    if isolated:
+        target = {k: t for k, t in offsets.items() if classes[k] == args.isolate}
+        if not peer:
+            offsets = target
+            classes = dict.fromkeys(offsets, args.isolate)
     if args.capture_port:
         ledger = replay(
             offsets,
             args.max_inflight,
-            lambda k: capture(args.capture_port, k, payload(cases[k][0], classes[k])),
+            lambda k: capture(
+                args.capture_port,
+                k,
+                payload(cases[k][0], classes[k], prefill_only=classes[k] == peer),
+            ),
+            allow_initial_delay=isolated and not peer,
         )
-        with gzip.open(path, "xt", compresslevel=1) as out:
+        with gzip.open(
+            args.directory / f"{name}.json.gz", "xt", compresslevel=1
+        ) as out:
             json.dump(ledger, out)
-    report, answers = load(args.directory)
+
+    def arm(directory):
+        result, answers = load(
+            directory,
+            offsets,
+            classes,
+            filtered=isolated and not peer,
+            prefill_class=peer,
+        )
+        if args.isolate and not isolated:
+            require(result["completed"] == len(offsets), "incomplete mixed warmup")
+        return result, answers
+
+    report, answers = arm(args.directory)
+    if peer:
+        # One-token peers have no ITL and aren't QA attempts. Never report
+        # their scores or a combined goodput as if this were the mixed arm.
+        background = report["by_class"][peer]
+        require(
+            background["offered"]
+            == background["completed"]
+            == background["completion_tokens"],
+            "incomplete one-token background",
+        )
+        report = {
+            "target": report["by_class"][args.isolate],
+            "prefill_class": peer,
+            "prefill_requests": background["completed"],
+            "prefill_p95_offer_lag_ms": background["p95_offer_lag_ms"],
+            "prefill_p95_dispatch_lag_ms": background["p95_dispatch_lag_ms"],
+            **{
+                key: report[key]
+                for key in ("max_inflight", "peak_inflight", "window_ns", "drain_ms")
+            },
+        }
+    if args.isolate:
+        report["isolated_class"] = args.isolate if isolated else None
+    if args.mixed_reference:
+        report["mixed_reference"] = mixed
+        report.update(quality([(reference, answers)], target))
     if args.baseline:
-        report["baseline"], baseline = load(args.baseline)
+        report["baseline"], baseline = arm(args.baseline)
         pairs = [(baseline, answers)]
         for control, candidate in args.repeat or []:
-            pairs.append((load(control)[1], load(candidate)[1]))
+            pairs.append((arm(control)[1], arm(candidate)[1]))
         report.update(quality(pairs, offsets))
         for label, counts in report.get("by_class", {}).items():
             group = {k: t for k, t in offsets.items() if classes[k] == label}

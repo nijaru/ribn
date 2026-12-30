@@ -461,6 +461,47 @@ timing differences (candidate minus baseline) by completion length. Equal
 counts do not prove identical token IDs. Quality still uses all pairs;
 goodput still counts all offers.
 
+Above 64 offers/s use `--max-inflight 128` on **both** clients and in
+the audit. Do not change server concurrency. Check `client_refused`,
+`http_rejected`, peak overlap and `p95_dispatch_lag_ms` (planned offer to
+worker start, attempted requests only). More workers do not guarantee
+that the full schedule reached the server.
+
+### Isolating class interference
+
+Use a fresh server for each arm. Keep the sustained schedule, client
+cap and mixed warmup fixed. For example, after capturing `mixed64`
+with `--workload sustained --rate 64 --max-inflight 64`:
+
+```sh
+qa() {
+  uv run benchmarks/gemma4_arrivals.py dev-v1.1.json "$MODEL/tokenizer.json" "$@" \
+    --workload sustained --rate 64 --max-inflight 64 --isolate long
+}
+qa long64 --capture-port 18000
+qa long64 --mixed-reference mixed64
+# Restart and smoke-test the server before this second capture.
+qa first64 --keep-peer-prefill --capture-port 18000
+qa first64 --keep-peer-prefill --mixed-reference mixed64
+```
+
+`--isolate long` retains the 1,536 long requests at their original
+offsets, including the gap before the first. The rate names the parent
+schedule: 32 long requests/s here. `--isolate short` reverses the roles.
+`--keep-peer-prefill` also submits the other prompts at their original
+offsets but stops each after one token. Those peers must complete with
+visible content; they have no meaningful ITL or QA score. Use `target`
+for the retained class. The probe omits combined goodput.
+
+`--mixed-reference` requires a complete mixed ledger and checks the full
+schedule before pairing only the target questions. Deltas are diagnostic
+arm minus mixed. Compare target passes over all target offers first.
+Check matched text and completion counts separately. Removing peers
+changes cache reuse, admission and batch shapes too; this is not an
+isolated kernel cost.
+
+### Sustained runner trace
+
 For `step-trace` builds, inspect the JSON after clean server drain:
 `calls` records up to 16,384 successful runner invocations independently
 of the first 4,096 per-sequence `entries`. Check `calls_truncated` and

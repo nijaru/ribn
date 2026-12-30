@@ -1,5 +1,95 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Sustained interference after projection staging (2026-12-29)
+
+At `53f86e11` repeat the [fixed cohort](#fixed-cohort-mixed-load-2026-12-29)
+on the same RTX 4090 with c32, identical warmup, smoke and model settings.
+Use the [sustained audit](README.md#fixed-cohort-sustained-qa). One fresh
+Ribn server per rate. At 48 and 64/s use 64 clients and re-audit the
+historical Ribn and vLLM ledgers. At 72 and 80/s use 128 clients and
+fresh vLLM 0.34.0 controls in reverse rate order. The measurements
+below are Ribn : vLLM, per 3,072 offers. Losses count any lower EM or
+F1 on a completed pair. Rates reuse questions.
+
+| Offers/s | Passes | Good/s | p95 first content ms | p95 mean ITL ms | QA losses / gains |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 48 | 3053 : 3058 | 47.47 : 47.56 | 43 : 69 | 20.9 : 19.5 | 13 / 24 |
+| 64 | 3033 : 3030 | 62.66 : 62.63 | 59 : 107 | 26.8 : 31.0 | 13 / 22 |
+| 72 | 3024 : 2894 | 70.18 : 67.04 | 68 : 216 | 30.7 : 39.9 | 12 / 13 |
+| 80 | 3001 : 203 | 77.14 : 5.05 | 117 : 1462 | 36.9 : 41.1 | 8 / 21 |
+
+**72/s was the highest tested rate with full delivery on both sides.**
+Ribn passed all 1,536 short offers and 1,488 long ones, vLLM 1,459
+and 1,435. Among 3,028 matched text/count pairs, 109 missed last
+content only on vLLM and none only on Ribn. The 12 individual losses
+rule out a quality-qualified win.
+
+At 80/s Ribn completed all offers, missing last content on one short
+and 70 long answers. vLLM's client hit 128 in flight and refused 148
+offers; 2,681 of the 2,924 completed missed first content. The table
+counts refusals against goodput but latency and QA exclude them.
+**This is not equal delivered load.** Ribn peaked at 34/43 in flight at
+72/80 versus 50/128 for vLLM. Attempted p95 dispatch lag stayed below
+0.5 ms in all four fresh high-rate runs. Neither a single run per point
+nor the client ceiling establishes server capacity.
+
+Compared with the earlier Ribn runs, passes rose 3047 → 3053 and
+3021 → 3033 at 48 and 64/s. On the 3,065 and 3,062 pairs with the same
+text and completion count, **six and eleven** last-content misses
+became passes with no reverse flips. Median streaming span fell 113 and
+153 ms for matched 33–64-token responses. But seven and ten texts
+changed overall, including **one and two individual QA losses**. The
+strict comparison fails despite three and four gains. This is a
+historical comparison of two changes together, not evidence that either
+kernel caused the losses. The burst results did not establish sustained
+quality or batch invariance.
+
+### Removing short traffic
+
+Use [class isolation](README.md#isolating-class-interference) on fresh
+servers. Keep the same 128 mixed warmup offers, then keep every long
+prompt at its original planned time and output cap. Compare normal
+mixed traffic, all short prompts capped at one token, then long only.
+These columns describe the intervention, not execution order. Run the
+mixed arm at 48 then 64/s; long only and one-token arms each at 64 then
+48/s. All intended offers completed. Both controls retained the same
+1,536 long questions. The isolated long rate is half the parent rate.
+
+| Parent offers/s | Long last-content misses: mixed → one-token peers → long only | Long p95 mean ITL ms | Long p95 span ms |
+| ---: | --- | --- | --- |
+| 48 | 19 → 16 → 10 | 20.5 → 19.1 → 16.4 | 549 → 515 → 442 |
+| 64 | 39 → 33 → 15 | 26.3 → 25.2 → 18.9 | 684 → 652 → 496 |
+
+At 48/s, 1,528 long responses matched in text and token count across
+all three arms; at 64/s, 1,526 matched. **Every miss was in these
+matched sets.** No deadline flipped the other way. The same 58 matched
+responses with 33–64 completion tokens within each rate had median
+spans of 842 → 800 → 690 ms and 1,072 → 994 → 780 ms respectively.
+All ten remaining isolated 48/s misses generated 64 tokens; at 64/s
+11 of 15 did. Quality was not invariant outside the matched sets:
+relative to mixed traffic the one-token arm lost 4/1 long scores at
+48/64 and isolation lost 2/3.
+
+Removing short continuations recovered 3/6 deadlines, removing the
+remaining short prompts and first decisions another 6/18. The larger
+effect accompanied prompt traffic, but it includes changes in cache
+reuse, admission and the shapes of subsequent batches. It does not
+measure a standalone prefill kernel or imply that a lower prefill cap
+will help. Even without short requests, long prefills still competed
+with ongoing streams.
+
+### Execution mix at higher rates
+
+Remove smoke and warmup by emission count as in the [runner profile](#runner-profile-at-48s).
+All four call traces were complete; the per-sequence traces truncated.
+At 48/s mixed calls used 59.59 of 64.25 runner seconds. At 64/s they
+used 47.93 of 48.34 seconds, including 36.45 seconds with 9–16 existing
+streams. At 72/s **970 mixed calls with 17+ existing streams** consumed
+26.86 of 43.02 seconds. At 80/s 1,109 such calls took 36.20 of 38.83
+seconds, median 489 input rows. Target that wider region separately:
+the [earlier exact replay](#mixed-projection-attribution-2026-12-29)
+did not test it as the dominant load.
+
 ## Shared projection staging (2026-12-29)
 
 At `ea04bd68`, test eliminating repeated FP32 stores, reads and casts

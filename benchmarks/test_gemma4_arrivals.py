@@ -227,6 +227,133 @@ class MixedArrivals(unittest.TestCase):
             main()
         self.assertTrue(corpus.call_args.kwargs["all_questions"])
 
+    def test_sustained_isolation_audits_both_schedules_and_preserves_offsets(self):
+        phases = [
+            (f"sustained-{n}", self.offsets, self.classes) for n in ("warm", "48")
+        ]
+        argv = [
+            "gemma4_arrivals.py",
+            "data",
+            "tok",
+            "isolated",
+            "--workload",
+            "sustained",
+            "--rate",
+            "48",
+            "--isolate",
+            "long",
+            "--max-inflight",
+            "128",
+        ]
+
+        def mixed():
+            return self.mixed() | {"max_inflight": 128}
+
+        def isolated():
+            data = mixed()
+            del data["arrivals"]["q"]
+            return data
+
+        def audit_pair(warm, full, single):
+            with (
+                patch("sys.argv", [*argv, "--mixed-reference", "mixed"]),
+                patch("gemma4_arrivals.corpus", return_value=self.cases),
+                patch("gemma4_arrivals.schedules", return_value=phases),
+                patch("gzip.open"),
+                patch("json.load", side_effect=[warm, mixed(), full, single]),
+                patch("builtins.print") as output,
+            ):
+                main()
+            return [json.loads(call.args[0]) for call in output.call_args_list]
+
+        warm, report = audit_pair(mixed(), mixed(), isolated())
+        self.assertEqual(warm["completed"], 2)
+        self.assertIsNone(warm["isolated_class"])
+        self.assertEqual(report["mixed_reference"]["offered"], 2)
+        self.assertEqual(report["isolated_class"], "long")
+        self.assertEqual(report["paired"], 1)
+        self.assertEqual(report["matched_latency"]["pairs"], 1)
+        self.assertEqual(report["p95_dispatch_lag_ms"], 0)
+        shifted = isolated()
+        shifted["arrivals"]["r"]["planned_ns"] = 0
+        with self.assertRaisesRegex(ValueError, "offer clock"):
+            audit_pair(mixed(), mixed(), shifted)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            audit_pair(mixed(), isolated(), isolated())
+        incomplete = mixed()
+        incomplete["arrivals"]["q"]["request"] = None
+        with self.assertRaisesRegex(ValueError, "incomplete mixed warmup"):
+            audit_pair(incomplete, mixed(), isolated())
+        with self.assertRaisesRegex(ValueError, "incomplete mixed reference"):
+            audit_pair(mixed(), incomplete, isolated())
+        with (
+            TemporaryDirectory() as root,
+            patch(
+                "sys.argv",
+                [*argv[:3], f"{root}/run", *argv[4:], "--capture-port", "8000"],
+            ),
+            patch("gemma4_arrivals.corpus", return_value=self.cases),
+            patch("gemma4_arrivals.schedules", return_value=phases),
+            patch(
+                "gemma4_arrivals.replay", side_effect=[mixed(), isolated()]
+            ) as replay,
+            patch("builtins.print"),
+        ):
+            main()
+            self.assertEqual(replay.call_args_list[0].args[0], self.offsets)
+            self.assertEqual(replay.call_args.args[:2], ({"r": 20}, 128))
+            self.assertTrue(replay.call_args.kwargs["allow_initial_delay"])
+
+    def test_peer_prefill_is_audited_but_excluded_from_quality(self):
+        argv = [
+            "gemma4_arrivals.py",
+            "data",
+            "tok",
+            "isolated",
+            "--workload",
+            "sustained",
+            "--rate",
+            "48",
+            "--isolate",
+            "long",
+            "--keep-peer-prefill",
+            "--mixed-reference",
+            "mixed",
+        ]
+        phases = [
+            (f"sustained-{n}", self.offsets, self.classes) for n in ("warm", "48")
+        ]
+
+        def run(data):
+            with (
+                patch("sys.argv", argv),
+                patch("gemma4_arrivals.corpus", return_value=self.cases),
+                patch("gemma4_arrivals.schedules", return_value=phases),
+                patch("gzip.open"),
+                patch(
+                    "json.load",
+                    side_effect=[self.mixed(), self.mixed(), self.mixed(), data],
+                ),
+                patch("builtins.print") as output,
+            ):
+                main()
+            return json.loads(output.call_args.args[0])
+
+        probe = self.mixed(tokens=1)
+        probe["arrivals"]["q"]["request"]["payload"]["max_tokens"] = 1
+        report = run(probe)
+        self.assertEqual(report["prefill_class"], "short")
+        self.assertEqual(report["prefill_requests"], 1)
+        self.assertEqual(report["prefill_p95_dispatch_lag_ms"], 0)
+        self.assertEqual(report["target"]["completed"], 1)
+        self.assertEqual(report["paired"], 1)
+        self.assertNotIn("goodput_hz", report)
+        with self.assertRaisesRegex(ValueError, "wrong request"):
+            run(self.mixed())
+        probe["arrivals"]["q"]["request"] = None
+        with self.assertRaisesRegex(ValueError, "incomplete one-token"):
+            run(probe)
+
     def test_cli_rejects_unsupported_client_cap(self):
         argv = ["gemma4_arrivals.py", "data", "tok", "run", "--baseline", "base"]
         with (

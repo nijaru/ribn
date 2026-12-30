@@ -11,30 +11,35 @@ import time
 from endpoint_config import count, require
 
 NS_PER_MS = 1_000_000
+MAX_INFLIGHT = 128
 
 
-def _check_schedule(offsets_ms):
+def _check_schedule(offsets_ms, allow_initial_delay):
     require(
         1 <= len(offsets_ms) <= 4096
         and all(isinstance(key, str) and key for key in offsets_ms)
         and all(count(offset) for offset in offsets_ms.values())
         and list(offsets_ms.values()) == sorted(offsets_ms.values())
-        and next(iter(offsets_ms.values())) == 0,
-        "expected 1..4096 sorted integer millisecond offsets starting at zero",
+        and (allow_initial_delay or next(iter(offsets_ms.values())) == 0),
+        "expected 1..4096 sorted millisecond offsets (initial delay requires opt-in)",
     )
 
 
-def replay(offsets_ms, max_inflight, send, *, max_queued=0):
-    """Run send(id) once per accepted offer; return rows in declared order."""
+def replay(offsets_ms, max_inflight, send, *, max_queued=0, allow_initial_delay=False):
+    """Run send(id) once per accepted offer; return rows in declared order.
+
+    Filtered schedules may explicitly retain an initial gap. It counts
+    toward the window, and the audit still checks every absolute offset.
+    """
     require(
-        type(max_inflight) is int and 1 <= max_inflight <= 64,
-        "client inflight limit must be in 1..64",
+        type(max_inflight) is int and 1 <= max_inflight <= MAX_INFLIGHT,
+        f"client inflight limit must be in 1..{MAX_INFLIGHT}",
     )
     require(
         type(max_queued) is int and 0 <= max_queued <= 4096,
         "invalid client queue limit",
     )
-    _check_schedule(offsets_ms)
+    _check_schedule(offsets_ms, allow_initial_delay)
 
     def dispatch(key):
         result = send(key)
@@ -98,14 +103,14 @@ def _check_limits(limits_ms):
     )
 
 
-def _verify(ledger, offsets_ms, parse, limits_by_id):
-    _check_schedule(offsets_ms)
+def _verify(ledger, offsets_ms, parse, limits_by_id, *, allow_initial_delay=False):
+    _check_schedule(offsets_ms, allow_initial_delay)
     origin = ledger["origin_ns"]
     arrives = ledger["arrivals"]
     worker_limit, queue_limit = ledger["max_inflight"], ledger["max_queued"]
     require(
         type(worker_limit) is int
-        and 1 <= worker_limit <= 64
+        and 1 <= worker_limit <= MAX_INFLIGHT
         and type(queue_limit) is int
         and 0 <= queue_limit <= 4096,
         "invalid client capacity in ledger",
@@ -199,7 +204,15 @@ def _counts(rows):
     }
 
 
-def verify_by_class(ledger, offsets_ms, parse, class_by_id, limits_by_class):
+def verify_by_class(
+    ledger,
+    offsets_ms,
+    parse,
+    class_by_id,
+    limits_by_class,
+    *,
+    allow_initial_delay=False,
+):
     """Verify one mixed schedule with explicit ID -> class -> limits_ms coverage.
 
     Deadlines run from planned arrival. Only completed requests can miss them.
@@ -216,7 +229,9 @@ def verify_by_class(ledger, offsets_ms, parse, class_by_id, limits_by_class):
     for limits in limits_by_class.values():
         _check_limits(limits)
     limits_by_id = {key: limits_by_class[c] for key, c in class_by_id.items()}
-    report = _verify(ledger, offsets_ms, parse, limits_by_id)
+    report = _verify(
+        ledger, offsets_ms, parse, limits_by_id, allow_initial_delay=allow_initial_delay
+    )
     groups = {c: [] for c in limits_by_class}
     for row in report["rows"]:
         row["workload_class"] = class_by_id[row["id"]]

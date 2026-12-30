@@ -34,20 +34,25 @@ controls and safe retirement as constraints, not the current step API.
    6.6 ms per instrumented target call. [Residual merging](../benchmarks/gemma4-cuda-serving.md#residual-merge-across-mixed-batches-2026-12-29)
    cut mixed replay time 3.87% and reduced streaming latency, but did
    not recover more burst deadlines. [Shared projection staging](../benchmarks/gemma4-cuda-serving.md#shared-projection-staging-2026-12-29)
-   saved another 3.06% on replay with the same deadline counts. Recheck
-   sustained streams before further kernel tuning. Test whether the
-   remaining misses follow long outputs, prefill interference or both.
+   saved another 3.06% on replay with the same deadline counts.
+   [Removing short traffic](../benchmarks/gemma4-cuda-serving.md#removing-short-traffic)
+   recovered 24 of 39 long deadlines at 64/s, only six from suppressing
+   short continuations alone. Measure all-row work in mixed calls with
+   17+ existing streams at 72/s before changing prefill policy. Freeze a
+   wider replay alongside the 48/s control. Check batch-dependent output
+   drift separately: exact fixed-plan parity did not prevent live losses.
    Preserve stable sequence ownership across batch reorder, cancellation
    and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
 2. **Measure competitive capacity.** Run the [mixed QA sweep](../benchmarks/README.md#gemma-qa-mixed-sweep)
    with heterogeneous prompts and output budgets. Compare
    isolated classes with the same population interleaved. Freeze quality,
-   visible latency, stall and failure objectives before running. Repeat
-   the [fixed-cohort comparison](../benchmarks/gemma4-cuda-serving.md#fixed-cohort-mixed-load-2026-12-29)
-   between 64 and 80/s. Both clients saturated at 80/s. Separate queue
-   delay from execution and test overload recovery with independent
-   client headroom. Resolve paired QA losses against vLLM. Cross-check
+   visible latency, stall and failure objectives before running. The
+   [sustained comparison](../benchmarks/gemma4-cuda-serving.md#sustained-interference-after-projection-staging-2026-12-29)
+   at 72/s recovered 130 passes versus vLLM but lost 12 individual scores.
+   At 80/s only the vLLM client saturated. Separate queue delay from
+   execution and test overload recovery with independent client headroom.
+   Resolve paired QA losses before claiming a competitive win. Cross-check
    SGLang and repeat on a second architecture before generalizing. Count every
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)

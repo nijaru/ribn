@@ -173,6 +173,28 @@ class Arrivals(unittest.TestCase):
             ):
                 verify_by_class(ledger, {"a": 0}, clock, classes, limits)
 
+    def test_delayed_first_offer_and_larger_cap_are_audited(self):
+        def send(key):
+            now = time.perf_counter_ns()
+            return {"id": key, "start_perf_ns": now, "retired_perf_ns": now}
+
+        offsets = {"long": 1}
+        data = replay(offsets, 128, send, allow_initial_delay=True)
+        self.assertEqual(
+            data["arrivals"]["long"]["planned_ns"], data["origin_ns"] + NS_PER_MS
+        )
+        args = (data, offsets, clock, {"long": "x"}, {"x": LIMITS})
+        with self.assertRaises(ValueError):
+            verify_by_class(*args)
+        self.assertGreaterEqual(
+            verify_by_class(*args, allow_initial_delay=True)["window_ns"], NS_PER_MS
+        )
+        data["max_inflight"] = 129
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            verify_by_class(*args, allow_initial_delay=True)
+        with self.assertRaisesRegex(ValueError, "inflight"):
+            replay({"a": 0}, 129, self.fail)
+
     def test_wrong_capacity_and_missing_attempt_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "attempt record"):
             replay({"a": 0}, 1, lambda _: None)
