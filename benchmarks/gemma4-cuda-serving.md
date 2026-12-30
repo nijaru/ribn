@@ -1,5 +1,115 @@
 # Gemma 4 E4B BF16: single-GPU serving
 
+## Wide mixed replay and batch sensitivity (2026-12-29)
+
+At `b30c5011`, freeze a second [chronological replay](#mixed-projection-attribution-2026-12-29)
+on the same RTX 4090. Keep the original 48/s control. Use c32, 128
+clients, the same smoke and 128 mixed warmup offers, then the first
+512 pairs of the 72/s schedule. All 1,024 measured offers completed.
+This shorter instrumented capture is not the full sustained run.
+
+The first 152 calls emitted 1,153 decisions before measurement. Replay
+all 712 plans from cold KV, preserving prompt slices, physical pages,
+positions and emission flags. Use each sampled decision for that
+request's next input. Check the ordered decision digest at each step
+and hash all 11,123 full FP32 logit rows outside the runner timer. Two
+ordinary passes and both event-timed passes agreed exactly.
+
+| Measured calls | Count | Runner seconds, pass A / B |
+| --- | ---: | ---: |
+| Mixed | 517 | 14.139 / 14.161 |
+| Mixed with ≥17 already emitting | 294 | 8.124 / 8.143 |
+
+The wider subset had 17–26 existing streams, 18–28 emitters and
+32–952 total input rows per call (median 431). Existing streams
+contributed 5,592 of 121,412 input rows. Keep this subset separate
+from the [48/s target](#mixed-projection-attribution-2026-12-29);
+it exercises a different projection path even for emitter-only work.
+
+### Wide call attribution
+
+In a separate direct pass, tag both staged and ordinary cuBLAS launches
+by row count and input/output width before aggregating CUDA event pairs.
+All projections in the target subset used cuBLAS. Distinguish owner
+work by total rows and sharing work by emitter count; those counts
+were distinct on every target call. Include staging inside a launch
+in that interval, but count separately queued producers separately.
+
+| Group | Mean event ms per wide call |
+| --- | ---: |
+| All-row FFN gate + up / down | 7.924 / 3.838 |
+| Other all-row projections | 3.668 |
+| Emitter FFN gate + up / down | 2.413 / 1.151 |
+| Vocabulary / other emitter projections | 1.539 / 1.015 |
+| Paged attention + reduction | 3.808 |
+| All events | 28.542 |
+
+Projections took 21.548 ms (75.5%). The all-row FFN alone accounted
+for 41.2% of event time. Mean wall time rose from 27.63–27.70 ms to
+29.93 ms under instrumentation. These intervals include dispatch
+effects and do not predict attainable speedup.
+
+### Same history, different peers
+
+Before executing each of the 294 wide calls, run alternate plans
+against its existing KV. Check that no other sequence references any
+block written by the call. Each alternative overwrites the same new
+positions, never earlier history. Execute the original plan last and
+feed back only its decisions. Both probe passes reproduced the original
+full-row digest. Compare raw FP32 bits by request, not by row ordinal.
+
+| Intervention | Different / compared rows | Greedy changes |
+| --- | ---: | ---: |
+| Reverse the whole plan | 17 / 6,190 | 0 |
+| Remove incoming prompt work, retain all ongoing streams | 5,590 / 5,592 | 0 |
+| First 14 vs first 15 ongoing streams | 28 / 4,116 | 0 |
+| First 16 vs first 17 | 4,704 / 4,704 | 0 |
+| First 17 vs first 18, where available | 1,931 / 3,706 | 0 |
+
+For each adjacent pair compare its common leading rows. These are
+different populations, not a controlled comparison across pairs. At 14/15,
+all 28 differences came from two calls where the longest context
+changed the attention split count from three to four. At 16/17 and
+17/18 the split count stayed at three. The former crosses the FP32
+activation GEMV to BF16 cuBLAS boundary, but even the latter changed
+rows in all 218 eligible calls. Fixing one dispatch threshold would
+not establish batch invariance. No CPU or QA verdict follows from
+bitwise differences alone.
+
+### Carrying changes through KV
+
+Split each of the 517 measured mixed plans into two calls: existing
+streams first, then incoming prompt slices. Leave the other calls
+unchanged. Replay from the smoke request, forcing the original inputs
+even after disagreement. Keep physical pages and prefix reuse, but let
+the split execution write its own KV. Repeating the original schedule
+afterward reproduced the full digest.
+
+**Five of 1,024 requests changed a decision** over 9,970 measured
+decisions. Three changed at first emission, one on a wide continuation
+and one on a narrower mixed continuation. A change observed on a wide
+call need not have originated there: earlier narrow calls and reused
+prefix pages can affect later decisions. The two calls together cost
+21.54 runner seconds versus 14.15 for the original mixed calls in the
+restore pass. This fixed-order diagnostic excludes hashing and logit
+downloads but the restore pass did extra readback between calls. It
+does not measure live scheduling or goodput.
+
+To separate current work from earlier writes, repeat the split just
+before **each** original mixed call, leaving original KV for the next
+call. Verify the original decision and full-row digests again. Then
+repeat the history-carrying intervention in that process. Four of the
+five changes occurred at the same request and step in both tests:
+three first emissions and the narrower continuation. The wide
+continuation changed **only with split history**. No extra decisions
+changed in the current-call test.
+
+Keep joint execution. For any change to physical batching, test both
+current-call and history-carrying variants. A single-step check would
+miss one changed decision here. Neither teacher forcing nor a fixed
+schedule measures free-running QA, establishes which winner is more
+accurate, or explains a specific loss in the sustained comparison.
+
 ## Sustained interference after projection staging (2026-12-29)
 
 At `53f86e11` repeat the [fixed cohort](#fixed-cohort-mixed-load-2026-12-29)

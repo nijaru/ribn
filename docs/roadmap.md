@@ -37,10 +37,13 @@ controls and safe retirement as constraints, not the current step API.
    saved another 3.06% on replay with the same deadline counts.
    [Removing short traffic](../benchmarks/gemma4-cuda-serving.md#removing-short-traffic)
    recovered 24 of 39 long deadlines at 64/s, only six from suppressing
-   short continuations alone. Measure all-row work in mixed calls with
-   17+ existing streams at 72/s before changing prefill policy. Freeze a
-   wider replay alongside the 48/s control. Check batch-dependent output
-   drift separately: exact fixed-plan parity did not prevent live losses.
+   short continuations alone. On the [72/s replay](../benchmarks/gemma4-cuda-serving.md#wide-mixed-replay-and-batch-sensitivity-2026-12-29)
+   all-row FFN took 11.76 of 28.54 event ms per wide call. Keep joint
+   execution: splitting prompt work from ongoing streams cost more and
+   changed five decisions, one only after carrying forward KV changes.
+   Target all-row projection work on both frozen replays. Before changing
+   batch formation, separate projection arithmetic from attention splits
+   on common histories and check CPU agreement, not just repeatability.
    Preserve stable sequence ownership across batch reorder, cancellation
    and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
