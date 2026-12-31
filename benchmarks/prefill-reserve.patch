@@ -1,0 +1,21 @@
+--- a/crates/ribn-core/src/scheduler.rs
++++ b/crates/ribn-core/src/scheduler.rs
+@@ -441,5 +441,18 @@
+             remaining_budget = remaining_budget.min(self.config.prefill_cap_when_decoding);
+         }
++        let reserve = if self.config.fixed_prefill_chunk.is_none()
++            && self.config.max_concurrency == 2
++            && self.running.len() == 1
++            && self.waiting.len() == 1
++            && seqs.is_empty()
++            && self.waiting[0].spec.prompt.len() <= remaining_budget / 4
++        {
++            self.waiting[0].spec.prompt.len()
++        } else {
++            0
++        };
++        remaining_budget -= reserve;
+         self.schedule_running_prefills(&mut remaining_budget, &mut seqs)?;
++        remaining_budget += reserve;
+         self.admit_waiting_requests(
+             current_step,

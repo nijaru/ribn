@@ -686,6 +686,49 @@ peer could not fit alongside the suffix and waited for all 190 incumbent
 rows. Both smaller builds lost throughput in both orders. These results
 do not justify a smaller global budget.
 
+### Short-peer fit boundary
+
+Use the [paired completion procedure](#prefill-step-budgets) on Gemma
+BF16, adding `--boundary` on both capture and audit. Compare stock with
+a disposable build after `git apply benchmarks/prefill-reserve.patch`.
+The [experimental patch](prefill-reserve.patch) withholds the waiting
+prompt's length from the running prefill, then returns those rows before
+normal admission. It requires two lanes, one incumbent, one waiter, no
+decode work and a waiting prompt at most a quarter of the remaining
+budget. It does not split fixed chunks or change resource grants.
+Packed Qwen4 uses fixed chunks and is outside this comparison.
+
+Use fresh servers in this order: 96 stock/reserve, 64 reserve/stock,
+64 stock/reserve, 96 reserve/stock. Pass each budget to the server and
+audit; compare every run to the first stock capture at that budget.
+Each run rotates four blocks of 185–194 incumbent tokens against six
+peer tokens. Require the expected lengths and uninterrupted incumbent
+progress on every call until completion. A 192-row cumulative budget
+(two 96-row or three 64-row calls) fits both prompts through 186.
+At 187–191 stock splits the peer across two calls; at 192–194 the
+peer starts later without splitting.
+
+RTX 4090, 2026-12-31. All 320 pairs passed the execution and output
+checks and all eight servers drained. Across 80 pairs per row, medians
+for first content / completion, worst visible gap per role (all ms),
+and aggregate generated tokens/s:
+
+| Budget | Policy | Incumbent first / done | Peer first / done | Worst gap incumbent / peer | Tokens/s |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 96 | Stock | 24.44 / 160.49 | 35.15 / 170.16 | 15.06 / 14.87 | 140.88 |
+| 96 | Reserve | 37.15 / 172.46 | 22.47 / 158.60 | 14.69 / 16.04 | 139.98 |
+| 64 | Stock | 31.55 / 167.61 | 42.33 / 177.25 | 15.02 / 14.57 | 135.19 |
+| 64 | Reserve | 50.23 / 185.39 | 21.08 / 159.42 | 14.60 / 15.91 | 129.22 |
+
+At 96 on just the 187–191 prompts, the reservation removed a peer
+chunk but added an incumbent chunk in every pair. Median peer first
+content improved from 35.46 to 22.45 ms while the incumbent went from
+24.40 to 36.90 ms. Throughput was 139.03 versus 139.02 tokens/s. At
+64, reserving on the second call pushed 72 of 80 incumbents to four
+prefill calls instead of the stock 16. Throughput fell in both orders.
+Keep stock: the candidate shifted delay and did not earn a sustained
+promotion run.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

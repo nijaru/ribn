@@ -55,7 +55,21 @@ def peer(port):
         return consume(response, start)
 
 
-def capture(port):
+def length_offset(i):
+    return (i + 3 * (i // 10)) % 10
+
+
+def prompts(boundary):
+    if not boundary:
+        return [(digit, digit + (LONG * 5)[1:]) for digit in "0123456789"]
+    # Distinct two-digit prefixes avoid cache hits. Rotate lengths across blocks.
+    return [
+        (f"{i:02}", f"{i:02}" + "0" * length_offset(i) + (LONG * 5)[8:])
+        for i in range(40)
+    ]
+
+
+def capture(port, boundary):
     before = metrics(port)
     if (
         before["requests_total"]
@@ -64,8 +78,7 @@ def capture(port):
     ):
         raise ValueError("requires a fresh two-permit server")
     with ThreadPoolExecutor(max_workers=1) as worker:
-        for digit in "0123456789":
-            prompt = digit + (LONG * 5)[1:]
+        for digit, prompt in prompts(boundary):
             start = time.perf_counter_ns()
             with stream(port, prompt, TOKENS) as response:
                 other = worker.submit(peer, port)
@@ -112,11 +125,21 @@ def arrival(incumbent, peer_entries, calls, indices):
     }
 
 
-def audit(rows, trace, width):
+def verify_boundary(row, incumbent, indices):
+    lengths = tuple(row[role]["output"][2]["prompt_tokens"] for role in ROLES)
+    if lengths != (185 + length_offset(int(row["digit"])), 6):
+        raise ValueError(("unexpected Gemma prompt lengths", lengths))
+    start = indices[incumbent[0]["step"]]
+    for offset, entry in enumerate(incumbent):
+        if indices[entry["step"]] != start + offset or not entry["rows"]:
+            raise ValueError("incumbent skipped a call")
+
+
+def audit(rows, trace, width, boundary=False):
     if (
         trace["truncated"]
         or trace["calls_truncated"]
-        or [r["digit"] for r in rows] != list("0123456789")
+        or [r["digit"] for r in rows] != [digit for digit, _ in prompts(boundary)]
     ):
         raise ValueError("incomplete capture")
     calls = trace["calls"]
@@ -142,6 +165,8 @@ def audit(rows, trace, width):
                 != usage["prompt_tokens"] + TOKENS - 1
             ):
                 raise ValueError("cached or incomplete request")
+        if boundary:
+            verify_boundary(row, by_id[row["incumbent"]["id"]], indices)
         row.update(
             arrival(
                 by_id[row["incumbent"]["id"]], by_id[row["peer"]["id"]], calls, indices
@@ -174,6 +199,11 @@ def main():
     parser.add_argument(
         "--reference", type=Path, help="audited JSON array for the stock budget"
     )
+    parser.add_argument(
+        "--boundary",
+        action="store_true",
+        help="rotate 40 distinct Gemma prompts around the two-stream fit boundary",
+    )
     args = parser.parse_args()
     if args.reference and not args.trace:
         parser.error("--reference requires --trace")
@@ -181,13 +211,13 @@ def main():
         if not args.width or args.width < 1:
             parser.error("--trace requires a positive --width")
         rows = [json.loads(line) for line in args.results.read_text().splitlines()]
-        audit(rows, json.loads(args.trace.read_text()), args.width)
+        audit(rows, json.loads(args.trace.read_text()), args.width, args.boundary)
         if args.reference:
             compare(rows, json.loads(args.reference.read_text()))
         print(json.dumps(rows))
     else:
         with args.results.open("x") as out:
-            for row in capture(args.port):
+            for row in capture(args.port, args.boundary):
                 print(json.dumps(row), file=out, flush=True)
 
 

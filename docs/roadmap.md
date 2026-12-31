@@ -16,20 +16,19 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: test whether finishing a short prompt beats splitting it.**
-The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep) found
-only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
-did not consistently help across 120 pairs. Gemma at 128 improved peer
-latency but delayed the incumbent. At 64 it spent a row on a peer that
-could not emit. Packed Qwen4 lost throughput at both smaller widths.
-Keep the current budgets.
+**Next: measure recovery from sustained overload.** Use independent
+scheduled arrivals on paged Gemma and hybrid Qwen4. Establish a steady
+baseline, exceed admission capacity, then return to the same offered
+load without restarting. Account for every offer including client
+refusals. Separate client lag, admission rejection, worker delay and
+delivery. Require bounded probe and stream gaps, recovery of baseline
+latency and throughput, reconciled outcomes and successful physical drain.
 
-At fixed budgets, vary remaining prompt length around the point where
-both prompts fit. Compare the existing plan with a bounded alternative
-that finishes the short peer when legal. Respect fixed chunk boundaries
-and guarantee incumbent progress. Require matched output, both streams'
-latency and gaps, throughput and retirement; reject gains that only
-move delay between requests. Check sustained arrivals before promotion.
+Keep stock scheduling. The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep)
+found only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
+did not consistently help across 120 pairs. [Reserving short prompts](../benchmarks/README.md#short-peer-fit-boundary)
+shifted delay onto the incumbent without improving throughput across
+320 Gemma pairs. Neither result warrants a production policy change.
 
 [Forced TCP pressure](../benchmarks/README.md#tcp-pressure) preserved peer
 progress and probes with spare connections on both models. Cancellation
