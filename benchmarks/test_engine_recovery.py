@@ -5,7 +5,9 @@ from engine_recovery import (
     check_probes,
     check_recovery,
     check_saturation,
+    payload,
     schedule,
+    score_mixed,
     summarize_phases,
 )
 
@@ -41,6 +43,36 @@ class EngineRecovery(unittest.TestCase):
         self.assertEqual(phases["load"]["tokens_s"], 319 * 12 / 8)
         self.assertEqual(phases["transition"]["tokens_s"], 72)
         self.assertEqual(phases["recovery"]["tokens_s"], 60)
+
+    def test_mixed_deadlines_count_rejections_and_late_completions(self):
+        rows, timing = fixture()
+        by_key = {row["id"]: row for row in rows}
+        by_key["load:0"]["outcome"] = "failed"
+        by_key["load:1"]["done_receipt_ns"] = 450_000_001
+        by_key["load:2"]["done_receipt_ns"] = 450_000_000
+        by_key["load:3"]["first_content_ns"] = 150_000_001
+        by_key["load:3"]["done_receipt_ns"] = 200_000_000
+        by_key["transition:1"]["outcome"] = "failed"
+        result = score_mixed(rows)
+        self.assertEqual(
+            result["classes"][8], {"offered": 160, "complete": 159, "on_time": 158}
+        )
+        self.assertEqual(result["classes"][16]["on_time"], 159)
+        self.assertEqual(result["on_time_hz"], 317 / 8)
+        self.assertEqual(result["stable_ms"], 400)
+        phases = summarize_phases(rows, timing, {"load:0", "transition:1"}, mixed=True)
+        self.assertEqual(phases["base"]["tokens_s"], 59.2)
+        by_key["recovery:24"]["done_receipt_ns"] = 300_000_001
+        self.assertIsNone(score_mixed(rows)["stable_ms"])
+
+    def test_mixed_long_prefixes_are_distinct_across_phases(self):
+        requests = [payload(key, True) for key in schedule()]
+        long = [r["prompt"][:4] for r in requests if r["max_tokens"] == 16]
+        self.assertEqual(len(long), len(set(long)))
+        for i in range(30, 350, 4):
+            self.assertEqual(
+                sorted(r["max_tokens"] for r in requests[i : i + 4]), [8, 8, 16, 16]
+            )
 
     def test_client_refusal_is_not_admission_rejection(self):
         rows, timing = fixture()

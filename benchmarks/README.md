@@ -791,6 +791,59 @@ baseline and recovery offers completed at 60 tokens/s. This qualifies
 recovery after the one-second transition for four permits, not immediate
 recovery, larger queues or heterogeneous production traffic.
 
+### Admission headroom at fixed execution width
+
+Repeat the [recovery gate](#sustained-overload-and-recovery) with two
+execution lanes, 16 client workers and `--max-requests "$n"` on the
+server. Pass `--mixed --permits "$n"` to **both** client invocations.
+Use a fresh server for each limit. The schedule and rejection checks
+stay the same. The short class requests eight tokens after a 6/5-token
+prompt (Gemma/Qwen4); the long class requests 16 after 115/114 tokens.
+Long prompts use unique four-digit prefixes. Require no reused rows.
+Repeat short, long, long, short, long, short, short, long from the start
+of each phase. Each class has 160 scheduled offers in overload.
+
+- Count a completion only if it emits the entire requested budget.
+  For deadline goodput, require first content within 150 ms and `[DONE]`
+  within 300 ms (short) or 450 ms (long), both from the scheduled offer.
+  Divide on-time completions by eight seconds. A rejection never passes.
+  These are transport and latency objectives, not answer-quality scores.
+- `stable_ms` is the first scheduled offer after the final post-load miss
+  or rejection, measured from the rate drop at 200 ms resolution. Zero
+  means no subsequent miss, not that the queue was empty. Require all
+  offers from one second onward on time, and retain the recovery p95
+  checks. Baseline and recovery must each complete all 25 scheduled
+  requests (296 tokens). Report `[DONE]`-window throughput separately:
+  a 16-token request can finish across a phase boundary.
+
+RTX 4090, 2026-12-31. One run per setting, Gemma BF16 at 4/2/8
+permits then packed Qwen4 UD-IQ4_XS at 8/2/4. All six servers drained.
+Across 2,280 offers, 1,043 completed and 1,237 received slot rejections.
+No client refusals, cancellations or failed publications. Peak client
+concurrency was nine; probes took at most 2.57 ms and visible gaps at
+most 42.43 ms. Every offer from 200 ms after the rate drop met both
+deadlines at two and four permits; at eight this took 400 ms.
+
+Overload only, per 320 scheduled offers. Class cells show on-time /
+completed. Wait is p95 preparation end to first runner entry for
+completions. Tokens/s counts receipts in the overload window.
+
+| Model | Permits | Rejected | Short | Long | Wait ms | Tokens/s | On time/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gemma | 2 | 215 | 74/74 | 31/31 | 11.6 | 133 | 13.125 |
+| Gemma | 4 | 200 | 38/76 | 39/44 | 174.6 | 158 | 9.625 |
+| Gemma | 8 | 207 | 1/58 | 2/55 | 573.6 | 158 | 0.375 |
+| Qwen4 | 2 | 230 | 15/15 | 75/75 | 13.6 | 161 | 11.250 |
+| Qwen4 | 4 | 188 | 50/72 | 37/60 | 175.8 | 187 | 10.875 |
+| Qwen4 | 8 | 192 | 1/62 | 2/66 | 473.0 | 184 | 0.375 |
+
+Four permits delivered more tokens than two, but fewer completions
+met both deadlines. The aggregate hides a class tradeoff: Qwen4 at two
+permits served only 15 of 160 short offers, versus 50 on time at four.
+The arrival pattern is periodic. These runs cannot distinguish persistent
+class bias from alignment with permit release. Do not infer a general
+limit or change production defaults from this screen.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

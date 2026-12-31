@@ -12,7 +12,7 @@ from threading import Event
 from endpoint_arrivals import replay, verify
 from endpoint_config import require
 from endpoint_overload import capture, classify
-from engine_pressure import PROBES, PROMPT, metrics, request
+from engine_pressure import LONG, PROBES, PROMPT, metrics, request
 
 PHASES = [
     ("warm", 1, 5),
@@ -21,6 +21,7 @@ PHASES = [
     ("transition", 1, 5),
     ("recovery", 5, 5),
 ]
+PHASE_INDEX = {name: i for i, (name, _, _) in enumerate(PHASES)}
 CLIENTS = 16
 PAYLOAD = {
     "model": "pressure",
@@ -30,7 +31,7 @@ PAYLOAD = {
     "stream": True,
     "stream_options": {"include_usage": True},
 }
-POLICY = {"model": {"id": "pressure"}, "workload": {"output_tokens_mean": 12}}
+DEADLINES_MS = {8: 300, 16: 450}
 
 
 def schedule():
@@ -41,6 +42,18 @@ def schedule():
             offsets[f"{name}:{i}"] = start + i * 1000 // rate
         start += seconds * 1000
     return offsets
+
+
+def payload(key, mixed):
+    if not mixed:
+        return PAYLOAD
+    phase, index = key.split(":")
+    i = int(index)
+    # Balanced four-offer blocks, alternating order to vary arrival phase.
+    if i % 8 in (1, 2, 4, 7):
+        prefix = f"{PHASE_INDEX[phase]}{i:03}"
+        return {**PAYLOAD, "prompt": prefix + (LONG * 3)[4:], "max_tokens": 16}
+    return {**PAYLOAD, "max_tokens": 8}
 
 
 def probe(port, stop):
@@ -55,20 +68,20 @@ def probe(port, stop):
     return samples
 
 
-def run(port):
+def run(port, permits, mixed):
     state = metrics(port)
     require(
-        state["admission_limit"] == 4
+        state["admission_limit"] == permits
         and not state["requests_total"]
         and not state["admission_in_use"],
-        "requires fresh four-permit server",
+        "requires fresh server with requested permit count",
     )
     stop = Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
         probes = pool.submit(probe, port, stop)
         try:
             ledger = replay(
-                schedule(), CLIENTS, lambda key: capture(port, key, PAYLOAD)
+                schedule(), CLIENTS, lambda key: capture(port, key, payload(key, mixed))
             )
         finally:
             stop.set()
@@ -91,12 +104,15 @@ def check_probes(samples, origin):
     return max(b - a for _, a, b in samples) / 1e6
 
 
-def summarize_phases(rows, timing, rejected):
+def summarize_phases(rows, timing, rejected, mixed=False):
     offsets = schedule()
     # Latency belongs to the scheduled cohort; count throughput at [DONE],
     # including spillover from the preceding cohort.
     receipts = [
-        offsets[r["id"]] * 1_000_000 + r["done_receipt_ns"]
+        (
+            offsets[r["id"]] * 1_000_000 + r["done_receipt_ns"],
+            payload(r["id"], mixed)["max_tokens"],
+        )
         for r in rows
         if r["outcome"] == "complete"
     ]
@@ -114,7 +130,7 @@ def summarize_phases(rows, timing, rejected):
         phases[name] = {
             "complete": len(done),
             "rejected": len(offers) - len(done),
-            "tokens_s": 12 * sum(start <= t < end for t in receipts) / seconds,
+            "tokens_s": sum(n for t, n in receipts if start <= t < end) / seconds,
             "first_ms": p95([r["first_content_ns"] / 1e6 for r in done]),
             "done_ms": p95([r["done_receipt_ns"] / 1e6 for r in done]),
             **{
@@ -126,7 +142,44 @@ def summarize_phases(rows, timing, rejected):
     return phases
 
 
-def audit(data, trace):
+def on_time(row, tokens):
+    return (
+        row["outcome"] == "complete"
+        and row["first_content_ns"] <= 150_000_000
+        and row["done_receipt_ns"] <= DEADLINES_MS[tokens] * 1_000_000
+    )
+
+
+def score_mixed(rows):
+    offsets = schedule()
+    load = {n: [] for n in DEADLINES_MS}
+    post = []
+    for row in rows:
+        key = row["id"]
+        tokens = payload(key, True)["max_tokens"]
+        passed = on_time(row, tokens)
+        if key.startswith("load:"):
+            load[tokens].append((row["outcome"] == "complete", passed))
+        if key.startswith(("transition:", "recovery:")):
+            post.append((offsets[key], passed))
+    # First scheduled offer after the last post-load rejection or deadline miss.
+    last = max((i for i, (_, ok) in enumerate(post) if not ok), default=-1)
+    return {
+        "on_time_hz": sum(ok for group in load.values() for _, ok in group)
+        / PHASES[PHASE_INDEX["load"]][1],
+        "stable_ms": post[last + 1][0] - post[0][0] if last + 1 < len(post) else None,
+        "classes": {
+            n: {
+                "offered": len(group),
+                "complete": sum(done for done, _ in group),
+                "on_time": sum(ok for _, ok in group),
+            }
+            for n, group in load.items()
+        },
+    }
+
+
+def audit(data, trace, permits=4, mixed=False):
     ledger = data["ledger"]
     require(
         ledger["max_inflight"] == CLIENTS and ledger["max_queued"] == 0,
@@ -142,8 +195,14 @@ def audit(data, trace):
     signatures = set()
 
     def parse(raw):
-        require(raw["payload"] == PAYLOAD, "unexpected request")
-        reply = classify(raw, POLICY, {})
+        expected = payload(raw["id"], mixed)
+        require(raw["payload"] == expected, "unexpected request")
+        cap = expected["max_tokens"]
+        policy = {
+            "model": {"id": expected["model"]},
+            "workload": {"output_tokens_mean": cap},
+        }
+        reply = classify(raw, policy, {})
         if reply["outcome"] == "rejected":
             require(
                 "request slots exhausted" in reply["error"]["message"],
@@ -153,7 +212,7 @@ def audit(data, trace):
             return None
         require(reply["outcome"] == "complete", str(reply))
         require(
-            reply["signature"]["usage"]["completion_tokens"] == 12, "short generation"
+            reply["signature"]["usage"]["completion_tokens"] == cap, "short generation"
         )
         signatures.add(reply["signature"]["text"])
         first = json.loads(raw["responses"][0]["packets"][0]["value"])
@@ -162,7 +221,9 @@ def audit(data, trace):
         require(rid not in seen and rid in entries, "duplicate or unmatched request")
         seen.add(rid)
         steps = entries[rid]
-        require(len(steps) == 12 and all(e["emit"] for e in steps), "incomplete steps")
+        require(len(steps) == cap and all(e["emit"] for e in steps), "incomplete steps")
+        if mixed:
+            require(not steps[0]["position_offset"], "unexpected prefix hit")
         e = steps[0]
         wait = e["age_us"] - e["prepare_us"]
         outside = (
@@ -196,7 +257,7 @@ def audit(data, trace):
         "completed_total": len(seen),
         "failed_total": 0,
         "cancelled_total": 0,
-        "admission_limit": 4,
+        "admission_limit": permits,
         "admission_in_use": 0,
         "admission_slots_exhausted_total": len(rejected),
         "admission_queue_full_total": 0,
@@ -207,15 +268,18 @@ def audit(data, trace):
         "unreconciled metrics",
     )
     summary = {
+        "permits": permits,
         "probe_max_ms": check_probes(data["probes"], ledger["origin_ns"]),
         "distinct_outputs": len(signatures),
         "peak_clients": report["peak_inflight"],
     }
-    summary.update(summarize_phases(report["rows"], timing, rejected))
+    summary.update(summarize_phases(report["rows"], timing, rejected, mixed))
+    if mixed:
+        summary.update(score_mixed(report["rows"]))
     summary["dispatch_max_ms"] = max(r["dispatch_lag_ns"] for r in report["rows"]) / 1e6
     summary["gap_max_ms"] = max(t["gap_ms"] for t in timing.values())
     summary["reject_max_ms"] = max(rejected.values(), default=0)
-    check_recovery(summary)
+    check_recovery(summary, mixed)
     return summary
 
 
@@ -230,7 +294,7 @@ def check_saturation(rejected):
     )
 
 
-def check_recovery(summary):
+def check_recovery(summary, mixed=False):
     require(
         summary["dispatch_max_ms"] <= 25
         and summary["gap_max_ms"] <= 250
@@ -239,10 +303,18 @@ def check_recovery(summary):
     )
     for name in ("warm", "base", "recovery"):
         require(not summary[name]["rejected"], "loss outside overload")
-    require(
-        summary["recovery"]["tokens_s"] >= summary["base"]["tokens_s"] == 60,
-        "completion rate did not recover",
-    )
+    if mixed:
+        # One long stream can straddle either window boundary. Compare the
+        # scheduled cohorts, not receipt-window token counts, for this gate.
+        require(
+            summary["stable_ms"] is not None and summary["stable_ms"] <= 1000,
+            "late mixed recovery",
+        )
+    else:
+        require(
+            summary["recovery"]["tokens_s"] >= summary["base"]["tokens_s"] == 60,
+            "completion rate did not recover",
+        )
     for field in ("first_ms", "done_ms"):
         require(
             summary["recovery"][field] <= 1.2 * summary["base"][field] + 2,
@@ -255,6 +327,8 @@ def main():
     parser.add_argument("results", type=Path)
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--trace", type=Path)
+    parser.add_argument("--mixed", action="store_true")
+    parser.add_argument("--permits", type=int, choices=(2, 4, 8), default=4)
     args = parser.parse_args()
     if args.trace:
         print(
@@ -262,12 +336,14 @@ def main():
                 audit(
                     json.loads(args.results.read_text()),
                     json.loads(args.trace.read_text()),
+                    args.permits,
+                    args.mixed,
                 )
             )
         )
     else:
         with args.results.open("x") as output:
-            json.dump(run(args.port), output)
+            json.dump(run(args.port, args.permits, args.mixed), output)
 
 
 if __name__ == "__main__":

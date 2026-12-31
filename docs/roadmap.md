@@ -16,19 +16,19 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify admission headroom relative to execution width.** The
-[sustained overload gate](../benchmarks/README.md#sustained-overload-and-recovery)
-reconciled 1,520 scheduled offers on paged Gemma and hybrid Qwen4.
-With four permits for two lanes, both recovered baseline throughput
-and latency after a one-second transition. Overload first content was
-dominated by waiting before runner entry, not delivery.
+**Next: distinguish arrival timing from admission bias.** The
+[mixed admission sweep](../benchmarks/README.md#admission-headroom-at-fixed-execution-width)
+reconciled 2,280 offers across Gemma and Qwen4. With two lanes, four
+permits improved token throughput over two but reduced on-time completions.
+Eight permits left only three of 320 overload offers on time per model.
+At two permits Gemma completed 74 short and 31 long requests, Qwen4
+15 short and 75 long, despite equal offers per class.
 
-Sweep admission limits at fixed execution width and offered load.
-Keep client capacity above the largest server limit. Measure the
-trade between rejections, completed requests within deadline, queue
-delay and time to recover. Include mixed prompt and output lengths
-before recommending a limit; four permits on a short repeated prompt
-do not qualify a production default.
+Repeat two and four permits with paired class permutations and seeded
+irregular arrivals. Preserve prompt populations, deadlines, offered
+load, client headroom and recovery checks. Compare worst-class on-time
+share as well as aggregate goodput. Do not change admission policy until
+the class skew is reproducible independently of periodic arrivals.
 
 Keep stock scheduling. The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep)
 found only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
