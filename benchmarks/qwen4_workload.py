@@ -10,10 +10,10 @@ from time import monotonic
 from qwen4_chat_compare import cases, stream_chat
 
 
-def source(revision, target, changed=False, *, edit_at=76):
+def source(revision, target, changed=False, *, edit_at=76, size=96):
     # Only the revision, query suffix or one dictionary entry changes.
     lines = [f"# Revision {revision}", "REGIONS = {"]
-    for i in range(96):
+    for i in range(size):
         value = ("North", "South", "East", "West")[i % 4]
         if changed and i == edit_at:
             value = "South"

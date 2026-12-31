@@ -16,12 +16,19 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: measure continuation economics on mixed histories.** Vary edit
-position, reuse distance and intervening unrelated work independently.
-Compare useful completions, peer latency, retained bytes, restore work
-and scratch at fixed grants. Keep Qwen4 checkpoints single-lane and opt-in.
-Separate state correctness at matched suffix widths from quality under
-real dispatch changes before recommending cache policy.
+**Next: qualify continuation alongside active decode.** The
+[mixed lookup gate](../benchmarks/README.md#mixed-continuation-economics)
+queues a short peer behind a single-lane lookup. Compare that serial
+baseline with two lanes under independent arrivals. Check returning
+history quality, active-stream gaps, deadline-qualified work and memory.
+For packed Qwen4 compare checkpoint reuse against paired execution with
+reuse off; the two modes have different grants. Do not infer a win from
+isolated prefill savings or add multi-lane checkpoints without evidence.
+
+On the mixed gate, a 768-token checkpoint survived a relevant edit
+that invalidated the 1,024-token checkpoint. A 939-token unrelated
+request replaced the shorter checkpoint but left the longer one intact.
+Keep both single-lane and opt-in: neither dominates across histories.
 
 [Aligned continuation controls](../benchmarks/README.md#continuation-under-pressure)
 matched cold choices after branching, eviction and mid-prefill cancellation.

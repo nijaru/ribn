@@ -939,6 +939,81 @@ results show sensitivity to offer timing, not a measured permit-release
 clock or an intrinsic preference for either class. One seed cannot
 establish fairness under arbitrary traffic.
 
+### Mixed continuation economics
+
+Run [continuation_mix.py](continuation_mix.py) against fresh trusted
+single-lane servers as in [the aligned controls](#continuation-under-pressure),
+but set Gemma context to **2,048**. Keep its step budget at 256. Use
+four permits and stream one greedy token per request. Run in this order:
+
+- `paged`: Gemma 4 E4B BF16. For `cold`, rebuild a disposable control
+  with `let cacheable = false && index.is_none()` in
+  [Scheduler::new](../crates/ribn-core/src/scheduler.rs) instead of
+  `let cacheable = index.is_none()`. This disables both lookup and
+  publication, not arena allocation. Do not use that binary for Qwen4.
+- `off`, `768`, `1024`: packed Qwen4 UD-IQ4_XS, no checkpoint then
+  `--prefix-checkpoint` at the indicated width. Use the dense 2,048 context.
+- Repeat in reverse server order, also reversing the cells with `--reverse`.
+
+```sh
+# Add --qwen for structural chat and --reverse on the second pass.
+python3 benchmarks/continuation_mix.py "$stem.json"
+# SIGTERM, wait for successful drain, then audit the matching trace.
+python3 benchmarks/continuation_mix.py "$stem.json" --trace "$stem.trace" --mode "$mode"
+```
+
+After one warmup, each of 28 cells primes a new 96-entry region table.
+Change the question only or also edit entry 44, 76 or 92. Query entry 76:
+expect North except after the relevant edit (South). Interpose zero,
+one or three unrelated lookups with 24, 80 or 96 entries each. Start
+an eight-entry peer after returning lookup headers and require peer
+headers before lookup `[DONE]`. Check answers, usage, settled work,
+retained capacity and reuse offsets against the planned histories.
+Unlike the aligned controls, paged suffix widths can change. This tests
+one-token answers, not full logits or longer generation.
+
+Score correct lookup and peer responses through `[DONE]` within 200
+and 150 ms respectively, each from its own submission. These diagnostic
+thresholds were selected during the first pass, before the reverse pass.
+Count a pair only if both pass. The runner sum includes setup traffic,
+checkpoint capture/restore, suffix execution and sampling; exclude warmup.
+It is neither wall-clock throughput nor isolated copy time.
+
+RTX 4090, 2026-12-31, forward / reverse. All 1,320 measured answers
+and ten warmups were correct. All ten drains reclaimed every page without
+failed or cancelled publications. Hit counts were identical in both orders.
+Medians are client ms to `[DONE]` over all 28 pairs per pass.
+
+| Configuration | Hits | Lookup ms | Peer ms | Pairs meeting both deadlines | Runner seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma cold | 0 | 77.0 / 77.0 | 91.2 / 91.1 | 28 / 28 | 7.31 / 7.30 |
+| Gemma paged | 20 | 23.8 / 23.8 | 38.1 / 38.0 | 28 / 28 | 6.33 / 6.33 |
+| Qwen4 off | 0 | 242.8 / 241.6 | 290.3 / 280.2 | 0 / 0 | 23.80 / 22.96 |
+| Qwen4 768 | 9 | 243.3 / 241.7 | 282.4 / 280.6 | 8 / 9 | 22.16 / 21.91 |
+| Qwen4 1024 | 10 | 242.9 / 241.9 | 281.6 / 281.3 | 10 / 10 | 21.00 / 21.18 |
+
+Gemma skipped 16,992 tokens per pass. A single unrelated 1,101-token
+prompt left at most 944 reusable tokens. Three 309-token prompts still
+allowed the full 1,072-token question-only match. The shorter peer
+median tracks lower wait before runner entry (75.6 to 22.5 ms forward).
+
+Qwen4 missed more than half the time at either width. Pooling both orders,
+hit-only lookup / peer medians were 88.5 / 127.5 ms at 768 and 35.4 /
+74.3 ms at 1,024. The shorter checkpoint uniquely survived the entry-76
+edit in three cells. The longer one uniquely survived unrelated 939-token
+work in four cells: it was too long to match that prompt, so the server
+did not replace it. The two widths shared six hits. This mix is not an
+estimate of production locality.
+
+Before lookups, Gemma held up to 116,523,008 radix bytes **inside** the
+1,792-page grant. Qwen4 added 0 / 74,022,912 / 76,644,352 device bytes
+to a fixed 1,330-page grant. To check scratch, log `prepared.scratch_bytes`
+in Gemma loading and `self.history.workspace()?` and `self.pinned_bytes()?`
+in Qwen4 serving plan loading. Gemma requested 62,918,660 scratch bytes
+in both builds. Qwen4 requested 220,339,716 decoder workspace bytes and
+2,105,344 pinned bytes in all three modes. These are component payloads,
+not allocator peaks. Keep single-lane checkpoint sharing opt-in.
+
 ### Continuation under pressure
 
 Use three fresh, trusted loopback servers, one at a time. Build
