@@ -220,8 +220,10 @@ but its unmodified hardware gate excludes SM89.
 
 ### SGLang capture adapter
 
-[`gemma4_sglang.py`](gemma4_sglang.py) runs the pinned SGLang 0.5.22 one-batch
-comparison. Its host tests protect history continuity, forced-token selection, malformed
+[`gemma4_sglang.py`](gemma4_sglang.py) now targets
+[SGLang 1.0.1](https://github.com/sgl-project/sglang/blob/48602b700b00aab999a28a1925c8012bec4c604a/python/sglang/benchmark/model_batch.py).
+The historical comparisons below used 0.5.22. Do not reuse that environment
+for new runs (CVE-2026-15977 and CVE-2026-15978). Its host tests protect history continuity, forced-token selection, malformed
 input rejection and preservation of failure evidence. The CUDA capture below separately
 exercises model loading, eager execution and one-request decode graphs; it does not qualify
 arbitrary GPU failure recovery or serving.
@@ -243,7 +245,7 @@ does not erase earlier samples. Run three fresh processes per configuration; the
 
 The adapter follows the released runner's publication/bootstrap, model loading, pool,
 attention and graph initialization. It uses the original checkpoint's native
-`Gemma4ForConditionalGeneration`: the release's
+`Gemma4ForConditionalGeneration`: the original 0.5.22 release's
 [`--language-model-only` allow-list](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/server_args.py#L334-L339)
 excludes Gemma, and its conditional constructor retains vision/audio modules. No config
 flattening, class replacement or media-weight deletion is applied. Active text inference
@@ -268,69 +270,46 @@ clocks directly with the earlier BF16-host table.** Rerun native/stock controls 
 FP32 host output, including their BF16-to-FP32 conversion inside the clock, and retain
 full-row diagnostics against the unchanged independent CPU reference.
 
-The released [dependency metadata](https://pypi.org/pypi/sglang/0.5.22/json) matches the
-[source pins](https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/pyproject.toml):
-Torch 2.14.1, Transformers 5.19.0, tokenizers 0.23.2, sglang-kernel 0.4.9 and FlashInfer
-Python 0.7.1. Do not modify the earlier canonical/reference environments. The tool checks
-these versions and hashes the pinned runner, batch, model and logits source files before
-importing SGLang. It records all installed package versions and checks checkpoint files.
-
 ### Isolated Linux dependency recipe
 
-The 2026-10-21 metadata review found Linux CPython 3.13 wheels for the engine/core
-packages; the SGLang wheel requires glibc 2.34. PyPI's
-[`cuda-tile==1.6.0rc5`](https://pypi.org/pypi/cuda-tile/1.6.0rc5/json) sdist is a
-`wheel_stub` downloader, **not compiler source to build**. Its `pyproject.toml` points
-to [NVIDIA's package index](https://pypi.nvidia.com/cuda-tile/), which has the matching
-CPython 3.13/x86_64 wheel. The [requirements input](gemma4-sglang-requirements.in)
-pins that same-version artifact by URL and SHA256 without adding an unrestricted extra
-index or changing SGLang's dependency versions.
-
-With that wheel, binary-only resolution next fails on `outlines-core==0.1.26`, required
-by `outlines==0.1.11`: no compatible CPython 3.13 wheel is available. Allowing **only
-that CPU Rust extension** to use a source distribution closes the full dependency graph.
-Resolution was initially metadata-only. The separate CPU build/import check is scoped
-below; the subsequent full Linux installation and CUDA capture have their own evidence.
-Generate and retain a hash-locked environment outside the repository:
+Use a fresh Linux x86-64 CPython 3.13 environment. The
+[requirements input](gemma4-sglang-requirements.in) pins SGLang 1.0.1.
+Before importing SGLang, the adapter verifies five installed source files
+against the release and checks Torch 2.15.0, Transformers 5.19.0, tokenizers
+0.23.2, sglang-kernel 0.4.12 and FlashInfer Python 0.7.7. The old direct
+CUDA Tile wheel override is unnecessary. Allow only the CPU Rust extension
+`outlines-core` to build from source. Retain the resolved hash lock with
+the results, outside the repository.
 
 ```sh
 CARGO_BUILD_JOBS=2 uv pip compile benchmarks/gemma4-sglang-requirements.in \
-  --default-index https://pypi.org/simple --exclude-newer 2026-10-22 \
-  --python-platform x86_64-manylinux_2_34 --python-version 3.13.11 \
+  --default-index https://pypi.org/simple \
+  --python-platform x86_64-manylinux_2_34 --python-version 3.13 \
   --only-binary :all: --no-binary outlines-core --generate-hashes \
-  --output-file <new-evidence-directory>/requirements.lock
-```
-
-On **Linux**, with the existing Rust toolchain and Python development headers available:
-
-```sh
-uv venv --python 3.13.11 <new-engine-environment>
-CARGO_BUILD_JOBS=2 uv pip sync --python <new-engine-environment>/bin/python \
-  --exclude-newer 2026-10-22 \
+  --output-file "$evidence/requirements.lock"
+uv venv --python 3.13 "$env_dir"
+CARGO_BUILD_JOBS=2 uv pip sync --python "$env_dir/bin/python" \
+  --default-index https://pypi.org/simple \
   --only-binary :all: --no-binary outlines-core --require-hashes \
-  <new-evidence-directory>/requirements.lock
-uv pip check --python <new-engine-environment>/bin/python
+  "$evidence/requirements.lock"
+uv pip check --python "$env_dir/bin/python"
+"$env_dir/bin/python" benchmarks/gemma4_sglang.py \
+  --snapshot "$snapshot" --reference "$reference" --output "$evidence/capture"
 ```
 
-Do not run this GPU environment installation on macOS, modify the old reference/canonical
-environments, bypass dependencies with `--no-deps`, or silently change pins/Python versions.
-The original resolution cutoff is explicit during sync: the desktop's relative default
-cutoff otherwise filtered out an exact locked package. No global configuration changed.
-On this Fedora host, CUDA 13.3 rejects the default GCC 16. The already-installed GCC 15
-passes a CUDA compile probe and is selected only for these SGLang processes:
+Use a supported CUDA host compiler. Do not change the independent reference
+environment, bypass dependencies or patch installed SGLang sources.
+The earlier 0.5.22 qualification used CUDA 13.3 and GCC 15. Its results
+do not qualify the new release or its HTTP server.
 
-```sh
-CC=/usr/bin/gcc-15 CXX=/usr/bin/g++-15 NVCC_CCBIN=/usr/bin/g++-15 \
-  <new-engine-environment>/bin/python benchmarks/gemma4_sglang.py \
-  --snapshot <local-pinned-package> --reference <cpu-bf16/reference.json> \
-  --output <new-capture-directory>
-```
-
-No unsupported-compiler flag, package pin, model class or upstream source was changed.
-The full 206-package hash-checked installation, `uv pip check`, CUDA imports, model loading
-and SM89 eager/graph capture now pass. Preserve failed attempts, the effective Outlines
-Cargo lock, installed identities and all samples. HTTP scheduling, mixed arrivals, capacity
-and SLO goodput remain separate gates.
+**1.0.1 compatibility check (2026-12-31, RTX 4090):** CPython 3.13.18,
+206 packages, `uv pip check` passed. The PyPI Torch wheel used CUDA 13.2;
+SGLang warns that its tested build uses 13.4. One eager and one graph
+process each completed 31 sequences. The graph process reported graph
+execution on all 93 decode calls and no prefills. All 12 saved FP32 rows
+matched bitwise between modes. Both matched all 12 CPU reference winners,
+not the full CPU logits. This checks the direct adapter, not HTTP serving
+or a new performance baseline.
 
 ### CPU-only source-build qualification
 

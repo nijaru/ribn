@@ -14,6 +14,7 @@ from unittest.mock import patch
 import numpy as np
 from gemma4_sglang import (
     MANIFEST,
+    PACKAGES,
     VOCAB,
     check_installation,
     reference_cases,
@@ -58,6 +59,15 @@ def corpus():
 
 
 class SglangInputTests(unittest.TestCase):
+    def test_install_recipe_and_capture_require_the_same_engine(self):
+        recipe = SCRIPT.with_name("gemma4-sglang-requirements.in")
+        pins = [
+            line
+            for line in recipe.read_text().splitlines()
+            if line.startswith("sglang==")
+        ]
+        self.assertEqual(pins, [f"sglang=={PACKAGES['sglang']}"])
+
     def test_capture_rejects_unqualified_python_before_package_lookup(self):
         for version in ((3, 12), (3, 14), (3, 15)):
             with (

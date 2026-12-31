@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pinned SGLang Gemma E4B one-batch diagnostic, not serving qualification.
 
-Run capture in an isolated Python 3.13 Linux/CUDA SGLang 0.5.22 environment.
+Run capture in an isolated Python 3.13 Linux/CUDA SGLang 1.0.1 environment.
 --validate-only uses Python 3.11+ and reads the reference without importing
 Torch or SGLang.
 """
@@ -28,19 +28,19 @@ from gemma4_reference import (
     write_json,
 )
 
-UPSTREAM = "baa9befa381511cd4d56f83980951e5a45fffc6d"
+UPSTREAM = "48602b700b00aab999a28a1925c8012bec4c604a"
 SOURCE_HASHES = {
-    "sglang/benchmark/one_batch.py": "f98a8a74300544792d339885ed82d3c8b8d7df6d27534d8bd1b48148cf7669de",
-    "sglang/srt/managers/schedule_batch.py": "c382bf0066d70e19b4b9e38c92ff0029d39996238f8f0685f4c1dadbfa4e8a96",
-    "sglang/srt/models/gemma4_mm.py": "7af9d68a58db47e8a02c036a1a03079723c734fe55c93154b0c56a5db5f1fe95",
-    "sglang/srt/models/gemma4_causal.py": "f506b5e0f1c3976693a60892fdd7c3f51576e27a657819fb5140b905ca0bc6cc",
-    "sglang/srt/layers/logits_processor.py": "5643e7542ea6540b1f95f0e6c9aaa1b6f8eb1ea49dc8075d6dd327839ff8aa82",
+    "sglang/benchmark/model_batch.py": "7cdc89d380d8a6297a9abeed9013226a128e145dcaea800937c49acea5d8b3d3",
+    "sglang/srt/managers/schedule_batch.py": "a64c7167fa641b6c25d8970bb89218243a9f42eeaa110d1e8f29f76dd7de0a7e",
+    "sglang/srt/models/gemma4_mm.py": "87f7e928c45921d0340d285a4eae5df3cf1aa5a47955a754bc4542811ab1fd1e",
+    "sglang/srt/models/gemma4_causal.py": "42ad061405e9e629a389c3b2a9b8c7f62d3e7e107be4498b81201247b2dcb0ec",
+    "sglang/srt/layers/logits_processor.py": "c9e9c452fdd39030ad62fe59f27006a57304bc1fb4630923c495414521c95efe",
 }
 PACKAGES = {
-    "sglang": "0.5.22",
-    "sglang-kernel": "0.4.9",
-    "flashinfer-python": "0.7.1",
-    "torch": "2.14.1",
+    "sglang": "1.0.1",
+    "sglang-kernel": "0.4.12",
+    "flashinfer-python": "0.7.7",
+    "torch": "2.15.0",
     "transformers": "5.19.0",
     "tokenizers": "0.23.2",
 }
@@ -136,8 +136,8 @@ def check_installation():
 
 def load_runner(snapshot, eager):
     import torch
-    from sglang.benchmark import one_batch as upstream
-    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.benchmark import model_batch as upstream
+    from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.runtime_context import SpawnRanks, publish, spawn_world_rank
 
     require(torch.cuda.is_available(), "CUDA device required")
@@ -227,7 +227,7 @@ def load_runner(snapshot, eager):
 
 
 def forward(torch, upstream, runner, ids, batch):
-    """Use the pinned one_batch preparation path, omitting its sampler.
+    """Use the pinned model_batch preparation path, omitting its sampler.
 
     Sampler output must neither choose the history nor mutate captured logits.
     All mutable batch/cache state stays with this single sequential runner.
@@ -247,6 +247,7 @@ def forward(torch, upstream, runner, ids, batch):
         cache = upstream.TreeCacheNamespace(
             page_size=upstream.get_schedule().page_size,
             device=runner.device,
+            req_to_token_pool=runner.req_to_token_pool,
             token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
         )
         batch = upstream.ScheduleBatch.init_new(
@@ -255,10 +256,10 @@ def forward(torch, upstream, runner, ids, batch):
             token_to_kv_pool_allocator=runner.token_to_kv_pool_allocator,
             tree_cache=cache,
             model_config=runner.model_config,
-            enable_overlap=False,
             spec_algorithm=upstream.SpeculativeAlgorithm.NONE,
         )
         batch.prepare_for_extend()
+        runner.sampling_params_pool.write([req])
     else:
         req = batch.reqs[0]
         req.output_ids.extend(ids)
@@ -266,6 +267,7 @@ def forward(torch, upstream, runner, ids, batch):
         req.extend_end = len(req.full_untruncated_fill_ids)
         batch.input_ids = torch.tensor(ids, dtype=torch.int64, device=runner.device)
         batch.prepare_for_decode()
+    upstream._set_sampling_launch_state(batch, runner)
     upstream._maybe_prepare_mlp_sync_batch(batch, runner)
     if batch.input_ids is None and batch.prefill_input_ids_cpu is not None:
         batch.input_ids = batch.prefill_input_ids_cpu.to(
