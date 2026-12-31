@@ -729,6 +729,68 @@ prefill calls instead of the stock 16. Throughput fell in both orders.
 Keep stock: the candidate shifted delay and did not earn a sustained
 promotion run.
 
+### Sustained overload and recovery
+
+Use [engine_recovery.py](engine_recovery.py) with the same trace builds
+and loopback models as the shared streaming gate. Change to **four**
+request permits (`--max-requests 4`) but keep `--max-concurrency 2`.
+Use a fresh dedicated server per run. Do not restart between phases.
+
+```sh
+python3 benchmarks/engine_recovery.py "$run.json"
+kill -TERM "$pid"
+wait "$pid" && python3 benchmarks/engine_recovery.py "$run.json" --trace "$run.trace"
+```
+
+The open-loop client offers the same short greedy 12-token request on
+an absolute schedule. Warm up for 1 s at 5/s, measure 5 s at 5/s, then
+8 s at 40/s. Return immediately to 5/s, scoring the first second as
+transition and the next five as recovery. Keep all 380 offers, including
+client refusals, in the ledger. A client refusal, transport failure or
+unexplained outcome fails the run. Use 16 client workers with no queue.
+Only a slot-exhaustion 503 counts as rejection. Require accepted and
+rejected offers in **each** overload second; allow lingering rejections
+in transition but none in warmup, baseline or recovery.
+
+- Require dispatch within 25 ms of schedule, rejection headers within
+  250 ms of client start and visible gaps at most 250 ms. First and last
+  content must arrive within 1 and 2 s of schedule. Independently poll
+  health, readiness and metrics at 200 ms intervals; require responses
+  within 250 ms and no sampling gap over 500 ms per route.
+- Compare nearest-rank p95 first content and `[DONE]` from scheduled
+  arrival for completed requests. Recovery must be within 1.2× baseline
+  plus 2 ms for both. Count 12 tokens at `[DONE]` in the actual receipt
+  window, not the offer cohort. Require baseline 60 tokens/s and at least
+  that rate in recovery. This measures completed output, not GPU speed.
+- Reconcile all publications, completions and rejections, zero failed or
+  cancelled requests and no held permits. Require a successful drain,
+  complete trace and 12 emitting steps per matched request. `wait_ms`
+  spans preparation end to runner entry. `outside_ms` includes HTTP
+  ingress, settlement, delivery and client work, not just socket latency.
+
+RTX 4090, 2026-12-31, Gemma BF16, packed Qwen4 UD-IQ4_XS, then reverse.
+All four servers drained. Across 1,520 offers: 772 completions, 748
+slot rejections, no client refusals or failed or cancelled publications.
+Peak client concurrency was five. Maximum dispatch lag was 2.75 ms,
+rejection headers 1.37 ms, probe time 3.05 ms and visible gap 16.77 ms.
+Each run produced one distinct completion text.
+
+| Model / run | Overload complete / rejected | Load tokens/s | First p95 base / load / recovery (ms) | Done p95 base / load / recovery (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma 1 | 113 / 207 | 163.5 | 15.2 / 156.9 / 14.1 | 145.2 / 288.4 / 143.4 |
+| Gemma 2 | 113 / 207 | 165.0 | 15.2 / 155.7 / 15.9 | 144.6 / 287.4 / 145.4 |
+| Qwen4 1 | 154 / 166 | 225.0 | 12.9 / 121.1 / 12.8 | 67.0 / 211.2 / 66.8 |
+| Qwen4 2 | 154 / 166 | 226.5 | 13.9 / 120.3 / 14.9 | 67.2 / 209.8 / 70.2 |
+
+Overload p95 post-preparation wait was 142–143 ms on Gemma and
+104–105 ms on Qwen4. First runner calls took 12.7–12.9 and 15.5–15.6 ms
+at p95 respectively; the residual stayed below 0.8 ms at p95 on both.
+The first transition offer was rejected in run 1 of each model. Both
+repeats accepted it but still showed elevated transition latency. All
+baseline and recovery offers completed at 60 tokens/s. This qualifies
+recovery after the one-second transition for four permits, not immediate
+recovery, larger queues or heterogeneous production traffic.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

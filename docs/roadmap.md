@@ -16,13 +16,19 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: measure recovery from sustained overload.** Use independent
-scheduled arrivals on paged Gemma and hybrid Qwen4. Establish a steady
-baseline, exceed admission capacity, then return to the same offered
-load without restarting. Account for every offer including client
-refusals. Separate client lag, admission rejection, worker delay and
-delivery. Require bounded probe and stream gaps, recovery of baseline
-latency and throughput, reconciled outcomes and successful physical drain.
+**Next: qualify admission headroom relative to execution width.** The
+[sustained overload gate](../benchmarks/README.md#sustained-overload-and-recovery)
+reconciled 1,520 scheduled offers on paged Gemma and hybrid Qwen4.
+With four permits for two lanes, both recovered baseline throughput
+and latency after a one-second transition. Overload first content was
+dominated by waiting before runner entry, not delivery.
+
+Sweep admission limits at fixed execution width and offered load.
+Keep client capacity above the largest server limit. Measure the
+trade between rejections, completed requests within deadline, queue
+delay and time to recover. Include mixed prompt and output lengths
+before recommending a limit; four permits on a short repeated prompt
+do not qualify a production default.
 
 Keep stock scheduling. The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep)
 found only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
