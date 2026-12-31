@@ -96,16 +96,61 @@ prompt in offer order. Indices below are zero-based within measured traffic.
 
 All 3,200 QA prompts share the first 16-token block. The first loss
 therefore cannot require reuse of additional context blocks: no second
-complete block matched any prior QA prompt. Use it to test suffix peers
-with the same 16-token prefix. For the second loss, offers 307 and 1027
-matched 382 and 381 tokens, respectively. Compare a 16-token prefix with
-368 tokens (23 complete blocks), then vary construction at fixed depth.
+complete block matched any prior QA prompt. For the second loss, offers
+307 and 1027 matched 382 and 381 tokens, respectively, enough for 23
+complete blocks.
 
 These are possible matches, not observed cache hits. The archived sequence
 traces ended before either request; aggregate calls cannot identify their
 peers. The four runs needed 32,111–32,152 sequence entries each including
-smoke and warmup. Recapture with the [extended step trace](README.md#mixed-planned-arrival-scoring)
-and verify actual offsets before attributing either loss.
+smoke and warmup.
+
+### Prefix construction versus suffix width (2026-12-31)
+
+Recapture at `37d0d511` with the [extended step trace](README.md#mixed-planned-arrival-scoring).
+Join SSE IDs to the first step for each request. **Both targets started at
+position 16 in all three runs**, including the question eligible for 368
+reused tokens. Each suffix fit in one call. The larger cache changed the
+work scheduled alongside these requests, not their reuse depth.
+
+| Offer | 1.75 GiB A, B: input rows / emitters | 3 GiB: rows / emitters | First text at 1.75 → 3 GiB | CPU first token |
+| --- | --- | --- | --- | --- |
+| 632 | 557/18, 496/19 | 184/16 | `Luther` → `"` | `"` |
+| 1769 | 807/24, 808/25 | 542/22 | `reason` → `For` | `reason` |
+
+Use these captures for shapes only. A concurrent CPU reference attempt
+ran out of memory during control A. Repeat control B without it. Run the
+CPU reference separately on each full prompt, parallelizing independent
+linear rows without changing dot-product order.
+
+On the RTX 4090, run the first 179-token warmup prompt alone, then reuse
+only its first 16 tokens. Keep those KV pages fixed across suffix trials.
+Replace peers with disjoint sequences of token ID 2, preserving total
+input rows, emitter count, target start row and emitter index. The target
+was last except at 496/19, where it started at row 17 and emitted at
+index 17 (zero-based). All six shapes reproduced the live first tokens.
+Repeated shapes gave bit-identical target logits. These are synthetic
+peer controls, not a reconstruction of live KV bytes.
+
+**Suffix width alone was sufficient.** Put the target first as the sole
+emitter. Append a non-emitting peer to reach each width. All six winners
+held. At the four original A and 3 GiB widths, moving the non-emitting
+peer before the target preserved all 262,144 logits exactly. With the
+same prefix, sweep multiples of 32 from the first fitting width to 1,024.
+Only 3/27 widths for offer 632 and 8/21 for 1769 had raw KL(CPU ‖ CUDA)
+below 0.001. These are correlated shapes of two questions, not QA rates.
+
+**Prefix construction also mattered.** Keep the A and 3 GiB suffix plans
+fixed but build the same 16 tokens alone instead of in the warmup prompt.
+Offer 632 now chose `"` at 557/18 and `Luther` at 184/16, reversing both
+winners. Offer 1769 chose `reason` at both widths. Rebuilding the prefix
+in the 179-row warmup restored the original logits exactly.
+
+For the clean B and 3 GiB synthetic shapes, respectively, raw first-step
+KL was 0.04201 and 0.00116 on 632, 0.00180 and 0.01800 on 1769. The CPU
+agreed with the lower-scoring first token on 632. Do not equate paired
+QA losses with numerical regressions or use greedy agreement alone to
+qualify a new execution path.
 
 ## Wide mixed replay and batch sensitivity (2026-12-29)
 

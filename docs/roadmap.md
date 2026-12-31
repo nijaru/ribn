@@ -44,10 +44,12 @@ controls and safe retirement as constraints, not the current step API.
    [Concurrent gate and up](../benchmarks/gemma4-cuda-serving.md#gate-and-up-concurrency)
    projected under 1% savings. [More KV space](../benchmarks/gemma4-cuda-serving.md#kv-budget-at-72-offers-per-second)
    avoided 11% of evaluated prompt rows but failed paired quality.
-   Next separate prefix construction from suffix batch effects: hold
-   cached KV fixed while changing suffix peers, then hold suffix plans
-   fixed while changing prefix construction. Check CPU agreement before
-   changing cache policy or physical batching. Keep both frozen replays.
+   [Crossed prefix and suffix controls](../benchmarks/gemma4-cuda-serving.md#prefix-construction-versus-suffix-width-2026-12-31)
+   reproduced both repeatable losses at identical reuse depth. Suffix
+   width alone flipped both decisions; CPU favored the lower QA score
+   once. Next test whether projection dispatch can stabilize results
+   across widths without losing mixed throughput. Keep both frozen
+   replays, full-distribution CPU checks and paired live QA separate.
    Preserve stable sequence ownership across batch reorder, cancellation
    and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
