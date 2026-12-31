@@ -16,11 +16,18 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify shutdown under load.** Trigger shutdown during preparation,
-queued work, an executing step and stalled delivery. Require prompt admission
-closure, bounded HTTP abandonment, reconciled published outcomes and a
-successful physical drain or explicit failure. Distinguish the transport
-grace period from device retirement. Check both paged and hybrid workloads.
+**Next: qualify continuation under pressure.** Compare cold, repeated,
+branched and unrelated histories on paged and hybrid runners. Start with
+matched execution widths and explicit reuse depth so numerical dispatch
+changes are distinguishable from state corruption. Test eviction and
+cancellation, measure restore work and retained memory, and verify drain
+before changing cache policy.
+
+[Shutdown under load](../benchmarks/README.md#shutdown-under-load) closed
+admission before HTTP grace on both architectures, including stalled writes.
+All 18 publications reconciled and all four arenas drained. Host injection
+covers command saturation, blocked preparation, execution and teardown
+failure. A process exit deadline is not a device retirement guarantee.
 
 [Live entry histograms](../benchmarks/README.md#live-entry-histogram-checks)
 matched 386 first entries under overload; they do not measure requests
@@ -105,10 +112,9 @@ current step API.
    admission. A peer completed after sharing a step with an unread stream.
    Dropping the cancelled stream allowed readmission. Live CUDA tests
    also reconciled all publications and reclaimed both arenas on drain.
-   Distinguish sampled tokens from visible text. Exercise full connection
-   queues, execution-owner failure and shutdown deadlines. Require probe
-   availability, bounded recovery and explicit failure when physical drain
-   cannot be proved. Never release state merely because a timer expired.
+   Distinguish sampled tokens from visible text. Preserve rejection,
+   recovery and shutdown gates. Probe availability currently requires
+   spare connection capacity. Never release state merely because a timer expired.
 4. **Make continuation reusable.** Test repeated, branching and unrelated
    histories across paged and hybrid runners. Charge retained bytes,
    restore work and scratch. Require cold-equivalent results under eviction

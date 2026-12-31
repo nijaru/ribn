@@ -49,7 +49,7 @@ def unsent(port, client):
     return int(match[1])
 
 
-def blocked(port):
+def stall_write(port, client):
     body = json.dumps(
         {
             "model": "pressure",
@@ -59,29 +59,33 @@ def blocked(port):
             "stream": True,
         }
     ).encode()
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+    client.settimeout(8)
+    start = time.monotonic()
+    client.connect(("127.0.0.1", port))
+    client.sendall(
+        b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    while True:
+        state = metrics(port)
+        if state["cancelled_total"] == 1:
+            break
+        if (
+            time.monotonic() - start > 5
+            or state["completed_total"]
+            or state["failed_total"]
+        ):
+            raise ValueError((state, unsent(port, client)))
+        time.sleep(0.02)
+    return time.monotonic() - start, unsent(port, client)
+
+
+def blocked(port):
     with socket.socket() as client:
-        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-        client.settimeout(8)
         start = time.monotonic()
-        client.connect(("127.0.0.1", port))
-        client.sendall(
-            b"POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
-            + f"Content-Length: {len(body)}\r\n\r\n".encode()
-            + body
-        )
-        while True:
-            state = metrics(port)
-            if state["cancelled_total"] == 1:
-                break
-            if (
-                time.monotonic() - start > 5
-                or state["completed_total"]
-                or state["failed_total"]
-            ):
-                raise ValueError((state, unsent(port, client)))
-            time.sleep(0.02)
-        cancelled = time.monotonic() - start
-        pending = unsent(port, client)
+        cancelled, pending = stall_write(port, client)
         peer = complete(port, pressure=True)
         if (
             peer["first_ms"] > 1000

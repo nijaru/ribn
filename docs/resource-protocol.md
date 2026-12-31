@@ -15,6 +15,15 @@ lease; cancelling a caller cannot release capacity still held by a blocking
 job. Publication and drain are serialized. A prepared request that loses the
 race to drain cannot enter the worker.
 
+Start drain synchronously when HTTP acceptance ends, before connection
+grace. Reserve one control slot at startup so a full command queue cannot
+delay closure or lose the drain marker if the waiter is cancelled. Already
+published work stays ahead of that marker. Connection grace allows delivery
+but grants no right to publish. The receipt covers the execution owner and
+arena, not retained response streams or independently running CPU preparation.
+Those keep their permits until released. Neither HTTP abandonment nor a
+dropped drain waiter interrupts synchronous execution.
+
 Measure admission occupancy from the permit pool, not the scheduler.
 A permit remains occupied until its last holder releases it, even after
 worker completion. Count a rejection once at the failed reservation or

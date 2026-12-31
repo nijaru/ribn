@@ -271,9 +271,19 @@ returns 404; exhausted admission returns 503. A stream can fail after headers:
 require its terminal event rather than treating EOF as success.
 
 The worker cancels abandoned streams and consumers that fill the token queue.
-SIGINT or SIGTERM stops acceptance, gives connections up to one second to
-finish within their original deadlines, then drops remaining peers and drains
-the worker. This grace period does not bound a synchronous device call.
+SIGINT or SIGTERM stops acceptance and closes generation admission before
+the one-second HTTP grace period. An accepted connection that has not yet
+published work can still receive 503. Published requests can finish within
+the grace period and their original deadlines. The server drops remaining
+connections and waits for worker teardown. On success it logs completed,
+cancelled and failed publication counts and the free/total page count.
+An execution-owner failure returns an error instead of a drain receipt.
+
+Embedded callers can close admission with `engine.begin_drain()` and await
+`engine.drain()` to verify retirement, or call `drain()` alone. Neither
+the HTTP grace period nor cancelling a waiter bounds a synchronous device
+call. Blocking CPU preparation can still delay runtime exit after worker
+teardown; it cannot publish once admission closes.
 
 ## Live preparation and wait latency
 

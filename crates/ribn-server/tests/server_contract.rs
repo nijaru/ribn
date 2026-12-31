@@ -220,6 +220,13 @@ async fn local_runner_startup_and_teardown_bracket_readiness() {
         }
     }
 
+    struct LostOwner(StateLayout);
+    impl Drop for LostOwner {
+        fn drop(&mut self) {
+            panic!("injected owner teardown failure");
+        }
+    }
+
     let options = || EngineOptions {
         max_requests: 1,
         max_output_tokens: None,
@@ -244,6 +251,16 @@ async fn local_runner_startup_and_teardown_bracket_readiness() {
     assert!(engine.is_ready());
     engine.drain().await.unwrap();
     assert_eq!(Arc::strong_count(&layout), 1);
+
+    // Even with every page free, losing the owner during teardown must
+    // withhold the receipt from both current and future drain waiters.
+    let engine = ServingEngine::with_local_runner(options(), LostOwner(test_layout()), |owner| {
+        Ok(Box::new(Local(&owner.0, std::rc::Rc::new(()))))
+    })
+    .unwrap();
+    assert!(engine.drain().await.is_err());
+    assert!(engine.drain().await.is_err());
+    assert!(!engine.is_ready());
 }
 
 /// Spawn an engine serving the mock output payload and wrap it in the HTTP app state.
@@ -566,6 +583,83 @@ fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
 }
 
 #[tokio::test]
+async fn drain_retires_worker_without_releasing_a_blocked_preparation_lease() {
+    struct Held {
+        entered: tokio::sync::Notify,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl TokenizerBridge for Held {
+        fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>> {
+            self.entered.notify_one();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            ByteTokenizer.encode(text, special)
+        }
+        fn token_bytes(&self, id: u32) -> Result<Vec<u8>> {
+            ByteTokenizer.token_bytes(id)
+        }
+        fn eos_token_ids(&self) -> &[u32] {
+            ByteTokenizer.eos_token_ids()
+        }
+        fn vocab_size(&self) -> usize {
+            ByteTokenizer.vocab_size()
+        }
+    }
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = Arc::new(Held {
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(gate),
+    });
+    let (state, ..) = setup_tokenizer(vec![97], false, 2, false, held.clone());
+    let peer = state.clone();
+    let preparing = tokio::spawn(async move { peer.engine.generate("blocked", 1).await });
+    held.entered.notified().await;
+    let engine = &state.engine;
+    let report = engine.drain().await.unwrap();
+    assert_eq!(report.arena.free_pages, report.arena.total_pages);
+    assert_eq!(engine.metrics().snapshot().admission_in_use, 1);
+    assert!(engine.generate("late", 1).await.is_err());
+    release.send(()).unwrap();
+    assert!(preparing.await.unwrap().is_err());
+    let snap = engine.metrics().snapshot();
+    assert_eq!(
+        (snap.requests_total, snap.admission_in_use, snap.unavailable),
+        (0, 0, 2)
+    );
+}
+
+#[tokio::test]
+async fn drain_waits_for_execution_and_keeps_published_work() {
+    let GatedEngine {
+        engine,
+        running,
+        release,
+        ..
+    } = gated_engine(3, false);
+    let active = engine.generate("active", 1).await.unwrap();
+    running.await.unwrap();
+    let queued = engine.generate("queued", 1).await.unwrap();
+    engine.begin_drain();
+    assert!(!engine.is_ready());
+    assert!(engine.generate("late", 1).await.is_err());
+    tokio::select! {
+        biased;
+        result = engine.drain() => panic!("premature drain: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    release.send(()).unwrap();
+    let report = engine.drain().await.unwrap();
+    assert_eq!(report.completed_requests, 2);
+    assert_eq!(report.arena.free_pages, report.arena.total_pages);
+    assert_eq!(engine.metrics().snapshot().admission_in_use, 2);
+    drop((active, queued));
+    assert_eq!(engine.metrics().snapshot().admission_in_use, 0);
+}
+
+#[tokio::test]
 async fn cancelled_while_queued_never_samples_runner_entry() {
     let GatedEngine {
         engine,
@@ -611,6 +705,15 @@ async fn worker_failure_accounts_for_active_and_queued_publications_only() {
     // The first call is still blocked, and queued work has not entered.
     assert_eq!(before.preparation.count, 1);
     assert_eq!(before.first_runner_wait.count, 1);
+    // Poll once and abandon the waiter with a full queue and no worker progress.
+    tokio::select! {
+        biased;
+        result = engine.drain() => panic!("premature drain: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!engine.is_ready());
+    assert!(engine.generate("late", 1).await.is_err());
+    assert_eq!(engine.metrics().snapshot().unavailable, 1);
     release.send(()).unwrap();
     for mut stream in streams {
         assert!(matches!(

@@ -86,7 +86,7 @@ async fn shutdown_signal() {
     }
 }
 
-/// Serve one HTTP/1 request per connection. Stop transport before draining the engine.
+/// Serve one HTTP/1 request per connection. Close admission before HTTP grace.
 ///
 /// # Errors
 /// Returns invalid configuration, listener, task or engine shutdown errors.
@@ -105,9 +105,18 @@ pub async fn serve_tcp(
         max_connections,
         connection_deadline,
         shutdown_signal(),
+        || state.engine.begin_drain(),
     )
     .await;
-    state.engine.drain().await?;
+    let report = state.engine.drain().await?;
+    eprintln!(
+        "ribn: drained completed={} cancelled={} failed={} free_pages={}/{}",
+        report.completed_requests,
+        report.cancelled_requests,
+        report.failed_requests,
+        report.arena.free_pages,
+        report.arena.total_pages
+    );
     result
 }
 
@@ -132,6 +141,7 @@ async fn serve(
     limit: usize,
     deadline: Duration,
     shutdown: impl Future<Output = ()>,
+    close_admission: impl FnOnce(),
 ) -> Result<()> {
     let mut connections = JoinSet::new();
     tokio::pin!(shutdown);
@@ -169,6 +179,7 @@ async fn serve(
             }
         }
     };
+    close_admission();
     drop(listener);
     // Let accepted requests finish, without extending any connection deadline
     // or waiting a full connection lifetime for a stalled peer.
@@ -240,6 +251,7 @@ mod tests {
             async {
                 stopped.await.unwrap();
             },
+            || {},
         ));
         let mut first = request(addr, "hold").await;
         timeout(WAIT, entered.notified()).await.unwrap();
@@ -270,6 +282,15 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_response_allows_probes_and_drops_at_deadline() {
+        stalled_response(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drops_stalled_response_before_connection_deadline() {
+        stalled_response(true).await;
+    }
+
+    async fn stalled_response(shutdown: bool) {
         use axum::body::Body;
         use tokio::net::TcpSocket;
 
@@ -294,10 +315,17 @@ mod tests {
             }),
         );
         let (stop, stopped) = oneshot::channel();
-        let deadline = Duration::from_secs(1);
-        let server = tokio::spawn(serve(listener, router, 2, deadline, async {
-            stopped.await.unwrap();
-        }));
+        let deadline = Duration::from_secs(if shutdown { 60 } else { 1 });
+        let server = tokio::spawn(serve(
+            listener,
+            router,
+            2,
+            deadline,
+            async {
+                stopped.await.unwrap();
+            },
+            || {},
+        ));
         let socket = TcpSocket::new_v4().unwrap();
         socket.set_recv_buffer_size(1024).unwrap();
         let start = Instant::now();
@@ -319,9 +347,15 @@ mod tests {
             .unwrap();
         assert!(response.ends_with("ok\n"));
         assert!(!progress.has_changed().unwrap());
-        assert!(timeout(WAIT, progress.changed()).await.unwrap().is_err());
-        assert!(start.elapsed() >= deadline);
-        stop.send(()).unwrap();
+        if shutdown {
+            stop.send(()).unwrap();
+            assert!(timeout(WAIT, progress.changed()).await.unwrap().is_err());
+            assert!(start.elapsed() < deadline);
+        } else {
+            assert!(timeout(WAIT, progress.changed()).await.unwrap().is_err());
+            assert!(start.elapsed() >= deadline);
+            stop.send(()).unwrap();
+        }
         timeout(WAIT, server).await.unwrap().unwrap().unwrap();
     }
 
@@ -331,15 +365,23 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(Notify::new());
         let stopped = stop.clone().notified_owned();
+        let closed = Arc::new(Notify::new());
+        let admission_closed = closed.clone();
         let router = Router::new().route(
             "/finish",
-            get(move || async move {
-                stop.notify_one();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                "finished"
+            get(move || {
+                let closed = closed.clone();
+                let stop = stop.clone();
+                async move {
+                    stop.notify_one();
+                    closed.notified().await;
+                    "finished"
+                }
             }),
         );
-        let server = tokio::spawn(serve(listener, router, 1, WAIT, stopped));
+        let server = tokio::spawn(serve(listener, router, 1, WAIT, stopped, move || {
+            admission_closed.notify_one();
+        }));
         let mut client = request(addr, "finish").await;
         let mut response = String::new();
         timeout(WAIT, client.read_to_string(&mut response))
@@ -363,7 +405,14 @@ mod tests {
                 std::future::pending::<()>().await;
             }),
         );
-        let server = tokio::spawn(serve(listener, router, 1, Duration::from_secs(60), stopped));
+        let server = tokio::spawn(serve(
+            listener,
+            router,
+            1,
+            Duration::from_secs(60),
+            stopped,
+            || {},
+        ));
         let mut client = request(addr, "hold").await;
         timeout(WAIT, server).await.unwrap().unwrap().unwrap();
         assert_eq!(

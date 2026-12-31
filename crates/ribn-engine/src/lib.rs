@@ -326,9 +326,22 @@ pub struct ServingEngine {
     admission: Arc<Semaphore>,
     // Linearize publication with drain and worker exit, never preparation or await.
     publication: Arc<Mutex<()>>,
+    drain_slot: Mutex<Option<mpsc::OwnedPermit<EngineCommand>>>,
     drained: watch::Receiver<Option<DrainReport>>,
     #[cfg(feature = "step-trace")]
     trace: Arc<std::sync::OnceLock<StepTrace>>,
+}
+
+fn command_channel() -> (
+    mpsc::Sender<EngineCommand>,
+    mpsc::Receiver<EngineCommand>,
+    mpsc::OwnedPermit<EngineCommand>,
+) {
+    let (tx, rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY + 1);
+    // Keep the extra sender on the engine only. A worker-held permit would
+    // keep blocking_recv alive after the last engine handle disappears.
+    let drain = tx.clone().try_reserve_owned().expect("new channel");
+    (tx, rx, drain)
 }
 
 fn validate_limits(max_requests: usize, max_output_tokens: Option<u32>) -> Result<()> {
@@ -377,7 +390,7 @@ impl ServingEngine {
         let (startup, ready) = std::sync::mpsc::sync_channel(1);
         let model_id = model_id_of(&model_name, model_fingerprint);
         let worker_tokenizer = Arc::clone(&tokenizer);
-        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
+        let (cmd_tx, cmd_rx, drain_slot) = command_channel();
         let (report, drained) = watch::channel(None);
         let admission = Arc::new(Semaphore::new(max_requests));
         let engine = Self {
@@ -389,6 +402,7 @@ impl ServingEngine {
             max_model_len,
             max_output_tokens,
             publication: Arc::default(),
+            drain_slot: Mutex::new(Some(drain_slot)),
             drained,
             #[cfg(feature = "step-trace")]
             trace: Arc::default(),
@@ -468,7 +482,7 @@ impl ServingEngine {
         Arc::clone(&self.metrics)
     }
 
-    /// True once [`ServingEngine::drain`] has been requested.
+    /// True once drain has started.
     #[must_use]
     pub fn is_draining(&self) -> bool {
         self.admission.is_closed()
@@ -710,20 +724,21 @@ impl ServingEngine {
         Ok(())
     }
 
-    /// A cancelled waiter cannot lose the drain command. Every waiter, including
-    /// a later caller after worker exit, observes the same final report.
-    pub async fn drain(&self) -> Result<DrainReport> {
-        let mut rx = self.drained.clone();
-        if !self.is_draining() {
-            let permit = self.cmd_tx.reserve().await;
-            let _guard = self.publication.lock().expect("publication lock");
-            if !self.is_draining() {
-                let permit = permit
-                    .map_err(|_| RibnError::Execution("worker exited before drain".into()))?;
-                self.admission.close();
-                permit.send(EngineCommand::Drain);
-            }
+    /// Close admission and enqueue drain behind published work, even at capacity.
+    /// Idempotent. Call [`Self::drain`] to verify execution-owner retirement.
+    pub fn begin_drain(&self) {
+        let _guard = self.publication.lock().expect("publication lock");
+        if let Some(slot) = self.drain_slot.lock().expect("drain slot").take() {
+            self.admission.close();
+            slot.send(EngineCommand::Drain);
         }
+    }
+
+    /// Start drain and wait for runner teardown. Cancelling this wait does not
+    /// cancel drain. CPU preparation and retained responses may still hold permits.
+    pub async fn drain(&self) -> Result<DrainReport> {
+        self.begin_drain();
+        let mut rx = self.drained.clone();
         let report = rx
             .wait_for(Option::is_some)
             .await

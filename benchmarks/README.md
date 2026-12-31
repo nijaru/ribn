@@ -939,6 +939,45 @@ results show sensitivity to offer timing, not a measured permit-release
 clock or an intrinsic preference for either class. One seed cannot
 establish fairness under arbitrary traffic.
 
+### Shutdown under load
+
+Build the CLI with `--release --features cuda,step-trace`. Use a fresh
+capture stem, free loopback port and the model arguments from the pressure
+runs. The harness starts and signals its own server:
+
+```sh
+python3 benchmarks/engine_shutdown.py --port 18080 "$stem" \
+  target/release/ribn serve "${model_args[@]}"
+```
+
+Require two running and two waiting 512-token streams, plus two accepted
+requests confirmed by HTTP 100 Continue. Keep a spare generation permit.
+Send SIGTERM, require listener refusal within 250 ms and finish one pending
+body: it must receive admission-closed 503, not slot exhaustion. The other
+must see EOF in 0.8–1.5 s. Require successful exit within another 30 s,
+an untruncated trace, reconciled outcomes and all pages free. The harness
+timeout is a test failure, not a retirement guarantee.
+
+Repeat with `--blocked` before the stem, a fresh port and the small-buffer
+diagnostic build from [TCP pressure](#tcp-pressure). This adds one already
+cancelled stream retaining its permit and the same positive TCP `notsent`
+count through the pre-signal scrape. The ordinary runs make no assumption
+about kernel backpressure.
+
+RTX 4090, 2026-12-31. One run per cell. Times from SIGTERM in ms:
+
+| Model | Diagnostic unsent bytes | Listener refusal | Incomplete peer EOF | Process exit | Free pages |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma BF16 | — | 2.19 | 1001 | 1593 | 1792/1792 |
+| Qwen4 UD-IQ4_XS | — | 2.16 | 1002 | 1857 | 2660/2660 |
+| Gemma BF16 | 4588 | 2.31 | 1002 | 1687 | 1792/1792 |
+| Qwen4 UD-IQ4_XS | 4326 | 0.52 | 1002 | 1892 | 2660/2660 |
+
+All 18 publications cancelled, none failed. Exit includes teardown and
+trace output, not just device work. [Host tests](../crates/ribn-server/tests/server_contract.rs)
+separately hold preparation and execution, saturate the command queue and
+inject execution and teardown failures. They do not simulate a GPU fault.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`
