@@ -16,19 +16,20 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: distinguish arrival timing from admission bias.** The
+**Next: expose admission pressure during serving.** The
 [mixed admission sweep](../benchmarks/README.md#admission-headroom-at-fixed-execution-width)
-reconciled 2,280 offers across Gemma and Qwen4. With two lanes, four
-permits improved token throughput over two but reduced on-time completions.
-Eight permits left only three of 320 overload offers on time per model.
-At two permits Gemma completed 74 short and 31 long requests, Qwen4
-15 short and 75 long, despite equal offers per class.
+found long waits before runner entry with spare queue capacity beyond
+two execution lanes. [Varying order and timing](../benchmarks/README.md#class-order-and-arrival-timing)
+cut Qwen4's longest short-request rejection streak from 142 to 10 in
+the swapped two-permit case. Neither the skew nor aggregate throughput
+alone justifies a class-specific policy or a new permit default.
 
-Repeat two and four permits with paired class permutations and seeded
-irregular arrivals. Preserve prompt populations, deadlines, offered
-load, client headroom and recovery checks. Compare worst-class on-time
-share as well as aggregate goodput. Do not change admission policy until
-the class skew is reproducible independently of periodic arrivals.
+Make pre-runner latency tails observable without collecting a step trace
+or stopping the server. Distinguish preparation from post-preparation wait
+through first runner entry. Use bounded, low-cardinality metrics and
+specify the population for rejections, cancellations and failed work.
+Verify against traces under overload and check serving overhead on both
+architectures. Keep client-visible deadlines and rejection counts separate.
 
 Keep stock scheduling. The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep)
 found only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)

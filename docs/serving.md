@@ -194,6 +194,12 @@ deadline starts. A probe timeout alone does not identify a stuck worker.
 A stalled reader can also retain a request permit after generation cancels,
 until the response is dropped or the connection deadline expires.
 
+Generation admission is nonblocking. A request that gets a slot-exhaustion
+503 has no place in the worker queue and accrues no scheduling priority.
+If retrying, bound attempts by the caller's deadline and add jitter to
+backoff. [Periodic offers](../benchmarks/README.md#class-order-and-arrival-timing)
+can repeatedly miss free slots even while other requests complete.
+
 To reproduce older runs, set **both** request and concurrency limits explicitly.
 Increasing queue capacity does not increase execution width. Reduce concurrency
 or context for KV pressure and the step budget for activation pressure. The

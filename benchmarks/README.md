@@ -844,6 +844,69 @@ The arrival pattern is periodic. These runs cannot distinguish persistent
 class bias from alignment with permit release. Do not infer a general
 limit or change production defaults from this screen.
 
+### Class order and arrival timing
+
+Repeat the [mixed admission sweep](#admission-headroom-at-fixed-execution-width)
+at two and four permits. Cross the following options on capture and audit,
+keeping 160 offers per class, the same prompts and the same deadlines:
+
+| Schedule | Additional `engine_recovery.py` options |
+| --- | --- |
+| Periodic | None |
+| Swapped | `--swap` |
+| Jitter | `--jitter-seed 471` |
+| Jitter + swap | `--jitter-seed 471 --swap` |
+
+`--swap` exchanges request identities within adjacent overload slots,
+not just class labels. This is a four-slot phase shift of the repeating
+class pattern. `--jitter-seed` delays each overload slot by 0–24 ms
+using one draw from Python's seeded `Random.random()` per slot. Both
+orders get identical scheduled times. No offer crosses its original
+25 ms slot. The other phases do not change. Reconstruct this schedule
+when validating clocks and attributing receipts across phase boundaries.
+
+`worst_class_share` is the lower of the two on-time counts divided by
+160. Also inspect `max_consecutive_rejections` within each class: another
+class's completion does not interrupt the streak, but a late completion
+of the same class does. This is an offer count, not elapsed time.
+
+RTX 4090, 2026-12-31. Re-audit the original periodic captures above.
+For swapped and jitter + swap run Gemma 2, Qwen4 2, Qwen4 4, Gemma 4;
+for jitter alone reverse that order. Use fresh servers, stock scheduling
+and the same CUDA builds. One run per cell. Each cell below gives
+**short / long on-time completions** (out of 160 each); divide the
+smaller number by 160 for worst-class share or the sum by eight for
+total on-time requests/s.
+
+| Model, permits | Periodic | Swapped | Jitter | Jitter + swap |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma, 2 | 74 / 31 | 72 / 32 | 54 / 43 | 61 / 39 |
+| Gemma, 4 | 38 / 39 | 24 / 27 | 23 / 26 | 28 / 26 |
+| Qwen4, 2 | 15 / 75 | 6 / 79 | 42 / 65 | 52 / 61 |
+| Qwen4, 4 | 50 / 37 | 34 / 43 | 40 / 41 | 27 / 37 |
+
+The 12 new runs reconciled 4,560 offers: 2,013 completions, 2,547
+slot rejections and no client refusals or failed publications. All
+servers drained. Each run returned to uninterrupted on-time completions
+by the second post-load offer (200 ms). Across both models, two permits
+beat four on total on-time completions in all four schedules. With jitter,
+two also beat four on worst-class share in both orders.
+
+At two permits every admitted overload request met both deadlines.
+Swapping periodic offers did not remove the skew. On Qwen4, 29 of 40
+periodic eight-offer blocks admitted only the long pair at zero-based
+slots 1 and 2. After the swap, 35 blocks admitted only the long pair
+at slots 5 and 6. The longest streaks of short rejections were 80 and
+142; jitter reduced them to 16 and 10. Worst-class shares rose from
+9.4% and 3.8% to 26.3% and 32.5%. Gemma favored short offers at two
+permits in all four schedules, but jitter narrowed the difference.
+
+[Admission](../crates/ribn-engine/src/lib.rs) tries to acquire a permit
+before preparation. The scheduler never sees a slot rejection. These
+results show sensitivity to offer timing, not a measured permit-release
+clock or an intrinsic preference for either class. One seed cannot
+establish fairness under arbitrary traffic.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

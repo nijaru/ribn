@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
@@ -34,12 +35,20 @@ PAYLOAD = {
 DEADLINES_MS = {8: 300, 16: 450}
 
 
-def schedule():
+def schedule(swap=False, jitter_seed=None):
+    rng = random.Random(jitter_seed) if jitter_seed is not None else None
     offsets = {}
     start = 0
     for name, seconds, rate in PHASES:
         for i in range(seconds * rate):
-            offsets[f"{name}:{i}"] = start + i * 1000 // rate
+            index = i
+            offset = start + i * 1000 // rate
+            if name == "load":
+                if swap:
+                    index = i ^ 1
+                if rng is not None:
+                    offset += int(rng.random() * (1000 // rate))
+            offsets[f"{name}:{index}"] = offset
         start += seconds * 1000
     return offsets
 
@@ -68,7 +77,7 @@ def probe(port, stop):
     return samples
 
 
-def run(port, permits, mixed):
+def run(port, permits, mixed, offsets):
     state = metrics(port)
     require(
         state["admission_limit"] == permits
@@ -81,7 +90,7 @@ def run(port, permits, mixed):
         probes = pool.submit(probe, port, stop)
         try:
             ledger = replay(
-                schedule(), CLIENTS, lambda key: capture(port, key, payload(key, mixed))
+                offsets, CLIENTS, lambda key: capture(port, key, payload(key, mixed))
             )
         finally:
             stop.set()
@@ -104,8 +113,7 @@ def check_probes(samples, origin):
     return max(b - a for _, a, b in samples) / 1e6
 
 
-def summarize_phases(rows, timing, rejected, mixed=False):
-    offsets = schedule()
+def summarize_phases(rows, timing, rejected, offsets, mixed=False):
     # Latency belongs to the scheduled cohort; count throughput at [DONE],
     # including spillover from the preceding cohort.
     receipts = [
@@ -150,8 +158,21 @@ def on_time(row, tokens):
     )
 
 
-def score_mixed(rows):
-    offsets = schedule()
+def class_summary(group):
+    # Consecutive offers within this class, irrespective of the other class.
+    longest = current = 0
+    for done, _ in group:
+        current = 0 if done else current + 1
+        longest = max(longest, current)
+    return {
+        "offered": len(group),
+        "complete": sum(done for done, _ in group),
+        "on_time": sum(ok for _, ok in group),
+        "max_consecutive_rejections": longest,
+    }
+
+
+def score_mixed(rows, offsets):
     load = {n: [] for n in DEADLINES_MS}
     post = []
     for row in rows:
@@ -164,22 +185,17 @@ def score_mixed(rows):
             post.append((offsets[key], passed))
     # First scheduled offer after the last post-load rejection or deadline miss.
     last = max((i for i, (_, ok) in enumerate(post) if not ok), default=-1)
+    classes = {n: class_summary(group) for n, group in load.items()}
     return {
-        "on_time_hz": sum(ok for group in load.values() for _, ok in group)
+        "worst_class_share": min(c["on_time"] / c["offered"] for c in classes.values()),
+        "on_time_hz": sum(c["on_time"] for c in classes.values())
         / PHASES[PHASE_INDEX["load"]][1],
         "stable_ms": post[last + 1][0] - post[0][0] if last + 1 < len(post) else None,
-        "classes": {
-            n: {
-                "offered": len(group),
-                "complete": sum(done for done, _ in group),
-                "on_time": sum(ok for _, ok in group),
-            }
-            for n, group in load.items()
-        },
+        "classes": classes,
     }
 
 
-def audit(data, trace, permits=4, mixed=False):
+def audit(data, trace, offsets, permits=4, mixed=False):
     ledger = data["ledger"]
     require(
         ledger["max_inflight"] == CLIENTS and ledger["max_queued"] == 0,
@@ -240,7 +256,7 @@ def audit(data, trace, permits=4, mixed=False):
         return reply["clock_ns"]
 
     report = verify(
-        ledger, schedule(), parse, {"first_content": 1000, "last_content": 2000}
+        ledger, offsets, parse, {"first_content": 1000, "last_content": 2000}
     )
     require(seen == entries.keys(), "incomplete trace coverage")
     require(
@@ -251,7 +267,7 @@ def audit(data, trace, permits=4, mixed=False):
         ),
         "stream deadline missed",
     )
-    check_saturation(rejected)
+    check_saturation(rejected, offsets)
     expected = {
         "requests_total": len(seen),
         "completed_total": len(seen),
@@ -273,9 +289,9 @@ def audit(data, trace, permits=4, mixed=False):
         "distinct_outputs": len(signatures),
         "peak_clients": report["peak_inflight"],
     }
-    summary.update(summarize_phases(report["rows"], timing, rejected, mixed))
+    summary.update(summarize_phases(report["rows"], timing, rejected, offsets, mixed))
     if mixed:
-        summary.update(score_mixed(report["rows"]))
+        summary.update(score_mixed(report["rows"], offsets))
     summary["dispatch_max_ms"] = max(r["dispatch_lag_ns"] for r in report["rows"]) / 1e6
     summary["gap_max_ms"] = max(t["gap_ms"] for t in timing.values())
     summary["reject_max_ms"] = max(rejected.values(), default=0)
@@ -283,9 +299,9 @@ def audit(data, trace, permits=4, mixed=False):
     return summary
 
 
-def check_saturation(rejected):
+def check_saturation(rejected, offsets):
     by_second = {}
-    for key, offset in schedule().items():
+    for key, offset in offsets.items():
         if key.startswith("load:"):
             by_second.setdefault(offset // 1000, set()).add(key in rejected)
     require(
@@ -329,13 +345,25 @@ def main():
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--permits", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument(
+        "--swap", action="store_true", help="exchange adjacent overload offers"
+    )
+    parser.add_argument(
+        "--jitter-seed",
+        type=int,
+        help="jitter overload offers within their 25 ms slots",
+    )
     args = parser.parse_args()
+    if not args.mixed and (args.swap or args.jitter_seed is not None):
+        parser.error("arrival variants require --mixed")
+    offsets = schedule(args.swap, args.jitter_seed)
     if args.trace:
         print(
             json.dumps(
                 audit(
                     json.loads(args.results.read_text()),
                     json.loads(args.trace.read_text()),
+                    offsets,
                     args.permits,
                     args.mixed,
                 )
@@ -343,7 +371,7 @@ def main():
         )
     else:
         with args.results.open("x") as output:
-            json.dump(run(args.port, args.permits, args.mixed), output)
+            json.dump(run(args.port, args.permits, args.mixed, offsets), output)
 
 
 if __name__ == "__main__":

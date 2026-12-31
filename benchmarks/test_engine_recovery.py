@@ -5,6 +5,7 @@ from engine_recovery import (
     check_probes,
     check_recovery,
     check_saturation,
+    class_summary,
     payload,
     schedule,
     score_mixed,
@@ -31,6 +32,37 @@ def fixture():
 
 
 class EngineRecovery(unittest.TestCase):
+    def test_permutations_preserve_population_and_slot_clocks(self):
+        base = schedule()
+        for seed in (None, 0, 471):
+            normal = schedule(jitter_seed=seed)
+            swapped = schedule(swap=True, jitter_seed=seed)
+            self.assertEqual(normal, schedule(jitter_seed=seed))
+            self.assertEqual(normal.keys(), base.keys())
+            self.assertEqual(list(normal.values()), list(swapped.values()))
+            for key, due in base.items():
+                if key.startswith("load:"):
+                    peer = f"load:{int(key.split(':')[1]) ^ 1}"
+                    self.assertEqual(swapped[peer], normal[key])
+                    self.assertNotEqual(
+                        payload(peer, True)["max_tokens"],
+                        payload(key, True)["max_tokens"],
+                    )
+                    self.assertTrue(due <= normal[key] < due + 25)
+                else:
+                    self.assertEqual(swapped[key], due)
+            if seed is not None:
+                self.assertNotEqual(normal, base)
+
+    def test_swapped_receipts_follow_slot_not_request_index(self):
+        rows, timing = fixture()
+        # Offer 318 is the final (short) request after swapping, so a
+        # 25 ms completion belongs to transition, not load.
+        row = next(r for r in rows if r["id"] == "load:318")
+        row["done_receipt_ns"] = 25_000_000
+        phases = summarize_phases(rows, timing, {}, schedule(swap=True), mixed=True)
+        self.assertEqual(phases["load"]["tokens_s"], (160 * 24 - 8) / 8)
+
     def test_scheduled_latency_and_receipt_throughput_use_different_windows(self):
         rows, timing = fixture()
         self.assertEqual(len(rows), 380)
@@ -38,7 +70,7 @@ class EngineRecovery(unittest.TestCase):
         self.assertEqual(schedule()["recovery:0"], 15000)
         last = next(r for r in rows if r["id"] == "load:319")
         last["done_receipt_ns"] = 25_000_000
-        phases = summarize_phases(rows, timing, {})
+        phases = summarize_phases(rows, timing, {}, schedule())
         self.assertEqual(phases["load"]["complete"], 320)
         self.assertEqual(phases["load"]["tokens_s"], 319 * 12 / 8)
         self.assertEqual(phases["transition"]["tokens_s"], 72)
@@ -53,17 +85,32 @@ class EngineRecovery(unittest.TestCase):
         by_key["load:3"]["first_content_ns"] = 150_000_001
         by_key["load:3"]["done_receipt_ns"] = 200_000_000
         by_key["transition:1"]["outcome"] = "failed"
-        result = score_mixed(rows)
+        result = score_mixed(rows, schedule())
         self.assertEqual(
-            result["classes"][8], {"offered": 160, "complete": 159, "on_time": 158}
+            result["classes"][8],
+            {
+                "offered": 160,
+                "complete": 159,
+                "on_time": 158,
+                "max_consecutive_rejections": 1,
+            },
         )
         self.assertEqual(result["classes"][16]["on_time"], 159)
         self.assertEqual(result["on_time_hz"], 317 / 8)
+        self.assertEqual(result["worst_class_share"], 158 / 160)
         self.assertEqual(result["stable_ms"], 400)
-        phases = summarize_phases(rows, timing, {"load:0", "transition:1"}, mixed=True)
+        phases = summarize_phases(
+            rows, timing, {"load:0", "transition:1"}, schedule(), mixed=True
+        )
         self.assertEqual(phases["base"]["tokens_s"], 59.2)
         by_key["recovery:24"]["done_receipt_ns"] = 300_000_001
-        self.assertIsNone(score_mixed(rows)["stable_ms"])
+        self.assertIsNone(score_mixed(rows, schedule())["stable_ms"])
+
+    def test_late_completion_breaks_rejection_streak(self):
+        refused = (False, False)
+        late = (True, False)
+        group = [refused, refused, late, refused, refused, refused]
+        self.assertEqual(class_summary(group)["max_consecutive_rejections"], 3)
 
     def test_mixed_long_prefixes_are_distinct_across_phases(self):
         requests = [payload(key, True) for key in schedule()]
@@ -78,11 +125,11 @@ class EngineRecovery(unittest.TestCase):
         rows, timing = fixture()
         rows[30]["outcome"] = "client_refused"
         with self.assertRaisesRegex(ValueError, "client refused"):
-            summarize_phases(rows, timing, {})
+            summarize_phases(rows, timing, {}, schedule())
 
     def test_latency_or_rate_regression_fails_even_without_rejections(self):
         rows, timing = fixture()
-        report = summarize_phases(rows, timing, {})
+        report = summarize_phases(rows, timing, {}, schedule())
         report.update(dispatch_max_ms=1, gap_max_ms=10, reject_max_ms=1)
         check_recovery(report)
         for key, value in [
@@ -97,10 +144,10 @@ class EngineRecovery(unittest.TestCase):
 
     def test_sustained_load_requires_both_outcomes_each_second(self):
         rejected = {f"load:{i}" for i in range(0, 320, 2)}
-        check_saturation(rejected)
+        check_saturation(rejected, schedule())
         for partial in (set(), {"load:0"}, set(schedule())):
             with self.assertRaisesRegex(ValueError, "not sustained"):
-                check_saturation(partial)
+                check_saturation(partial, schedule())
 
     def test_probe_coverage_per_route(self):
         samples = [
