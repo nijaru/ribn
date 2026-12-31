@@ -573,6 +573,57 @@ with 2 ms polling. The paused requests ran only 15–16 steps. These results
 qualify disconnection during shared execution, not a full TCP send buffer,
 connection exhaustion, or sustained overload.
 
+### TCP pressure
+
+Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`
+from iproute2. Use the same two-permit setup above, a fresh server and
+an unused loopback port for each case (pass `--port` to the client).
+After each run send SIGTERM, require a successful exit and check both
+trace truncation flags before counting entries.
+
+- **Listener:** add `--max-connections 2 --connection-deadline-secs 2`
+  to the stock server. Run `python3 benchmarks/transport_pressure.py listener`.
+  Two incomplete headers must hold readiness for 1.8–2.5 s, then close
+  without a response. Require all probes within 250 ms after recovery
+  and no generation work.
+- **Blocked write:** in a disposable checkout replace
+  `let listener = TcpListener::bind(bind).await?;` in
+  `crates/ribn-server/src/router.rs` with the following IPv4 diagnostic
+  and rebuild. Leave Hyper unchanged. Use `--max-connections 8
+  --connection-deadline-secs 6` and run
+  `python3 benchmarks/transport_pressure.py blocked`.
+
+```rust
+let socket = tokio::net::TcpSocket::new_v4()?;
+socket.set_send_buffer_size(4096)?;
+socket.bind(bind)?;
+let listener = socket.listen(1024)?;
+```
+
+The client requests a 1 KiB receive buffer before connecting and never
+reads its 512-token SSE request. After worker cancellation, require the
+same positive server-side TCP `notsent` count before and after a 12-token
+peer. The peer checks probes and slot exhaustion as above. Admission
+must return to zero at 5.8–6.5 s with the client still open, then a retry
+must complete. These are requested socket sizes, not effective capacities.
+
+RTX 4090, one diagnostic run per model on 2026-12-31 (20 ms polling):
+
+| Model | Unsent bytes | Cancellation | Permit free | Peer first / max gap | Slowest probe |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma 4 E4B | 4608 | 1592 ms | 6020 ms | 24.75 / 13.55 ms | 0.63 ms |
+| Qwen4 UD-IQ4_XS | 4588 | 702 ms | 6002 ms | 15.45 / 5.62 ms | 0.44 ms |
+
+Both drained successfully with 122 trace entries for the unread stream
+and 12 each for peer and retry. Each recorded two completions, one
+cancellation, one rejection and no failures. The peer ran after cancellation,
+not concurrently with the stalled request's model steps. This tests bounded
+delivery under forced pressure, not time to fill default socket buffers.
+
+On stock Gemma, readiness took 2002 ms with both connections occupied;
+the trace was empty and subsequent probes took at most 1.49 ms. The
+listener can delay probes without any worker contention.
+
 ## Audited endpoint runner
 
 `endpoint.py` runs **AIPerf 0.13.0** against an already running

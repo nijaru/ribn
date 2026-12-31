@@ -188,6 +188,12 @@ and output limits below still apply.
 | `--max-tokens-per-step` | 1024 | Shared decode and prefill work per step |
 | `--prefill-cap-when-decoding` | unset | Optional positive prefill limit on steps containing decode work |
 
+Probes share the listener but need no generation permit. When all connection
+slots are occupied, a probe can wait in the TCP backlog before its own
+deadline starts. A probe timeout alone does not identify a stuck worker.
+A stalled reader can also retain a request permit after generation cancels,
+until the response is dropped or the connection deadline expires.
+
 To reproduce older runs, set **both** request and concurrency limits explicitly.
 Increasing queue capacity does not increase execution width. Reduce concurrency
 or context for KV pressure and the step budget for activation pressure. The

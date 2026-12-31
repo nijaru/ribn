@@ -269,6 +269,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_response_allows_probes_and_drops_at_deadline() {
+        use axum::body::Body;
+        use tokio::net::TcpSocket;
+
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(8).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started, mut bodies) = tokio::sync::mpsc::channel(1);
+        let router = Router::new().route("/healthz", get(healthz)).route(
+            "/stream",
+            get(move || async move {
+                // Only the response owns the sender. Closure observes body drop,
+                // independently of bytes still queued in the kernel.
+                let (polls, progress) = tokio::sync::watch::channel(0_u64);
+                started.send(progress).await.unwrap();
+                Body::from_stream(futures_util::stream::repeat_with(move || {
+                    static FRAME: [u8; 65536] = [0; 65536];
+                    polls.send_modify(|n| *n += 1);
+                    Ok::<_, std::convert::Infallible>(&FRAME[..])
+                }))
+            }),
+        );
+        let (stop, stopped) = oneshot::channel();
+        let deadline = Duration::from_secs(1);
+        let server = tokio::spawn(serve(listener, router, 2, deadline, async {
+            stopped.await.unwrap();
+        }));
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(1024).unwrap();
+        let start = Instant::now();
+        let mut slow = socket.connect(addr).await.unwrap();
+        slow.write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut progress = timeout(WAIT, bodies.recv()).await.unwrap().unwrap();
+        timeout(WAIT, progress.changed()).await.unwrap().unwrap();
+        // A continuously ready producer stops being polled behind the unread socket.
+        while let Ok(changed) = timeout(Duration::from_millis(80), progress.changed()).await {
+            changed.unwrap();
+        }
+        let mut probe = request(addr, "healthz").await;
+        let mut response = String::new();
+        timeout(WAIT, probe.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.ends_with("ok\n"));
+        assert!(!progress.has_changed().unwrap());
+        assert!(timeout(WAIT, progress.changed()).await.unwrap().is_err());
+        assert!(start.elapsed() >= deadline);
+        stop.send(()).unwrap();
+        timeout(WAIT, server).await.unwrap().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_finishes_an_accepted_response() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

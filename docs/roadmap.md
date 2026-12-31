@@ -16,15 +16,20 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: distinguish worker pressure from transport pressure.** The
+**Next: vary arrival phase before changing scheduling.** The
 [streaming gate](../benchmarks/README.md#shared-streaming-pressure)
-passed 40 disconnect and readmission cycles on paged Gemma and hybrid
-Qwen4. Pausing the reader did not prove socket backpressure. Force a
-blocked write and separately exhaust connections. Check probe availability,
-peer progress, deadline enforcement, permit recovery and physical drain.
-Vary arrival phase before changing scheduling: on first-content-triggered
+passed 40 disconnect and readmission cycles. On first-content-triggered
 arrivals Gemma waited mainly before runner entry, while Qwen4 also spent
-more time executing the mixed call.
+more time executing the mixed call. Compare staggered arrivals across
+decode and prefill on both; separate queue wait from runner cost and
+check peer gaps, throughput and retirement before promoting a policy.
+
+[Forced TCP pressure](../benchmarks/README.md#tcp-pressure) preserved peer
+progress and probes with spare connections on both models. Cancellation
+preceded permit release at the connection deadline. Full listener capacity
+delayed readiness even with an idle engine. If probes need an independent
+latency bound, qualify a separately bounded listener; generation admission
+cannot reserve capacity before HTTP headers arrive.
 
 Keep competitive workloads running alongside this work. Replace existing
 boundaries when they prevent a better implementation. Keep the shared Rust
