@@ -58,6 +58,40 @@ class EnginePressure(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit(rows, trace)
 
+    def test_sweep_locates_preparation_and_counts_both_decode_rows(self):
+        rows, trace = fixture()
+        rows[0].update(sweep=True, trigger="headers")
+        trace["entries"].insert(12, {"request": 2, "step": 0})
+        trace["calls"] = [
+            {
+                "step": 0,
+                "first_token_pending": 1,
+                "already_emitting": 0,
+                "runner_us": 2600,
+                "emitting_rows": 1,
+            },
+            *[
+                {
+                    "step": step,
+                    "already_emitting": 2,
+                    "runner_us": 9900,
+                    "emitting_rows": 2,
+                    "gap_us": 100,
+                }
+                for step in range(13, 25)
+            ],
+        ]
+        (row,) = audit(rows, trace)
+        self.assertEqual(row["arrival"]["fraction_elapsed"], 0.5)
+        self.assertEqual(row["arrival"]["remaining_us"], 1300)
+        self.assertEqual(row["paired_tokens_s"], 200)
+        rows[0]["trigger"] = "content"
+        with self.assertRaisesRegex(ValueError, "missed target"):
+            audit(rows, trace)
+        trace["calls"][1]["gap_us"] = 1500
+        with self.assertRaisesRegex(ValueError, "inside preceding call"):
+            audit(rows, trace)
+
     def test_eof_and_error_are_not_success(self):
         for response in [[b'data: {"error":"failed"}'], [b"data: {}"]]:
             with self.assertRaises(ValueError):

@@ -16,13 +16,18 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: vary arrival phase before changing scheduling.** The
-[streaming gate](../benchmarks/README.md#shared-streaming-pressure)
-passed 40 disconnect and readmission cycles. On first-content-triggered
-arrivals Gemma waited mainly before runner entry, while Qwen4 also spent
-more time executing the mixed call. Compare staggered arrivals across
-decode and prefill on both; separate queue wait from runner cost and
-check peer gaps, throughput and retirement before promoting a policy.
+**Next: measure the cost of shorter prefill steps.** The
+[arrival sweep](../benchmarks/README.md#arrival-phase-sweep) passed
+78 cycles on paged Gemma and hybrid Qwen4. Peer preparation finished
+inside a running call; median gaps to the next call were only 2–6 µs.
+Qwen4 peers waited 27.83 ms for an unfinished prefill versus 4.41 ms
+for early decode. Reordering queued work cannot shorten that call.
+
+Compare bounded step widths against the current budget on longer,
+uncached prompts. Measure both streams through completion, including
+the incumbent's first content, peer gaps, aggregate throughput and
+drain. Check output parity and physical retirement before changing a
+default. Keep mixed runner cost separate from waiting.
 
 [Forced TCP pressure](../benchmarks/README.md#tcp-pressure) preserved peer
 progress and probes with spare connections on both models. Cancellation

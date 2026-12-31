@@ -573,6 +573,54 @@ with 2 ms polling. The paused requests ran only 15–16 steps. These results
 qualify disconnection during shared execution, not a full TCP send buffer,
 connection exhaustion, or sustained overload.
 
+### Arrival phase sweep
+
+Use the same dedicated servers and drain procedure. Pass the same options
+to capture and trace audit. Run Gemma, Qwen4, Qwen4, Gemma with fresh
+servers, then two distinct-prefix Gemma controls:
+
+| Workload | Options |
+| --- | --- |
+| Gemma BF16 | `--cycles 15 --sweep-ms 6` |
+| Qwen4 UD-IQ4_XS | `--cycles 15 --sweep-ms 2.5` |
+| Gemma distinct | `--cycles 9 --sweep-ms 6 --distinct` |
+
+Rotate peer submission after SSE headers plus 1 ms, immediately after
+first content, and after first content plus the specified delay. Audit
+where **peer preparation ended**, not when the client timer fired. On the
+first mixed call, subtract preparation and the inter-call gap from peer
+age. Require the remainder to fall inside the preceding single-stream
+runner call, prefill for headers and decode otherwise. This measures
+overlap with host runner time, not GPU occupancy or publication time.
+Paired throughput counts 22 emissions over the next 11 decode calls
+including their preceding gaps. It excludes the first mixed call and is
+not end-to-end throughput.
+
+RTX 4090, 2026-12-31. Medians in ms except paired tokens/s; maximum
+visible peer gap in ms. Ten cycles per cell (six for distinct), including
+first runs. All 78 cycles passed, with 936 shared peer calls, probes
+within 0.70 ms, admission recovery within 15.66 ms and six clean drains.
+
+| Model | Trigger | First content | Prior call remaining | Mixed runner | Max gap | Paired tokens/s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma | Headers | 24.65 | 11.18 | 12.82 | 14.00 | 166.6 |
+| Gemma | Content | 24.73 | 11.36 | 12.81 | 12.15 | 166.5 |
+| Gemma | Delayed | 18.56 | 5.05 | 12.82 | 12.22 | 166.6 |
+| Qwen4 | Headers | 44.00 | 27.83 | 15.49 | 9.95 | 264.7 |
+| Qwen4 | Content | 20.69 | 4.41 | 15.65 | 7.77 | 264.8 |
+| Qwen4 | Delayed | 18.06 | 1.72 | 15.65 | 7.66 | 264.9 |
+| Gemma distinct | Headers | 25.53 | 12.08 | 12.86 | 13.86 | 166.4 |
+| Gemma distinct | Content | 24.76 | 11.43 | 12.83 | 12.15 | 166.4 |
+| Gemma distinct | Delayed | 18.54 | 5.08 | 12.82 | 12.14 | 166.5 |
+
+Gemma reused 32 of 39 prompt tokens after each server's first cycle.
+Changing the first digit forced all 39 rows on every distinct run.
+Qwen4 always processed 38 rows. Median inter-call gaps were 2–6 µs.
+Most variation across triggers tracks the unfinished call, not scheduling
+between calls. Qwen4 still spent about 5 ms more in the mixed runner than
+its 10.55 ms solo first call. Delaying submission moves part of the wait
+outside the measurement; it is not a latency optimization.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

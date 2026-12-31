@@ -118,14 +118,19 @@ def complete(port, pressure=False):
     }
 
 
-def cycle(port):
+def cycle(port, trigger="content", delay_ms=0, prompt=LONG):
     before = metrics(port)
     if before["admission_limit"] != 2 or before["admission_in_use"]:
         raise ValueError("requires an idle --max-requests 2 server")
     solo = complete(port)
-    with stream(port, LONG, 256) as paused:
-        slow = visible_id(paused)
+    with stream(port, prompt, 256) as paused:
+        if trigger != "headers":
+            slow = visible_id(paused)
+        if delay_ms:
+            time.sleep(delay_ms / 1000)
         peer = complete(port, pressure=True)
+        if trigger == "headers":
+            slow = visible_id(paused)
         if metrics(port)["admission_in_use"] != 1:
             raise ValueError("paused stream did not remain active alone")
     disconnected = time.perf_counter_ns()
@@ -149,6 +154,8 @@ def cycle(port):
     if actual != expected or after["admission_in_use"]:
         raise ValueError(actual)
     return {
+        "trigger": trigger,
+        "delay_ms": delay_ms,
         "solo": solo,
         "paused": slow,
         "peer": peer,
@@ -157,9 +164,28 @@ def cycle(port):
     }
 
 
+def arrival(first, previous, call):
+    """Locate preparation end relative to the preceding synchronous call."""
+    wait = first["age_us"] - first["prepare_us"]
+    gap = call["gap_us"]
+    remaining = wait - gap
+    if remaining <= 0 or remaining >= previous["runner_us"]:
+        raise ValueError(
+            ("preparation did not finish inside preceding call", wait, gap, previous)
+        )
+    return {
+        "phase": "prefill" if previous["first_token_pending"] else "decode",
+        "remaining_us": remaining,
+        "gap_us": gap,
+        "fraction_elapsed": 1 - remaining / previous["runner_us"],
+    }
+
+
 def audit(rows, trace):
     if trace["truncated"] or trace["calls_truncated"] or not rows:
         raise ValueError("missing cycles or incomplete trace")
+    calls = trace.get("calls", [])
+    indices = {c["step"]: i for i, c in enumerate(calls)}
     by_request = {}
     for entry in trace["entries"]:
         by_request.setdefault(entry["request"], []).append(entry)
@@ -206,6 +232,32 @@ def audit(rows, trace):
             client["outside_us"] = (
                 client["first_ms"] * 1000 - first["age_us"] - first["runner_us"]
             )
+        if row.get("sweep"):
+            if row.get("distinct") and by_request[row["paused"]][0]["position_offset"]:
+                raise ValueError("unexpected reused prefix")
+            entries = by_request[peer["id"]]
+            i = indices[entries[0]["step"]]
+            if (
+                not i
+                or calls[i - 1]["step"] not in paused
+                or calls[i - 1]["emitting_rows"] != 1
+                or calls[i - 1]["first_token_pending"]
+                + calls[i - 1]["already_emitting"]
+                != 1
+            ):
+                raise ValueError("missing preceding single-stream call")
+            row["arrival"] = arrival(entries[0], calls[i - 1], calls[i])
+            expected = "prefill" if row["trigger"] == "headers" else "decode"
+            if row["arrival"]["phase"] != expected:
+                raise ValueError(("missed target phase", row))
+            decode = calls[i + 1 : i + 12]
+            if [c["step"] for c in decode] != [e["step"] for e in entries[1:]] or any(
+                c["already_emitting"] != 2 or c["emitting_rows"] != 2 for c in decode
+            ):
+                raise ValueError("missing paired decode window")
+            row["paired_tokens_s"] = 22e6 / sum(
+                c["gap_us"] + c["runner_us"] for c in decode
+            )
     return rows
 
 
@@ -217,18 +269,50 @@ def main():
     )
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--cycles", type=int, default=10)
+    parser.add_argument(
+        "--sweep-ms",
+        type=float,
+        help="rotate headers+1 ms, first content, and first content plus this delay",
+    )
+    parser.add_argument(
+        "--distinct",
+        action="store_true",
+        help="vary the first digit of the long prompt to prevent prefix hits",
+    )
     args = parser.parse_args()
+    if args.distinct and (args.cycles > 10 or args.sweep_ms is None):
+        parser.error("--distinct requires a sweep with at most ten cycles")
+    if args.sweep_ms is not None and (not 0 < args.sweep_ms < 100 or args.cycles % 3):
+        parser.error(
+            "sweep requires a delay in (0,100) ms and complete three-cycle blocks"
+        )
     if args.cycles < 1:
         parser.error("--cycles must be positive")
+    cases = [("content", 0)]
+    if args.sweep_ms is not None:
+        cases = [("headers", 1), ("content", 0), ("delayed", args.sweep_ms)]
     if args.trace:
         rows = [json.loads(line) for line in args.results.read_text().splitlines()]
+        for i, row in enumerate(rows):
+            if bool(row.get("distinct")) != args.distinct:
+                raise ValueError("capture does not match requested prefix control")
+            if (
+                bool(row.get("sweep")) != (args.sweep_ms is not None)
+                or (row.get("trigger", "content"), row.get("delay_ms", 0))
+                != cases[i % len(cases)]
+            ):
+                raise ValueError("capture does not match requested arrival schedule")
         if len(rows) != args.cycles:
             raise ValueError("incomplete capture")
         print(json.dumps(audit(rows, json.loads(args.trace.read_text()))))
     else:
         with args.results.open("x") as output:
-            for _ in range(args.cycles):
-                print(json.dumps(cycle(args.port)), file=output, flush=True)
+            for i in range(args.cycles):
+                prompt = str(i) + LONG[1:] if args.distinct else LONG
+                row = cycle(args.port, *cases[i % len(cases)], prompt=prompt)
+                row["distinct"] = args.distinct
+                row["sweep"] = args.sweep_ms is not None
+                print(json.dumps(row), file=output, flush=True)
 
 
 if __name__ == "__main__":
