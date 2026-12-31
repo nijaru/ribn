@@ -16,16 +16,22 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify continuation alongside active decode.** The
-[mixed lookup gate](../benchmarks/README.md#mixed-continuation-economics)
-queues a short peer behind a single-lane lookup. Compare that serial
-baseline with two lanes under independent arrivals. Check returning
-history quality, active-stream gaps, deadline-qualified work and memory.
-For packed Qwen4 compare checkpoint reuse against paired execution with
-reuse off; the two modes have different grants. Do not infer a win from
-isolated prefill savings or add multi-lane checkpoints without evidence.
+**Next: qualify lane turnover during continuation.** Cancel a queued
+or partially executed lookup while its peer keeps decoding, then admit
+a replacement. Check the survivor's full output and gaps, the replacement's
+history against cold controls, and the transition from cancellation to
+physical retirement. Cover paged reuse and dense hybrid state. Distinguish
+reusable progress from an in-flight suffix before extending settlement.
 
-On the mixed gate, a 768-token checkpoint survived a relevant edit
+[Continuation alongside active decode](../benchmarks/README.md#continuation-alongside-active-decode)
+met both deadlines on Gemma with two lanes, not one. Packed Qwen4 paired
+execution removed most queueing but still missed the 200 ms lookup target
+and stretched active gaps. Only late 1,024-token hits met both goals.
+These modes have different memory grants. Keep defaults and single-lane
+checkpoint ownership unchanged.
+
+On the [mixed lookup gate](../benchmarks/README.md#mixed-continuation-economics),
+a 768-token checkpoint survived a relevant edit
 that invalidated the 1,024-token checkpoint. A 939-token unrelated
 request replaced the shorter checkpoint but left the longer one intact.
 Keep both single-lane and opt-in: neither dominates across histories.

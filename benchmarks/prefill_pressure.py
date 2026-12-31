@@ -13,7 +13,7 @@ TOKENS = 12
 ROLES = ("incumbent", "peer")
 
 
-def consume(response, start):
+def consume(response, start, tokens=TOKENS):
     visible = []
     text = []
     terminal = None
@@ -32,7 +32,7 @@ def consume(response, start):
     if (
         len(visible) < 2
         or not terminal
-        or terminal["usage"]["completion_tokens"] != TOKENS
+        or terminal["usage"]["completion_tokens"] != tokens
     ):
         raise ValueError((text, terminal))
     return {

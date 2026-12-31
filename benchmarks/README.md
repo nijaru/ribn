@@ -1014,6 +1014,69 @@ in both builds. Qwen4 requested 220,339,716 decoder workspace bytes and
 2,105,344 pinned bytes in all three modes. These are component payloads,
 not allocator peaks. Keep single-lane checkpoint sharing opt-in.
 
+### Continuation alongside active decode
+
+Use [active_continuation.py](active_continuation.py) with the same
+2,048-token servers and four permits as [mixed continuation](#mixed-continuation-economics).
+Run fresh servers in this order, then reverse both server and case order:
+
+- `gem2` and `qwen2`: two lanes (`--max-concurrency 2`), Gemma BF16
+  paged and packed Qwen4 dense without a checkpoint respectively.
+- `gem1`, `768`, `1024`: one lane, Gemma paged then packed Qwen4 with
+  `--prefix-checkpoint` at the indicated width.
+
+```sh
+# Add --qwen for Qwen4, --reverse for the second pass.
+python3 benchmarks/active_continuation.py "$stem.json"
+# SIGTERM and wait for success. Save stdout as $stem.trace, stderr as $stem.server.
+python3 benchmarks/active_continuation.py "$stem.json" --audit "$mode"
+```
+
+Warm the 64-token greedy completion once. For each of the four edits
+(including question-only), prime a fresh table. Start the completion
+and schedule the returning lookup at 80 or 200 ms from the same origin,
+without waiting for response headers or tokens. Require both submissions
+within 10 ms of schedule and the lookup during visible generation.
+Require serial lookups to wait through at least the last decode call,
+or every paired lookup chunk to share a runner call with ongoing decode.
+A shared call does not prove concurrent GPU kernels.
+
+Check exact region answers, full completion text, finish reasons, usage,
+dispatch positions, settled work and the final drain receipt. Frozen
+completion text checks drift, not factual quality. Score from scheduled
+arrival through `[DONE]`: 200 ms for lookup. The active-stream diagnostic
+limits (chosen after the first screen) are 100 ms to first visible text,
+100 ms between visible events and 1 s to completion. These isolated pairs
+do not measure sustained capacity.
+
+RTX 4090, 2026-12-31: 250 completions including ten warmups, no
+cancellations or failures, ten full drains. All 160 answers and 90
+completion strings matched. Medians in ms over 16 pairs per mode.
+Wait excludes preparation; gap is each stream's largest visible gap.
+
+| Mode | Lookup | Wait | Active first | Gap | Active done | Both pass |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gemma one lane | 659.4 | 626.5 | 14.4 | 12.1 | 767.8 | 0/16 |
+| Gemma two lanes | 24.3 | 3.5 | 13.6 | 19.3 | 775.8 | 16/16 |
+| Qwen4 768 | 340.3 | 192.1 | 30.2 | 5.1 | 333.5 | 0/16 |
+| Qwen4 1024 | 330.8 | 192.1 | 30.1 | 5.0 | 333.2 | 4/16 |
+| Qwen4 two lanes | 260.4 | 1.3 | 30.1 | 55.6 | 567.3 | 0/16 |
+
+Gemma shared 24 lookup chunks with decode. Packed Qwen4 shared all
+80 chunks but still evaluated the full prompt. Only the later arrival
+with an intact 1,024-token checkpoint (question-only or entry 92 edit)
+met both targets on Qwen4. The 768 checkpoint hit more often (12 versus
+8 times) without meeting the lookup deadline. Every active stream passed.
+
+The reverse pass also logged loader payloads as in the mixed gate.
+Gemma went from 1,792 to 3,584 arena pages and 62,918,660 to 63,967,240
+scratch bytes. Qwen4 went from 1,330 to 2,660 pages but dropped the
+checkpoint. All pages were 65,536 bytes. Qwen4 serving plan
+`device_bytes()?` returned 19,995,637,768 / 19,998,259,208 / 20,009,738,252
+bytes in table order, including the same 220,339,716 workspace bytes.
+Pinned bytes stayed at 2,105,344. Do not add logical page grants to
+those device totals or interpret them as observed memory peaks.
+
 ### Continuation under pressure
 
 Use three fresh, trusted loopback servers, one at a time. Build
