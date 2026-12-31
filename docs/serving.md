@@ -231,6 +231,14 @@ These are text subsets, not full vendor API implementations:
   inputs and transport limits. `ribn_requests_total` counts successful
   publication, not every attempt. Embedded callers can read the same
   fields via `engine.metrics().snapshot()`; each engine owns its metrics.
+  After successful drain, `ribn_requests_total` equals `ribn_completed_total`
+  + `ribn_cancelled_total` + `ribn_failed_total`. The drain report gives
+  the same three outcomes. Completion includes stop matches; cancellation
+  includes disconnects observed by the worker and full response mailboxes.
+  Failures include request-local errors and unresolved commands lost on
+  worker exit. Worker failure does not produce a successful drain report.
+  Live scrapes sample counters independently. A completed request need
+  not have reached its client, and its stream may still hold a permit.
   After successful scheduler settlement, `ribn_prefill_tokens_total`
   and `ribn_decode_tokens_total` count input tokens in executed prompt
   slices and continuation steps. `ribn_reused_prompt_tokens_total`

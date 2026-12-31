@@ -117,6 +117,8 @@ impl RequestGrammar {
 }
 
 struct Delivery {
+    // Armed only for publication. Travels with the command into the active set.
+    pending: Option<Arc<ServerMetrics>>,
     tx: mpsc::Sender<StreamEvent>,
     _lease: Arc<OwnedSemaphorePermit>,
     prompt_tokens: usize,
@@ -128,10 +130,35 @@ impl Delivery {
         self.tx.capacity() > TERMINAL_SLOTS && self.tx.try_send(event).is_ok()
     }
 
-    fn terminal(&self, event: StreamEvent) {
+    fn terminal(&mut self, event: StreamEvent) {
+        let metrics = self.pending.take().expect("one outcome per publication");
+        let counter = match &event {
+            StreamEvent::Finished {
+                reason: FinishReason::Cancelled,
+                ..
+            } => &metrics.cancelled_total,
+            StreamEvent::Finished { .. } => &metrics.completed_total,
+            StreamEvent::Failed { .. } => &metrics.failed_total,
+            StreamEvent::Token { .. } => unreachable!("a text flush is not terminal"),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        self.reserved(event);
+    }
+
+    fn reserved(&self, event: StreamEvent) {
         // A disconnected receiver has relinquished delivery, not device ownership.
         if let Err(err) = self.tx.try_send(event) {
             debug_assert!(matches!(err, mpsc::error::TrySendError::Closed(_)));
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        // Includes queued commands discarded on worker exit and unwinding
+        // between removal from the active set and terminal dispatch.
+        if let Some(metrics) = &self.pending {
+            metrics.failed_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -166,6 +193,7 @@ pub struct ArenaStats {
 pub struct DrainReport {
     pub completed_requests: u64,
     pub cancelled_requests: u64,
+    pub failed_requests: u64,
     pub arena: ArenaStats,
 }
 
@@ -293,8 +321,8 @@ pub struct ServingEngine {
     max_model_len: u32,
     max_output_tokens: Option<u32>,
     admission: Arc<Semaphore>,
-    // Linearize final publication with drain; never held during preparation or await.
-    publication: Mutex<()>,
+    // Linearize publication with drain and worker exit, never preparation or await.
+    publication: Arc<Mutex<()>>,
     drained: watch::Receiver<Option<DrainReport>>,
     #[cfg(feature = "step-trace")]
     trace: Arc<std::sync::OnceLock<StepTrace>>,
@@ -357,7 +385,7 @@ impl ServingEngine {
             next_req_id: AtomicU64::new(1),
             max_model_len,
             max_output_tokens,
-            publication: Mutex::new(()),
+            publication: Arc::default(),
             drained,
             #[cfg(feature = "step-trace")]
             trace: Arc::default(),
@@ -367,6 +395,7 @@ impl ServingEngine {
         #[cfg(feature = "step-trace")]
         let trace = Arc::clone(&engine.trace);
         let worker_metrics = Arc::clone(&engine.metrics);
+        let publication = Arc::clone(&engine.publication);
         engine
             .metrics
             .arena_total_pages
@@ -398,6 +427,7 @@ impl ServingEngine {
                     runner,
                     worker_tokenizer,
                     cmd_rx,
+                    publication,
                     worker_metrics,
                     grammar_masks,
                 );
@@ -618,6 +648,7 @@ impl ServingEngine {
         let grammar_cancel = grammar.as_ref().map(|g| g.cancel.clone());
         let (tx, rx) = mpsc::channel(REQUEST_CHANNEL_CAPACITY + TERMINAL_SLOTS);
         let delivery = Delivery {
+            pending: None,
             tx,
             prompt_tokens: tokens.len(),
             cached_tokens: None,
@@ -654,7 +685,7 @@ impl ServingEngine {
         })
     }
 
-    fn publish(&self, msg: Box<SubmitMsg>) -> Result<()> {
+    fn publish(&self, mut msg: Box<SubmitMsg>) -> Result<()> {
         let _guard = self.publication.lock().expect("publication lock");
         if self.is_draining() {
             return Err(ServerMetrics::reject(
@@ -662,16 +693,16 @@ impl ServingEngine {
                 "server draining",
             ));
         }
-        self.cmd_tx
-            .try_send(EngineCommand::Submit(msg))
-            .map_err(|error| {
-                let counter = match error {
-                    mpsc::error::TrySendError::Full(_) => &self.metrics.queue_full,
-                    mpsc::error::TrySendError::Closed(_) => &self.metrics.unavailable,
-                };
-                ServerMetrics::reject(counter, "execution queue unavailable")
-            })?;
+        let slot = self.cmd_tx.try_reserve().map_err(|error| {
+            let counter = match error {
+                mpsc::error::TrySendError::Full(()) => &self.metrics.queue_full,
+                mpsc::error::TrySendError::Closed(()) => &self.metrics.unavailable,
+            };
+            ServerMetrics::reject(counter, "execution queue unavailable")
+        })?;
+        msg.delivery.pending = Some(Arc::clone(&self.metrics));
         self.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        slot.send(EngineCommand::Submit(msg));
         Ok(())
     }
 
@@ -719,13 +750,12 @@ struct Worker<'a> {
     scheduler: Scheduler,
     runner: Box<dyn ModelRunner + 'a>,
     cmd_rx: mpsc::Receiver<EngineCommand>,
+    publication: Arc<Mutex<()>>,
     tokenizer: Arc<dyn TokenizerBridge>,
     metrics: Arc<ServerMetrics>,
     grammar_masks: Arc<GrammarMaskRegistry>,
     active: HashMap<RequestId, ActiveRequest>,
     draining: bool,
-    completed_total: u64,
-    cancelled_total: u64,
     #[cfg(feature = "step-trace")]
     trace: StepTrace,
 }
@@ -736,6 +766,7 @@ impl<'a> Worker<'a> {
         runner: Box<dyn ModelRunner + 'a>,
         tokenizer: Arc<dyn TokenizerBridge>,
         cmd_rx: mpsc::Receiver<EngineCommand>,
+        publication: Arc<Mutex<()>>,
         metrics: Arc<ServerMetrics>,
         grammar_masks: Arc<GrammarMaskRegistry>,
     ) -> Self {
@@ -743,13 +774,12 @@ impl<'a> Worker<'a> {
             scheduler,
             runner,
             cmd_rx,
+            publication,
             tokenizer,
             metrics,
             grammar_masks,
             active: HashMap::new(),
             draining: false,
-            completed_total: 0,
-            cancelled_total: 0,
             #[cfg(feature = "step-trace")]
             trace: StepTrace::new(),
         }
@@ -761,13 +791,18 @@ impl<'a> Worker<'a> {
                 let SubmitMsg {
                     req_id,
                     spec,
-                    delivery,
+                    mut delivery,
                     grammar,
                     stop,
                     enqueued,
                 } = *msg;
                 if delivery.tx.is_closed() {
-                    self.cancelled_total += 1;
+                    delivery.terminal(StreamEvent::Finished {
+                        reason: FinishReason::Cancelled,
+                        prompt_tokens: delivery.prompt_tokens,
+                        cached_tokens: None,
+                        completion_tokens: 0,
+                    });
                     return Ok(());
                 }
                 if let Err(err) = self.scheduler.enqueue(spec) {
@@ -818,7 +853,7 @@ impl<'a> Worker<'a> {
 
     /// Never reclaim pages while the synchronous runner is executing.
     fn finish_cancelled(&mut self, req_id: RequestId) -> Result<()> {
-        if let Some(ar) = self.active.remove(&req_id) {
+        if let Some(mut ar) = self.active.remove(&req_id) {
             Self::drop_grammar_mask(&ar, &self.grammar_masks);
             self.scheduler.cancel_request(req_id)?;
             ar.delivery.terminal(StreamEvent::Finished {
@@ -827,7 +862,6 @@ impl<'a> Worker<'a> {
                 cached_tokens: ar.delivery.cached_tokens,
                 completion_tokens: ar.generated,
             });
-            self.cancelled_total += 1;
         }
         Ok(())
     }
@@ -850,9 +884,6 @@ impl<'a> Worker<'a> {
             self.scheduler.radix().cached_pages() as u64,
             Ordering::Relaxed,
         );
-        self.metrics
-            .cancelled_total
-            .store(self.cancelled_total, Ordering::Relaxed);
     }
 
     fn drain_ready(&self) -> bool {
@@ -976,7 +1007,7 @@ impl<'a> Worker<'a> {
                     None => tail,
                 };
                 if !tail.is_empty() {
-                    ar.delivery.terminal(StreamEvent::Token {
+                    ar.delivery.reserved(StreamEvent::Token {
                         token_id: None,
                         text: tail,
                         logprobs: None,
@@ -988,7 +1019,6 @@ impl<'a> Worker<'a> {
                     cached_tokens: ar.delivery.cached_tokens,
                     completion_tokens: generated_tokens,
                 });
-                self.completed_total += 1;
             }
         }
         Ok(())
@@ -1025,7 +1055,7 @@ impl<'a> Worker<'a> {
         let bytes = match self.tokenizer.token_bytes(token_id) {
             Ok(bytes) if bytes.len() <= MAX_TOKEN_BYTES => bytes,
             _ => {
-                let ar = self.active.remove(&req_id).expect("presence checked");
+                let mut ar = self.active.remove(&req_id).expect("presence checked");
                 Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 self.scheduler.cancel_request(req_id)?;
                 ar.delivery.terminal(StreamEvent::Failed {
@@ -1052,13 +1082,13 @@ impl<'a> Worker<'a> {
             // Publish only the safe prefix, then finish with a `Stop` reason.
             if !text.is_empty() {
                 let ar = self.active.get_mut(&req_id).expect("presence checked");
-                ar.delivery.terminal(StreamEvent::Token {
+                ar.delivery.reserved(StreamEvent::Token {
                     token_id: Some(token_id),
                     text,
                     logprobs,
                 });
             }
-            if let Some(ar) = self.active.remove(&req_id) {
+            if let Some(mut ar) = self.active.remove(&req_id) {
                 Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 self.scheduler.cancel_request(req_id)?;
                 ar.delivery.terminal(StreamEvent::Finished {
@@ -1067,7 +1097,6 @@ impl<'a> Worker<'a> {
                     cached_tokens: ar.delivery.cached_tokens,
                     completion_tokens: ar.generated + 1,
                 });
-                self.completed_total += 1;
             }
             return Ok(());
         }
@@ -1097,7 +1126,7 @@ impl<'a> Worker<'a> {
     }
 
     fn fail_all(&mut self, message: &str) {
-        for (_, ar) in self.active.drain() {
+        for (_, mut ar) in self.active.drain() {
             Self::drop_grammar_mask(&ar, &self.grammar_masks);
             ar.delivery.terminal(StreamEvent::Failed {
                 message: message.to_owned(),
@@ -1143,8 +1172,9 @@ impl Worker<'_> {
                     return Err(RibnError::Execution("drain left live pages".into()));
                 }
                 return Ok(Some(DrainReport {
-                    completed_requests: self.completed_total,
-                    cancelled_requests: self.cancelled_total,
+                    completed_requests: self.metrics.completed_total.load(Ordering::Relaxed),
+                    cancelled_requests: self.metrics.cancelled_total.load(Ordering::Relaxed),
+                    failed_requests: self.metrics.failed_total.load(Ordering::Relaxed),
                     arena,
                 }));
             }
@@ -1155,7 +1185,15 @@ impl Worker<'_> {
 
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
-        self.cmd_rx.close();
+        // A permit reserved before close can still send. Wait for any such
+        // publisher before the receiver drops its queued deliveries.
+        {
+            let _guard = self
+                .publication
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cmd_rx.close();
+        }
         self.fail_all("serving engine worker exited");
         self.metrics.waiting_requests.store(0, Ordering::Relaxed);
     }

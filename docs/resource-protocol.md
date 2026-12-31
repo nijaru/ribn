@@ -21,6 +21,12 @@ worker completion. Count a rejection once at the failed reservation or
 publication boundary. Invalid input and HTTP transport limits are not
 engine admission rejections. Readiness does not imply available permits.
 
+Each published request owns one execution outcome until completion,
+cancellation or failure. An unpublished request owns none. Losing the
+worker fails unresolved publications, including commands not yet received.
+These outcomes describe worker execution, not receipt by a consumer or
+physical retirement. Only successful drain certifies reclamation.
+
 The execution thread owns the scheduler, runner and active streams. It services
 a bounded number of commands between steps. Each mailbox allows 64 ordinary
 events and reserves two slots for final output and termination. A closed

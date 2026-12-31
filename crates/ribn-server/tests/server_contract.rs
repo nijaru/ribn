@@ -376,6 +376,15 @@ async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
     assert!(engine.generate("hi", 2).await.is_err());
     let snap = engine.metrics().snapshot();
     assert_eq!(snap.unavailable, 1);
+    assert_eq!(snap.requests_total, 2);
+    assert_eq!(
+        (
+            snap.completed_total,
+            snap.cancelled_total,
+            snap.failed_total
+        ),
+        (2, 0, 0)
+    );
     assert_eq!(snap.slots_exhausted, 0);
     assert_eq!(snap.admission_in_use, 0);
 }
@@ -489,6 +498,206 @@ async fn retained_delivery_holds_admission_and_full_final_mailbox_finishes() {
     assert_eq!(first.completed_requests, 2);
 }
 
+struct GatedEngine {
+    engine: ServingEngine,
+    running: tokio::sync::oneshot::Receiver<()>,
+    release: std::sync::mpsc::Sender<()>,
+    mixed: Arc<AtomicBool>,
+}
+
+fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
+    struct Blocked {
+        runner: MockRunner,
+        mixed: Arc<AtomicBool>,
+        entered: Option<tokio::sync::oneshot::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl ModelRunner for Blocked {
+        fn state_layout(&self) -> &StateLayout {
+            self.runner.state_layout()
+        }
+        fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
+            if let Some(entered) = self.entered.take() {
+                entered.send(()).unwrap();
+                self.release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+            if plan.seqs.len() > 1 {
+                self.mixed.store(true, Ordering::Relaxed);
+            }
+            self.runner.execute_step(plan)
+        }
+    }
+    let (entered, running) = tokio::sync::oneshot::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    let mixed = Arc::new(AtomicBool::new(false));
+    let engine = ServingEngine::new(
+        EngineOptions {
+            max_requests,
+            max_output_tokens: None,
+            scheduler_config: scheduler_config(),
+            arena: test_arena(),
+            tokenizer: Arc::new(ByteTokenizer),
+            grammar_factory: None,
+            grammar_masks: None,
+            model_name: MODEL.to_owned(),
+            model_fingerprint: 0,
+        },
+        Box::new(Blocked {
+            runner: MockRunner {
+                fail,
+                ..MockRunner::new(vec![97; 200], Arc::default())
+            },
+            mixed: mixed.clone(),
+            entered: Some(entered),
+            release: resume,
+        }),
+    )
+    .unwrap();
+    GatedEngine {
+        engine,
+        running,
+        release,
+        mixed,
+    }
+}
+
+#[tokio::test]
+async fn worker_failure_accounts_for_active_and_queued_publications_only() {
+    let GatedEngine {
+        engine,
+        running,
+        release,
+        ..
+    } = gated_engine(512, true);
+    let mut streams = vec![engine.generate("active", 1).await.unwrap()];
+    running.await.unwrap();
+    while let Ok(stream) = engine.generate("queued", 1).await {
+        streams.push(stream);
+    }
+    let published = streams.len() as u64;
+    assert!(published > 1);
+    let before = engine.metrics().snapshot();
+    assert_eq!(before.requests_total, published);
+    assert_eq!(before.queue_full, 1);
+    assert_eq!(before.failed_total, 0);
+    release.send(()).unwrap();
+    for mut stream in streams {
+        assert!(matches!(
+            stream.recv().await,
+            Some(ribn_engine::StreamEvent::Failed { .. })
+        ));
+        assert!(stream.recv().await.is_none());
+    }
+    assert!(engine.drain().await.is_err());
+    let after = engine.metrics().snapshot();
+    assert_eq!(
+        (after.requests_total, after.failed_total),
+        (published, published)
+    );
+    assert_eq!((after.completed_total, after.cancelled_total), (0, 0));
+    assert_eq!(after.admission_in_use, 0);
+}
+
+#[tokio::test]
+async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect() {
+    use ribn_engine::StreamEvent;
+    let GatedEngine {
+        engine,
+        running,
+        release,
+        mixed,
+    } = gated_engine(2, false);
+    let state = Arc::new(AppState {
+        message_routes: true,
+        engine,
+        tokenizer: Arc::new(ByteTokenizer),
+        model_name: MODEL.to_owned(),
+        default_max_tokens: 64,
+    });
+    let engine = &state.engine;
+    let app = build_router(state.clone());
+    let slow = engine.generate("unread", 200).await.unwrap();
+    running.await.unwrap();
+    let mut peer = engine.generate("peer", 1).await.unwrap();
+    assert!(engine.generate("overload", 1).await.is_err());
+    for path in ["/healthz", "/readyz", "/metrics"] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()),
+        )
+        .await
+        .expect("probe waited on blocked worker")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    release.send(()).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(matches!(peer.recv().await, Some(StreamEvent::Token { .. })));
+        assert!(matches!(
+            peer.recv().await,
+            Some(StreamEvent::Finished { .. })
+        ));
+        assert!(mixed.load(Ordering::Relaxed));
+        while engine.metrics().snapshot().cancelled_total == 0 {
+            tokio::task::yield_now().await;
+        }
+        // Both responses are retained even though neither needs the runner.
+        assert!(engine.generate("retained", 1).await.is_err());
+        drop(slow);
+        while engine.metrics().snapshot().admission_in_use != 1 {
+            tokio::task::yield_now().await;
+        }
+        let mut next = engine.generate("recovered", 1).await.unwrap();
+        assert!(matches!(next.recv().await, Some(StreamEvent::Token { .. })));
+        assert!(matches!(
+            next.recv().await,
+            Some(StreamEvent::Finished { .. })
+        ));
+        let report = engine.drain().await.unwrap();
+        assert_eq!(report.arena.free_pages, report.arena.total_pages);
+        let snap = engine.metrics().snapshot();
+        assert_eq!(snap.slots_exhausted, 2);
+        assert_eq!(
+            (
+                snap.requests_total,
+                snap.completed_total,
+                snap.cancelled_total,
+                snap.failed_total
+            ),
+            (3, 2, 1, 0)
+        );
+    })
+    .await
+    .expect("worker stalled behind unread stream");
+}
+
+#[tokio::test]
+async fn request_failure_is_counted_once_even_when_the_step_also_finishes() {
+    let (state, _, _) = setup(vec![999], false);
+    let mut stream = state.engine.generate("hi", 1).await.unwrap();
+    assert!(matches!(
+        stream.recv().await,
+        Some(ribn_engine::StreamEvent::Failed { .. })
+    ));
+    assert!(stream.recv().await.is_none());
+    assert!(state.engine.is_ready());
+    let report = state.engine.drain().await.unwrap();
+    assert_eq!(
+        (
+            report.completed_requests,
+            report.cancelled_requests,
+            report.failed_requests
+        ),
+        (0, 0, 1)
+    );
+    let snap = state.engine.metrics().snapshot();
+    assert_eq!((snap.requests_total, snap.failed_total), (1, 1));
+    assert_eq!(snap.admission_in_use, 1);
+}
+
 #[tokio::test]
 async fn failed_execution_closes_readiness_and_admission() {
     let (state, _, _) = setup_with(vec![], false, 1, true);
@@ -586,6 +795,9 @@ async fn health_and_ready_and_metrics() {
     assert_eq!(metrics.status(), StatusCode::OK);
     let text = String::from_utf8(body_bytes(metrics).await).unwrap();
     assert!(text.contains("ribn_requests_total"));
+    for name in ["completed_total", "cancelled_total", "failed_total"] {
+        assert!(text.contains(&format!("ribn_{name} 0\n")));
+    }
     assert!(text.contains("ribn_arena_free_pages"));
     assert!(text.contains("ribn_arena_total_pages"));
     assert!(text.contains("ribn_arena_pending_free_pages"));
@@ -1185,10 +1397,16 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
         .await
         .expect("engine must not stall behind the slow client")
         .expect("drain");
-    assert!(
-        report.cancelled_requests >= 1,
-        "slow client should be cancelled, got {report:?}"
+    assert_eq!(
+        (
+            report.completed_requests,
+            report.cancelled_requests,
+            report.failed_requests
+        ),
+        (0, 1, 0)
     );
+    let snap = state.engine.metrics().snapshot();
+    assert_eq!((snap.requests_total, snap.cancelled_total), (1, 1));
     assert_eq!(report.arena.free_pages, report.arena.total_pages);
     assert_eq!(report.arena.pending_free_pages, 0);
     drop(slow);

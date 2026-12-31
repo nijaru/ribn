@@ -16,8 +16,10 @@ pub struct ServerMetrics {
     pub(super) slots_exhausted: AtomicU64,
     pub(super) queue_full: AtomicU64,
     pub(super) unavailable: AtomicU64,
-    pub requests_total: AtomicU64,
-    pub cancelled_total: AtomicU64,
+    pub(super) requests_total: AtomicU64,
+    pub(super) completed_total: AtomicU64,
+    pub(super) failed_total: AtomicU64,
+    pub(super) cancelled_total: AtomicU64,
     pub active_requests: AtomicU64,
     pub waiting_requests: AtomicU64,
     pub arena_free_pages: AtomicU64,
@@ -42,6 +44,8 @@ pub struct MetricsSnapshot {
     pub queue_full: u64,
     pub unavailable: u64,
     pub requests_total: u64,
+    pub completed_total: u64,
+    pub failed_total: u64,
     pub cancelled_total: u64,
     pub active_requests: u64,
     pub waiting_requests: u64,
@@ -65,6 +69,8 @@ impl ServerMetrics {
             queue_full: AtomicU64::new(0),
             unavailable: AtomicU64::new(0),
             requests_total: AtomicU64::new(0),
+            completed_total: AtomicU64::new(0),
+            failed_total: AtomicU64::new(0),
             cancelled_total: AtomicU64::new(0),
             active_requests: AtomicU64::new(0),
             waiting_requests: AtomicU64::new(0),
@@ -108,6 +114,8 @@ impl ServerMetrics {
             queue_full: self.queue_full.load(Ordering::Relaxed),
             unavailable: self.unavailable.load(Ordering::Relaxed),
             requests_total: self.requests_total.load(Ordering::Relaxed),
+            completed_total: self.completed_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
             cancelled_total: self.cancelled_total.load(Ordering::Relaxed),
             active_requests: self.active_requests.load(Ordering::Relaxed),
             waiting_requests: self.waiting_requests.load(Ordering::Relaxed),
@@ -144,8 +152,20 @@ impl ServerMetrics {
             snap.requests_total as f64,
         );
         metric(
+            "completed_total",
+            "Published requests completed by the execution worker.",
+            "counter",
+            snap.completed_total as f64,
+        );
+        metric(
+            "failed_total",
+            "Published requests failed or lost with the execution worker.",
+            "counter",
+            snap.failed_total as f64,
+        );
+        metric(
             "cancelled_total",
-            "Total cancelled requests.",
+            "Published requests cancelled by the execution worker.",
             "counter",
             snap.cancelled_total as f64,
         );

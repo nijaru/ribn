@@ -16,9 +16,18 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-Advance these tracks in parallel. Replace existing boundaries when they
-prevent a better implementation. Keep the shared Rust owner, numerical
-controls and safe retirement as constraints, not the current step API.
+**Next: qualify the shared worker under pressure.** Extend the host
+saturation test to live streams. Run a slow consumer beside a progressing
+stream, saturate admission, then disconnect and readmit. Require available
+probes, bounded peer latency, reconciled execution outcomes and a fully
+reclaimed arena after drain. Separate preparation, queue, execution and
+delivery time before choosing a scheduling change. Repeat on paged and
+hybrid workloads before generalizing.
+
+Keep competitive workloads running alongside this work. Replace existing
+boundaries when they prevent a better implementation. Keep the shared Rust
+owner, numerical controls and safe retirement as constraints, not the
+current step API.
 
 1. **Improve execution across requests.** Use [host scheduler scaling](../benchmarks/README.md#host-scheduler-scaling)
    to isolate planning and settlement. The [mixed QA screen](../benchmarks/gemma4-cuda-serving.md#mixed-qa-and-physical-execution-2026-12-29)
@@ -47,9 +56,11 @@ controls and safe retirement as constraints, not the current step API.
    [Crossed prefix and suffix controls](../benchmarks/gemma4-cuda-serving.md#prefix-construction-versus-suffix-width-2026-12-31)
    reproduced both repeatable losses at identical reuse depth. Suffix
    width alone flipped both decisions; CPU favored the lower QA score
-   once. Next test whether projection dispatch can stabilize results
-   across widths without losing mixed throughput. Keep both frozen
-   replays, full-distribution CPU checks and paired live QA separate.
+   once. Treat these as qualification cases for changes to batching
+   or projection dispatch. [Fixed algorithms](../benchmarks/gemma4-cuda-serving.md#fixed-cublaslt-algorithms-2026-12-12)
+   already showed that stable rows alone do not ensure CPU accuracy.
+   Keep both frozen replays, full-distribution CPU checks and paired
+   live QA separate.
    Preserve stable sequence ownership across batch reorder, cancellation
    and failed submission. Promote by
    quality-qualified goodput and active-stream tails, not batch size.
@@ -66,10 +77,15 @@ controls and safe retirement as constraints, not the current step API.
    offer, including client refusals, and report the highest sustained
    rate meeting every class's objectives. The [historical comparison](../benchmarks/gemma4-cuda-serving.md#planned-arrivals-2026-12-12)
    missed quality and completion deadlines; it is not a current baseline.
-3. **Operate under pressure.** [Permit occupancy and rejection causes](serving.md)
-   are exposed. Next reconcile terminal outcomes and measure queue, preparation,
-   execution and delivery distributions. Distinguish sampled tokens from
-   visible text. Exercise slow consumers, full command and connection
+3. **Operate under pressure.** [Admission and execution counters](serving.md)
+   distinguish rejections from completed, cancelled and failed publications.
+   [Host contracts](../crates/ribn-server/tests/server_contract.rs) cover
+   a full command queue on owner failure and request-local failure.
+   With a blocked runner, in-process probes remained available at full
+   admission. A peer completed after sharing a step with an unread stream.
+   Dropping the cancelled stream allowed readmission. This does not
+   establish device latency or socket-level recovery.
+   Distinguish sampled tokens from visible text. Exercise full connection
    queues, execution-owner failure and shutdown deadlines. Require probe
    availability, bounded recovery and explicit failure when physical drain
    cannot be proved. Never release state merely because a timer expired.
@@ -86,7 +102,7 @@ controls and safe retirement as constraints, not the current step API.
 
 ### Glimmer qualification controls
 
-1. **Recheck the user-visible bottleneck1. **Recheck the user-visible bottleneck with grouped prefill.**
+1. **Recheck the user-visible bottleneck with grouped prefill.**
    The [integrated decoder](../benchmarks/glimmer-serving.md#integrated-grouped-prefill)
    halved warm raw 1,064+1 and 1,800+1 latency versus split FP16 in
    both orders. The smaller margin was only 5.2 ms. At 2,047+1 the
