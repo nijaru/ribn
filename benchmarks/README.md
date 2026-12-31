@@ -512,6 +512,66 @@ For ordinary text prefill, the first entry's `position_offset` gives the
 reused prefix length. Later offsets include work from earlier steps.
 Group entries by step in plan order to recover peers and input row ranges.
 The trace does not identify the request that built a shared prefix.
+On the first entry, `prepare_us` measures engine submission through request
+preparation. Subtract it from `age_us` to include publication, queueing
+and planning before runner entry. Later entries repeat the preparation
+time; do not sum it.
+
+## Shared streaming pressure
+
+Use [engine_pressure.py](engine_pressure.py) with a fresh dedicated
+loopback server. Build with `cargo build --release --locked -p ribn-cli
+--features cuda,step-trace`. For Gemma use the BF16 checkpoint directory
+and `--max-model-len 1024`; for [packed Qwen4](qwen4-qualification.md#raw-http-completions)
+use shard 1 as the model and add `--ple-shard "$RIBN_PLE_SHARD"` instead
+of the context override.
+
+```sh
+target/release/ribn serve "$MODEL" --max-model-len 1024 --model-name pressure \
+  --max-concurrency 2 --max-requests 2 --bind 127.0.0.1:18080 >run.trace &
+pid=$!
+# Once /readyz returns 200:
+python3 benchmarks/engine_pressure.py run.jsonl
+kill -TERM "$pid"
+wait "$pid" && python3 benchmarks/engine_pressure.py run.jsonl --trace run.trace
+```
+
+Each of ten cycles completes a solo request, stops reading a longer
+stream after first content, then completes a 12-token peer. After its
+first content, read all three probes and require a third request to
+receive a slot-exhaustion 503. Close the paused stream, wait for both
+permits to be free, and repeat the solo request. Require three completions,
+one cancellation, one rejection and no failures per cycle. Require all
+12 peer calls to overlap the paused request, first content within 1 s,
+visible gaps and probes within 250 ms, and permit recovery within 2 s.
+The peer reader also performs the probes, so its gaps include client work.
+The trace is available only after successful drain and arena reclamation.
+
+### RTX 4090 results (2026-12-31)
+
+Run Gemma, Qwen4, Qwen4, Gemma with fresh servers. All 40 cycles passed:
+120 completions, 40 cancellations, 40 admission rejections and no failed
+publications. All 480 peer calls shared execution. Median milliseconds
+across 20 cycles per model, including first requests:
+
+| Model | Solo / peer / retry first content | Peer prepare | Peer wait | Peer runner | Peer residual |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma 4 E4B | 13.18 / 24.73 / 13.14 | 0.19 | 11.24 | 12.83 | 0.49 |
+| Qwen4 UD-IQ4_XS | 11.09 / 20.74 / 11.18 | 0.18 | 4.35 | 15.68 | 0.52 |
+
+The residual is client time to first visible text minus first entry age
+and runner time. It includes HTTP ingress, settlement, delivery and client
+work, not just socket writes. Medians are independent. Solo wait was about
+0.10 ms on both. Gemma's solo runner took 12.55 ms; most added delay was
+before runner entry. Qwen4's took 10.60 ms, so both waiting and mixed
+execution mattered. The arrival trigger favors waiting behind an ongoing
+step; this is not a steady-state latency distribution.
+
+Maximum peer gaps were 15.75 / 8.72 ms (Gemma / Qwen4), maximum probe
+times 0.72 / 0.52 ms and maximum observed permit recovery 15.49 / 5.93 ms
+with 2 ms polling. The paused requests ran only 15–16 steps. These results
+qualify disconnection during shared execution, not a full TCP send buffer,
+connection exhaustion, or sustained overload.
 
 ## Audited endpoint runner
 

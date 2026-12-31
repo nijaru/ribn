@@ -17,6 +17,8 @@ pub struct StepTiming {
     emit: bool,
     /// Submission to runner entry, including preparation and any earlier steps.
     age_us: u128,
+    /// Submission through preparation, before taking the publication lock.
+    prepare_us: u128,
     /// Previous token dispatch to runner entry, absent before first emission.
     since_token_us: Option<u128>,
     /// Shared across all sequences in this invocation; do not sum across them.
@@ -63,7 +65,7 @@ impl StepTrace {
         plan: &ribn_core::StepPlan,
         start: Instant,
         end: Instant,
-        timing: impl Fn(u64) -> (Instant, Option<Instant>),
+        timing: impl Fn(u64) -> (Instant, Instant, Option<Instant>),
     ) {
         if self.truncated && self.calls_truncated {
             return;
@@ -81,7 +83,7 @@ impl StepTrace {
             emitting_rows: 0,
         };
         for seq in &plan.seqs {
-            let (enqueued, last_token) = timing(seq.req_id);
+            let (enqueued, prepared, last_token) = timing(seq.req_id);
             call.rows += seq.token_ids.len();
             call.first_token_pending += usize::from(last_token.is_none());
             call.already_emitting += usize::from(last_token.is_some());
@@ -97,6 +99,7 @@ impl StepTrace {
                 rows: seq.token_ids.len(),
                 emit: seq.emit_token,
                 age_us: start.duration_since(enqueued).as_micros(),
+                prepare_us: prepared.duration_since(enqueued).as_micros(),
                 since_token_us: last_token.map(|last| start.duration_since(last).as_micros()),
                 runner_us,
             });
@@ -114,7 +117,7 @@ impl Worker<'_> {
     pub(super) fn record_step(&mut self, plan: &ribn_core::StepPlan, start: Instant, end: Instant) {
         self.trace.record(plan, start, end, |id| {
             let request = &self.active[&RequestId(id)];
-            (request.enqueued, request.last_token)
+            (request.enqueued, request.prepared, request.last_token)
         });
     }
 }
@@ -152,7 +155,9 @@ mod tests {
     #[test]
     fn calls_cover_mixed_batches_after_sequence_limit() {
         let mut trace = StepTrace::new();
-        let start = Instant::now();
+        let enqueued = Instant::now();
+        let prepared = enqueued + Duration::from_micros(3);
+        let start = enqueued + Duration::from_micros(5);
         let end = start + Duration::from_micros(7);
         let mut plan = StepPlan {
             step_id: 0,
@@ -161,17 +166,19 @@ mod tests {
         plan.seqs[1].position_offset = 144;
         let calls = LIMIT / plan.seqs.len();
         for _ in 0..calls {
-            trace.record(&plan, start, end, |_| (start, None));
+            trace.record(&plan, start, end, |_| (enqueued, prepared, None));
         }
         assert!(!trace.truncated);
         assert_eq!(trace.calls[0].gap_us, None);
         assert_eq!(trace.entries[0].runner_us, 7);
+        assert_eq!(trace.entries[0].age_us, 5);
+        assert_eq!(trace.entries[0].prepare_us, 3);
 
         plan.step_id = 9000;
         plan.seqs = vec![seq(1, 1, true), seq(2, 8, false), seq(3, 4, true)];
         let next = end + Duration::from_micros(23);
         trace.record(&plan, next, next + Duration::from_micros(11), |id| {
-            (start, (id == 1).then_some(end))
+            (start, start, (id == 1).then_some(end))
         });
         assert!(trace.truncated);
         assert_eq!(trace.entries.len(), LIMIT);
@@ -195,11 +202,11 @@ mod tests {
             seqs: vec![seq(1, 1, true)],
         };
         for _ in 0..CALL_LIMIT {
-            trace.record(&plan, now, now, |_| (now, None));
+            trace.record(&plan, now, now, |_| (now, now, None));
         }
         assert!(!trace.truncated);
         assert!(!trace.calls_truncated);
-        trace.record(&plan, now, now, |_| (now, None));
+        trace.record(&plan, now, now, |_| (now, now, None));
         assert!(trace.calls_truncated);
         assert_eq!(trace.entries.len(), CALL_LIMIT + 1);
         assert_eq!(trace.calls.len(), CALL_LIMIT);

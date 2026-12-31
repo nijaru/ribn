@@ -170,6 +170,8 @@ struct SubmitMsg {
     grammar: Option<RequestGrammar>,
     stop: Option<StopMatcher>,
     enqueued: Instant,
+    #[cfg(feature = "step-trace")]
+    prepared: Instant,
 }
 
 enum EngineCommand {
@@ -273,6 +275,8 @@ struct ActiveRequest {
     stop: Option<StopMatcher>,
     decoder: Utf8StreamDecoder,
     enqueued: Instant,
+    #[cfg(feature = "step-trace")]
+    prepared: Instant,
     last_token: Option<Instant>,
     generated: usize,
 }
@@ -673,6 +677,8 @@ impl ServingEngine {
             grammar,
             stop,
             enqueued,
+            #[cfg(feature = "step-trace")]
+            prepared: Instant::now(),
         });
         self.publish(msg)?;
         Ok(RequestStream {
@@ -795,6 +801,8 @@ impl<'a> Worker<'a> {
                     grammar,
                     stop,
                     enqueued,
+                    #[cfg(feature = "step-trace")]
+                    prepared,
                 } = *msg;
                 if delivery.tx.is_closed() {
                     delivery.terminal(StreamEvent::Finished {
@@ -819,6 +827,8 @@ impl<'a> Worker<'a> {
                         stop,
                         decoder: Utf8StreamDecoder::new(),
                         enqueued,
+                        #[cfg(feature = "step-trace")]
+                        prepared,
                         last_token: None,
                         generated: 0,
                     },

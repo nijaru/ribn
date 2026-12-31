@@ -16,13 +16,15 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify the shared worker under pressure.** Extend the host
-saturation test to live streams. Run a slow consumer beside a progressing
-stream, saturate admission, then disconnect and readmit. Require available
-probes, bounded peer latency, reconciled execution outcomes and a fully
-reclaimed arena after drain. Separate preparation, queue, execution and
-delivery time before choosing a scheduling change. Repeat on paged and
-hybrid workloads before generalizing.
+**Next: distinguish worker pressure from transport pressure.** The
+[streaming gate](../benchmarks/README.md#shared-streaming-pressure)
+passed 40 disconnect and readmission cycles on paged Gemma and hybrid
+Qwen4. Pausing the reader did not prove socket backpressure. Force a
+blocked write and separately exhaust connections. Check probe availability,
+peer progress, deadline enforcement, permit recovery and physical drain.
+Vary arrival phase before changing scheduling: on first-content-triggered
+arrivals Gemma waited mainly before runner entry, while Qwen4 also spent
+more time executing the mixed call.
 
 Keep competitive workloads running alongside this work. Replace existing
 boundaries when they prevent a better implementation. Keep the shared Rust
@@ -83,8 +85,8 @@ current step API.
    a full command queue on owner failure and request-local failure.
    With a blocked runner, in-process probes remained available at full
    admission. A peer completed after sharing a step with an unread stream.
-   Dropping the cancelled stream allowed readmission. This does not
-   establish device latency or socket-level recovery.
+   Dropping the cancelled stream allowed readmission. Live CUDA tests
+   also reconciled all publications and reclaimed both arenas on drain.
    Distinguish sampled tokens from visible text. Exercise full connection
    queues, execution-owner failure and shutdown deadlines. Require probe
    availability, bounded recovery and explicit failure when physical drain
