@@ -16,12 +16,18 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify lane turnover during continuation.** Cancel a queued
-or partially executed lookup while its peer keeps decoding, then admit
-a replacement. Check the survivor's full output and gaps, the replacement's
-history against cold controls, and the transition from cancellation to
-physical retirement. Cover paged reuse and dense hybrid state. Distinguish
-reusable progress from an in-flight suffix before extending settlement.
+**Next: test partial settlement at the shared execution boundary.**
+Use a deterministic host runner to separate evaluated inputs, accepted
+progress and reusable blocks. Exercise rejected suffixes across block
+boundaries, cancellation and a surviving peer. Require cold-equivalent
+continuation and no publication of rejected state before considering
+a device path. Keep speculative serving disabled.
+
+[Lane turnover](../benchmarks/README.md#lane-turnover-during-continuation)
+preserved all 40 survivors and matched 40 cold replacement answers.
+After interruption Gemma restored 992 of 1,006 settled inputs; paired
+Qwen4 reused none. Permit recovery preceded the scheduler gauge refresh
+in all paired cycles. Only the final drain certified full reclamation.
 
 [Continuation alongside active decode](../benchmarks/README.md#continuation-alongside-active-decode)
 met both deadlines on Gemma with two lanes, not one. Packed Qwen4 paired

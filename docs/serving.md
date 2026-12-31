@@ -236,7 +236,11 @@ These are text subsets, not full vendor API implementations:
   and Prometheus metrics. Readiness is not a free-slot count.
   Compare `ribn_admission_in_use` with `ribn_admission_limit` for actual
   request permit occupancy. Preparation and retained responses can hold
-  all permits while scheduler gauges are zero. The counters
+  all permits while scheduler gauges are zero. Conversely, the worker
+  refreshes scheduler and arena gauges after a step. During
+  [lane turnover](../benchmarks/README.md#lane-turnover-during-continuation)
+  a permit can return before those gauges refresh. A scrape is not an
+  atomic snapshot or a retirement receipt. The counters
   `ribn_admission_slots_exhausted_total`, `ribn_admission_queue_full_total`
   and `ribn_admission_unavailable_total` separate permit pressure, a full
   execution command queue and drain or worker closure. They exclude invalid

@@ -41,7 +41,7 @@ def prompts(case):
     yield "peer", source(revision + 500, 2, size=8), "East"
 
 
-def chat(port, qwen, prompt, published=None):
+def lookup_body(qwen, prompt):
     body = {
         "model": "pressure",
         "messages": [{"role": "user", "content": prompt}],
@@ -52,6 +52,11 @@ def chat(port, qwen, prompt, published=None):
     }
     if qwen:
         body["reasoning_effort"] = "off"
+    return body
+
+
+def chat(port, qwen, prompt, published=None):
+    body = lookup_body(qwen, prompt)
     rid = usage = finish = None
     text = ""
     start = monotonic_ns()

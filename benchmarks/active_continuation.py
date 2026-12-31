@@ -121,55 +121,61 @@ def overlap(decode, lookup, paired):
     return len(shared), wait / 1000
 
 
-def audit(data, trace, server, mode):
-    gemma = mode.startswith("gem")
-    paired = mode in ("gem2", "qwen2")
-    pages = (1792 if gemma else 1330) * (1 + paired)
-    checkpoint = {"768": 74022912, "1024": 76644352}.get(mode, 0)
-    length = 1101 if gemma else 1115
-    prompt = 39 if gemma else 38
-    entries = index_trace(trace)
-    total = reused = count = decoded = 0
-    seen = set()
+class RunAudit:
+    """Reconcile every traced input with settled counters and final reclamation."""
 
-    def check(state):
+    def __init__(self, data, trace, mode):
+        self.gemma = mode.startswith("gem")
+        self.paired = mode in ("gem2", "qwen2")
+        self.pages = (1792 if self.gemma else 1330) * (1 + self.paired)
+        self.checkpoint = {"768": 74022912, "1024": 76644352}.get(mode, 0)
+        self.length = 1101 if self.gemma else 1115
+        self.prompt = 39 if self.gemma else 38
+        self.entries = index_trace(trace)
+        self.total = self.reused = self.count = self.decoded = self.cancelled = 0
+        self.seen = set()
+        self.check(data["initial"])
+        self.verify(data["warm"], self.prompt, TOKENS, 0)
+
+    def check(self, state):
         require(
-            state["arena_total_pages"] == pages
+            state["arena_total_pages"] == self.pages
             and state["arena_page_bytes"] == 65536
-            and state["checkpoint_capacity_bytes"] == checkpoint,
+            and state["checkpoint_capacity_bytes"] == self.checkpoint,
             state,
         )
         require(
-            state["completed_total"] == count
+            state["completed_total"] == self.count
             and not state["failed_total"]
-            and not state["cancelled_total"],
+            and state["cancelled_total"] == self.cancelled,
             state,
         )
         require(
-            state["prefill_tokens_total"] == total - reused
-            and state["reused_prompt_tokens_total"] == reused
-            and state["decode_tokens_total"] == decoded,
+            state["prefill_tokens_total"] == self.total - self.reused
+            and state["reused_prompt_tokens_total"] == self.reused
+            and state["decode_tokens_total"] == self.decoded,
             state,
         )
 
-    def verify(row, size, tokens, depth):
-        nonlocal total, reused, count, decoded
+    def verify(self, row, size, tokens, depth):
         rid = row["id"]
-        require(rid in entries and rid not in seen, rid)
-        seen.add(rid)
-        steps = entries[rid]
+        require(rid in self.entries and rid not in self.seen, rid)
+        self.seen.add(rid)
+        steps = self.entries[rid]
         if depth is None:
             depth = steps[0]["position_offset"]
-            require(depth in ((0, 32) if gemma else (0,)), depth)
+            require(depth in ((0, 32) if self.gemma else (0,)), depth)
         dispatch(steps, size, tokens, depth)
         if tokens == 1:
             finish, usage = row["finish"], row["usage"]
             require(row["start"] < row["headers"] <= row["end"], row)
-            if checkpoint:
+            if self.checkpoint:
                 require(usage["prompt_tokens_details"]["cached_tokens"] == depth, usage)
         else:
             text, finish, usage = row["output"]
-            require(text == (GEMMA_TEXT if gemma else QWEN_TEXT), "active text changed")
+            require(
+                text == (GEMMA_TEXT if self.gemma else QWEN_TEXT), "active text changed"
+            )
             require(
                 0 < row["first_ms"] < row["done_ms"]
                 and 0 < row["gap_ms"] < row["done_ms"],
@@ -182,26 +188,40 @@ def audit(data, trace, server, mode):
             and usage["total_tokens"] == size + tokens,
             usage,
         )
-        total += size
-        reused += depth
-        count += 1
-        decoded += tokens - 1
+        self.total += size
+        self.reused += depth
+        self.count += 1
+        self.decoded += tokens - 1
         return steps
 
-    check(data["initial"])
-    verify(data["warm"], prompt, TOKENS, 0)
+    def drain(self, server):
+        require(self.seen == set(self.entries), "unexpected requests")
+        require(
+            re.search(
+                rf"drained completed={self.count} cancelled={self.cancelled} failed=0 free_pages={self.pages}/{self.pages}$",
+                server,
+                re.MULTILINE,
+            ),
+            "missing clean drain",
+        )
+
+
+def audit(data, trace, server, mode):
+    run = RunAudit(data, trace, mode)
     results = []
     for row, case in zip(data["rows"], plan(data["reverse"]), strict=True):
         require(row["case"] == case, case)
         prime, a, b = row["prime"], row["active"], row["lookup"]
         _, target, _ = prompts(case)
         require(prime["text"] == "East" and b["text"] == target[2], row)
-        verify(prime, length, 1, 0)
-        decode = verify(a, prompt, TOKENS, None)
-        depth = expected_reuse(case, "paged" if gemma else "off" if paired else mode)
-        lookup = verify(b, length, 1, depth)
-        check(row["state"])
-        shared, wait = overlap(decode, lookup, paired)
+        run.verify(prime, run.length, 1, 0)
+        decode = run.verify(a, run.prompt, TOKENS, None)
+        depth = expected_reuse(
+            case, "paged" if run.gemma else "off" if run.paired else mode
+        )
+        lookup = run.verify(b, run.length, 1, depth)
+        run.check(row["state"])
+        shared, wait = overlap(decode, lookup, run.paired)
         start = (a["start"] - row["origin"]) / 1e6
         lag = (b["start"] - row["origin"]) / 1e6 - case["offset"]
         require(0 <= start < 10 and 0 <= lag < 10, (start, lag))
@@ -226,20 +246,12 @@ def audit(data, trace, server, mode):
                 "active_pass": first <= 100 and a["gap_ms"] <= 100 and done <= 1000,
             }
         )
-    require(seen == set(entries), "unexpected requests")
-    require(
-        re.search(
-            rf"drained completed={count} cancelled=0 failed=0 free_pages={pages}/{pages}$",
-            server,
-            re.MULTILINE,
-        ),
-        "missing clean drain",
-    )
+    run.drain(server)
     return {
         "mode": mode,
         "active_text": data["warm"]["output"][0],
-        "arena_bytes": pages * 65536,
-        "checkpoint_bytes": checkpoint,
+        "arena_bytes": run.pages * 65536,
+        "checkpoint_bytes": run.checkpoint,
         "results": results,
         "medians": {
             k: median(r[k] for r in results)

@@ -1014,6 +1014,59 @@ in both builds. Qwen4 requested 220,339,716 decoder workspace bytes and
 2,105,344 pinned bytes in all three modes. These are component payloads,
 not allocator peaks. Keep single-lane checkpoint sharing opt-in.
 
+### Lane turnover during continuation
+
+Use the five [active decode modes](#continuation-alongside-active-decode)
+on separate fresh servers, but with **two admission permits**. Keep
+the same trace and stderr naming convention.
+
+```sh
+python3 benchmarks/continuation_turnover.py "$stem.json" --mode "$mode"
+# SIGTERM and wait for successful drain before auditing.
+python3 benchmarks/continuation_turnover.py "$stem.json" --audit
+```
+
+Record eight cold region lookups with distinct revisions. For each
+revision prime the original table, start the 64-token completion and
+wait for four settled decode inputs. Submit a lookup with entry 44
+edited. Close the stream while queued (one lane) or after observing
+one settled prefill chunk (two lanes). Require full admission before
+close. As soon as a permit returns, submit the cold case again: repeat
+the interrupted edit, change entry 76, return to the original table
+or change entry 92. Repeat each case twice. Require the replacement to
+arrive during visible generation and match the cold answer and usage
+counts. Check every surviving completion against the frozen text.
+
+No token carries the interrupted ID. Require adjacent IDs and reconcile
+trace rows with settled input totals and publication outcomes. Queued
+cancellations must have no runner entry. For paired execution require
+two non-emitting chunks shared with the survivor, including one beyond
+the observed trigger. Reject runs that miss this window. The client
+clock does not establish when the worker observed the close.
+
+RTX 4090, 2026-12-31: 165 completed, 40 cancelled, no failures, five
+full drains. All 40 replacements matched and all 40 survivors met the
+[active limits](#continuation-alongside-active-decode). Medians in ms,
+eight cycles per mode. Resubmit measures close to replacement submission
+including polling, not device retirement. Lookup measures submission to
+`[DONE]`; gap is the survivor's largest visible gap.
+
+| Mode | Resubmit | Lookup | Gap | Survivor done | Lookup ≤200 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma one lane | 12.2 | 688.8 | 12.1 | 767.6 | 0/8 |
+| Gemma two lanes | 22.5 | 28.1 | 22.3 | 792.4 | 8/8 |
+| Qwen4 768 | 4.8 | 356.5 | 5.0 | 333.0 | 0/8 |
+| Qwen4 1024 | 4.8 | 406.6 | 5.1 | 332.5 | 0/8 |
+| Qwen4 two lanes | 54.3 | 262.3 | 55.6 | 666.7 | 0/8 |
+
+Paired Gemma matched 496 tokens then evaluated two 255-row chunks.
+Repeating that edit restored 992 tokens, not the full 1,006 settled
+inputs: only complete 16-token blocks were eligible. Paired Qwen4
+evaluated 512 tokens and reused none. The single-lane checkpoints
+survived queued cancellation. In all 16 paired cycles the first
+one-permit sample still reported two active requests. Scheduler gauges
+can lag admission; verify reclamation separately at drain.
+
 ### Continuation alongside active decode
 
 Use [active_continuation.py](active_continuation.py) with the same
