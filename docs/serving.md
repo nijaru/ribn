@@ -274,3 +274,28 @@ The worker cancels abandoned streams and consumers that fill the token queue.
 SIGINT or SIGTERM stops acceptance, gives connections up to one second to
 finish within their original deadlines, then drops remaining peers and drains
 the worker. This grace period does not bound a synchronous device call.
+
+## Live preparation and wait latency
+
+`/metrics` exposes two cumulative Prometheus histograms in seconds without
+`step-trace`. `ribn_preparation_seconds` covers engine submission through
+preparation. `ribn_first_runner_wait_seconds` covers the interval from
+there to the first runner call, including publication, queueing, planning
+and grammar masks. For example, estimate p95 wait over five minutes:
+
+```promql
+histogram_quantile(0.95, rate(ribn_first_runner_wait_seconds_bucket[5m]))
+```
+
+Both histograms sample a request once when it first enters execution,
+even if the first slice emits nothing or the call fails. They exclude
+rejections and requests lost or cancelled before entry. Later cancellation
+does not remove a sample. A stalled queue can therefore show **no new
+samples**: also check `ribn_waiting_requests`, permit use and rejection
+rates. These distributions do not measure time to visible text; do not
+add their percentiles.
+
+Embedded callers get `preparation` and `first_runner_wait` in the metrics
+snapshot. Pair `LatencyHistogram::UPPER_US` with `cumulative` for inclusive
+bounds in microseconds. `count` includes values above 30 s and `sum_us`
+includes all observations. Only fixed bucket counts and sums are retained.

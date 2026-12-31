@@ -2,6 +2,7 @@ import unittest
 
 from engine_recovery import (
     PROBES,
+    check_entry_histograms,
     check_probes,
     check_recovery,
     check_saturation,
@@ -32,6 +33,28 @@ def fixture():
 
 
 class EngineRecovery(unittest.TestCase):
+    def test_entry_histograms_use_only_first_call_and_subtract_preparation(self):
+        entries = {
+            1: [{"age_us": 250, "prepare_us": 50}, {"age_us": 300, "prepare_us": 50}]
+        }
+        metrics = {}
+        for name, total, below in [
+            ("preparation_seconds", 50, 1),
+            ("first_runner_wait_seconds", 200, 0),
+        ]:
+            metrics.update(
+                {
+                    name + "_count": 1,
+                    name + "_sum": total / 1e6,
+                    name + '_bucket{le="0.00005"}': below,
+                    name + '_bucket{le="+Inf"}': 1,
+                }
+            )
+        check_entry_histograms(metrics, entries)
+        for key, value in metrics.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                check_entry_histograms({**metrics, key: value + 1}, entries)
+
     def test_permutations_preserve_population_and_slot_clocks(self):
         base = schedule()
         for seed in (None, 0, 471):

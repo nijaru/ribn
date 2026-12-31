@@ -791,6 +791,38 @@ baseline and recovery offers completed at 60 tokens/s. This qualifies
 recovery after the one-second transition for four permits, not immediate
 recovery, larger queues or heterogeneous production traffic.
 
+### Live entry histogram checks
+
+On servers with [live latency histograms](../docs/serving.md#live-preparation-and-wait-latency),
+the recovery trace audit compares the last live scrape with the first
+entry of each traced request. Reconstruct preparation from `prepare_us`
+and wait from `age_us - prepare_us`. Check every cumulative bucket, count
+and sum, not just a quantile. These runs have no failed or cancelled
+publications. A failed runner call need not be in the successful-call
+trace even though it contributes a live sample.
+
+For an overhead control build with `--features cuda` instead of
+`cuda,step-trace`. Use the same recovery capture and successful shutdown,
+then run `python3 benchmarks/engine_recovery.py "$run.json" --client-only`.
+This checks client clocks, stream outcomes and live counters, not internal
+phase times, trace coverage or physical reclamation by itself.
+
+RTX 4090, 2026-12-31. Against stock `5c60a462`, use the four-permit
+single-prompt gate above. In trace builds run Gemma and Qwen4 stock,
+then Qwen4 and Gemma instrumented. All 42 cumulative buckets (including
+overflow), counts and sums matched for 173 Gemma and 213 Qwen4 entries.
+In ordinary CUDA builds run Gemma stock then instrumented and Qwen4
+in reverse. Overload window, stock / instrumented, client p95 in ms:
+
+| Model | Tokens/s | First content | Done | Worst visible gap |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma BF16 | 165 / 165 | 156.23 / 155.94 | 287.79 / 287.63 | 14.58 / 19.08 |
+| Qwen4 UD-IQ4_XS | 226.5 / 226.5 | 120.56 / 120.83 | 210.01 / 210.46 | 16.43 / 16.58 |
+
+Worst gaps cover the entire run. All eight servers drained successfully.
+One pair per configuration does not bound overhead under heavy scraping
+or establish the cause of an individual gap.
+
 ### Admission headroom at fixed execution width
 
 Repeat the [recovery gate](#sustained-overload-and-recovery) with two

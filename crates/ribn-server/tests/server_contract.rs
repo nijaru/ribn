@@ -414,6 +414,8 @@ async fn settled_inputs_distinguish_prompt_chunks_prefix_hits_and_decode() {
         assert_eq!(snap.prefill_tokens_total, prefill);
         assert_eq!(snap.reused_prompt_tokens_total, reused);
         assert_eq!(snap.decode_tokens_total, decode);
+        assert_eq!(snap.preparation.count, snap.completed_total);
+        assert_eq!(snap.first_runner_wait.count, snap.completed_total);
     }
     let text = engine.metrics().render_prometheus();
     assert!(text.contains("ribn_prefill_tokens_total 1280\n"));
@@ -564,6 +566,30 @@ fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
 }
 
 #[tokio::test]
+async fn cancelled_while_queued_never_samples_runner_entry() {
+    let GatedEngine {
+        engine,
+        running,
+        release,
+        ..
+    } = gated_engine(2, false);
+    let mut active = engine.generate("active", 1).await.unwrap();
+    running.await.unwrap();
+    drop(engine.generate("cancel", 1).await.unwrap());
+    release.send(()).unwrap();
+    while active.recv().await.is_some() {}
+    let report = engine.drain().await.unwrap();
+    assert_eq!(
+        (report.completed_requests, report.cancelled_requests),
+        (1, 1)
+    );
+    let snap = engine.metrics().snapshot();
+    assert_eq!(snap.requests_total, 2);
+    assert_eq!(snap.preparation.count, 1);
+    assert_eq!(snap.first_runner_wait.count, 1);
+}
+
+#[tokio::test]
 async fn worker_failure_accounts_for_active_and_queued_publications_only() {
     let GatedEngine {
         engine,
@@ -582,6 +608,9 @@ async fn worker_failure_accounts_for_active_and_queued_publications_only() {
     assert_eq!(before.requests_total, published);
     assert_eq!(before.queue_full, 1);
     assert_eq!(before.failed_total, 0);
+    // The first call is still blocked, and queued work has not entered.
+    assert_eq!(before.preparation.count, 1);
+    assert_eq!(before.first_runner_wait.count, 1);
     release.send(()).unwrap();
     for mut stream in streams {
         assert!(matches!(
@@ -597,6 +626,8 @@ async fn worker_failure_accounts_for_active_and_queued_publications_only() {
         (published, published)
     );
     assert_eq!((after.completed_total, after.cancelled_total), (0, 0));
+    assert_eq!(after.preparation, before.preparation);
+    assert_eq!(after.first_runner_wait, before.first_runner_wait);
     assert_eq!(after.admission_in_use, 0);
 }
 
@@ -632,6 +663,11 @@ async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect()
         .expect("probe waited on blocked worker")
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        if path == "/metrics" {
+            let text = String::from_utf8(body_bytes(response).await).unwrap();
+            assert!(text.contains("ribn_preparation_seconds_count 1\n"));
+            assert!(text.contains("ribn_first_runner_wait_seconds_count 1\n"));
+        }
     }
     release.send(()).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -660,6 +696,7 @@ async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect()
         assert_eq!(report.arena.free_pages, report.arena.total_pages);
         let snap = engine.metrics().snapshot();
         assert_eq!(snap.slots_exhausted, 2);
+        assert_eq!(snap.first_runner_wait.count, 3);
         assert_eq!(
             (
                 snap.requests_total,
@@ -1407,6 +1444,7 @@ async fn slow_client_is_cancelled_without_stalling_engine() {
     );
     let snap = state.engine.metrics().snapshot();
     assert_eq!((snap.requests_total, snap.cancelled_total), (1, 1));
+    assert_eq!(snap.first_runner_wait.count, 1);
     assert_eq!(report.arena.free_pages, report.arena.total_pages);
     assert_eq!(report.arena.pending_free_pages, 0);
     drop(slow);

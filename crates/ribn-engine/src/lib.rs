@@ -50,7 +50,7 @@ const REQUEST_CHANNEL_CAPACITY: usize = 64;
 const COMMAND_CHANNEL_CAPACITY: usize = 256;
 
 mod metrics;
-pub use metrics::{MetricsSnapshot, ServerMetrics};
+pub use metrics::{LatencyHistogram, MetricsSnapshot, ServerMetrics};
 
 /// Engine admission request handed to [`ServingEngine::submit`].
 #[derive(Clone, Debug)]
@@ -170,7 +170,6 @@ struct SubmitMsg {
     grammar: Option<RequestGrammar>,
     stop: Option<StopMatcher>,
     enqueued: Instant,
-    #[cfg(feature = "step-trace")]
     prepared: Instant,
 }
 
@@ -275,8 +274,8 @@ struct ActiveRequest {
     stop: Option<StopMatcher>,
     decoder: Utf8StreamDecoder,
     enqueued: Instant,
-    #[cfg(feature = "step-trace")]
     prepared: Instant,
+    entered: bool,
     last_token: Option<Instant>,
     generated: usize,
 }
@@ -677,7 +676,6 @@ impl ServingEngine {
             grammar,
             stop,
             enqueued,
-            #[cfg(feature = "step-trace")]
             prepared: Instant::now(),
         });
         self.publish(msg)?;
@@ -801,7 +799,6 @@ impl<'a> Worker<'a> {
                     grammar,
                     stop,
                     enqueued,
-                    #[cfg(feature = "step-trace")]
                     prepared,
                 } = *msg;
                 if delivery.tx.is_closed() {
@@ -827,8 +824,8 @@ impl<'a> Worker<'a> {
                         stop,
                         decoder: Utf8StreamDecoder::new(),
                         enqueued,
-                        #[cfg(feature = "step-trace")]
                         prepared,
+                        entered: false,
                         last_token: None,
                         generated: 0,
                     },
@@ -939,8 +936,19 @@ impl<'a> Worker<'a> {
             .into()
         };
 
-        #[cfg(feature = "step-trace")]
         let start = Instant::now();
+        for seq in &exec_plan.seqs {
+            let request = self
+                .active
+                .get_mut(&RequestId(seq.req_id))
+                .expect("active runner request");
+            // A first chunk need not emit, and a prefix hit need not start at zero.
+            if !request.entered {
+                request.entered = true;
+                self.metrics
+                    .observe_entry(request.enqueued, request.prepared, start);
+            }
+        }
         let output = self.runner.execute_step(&exec_plan)?;
         #[cfg(feature = "step-trace")]
         self.record_step(&exec_plan, start, Instant::now());

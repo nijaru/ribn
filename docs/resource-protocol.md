@@ -21,6 +21,16 @@ worker completion. Count a rejection once at the failed reservation or
 publication boundary. Invalid input and HTTP transport limits are not
 engine admission rejections. Readiness does not imply available permits.
 
+Observe preparation and post-preparation wait together, once per request
+at the first runner call that includes it, after pre-step cancellation.
+Include non-emitting prompt chunks and prefix restores. Rejections and
+requests cancelled or lost before entry contribute neither sample.
+Cancellation or failure after entry does not retract them. Preparation
+ends before publication; wait includes publication, queueing, scheduling
+and mask preparation. Neither interval measures delivery or GPU time.
+Use fixed buckets without request labels. A scrape copies both distributions
+together; it need not be simultaneous with other counters.
+
 Each published request owns one execution outcome until completion,
 cancellation or failure. An unpublished request owns none. Losing the
 worker fails unresolved publications, including commands not yet received.

@@ -125,6 +125,9 @@ def summarize_phases(rows, timing, rejected, offsets, mixed=False):
         if r["outcome"] == "complete"
     ]
     phases = {}
+    timing_fields = (
+        ("prepare_ms", "wait_ms", "runner_ms", "outside_ms") if timing else ()
+    )
     start = 0
     for name, seconds, _ in PHASES:
         end = start + seconds * 10**9
@@ -141,10 +144,7 @@ def summarize_phases(rows, timing, rejected, offsets, mixed=False):
             "tokens_s": sum(n for t, n in receipts if start <= t < end) / seconds,
             "first_ms": p95([r["first_content_ns"] / 1e6 for r in done]),
             "done_ms": p95([r["done_receipt_ns"] / 1e6 for r in done]),
-            **{
-                k: p95([timing[r["id"]][k] for r in done])
-                for k in ("prepare_ms", "wait_ms", "runner_ms", "outside_ms")
-            },
+            **{k: p95([timing[r["id"]][k] for r in done]) for k in timing_fields},
         }
         start = end
     return phases
@@ -195,18 +195,55 @@ def score_mixed(rows, offsets):
     }
 
 
+def check_entry_histograms(metrics, entries):
+    """Compare the final live scrape with one sample per first trace entry."""
+    first = [steps[0] for steps in entries.values()]
+    expected = {
+        "preparation_seconds": [e["prepare_us"] for e in first],
+        "first_runner_wait_seconds": [e["age_us"] - e["prepare_us"] for e in first],
+    }
+    bounds = None
+    for name, values in expected.items():
+        prefix = name + '_bucket{le="'
+        buckets = {
+            key.removeprefix(prefix).removesuffix('"}'): count
+            for key, count in metrics.items()
+            if key.startswith(prefix)
+        }
+        require(
+            metrics[name + "_count"] == buckets.pop("+Inf") == len(values),
+            "entry count differs",
+        )
+        require(round(metrics[name + "_sum"] * 1e6) == sum(values), "entry sum differs")
+        require(
+            buckets and (bounds is None or buckets.keys() == bounds),
+            "entry bounds differ",
+        )
+        bounds = buckets.keys()
+        for bound, count in buckets.items():
+            limit = round(float(bound) * 1e6)
+            require(
+                count == sum(v <= limit for v in values),
+                f"{name} bucket {bound} differs",
+            )
+
+
 def audit(data, trace, offsets, permits=4, mixed=False):
     ledger = data["ledger"]
     require(
         ledger["max_inflight"] == CLIENTS and ledger["max_queued"] == 0,
         "wrong client bounds",
     )
-    require(not trace["truncated"] and not trace["calls_truncated"], "truncated trace")
     entries = {}
-    for e in trace["entries"]:
-        entries.setdefault(e["request"], []).append(e)
+    if trace is not None:
+        require(
+            not trace["truncated"] and not trace["calls_truncated"], "truncated trace"
+        )
+        for e in trace["entries"]:
+            entries.setdefault(e["request"], []).append(e)
     seen = set()
     timing = {}
+    gaps = []
     rejected = {}
     signatures = set()
 
@@ -234,8 +271,12 @@ def audit(data, trace, offsets, permits=4, mixed=False):
         first = json.loads(raw["responses"][0]["packets"][0]["value"])
         require(first["choices"][0]["text"], "first token not visible")
         rid = int(first["id"].removeprefix("cmpl-"))
-        require(rid not in seen and rid in entries, "duplicate or unmatched request")
+        require(rid not in seen, "duplicate request")
         seen.add(rid)
+        gaps.extend(reply["inter_content_ns"])
+        if trace is None:
+            return reply["clock_ns"]
+        require(rid in entries, "unmatched request")
         steps = entries[rid]
         require(len(steps) == cap and all(e["emit"] for e in steps), "incomplete steps")
         if mixed:
@@ -251,14 +292,24 @@ def audit(data, trace, offsets, permits=4, mixed=False):
             "wait_ms": wait / 1000,
             "runner_ms": e["runner_us"] / 1000,
             "outside_ms": outside / 1000,
-            "gap_ms": max(reply["inter_content_ns"]) / 1e6,
         }
         return reply["clock_ns"]
 
     report = verify(
         ledger, offsets, parse, {"first_content": 1000, "last_content": 2000}
     )
-    require(seen == entries.keys(), "incomplete trace coverage")
+    if trace is not None:
+        require(seen == entries.keys(), "incomplete trace coverage")
+    if any(
+        k.startswith(("preparation_seconds_", "first_runner_wait_seconds_"))
+        for k in data["metrics"]
+    ):
+        for name in ("preparation_seconds", "first_runner_wait_seconds"):
+            require(
+                data["metrics"][name + "_count"] == len(seen), "entry count differs"
+            )
+        if trace is not None:
+            check_entry_histograms(data["metrics"], entries)
     require(
         all(
             row["within_limits"]
@@ -293,7 +344,7 @@ def audit(data, trace, offsets, permits=4, mixed=False):
     if mixed:
         summary.update(score_mixed(report["rows"], offsets))
     summary["dispatch_max_ms"] = max(r["dispatch_lag_ns"] for r in report["rows"]) / 1e6
-    summary["gap_max_ms"] = max(t["gap_ms"] for t in timing.values())
+    summary["gap_max_ms"] = max(gaps) / 1e6
     summary["reject_max_ms"] = max(rejected.values(), default=0)
     check_recovery(summary, mixed)
     return summary
@@ -342,7 +393,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
     parser.add_argument("--port", type=int, default=18080)
-    parser.add_argument("--trace", type=Path)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--trace", type=Path)
+    mode.add_argument(
+        "--client-only",
+        action="store_true",
+        help="audit recorded client clocks and counters without a runner trace",
+    )
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--permits", type=int, choices=(2, 4, 8), default=4)
     parser.add_argument(
@@ -357,12 +414,12 @@ def main():
     if not args.mixed and (args.swap or args.jitter_seed is not None):
         parser.error("arrival variants require --mixed")
     offsets = schedule(args.swap, args.jitter_seed)
-    if args.trace:
+    if args.trace or args.client_only:
         print(
             json.dumps(
                 audit(
                     json.loads(args.results.read_text()),
-                    json.loads(args.trace.read_text()),
+                    json.loads(args.trace.read_text()) if args.trace else None,
                     offsets,
                     args.permits,
                     args.mixed,

@@ -16,20 +16,20 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: expose admission pressure during serving.** The
-[mixed admission sweep](../benchmarks/README.md#admission-headroom-at-fixed-execution-width)
-found long waits before runner entry with spare queue capacity beyond
-two execution lanes. [Varying order and timing](../benchmarks/README.md#class-order-and-arrival-timing)
+**Next: qualify shutdown under load.** Trigger shutdown during preparation,
+queued work, an executing step and stalled delivery. Require prompt admission
+closure, bounded HTTP abandonment, reconciled published outcomes and a
+successful physical drain or explicit failure. Distinguish the transport
+grace period from device retirement. Check both paged and hybrid workloads.
+
+[Live entry histograms](../benchmarks/README.md#live-entry-histogram-checks)
+matched 386 first entries under overload; they do not measure requests
+that never reach the runner. Keep rejection counts and client deadlines
+separate. The [mixed admission sweep](../benchmarks/README.md#admission-headroom-at-fixed-execution-width)
+found long waits before runner entry. [Varying order and timing](../benchmarks/README.md#class-order-and-arrival-timing)
 cut Qwen4's longest short-request rejection streak from 142 to 10 in
 the swapped two-permit case. Neither the skew nor aggregate throughput
 alone justifies a class-specific policy or a new permit default.
-
-Make pre-runner latency tails observable without collecting a step trace
-or stopping the server. Distinguish preparation from post-preparation wait
-through first runner entry. Use bounded, low-cardinality metrics and
-specify the population for rejections, cancellations and failed work.
-Verify against traces under overload and check serving overhead on both
-architectures. Keep client-visible deadlines and rejection counts separate.
 
 Keep stock scheduling. The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep)
 found only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
