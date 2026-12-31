@@ -621,6 +621,71 @@ between calls. Qwen4 still spent about 5 ms more in the mixed runner than
 its 10.55 ms solo first call. Delaying submission moves part of the wait
 outside the measurement; it is not a latency optimization.
 
+### Prefill step budgets
+
+Use [prefill_pressure.py](prefill_pressure.py) with the same two-permit
+server and trace build. Each fresh server runs ten pairs. Vary the first
+digit of five concatenated counting prompts to prevent prefix hits. Start
+the short peer 1 ms after the incumbent's SSE headers, read concurrently
+and require 12 greedy output tokens per stream, terminal usage, `[DONE]`,
+reconciled completions and free permits. Stop and drain as above.
+
+- Gemma: use `--max-tokens-per-step` 1024, 128, 64, then reverse.
+- Packed Qwen4: **omit CLI budget overrides**. Use stock `CHUNK = 256`
+  and separate disposable builds changing only `CHUNK` in
+  `crates/ribn-cuda/src/qwen4/runner.rs` to 128 and 64, then reverse.
+  Two lanes budget one additional row, so audit widths are 257, 129, 65.
+  This also changes scratch sizing and fixed chunk boundaries. It is not
+  an isolated scheduler change or a supported serving configuration.
+
+```sh
+python3 benchmarks/prefill_pressure.py "$run.jsonl"
+kill -TERM "$pid"
+wait "$pid" && python3 benchmarks/prefill_pressure.py "$run.jsonl" \
+  --trace "$run.trace" --width "$budget" > "$run.json"
+# After auditing stock, repeat the audit with --reference "$stock.json"
+# for every other capture of that model, including the stock repeat.
+```
+
+Audit rejects reused prefixes, incomplete traces, over-budget calls and
+arrivals whose preparation did not finish inside the initial prefill.
+Compare text, finish reason and usage by prompt and role, not just length.
+`wait_ms` ends at the peer's first runner entry. `peer_to_emit_ms` runs
+from there through the return of its first emitting call, including any
+intervening steps. Client times start at each stream's own submission.
+Pair throughput counts both streams' generated tokens from incumbent
+submission until both readers finish, excluding between-pair work.
+
+RTX 4090, 2026-12-31. All 120 pairs finished, including first runs.
+All 12 servers drained with complete traces. Both streams matched stock
+on the tested outputs; this is not logits parity or broad quality
+qualification. Median first content / completion and maximum peer gap
+in ms over 20 pairs per row. Aggregate output tokens/s is the harmonic
+mean of pair rates (24 generated tokens per pair).
+
+| Model | Budget | Incumbent first / done | Peer first / done | Max peer gap | Tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma | 1024 | 16.92 / 153.22 | 28.36 / 163.25 | 14.50 | 139.57 |
+| Gemma | 128 | 24.48 / 159.87 | 22.77 / 158.26 | 14.98 | 145.36 |
+| Gemma | 64 | 31.50 / 167.76 | 42.98 / 177.98 | 14.55 | 128.05 |
+| Qwen4 | 257 | 42.29 / 137.18 | 56.50 / 140.46 | 9.69 | 161.22 |
+| Qwen4 | 129 | 83.65 / 170.61 | 82.00 / 168.94 | 8.25 | 137.42 |
+| Qwen4 | 65 | 89.68 / 184.03 | 103.74 / 187.32 | 8.24 | 124.43 |
+
+Gemma at 128 finished the remaining 63 incumbent rows and all six peer
+rows together. Both repeats improved throughput, but incumbent first
+content regressed by 7.56 ms pooled. At 64 the incumbent consumed two
+full calls and 63 rows of the third. The peer got one non-emitting row,
+then five more in the fourth call. Median time from its first runner
+entry through first emission rose from 13.14 to 27.53 ms.
+
+Qwen4 at 129 reduced median peer wait from 39.93 to 28.52 ms, but the
+62-row incumbent suffix and five-row peer shared a call taking 52.69 ms
+versus 15.82 ms for stock decode plus peer prefill. At 65 the five-row
+peer could not fit alongside the suffix and waited for all 190 incumbent
+rows. Both smaller builds lost throughput in both orders. These results
+do not justify a smaller global budget.
+
 ### TCP pressure
 
 Run [transport_pressure.py](transport_pressure.py) on Linux with `ss`

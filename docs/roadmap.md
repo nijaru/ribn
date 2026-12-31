@@ -16,18 +16,20 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: measure the cost of shorter prefill steps.** The
-[arrival sweep](../benchmarks/README.md#arrival-phase-sweep) passed
-78 cycles on paged Gemma and hybrid Qwen4. Peer preparation finished
-inside a running call; median gaps to the next call were only 2–6 µs.
-Qwen4 peers waited 27.83 ms for an unfinished prefill versus 4.41 ms
-for early decode. Reordering queued work cannot shorten that call.
+**Next: test whether finishing a short prompt beats splitting it.**
+The [arrival sweep](../benchmarks/README.md#arrival-phase-sweep) found
+only 2–6 µs between calls. [Shorter steps](../benchmarks/README.md#prefill-step-budgets)
+did not consistently help across 120 pairs. Gemma at 128 improved peer
+latency but delayed the incumbent. At 64 it spent a row on a peer that
+could not emit. Packed Qwen4 lost throughput at both smaller widths.
+Keep the current budgets.
 
-Compare bounded step widths against the current budget on longer,
-uncached prompts. Measure both streams through completion, including
-the incumbent's first content, peer gaps, aggregate throughput and
-drain. Check output parity and physical retirement before changing a
-default. Keep mixed runner cost separate from waiting.
+At fixed budgets, vary remaining prompt length around the point where
+both prompts fit. Compare the existing plan with a bounded alternative
+that finishes the short peer when legal. Respect fixed chunk boundaries
+and guarantee incumbent progress. Require matched output, both streams'
+latency and gaps, throughput and retirement; reject gains that only
+move delay between requests. Check sustained arrivals before promotion.
 
 [Forced TCP pressure](../benchmarks/README.md#tcp-pressure) preserved peer
 progress and probes with spare connections on both models. Cancellation
