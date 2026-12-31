@@ -80,6 +80,33 @@ The measured deltas matched the independent trace and usage totals:
 inputs over 1,580 runner calls. All 3,072 requests completed. This
 checks the accounting, not a latency improvement.
 
+### Repeatable first-output losses
+
+Intersect the four cross-budget loss sets. Two SQuAD IDs lost score in
+**every** comparison. Both changed at the first nonempty SSE text, so
+later decode history cannot explain the initial divergence. The ordered
+prompts matched across all four runs. Tokenize warmup and measured prompts
+with the checkpoint tokenizer, then compare each target with every earlier
+prompt in offer order. Indices below are zero-based within measured traffic.
+
+| SQuAD ID | Index | Prompt tokens | Longest earlier match | First text, 1.75 → 3 GiB |
+| --- | ---: | ---: | ---: | --- |
+| `56f88690a6d7ea1400e17723` | 632 | 185 | 28 | `Luther` → `"` |
+| `56f895339e9bad19000a017a` | 1769 | 397 | 382 | `reason` → `For` |
+
+All 3,200 QA prompts share the first 16-token block. The first loss
+therefore cannot require reuse of additional context blocks: no second
+complete block matched any prior QA prompt. Use it to test suffix peers
+with the same 16-token prefix. For the second loss, offers 307 and 1027
+matched 382 and 381 tokens, respectively. Compare a 16-token prefix with
+368 tokens (23 complete blocks), then vary construction at fixed depth.
+
+These are possible matches, not observed cache hits. The archived sequence
+traces ended before either request; aggregate calls cannot identify their
+peers. The four runs needed 32,111–32,152 sequence entries each including
+smoke and warmup. Recapture with the [extended step trace](README.md#mixed-planned-arrival-scoring)
+and verify actual offsets before attributing either loss.
+
 ## Wide mixed replay and batch sensitivity (2026-12-29)
 
 At `b30c5011`, freeze a second [chronological replay](#mixed-projection-attribution-2026-12-29)

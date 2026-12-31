@@ -2,7 +2,8 @@
 use super::{Instant, RequestId, ServingEngine, Worker};
 use serde::Serialize;
 
-const LIMIT: usize = 4096;
+// Sustained QA records over 32k sequence steps including warmup.
+const LIMIT: usize = 65_536;
 const CALL_LIMIT: usize = 16_384;
 
 /// One sequence in a synchronous runner invocation. All timings are host
@@ -11,6 +12,7 @@ const CALL_LIMIT: usize = 16_384;
 pub struct StepTiming {
     step: u64,
     request: u64,
+    position_offset: u32,
     rows: usize,
     emit: bool,
     /// Submission to runner entry, including preparation and any earlier steps.
@@ -35,7 +37,7 @@ struct CallTiming {
     emitting_rows: usize,
 }
 
-/// Independently bounded histories: 4,096 sequence entries and 16,384 calls.
+/// Independently bounded histories: 65,536 sequence entries and 16,384 calls.
 /// Check each truncation flag before treating its history as complete.
 #[derive(Debug, Default, Serialize)]
 pub struct StepTrace {
@@ -91,6 +93,7 @@ impl StepTrace {
             self.entries.push(StepTiming {
                 step: plan.step_id,
                 request: seq.req_id,
+                position_offset: seq.position_offset,
                 rows: seq.token_ids.len(),
                 emit: seq.emit_token,
                 age_us: start.duration_since(enqueued).as_micros(),
@@ -153,9 +156,11 @@ mod tests {
         let end = start + Duration::from_micros(7);
         let mut plan = StepPlan {
             step_id: 0,
-            seqs: vec![seq(1, 1, true)],
+            seqs: (1..=8).map(|id| seq(id, 1, true)).collect(),
         };
-        for _ in 0..LIMIT {
+        plan.seqs[1].position_offset = 144;
+        let calls = LIMIT / plan.seqs.len();
+        for _ in 0..calls {
             trace.record(&plan, start, end, |_| (start, None));
         }
         assert!(!trace.truncated);
@@ -170,9 +175,10 @@ mod tests {
         });
         assert!(trace.truncated);
         assert_eq!(trace.entries.len(), LIMIT);
-        assert_eq!(trace.calls.len(), LIMIT + 1);
+        assert_eq!(trace.calls.len(), calls + 1);
+        assert_eq!(trace.entries[1].position_offset, 144);
         assert_eq!(
-            serde_json::to_value(&trace.calls[LIMIT]).unwrap(),
+            serde_json::to_value(&trace.calls[calls]).unwrap(),
             serde_json::json!({
                 "step": 9000, "runner_us": 11, "gap_us": 23, "rows": 13,
                 "first_token_pending": 2, "already_emitting": 1, "emitting_rows": 2
@@ -191,10 +197,11 @@ mod tests {
         for _ in 0..CALL_LIMIT {
             trace.record(&plan, now, now, |_| (now, None));
         }
-        assert!(trace.truncated);
+        assert!(!trace.truncated);
         assert!(!trace.calls_truncated);
         trace.record(&plan, now, now, |_| (now, None));
         assert!(trace.calls_truncated);
+        assert_eq!(trace.entries.len(), CALL_LIMIT + 1);
         assert_eq!(trace.calls.len(), CALL_LIMIT);
     }
 }

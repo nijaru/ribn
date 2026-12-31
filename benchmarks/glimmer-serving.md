@@ -346,7 +346,7 @@ On 2026-12-26, use the resident RTX 4090 configuration above with the
 `dbf1e509` decoder. The [client](glimmer_workload.py) owns a fresh
 loopback server. Build with the benchmark-only feature: after successful
 drain, `ribn serve` writes the engine's bounded step trace to stdout as
-JSON (up to 4,096 sequence entries, no prompt or generated token IDs).
+JSON (up to 65,536 sequence entries, no prompt or generated token IDs).
 The client joins SSE IDs to that trace and rejects truncation.
 
 ```sh

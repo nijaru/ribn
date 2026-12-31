@@ -2523,7 +2523,7 @@ for lanes in 1 2 2 1 1 2; do
 done
 ```
 
-The worker records at most 4,096 sequence entries without prompts or
+The worker records at most 65,536 sequence entries without prompts or
 token IDs. The driver rejects truncated traces and joins the two leading
 requests by ID. A step's runner time is shared by every sequence in it.
 Never sum that time across sequences. The interval before runner entry

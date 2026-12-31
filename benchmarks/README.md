@@ -504,9 +504,14 @@ isolated kernel cost.
 
 For `step-trace` builds, inspect the JSON after clean server drain:
 `calls` records up to 16,384 successful runner invocations independently
-of the first 4,096 per-sequence `entries`. Check `calls_truncated` and
+of the first 65,536 per-sequence `entries`. Check `calls_truncated` and
 `truncated` separately. Count `runner_us` once per call. `gap_us` includes
 idle time, and first-token status follows dispatch history, not row length.
+Join the numeric suffix of the SSE completion ID to `entries[].request`.
+For ordinary text prefill, the first entry's `position_offset` gives the
+reused prefix length. Later offsets include work from earlier steps.
+Group entries by step in plan order to recover peers and input row ranges.
+The trace does not identify the request that built a shared prefix.
 
 ## Audited endpoint runner
 
