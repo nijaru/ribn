@@ -2005,6 +2005,7 @@ fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
     sched.enqueue(request(1)).unwrap();
     let empty = Some(CheckpointView {
         width: 16,
+        device_bytes: 0,
         ready: None,
     });
     let first = sched.plan_with_checkpoint(empty).unwrap().unwrap();
@@ -2033,6 +2034,7 @@ fn complete_checkpoint_requires_exact_namespace_and_nonempty_tail() {
     sched.cancel_request(RequestId(1)).unwrap();
     let ready = Some(CheckpointView {
         width: 16,
+        device_bytes: 0,
         ready: Some(key),
     });
     for id in 2..=8 {

@@ -16,12 +16,18 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify continuation under pressure.** Compare cold, repeated,
-branched and unrelated histories on paged and hybrid runners. Start with
-matched execution widths and explicit reuse depth so numerical dispatch
-changes are distinguishable from state corruption. Test eviction and
-cancellation, measure restore work and retained memory, and verify drain
-before changing cache policy.
+**Next: measure continuation economics on mixed histories.** Vary edit
+position, reuse distance and intervening unrelated work independently.
+Compare useful completions, peer latency, retained bytes, restore work
+and scratch at fixed grants. Keep Qwen4 checkpoints single-lane and opt-in.
+Separate state correctness at matched suffix widths from quality under
+real dispatch changes before recommending cache policy.
+
+[Aligned continuation controls](../benchmarks/README.md#continuation-under-pressure)
+matched cold choices after branching, eviction and mid-prefill cancellation.
+A 512-token interruption left 512 tokens of the old paged history and all
+768 tokens of the old hybrid checkpoint. At 768 tokens both runners could
+resume the new history. Neither depth alone predicts the value of retention.
 
 [Shutdown under load](../benchmarks/README.md#shutdown-under-load) closed
 admission before HTTP grace on both architectures, including stalled writes.

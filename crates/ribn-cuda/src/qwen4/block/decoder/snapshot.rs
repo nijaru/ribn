@@ -39,6 +39,7 @@ impl Snapshot {
     pub(in crate::qwen4) fn view(&self) -> CheckpointView<'_> {
         CheckpointView {
             width: self.width,
+            device_bytes: Self::bytes(self.width),
             ready: self.key.as_ref(),
         }
     }

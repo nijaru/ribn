@@ -3,7 +3,7 @@
 use ribn_core::RibnError;
 use serde::Serialize;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
@@ -55,6 +55,13 @@ struct EntryTiming {
     wait: LatencyHistogram,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Capacity {
+    pages: u64,
+    page_bytes: u64,
+    checkpoint_bytes: u64,
+}
+
 /// One engine's admission pool and counters, sampled without worker commands.
 #[derive(Debug)]
 pub struct ServerMetrics {
@@ -71,7 +78,7 @@ pub struct ServerMetrics {
     pub active_requests: AtomicU64,
     pub waiting_requests: AtomicU64,
     pub arena_free_pages: AtomicU64,
-    pub arena_total_pages: AtomicU64,
+    capacity: OnceLock<Capacity>,
     pub arena_pending_free_pages: AtomicU64,
     pub prefix_cache_pages: AtomicU64,
     pub prefill_tokens_total: AtomicU64,
@@ -99,6 +106,8 @@ pub struct MetricsSnapshot {
     pub waiting_requests: u64,
     pub arena_free_pages: u64,
     pub arena_total_pages: u64,
+    pub arena_page_bytes: u64,
+    pub checkpoint_capacity_bytes: u64,
     pub arena_pending_free_pages: u64,
     pub prefix_cache_pages: u64,
     pub prefill_tokens_total: u64,
@@ -126,7 +135,7 @@ impl ServerMetrics {
             active_requests: AtomicU64::new(0),
             waiting_requests: AtomicU64::new(0),
             arena_free_pages: AtomicU64::new(0),
-            arena_total_pages: AtomicU64::new(0),
+            capacity: OnceLock::new(),
             arena_pending_free_pages: AtomicU64::new(0),
             prefix_cache_pages: AtomicU64::new(0),
             prefill_tokens_total: AtomicU64::new(0),
@@ -153,6 +162,20 @@ impl ServerMetrics {
             .store(inputs.reused, Ordering::Relaxed);
     }
 
+    pub(super) fn bind_capacity(
+        &self,
+        arena: &ribn_core::PageArena,
+        checkpoint: Option<ribn_core::runner::CheckpointView<'_>>,
+    ) {
+        self.capacity
+            .set(Capacity {
+                pages: u64::from(arena.total_pages),
+                page_bytes: arena.page_size_bytes as u64,
+                checkpoint_bytes: checkpoint.map_or(0, |view| view.device_bytes as u64),
+            })
+            .expect("one binding per worker");
+    }
+
     pub(super) fn observe_entry(&self, submitted: Instant, prepared: Instant, start: Instant) {
         // Use the same independently truncated marks as the optional step trace.
         let prepare_us = prepared.duration_since(submitted).as_micros();
@@ -176,6 +199,10 @@ impl ServerMetrics {
             .entry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let capacity = self
+            .capacity
+            .get()
+            .expect("capacity bound before readiness");
         let ttft_count = self.ttft_count.load(Ordering::Relaxed);
         let itl_count = self.itl_count.load(Ordering::Relaxed);
         MetricsSnapshot {
@@ -193,7 +220,9 @@ impl ServerMetrics {
             active_requests: self.active_requests.load(Ordering::Relaxed),
             waiting_requests: self.waiting_requests.load(Ordering::Relaxed),
             arena_free_pages: self.arena_free_pages.load(Ordering::Relaxed),
-            arena_total_pages: self.arena_total_pages.load(Ordering::Relaxed),
+            arena_total_pages: capacity.pages,
+            arena_page_bytes: capacity.page_bytes,
+            checkpoint_capacity_bytes: capacity.checkpoint_bytes,
             arena_pending_free_pages: self.arena_pending_free_pages.load(Ordering::Relaxed),
             prefix_cache_pages: self.prefix_cache_pages.load(Ordering::Relaxed),
             prefill_tokens_total: self.prefill_tokens_total.load(Ordering::Relaxed),
@@ -271,30 +300,7 @@ impl MetricsSnapshot {
             "gauge",
             self.waiting_requests as f64,
         );
-        metric(
-            "arena_free_pages",
-            "Free physical pages in the KV arena.",
-            "gauge",
-            self.arena_free_pages as f64,
-        );
-        metric(
-            "arena_total_pages",
-            "Total physical pages in the KV arena.",
-            "gauge",
-            self.arena_total_pages as f64,
-        );
-        metric(
-            "arena_pending_free_pages",
-            "Pages awaiting fence retirement.",
-            "gauge",
-            self.arena_pending_free_pages as f64,
-        );
-        metric(
-            "prefix_cache_pages",
-            "Pages held by the prefix (radix) cache.",
-            "gauge",
-            self.prefix_cache_pages as f64,
-        );
+        self.render_capacity(&mut metric);
         metric(
             "prefill_tokens_total",
             "Prompt input tokens in settled runner calls.",
@@ -324,6 +330,45 @@ impl MetricsSnapshot {
             "Average inter-token latency.",
             "gauge",
             self.avg_itl_ms.unwrap_or(0.0),
+        );
+    }
+
+    fn render_capacity(&self, mut metric: impl FnMut(&str, &str, &str, f64)) {
+        metric(
+            "arena_free_pages",
+            "Free physical pages in the KV arena.",
+            "gauge",
+            self.arena_free_pages as f64,
+        );
+        metric(
+            "arena_total_pages",
+            "Total physical pages in the KV arena.",
+            "gauge",
+            self.arena_total_pages as f64,
+        );
+        metric(
+            "arena_pending_free_pages",
+            "Pages awaiting fence retirement.",
+            "gauge",
+            self.arena_pending_free_pages as f64,
+        );
+        metric(
+            "prefix_cache_pages",
+            "Pages held by the prefix (radix) cache.",
+            "gauge",
+            self.prefix_cache_pages as f64,
+        );
+        metric(
+            "arena_page_bytes",
+            "Bytes per physical arena page.",
+            "gauge",
+            self.arena_page_bytes as f64,
+        );
+        metric(
+            "checkpoint_capacity_bytes",
+            "Configured device prefix checkpoint payload outside the arena.",
+            "gauge",
+            self.checkpoint_capacity_bytes as f64,
         );
     }
 
@@ -367,8 +412,38 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn empty_checkpoint_is_charged_separately_from_the_arena() {
+        use ribn_core::{MemoryRegionId, PAGE_SIZE_128K, PageArena, runner::CheckpointView};
+
+        let metrics = ServerMetrics::new(&Arc::new(Semaphore::new(1)), 1);
+        let arena = PageArena::new(MemoryRegionId(0), PAGE_SIZE_128K, 8).unwrap();
+        metrics.bind_capacity(
+            &arena,
+            Some(CheckpointView {
+                width: 16,
+                device_bytes: 12345,
+                ready: None,
+            }),
+        );
+        let snap = metrics.snapshot();
+        assert_eq!(snap.arena_total_pages, 8);
+        assert_eq!(snap.arena_page_bytes, 131_072);
+        assert_eq!(snap.prefix_cache_pages, 0);
+        assert_eq!(snap.checkpoint_capacity_bytes, 12345);
+        assert!(
+            metrics
+                .render_prometheus()
+                .contains("ribn_checkpoint_capacity_bytes 12345\n")
+        );
+    }
+
+    #[test]
     fn entry_histograms_include_bounds_and_overflow() {
         let metrics = ServerMetrics::new(&Arc::new(Semaphore::new(1)), 1);
+        let arena =
+            ribn_core::PageArena::new(ribn_core::MemoryRegionId(0), ribn_core::PAGE_SIZE_64K, 8)
+                .unwrap();
+        metrics.bind_capacity(&arena, None);
         let start = Instant::now();
         for (prepare, wait) in [(0, 50), (50, 51), (51, 30_000_001)] {
             let prepared = start + Duration::from_micros(prepare);

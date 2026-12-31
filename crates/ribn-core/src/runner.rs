@@ -277,6 +277,8 @@ impl CheckpointKey {
 #[derive(Clone, Copy)]
 pub struct CheckpointView<'a> {
     pub width: usize,
+    /// Fixed device payload reserved outside the arena, including before first save.
+    pub device_bytes: usize,
     pub ready: Option<&'a std::sync::Arc<CheckpointKey>>,
 }
 

@@ -367,6 +367,8 @@ async fn embedded_greedy_stream_finishes_once_and_drain_closes_admission() {
     let engine = &state.engine;
     let cold = engine.metrics().snapshot();
     assert!(cold.arena_total_pages > 0);
+    assert_eq!(cold.arena_page_bytes, ribn_core::PAGE_SIZE_64K as u64);
+    assert_eq!(cold.checkpoint_capacity_bytes, 0);
     assert_eq!(cold.arena_free_pages, cold.arena_total_pages);
     assert_eq!(cold.arena_pending_free_pages, 0);
     assert!(engine.generate("hi", 0).await.is_err());
@@ -942,6 +944,8 @@ async fn health_and_ready_and_metrics() {
     assert!(text.contains("ribn_arena_total_pages"));
     assert!(text.contains("ribn_arena_pending_free_pages"));
     assert!(text.contains("ribn_prefix_cache_pages"));
+    assert!(text.contains("ribn_arena_page_bytes 65536\n"));
+    assert!(text.contains("ribn_checkpoint_capacity_bytes 0\n"));
 
     // Drain flips readiness to 503 and the arena stays fully reclaimable.
     let report = state.engine.drain().await.expect("drain");

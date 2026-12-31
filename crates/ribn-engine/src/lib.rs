@@ -413,10 +413,6 @@ impl ServingEngine {
         let trace = Arc::clone(&engine.trace);
         let worker_metrics = Arc::clone(&engine.metrics);
         let publication = Arc::clone(&engine.publication);
-        engine
-            .metrics
-            .arena_total_pages
-            .store(u64::from(arena.total_pages), Ordering::Relaxed);
         std::thread::Builder::new()
             .name("ribn-execution".into())
             .spawn(move || {
@@ -789,6 +785,7 @@ impl<'a> Worker<'a> {
         metrics: Arc<ServerMetrics>,
         grammar_masks: Arc<GrammarMaskRegistry>,
     ) -> Self {
+        metrics.bind_capacity(scheduler.arena(), runner.checkpoint());
         Self {
             scheduler,
             runner,

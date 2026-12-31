@@ -939,6 +939,63 @@ results show sensitivity to offer timing, not a measured permit-release
 clock or an intrinsic preference for either class. One seed cannot
 establish fairness under arbitrary traffic.
 
+### Continuation under pressure
+
+Use three fresh, trusted loopback servers, one at a time. Build
+`ribn-cli` with `--release --features cuda,step-trace`, redirect stdout
+to a separate trace per run, and use `--model-name pressure --max-requests 4
+--max-concurrency 1 --bind 127.0.0.1:18080`. Modes:
+
+- `off`: packed Qwen4 UD-IQ4_XS pair, default dense 2,048 context.
+- `checkpoint`: same pair with `--prefix-checkpoint 768`.
+- `paged`: Gemma 4 E4B BF16, `--max-model-len 1024 --max-tokens-per-step 256`.
+
+For each mode capture, send SIGTERM and require successful exit with
+17 completions, three cancellations, no failures and every page free.
+Audit the off run first and pass it to the checkpoint audit:
+
+```sh
+python3 benchmarks/engine_continuation.py "$mode.json"
+# After drain:
+python3 benchmarks/engine_continuation.py "$mode.json" --trace "$mode.trace" --mode "$mode"
+python3 benchmarks/engine_continuation.py checkpoint.json --trace checkpoint.trace \
+  --mode checkpoint --control off.json
+```
+
+The [gate](engine_continuation.py) branches at token offsets 768 and 512
+of a 769-token synthetic history. Unrelated 1,009-token prompts force
+eviction or replacement. Disconnect after visible content and separately
+during prefill: close after observing 256 or 512 settled tokens and
+require exactly 512 or 768 settled tokens respectively in the trace.
+A missed boundary fails the experiment. Check every step offset, width
+and emission, plus cumulative work, reuse, outcomes and retained pages
+after each request. The 256-row chunks and final single-row prompt step
+align suffix dispatch across cold and restored paths.
+
+RTX 4090, 2026-12-31. All three runs drained. All tested cold/reused
+choices matched exactly, including text, finish reason, sampled and
+top-three logprob reports for eight tokens. All 17 completed Qwen4
+choices also matched with checkpoints disabled. This is not a comparison
+of every logit or a natural-language quality test.
+
+| Settled history | Gemma reused tokens | Qwen4 checkpoint reused tokens |
+| --- | ---: | ---: |
+| Repeat or final-token branch | 768 | 768 |
+| Edit at offset 512 | 512 | 0 |
+| Return after unrelated full pressure | 0 | 0 |
+| Prior history after unrelated 512-token cancellation | 512 | 768 |
+| New history after 768-token cancellation | 768 | 768 |
+
+Gemma retained up to 896 × 64 KiB (56 MiB) of radix pages inside the
+arena. Qwen4 retained zero radix pages and reserved 74,022,912 device
+bytes outside its unchanged 1,330-page arena before the first key.
+With checkpoints disabled that reservation was zero. Across 20 offers,
+Gemma skipped 4,864 prompt tokens and Qwen4 skipped 4,608 with reuse on.
+After the 768-token cancellation, runner time through first emission
+was 14.43 vs 57.57 ms cold for Gemma, 6.70 vs 157.41 ms cold for Qwen4.
+These single observations include suffix execution and sampling, not
+isolated copy times. Capacities exclude scratch and allocator overhead.
+
 ### Shutdown under load
 
 Build the CLI with `--release --features cuda,step-trace`. Use a fresh

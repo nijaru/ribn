@@ -257,7 +257,13 @@ These are text subsets, not full vendor API implementations:
   counts the prompt prefix skipped once at the first settled slice,
   whether restored from radix pages or a runner checkpoint. These
   aggregate counts include work before a later cancellation, exclude
-  abandoned rows and failed steps. Restrict `/metrics` to trusted
+  abandoned rows and failed steps.
+  Multiply `ribn_prefix_cache_pages` by `ribn_arena_page_bytes` for
+  radix storage **within** the arena. `ribn_checkpoint_capacity_bytes`
+  is the configured device payload **outside** the arena, even before
+  the first save. Zero radix pages does not imply zero retained state.
+  These capacities exclude allocator overhead, weights and scratch;
+  they are not live device memory readings or drain receipts. Restrict `/metrics` to trusted
   operators: differencing counters around an isolated request can reveal
   prefix reuse even when the response omits it. Decode inputs are not
   sampled outputs: the first decision comes

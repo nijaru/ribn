@@ -277,7 +277,11 @@ worker cannot plan again until successful step completion. Failure
 faults the owner; cancellation before submission does no work, and
 later cancellation does not invalidate an already completed prefix.
 Dropping the owner releases the reservation. Report restored tokens
-after completion, not on lookup.
+after completion, not on lookup. Report fixed device checkpoint capacity
+at binding, even before a key is ready. It is additional to the arena.
+Radix pages instead occupy part of the arena; use its page size to
+convert them to bytes. Neither capacity measures allocator peak or
+certifies retirement.
 
 The Qwen4 serving plan fixes the layout for all lanes before loading.
 The default dense slot costs 1,330 logical pages. An indexed slot costs
