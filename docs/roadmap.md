@@ -16,14 +16,22 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: qualify private state retirement at the worker boundary.**
-The [host rejection control](resource-protocol.md#host-rejection-control)
-preserved cold outputs and block reuse across 28 paged and hybrid cases,
-but its owner explicitly discarded tentative rows. Test terminal cleanup
-through the real worker, including stop, cancellation with no subsequent
-step, failure and drain. Require bounded ownership and safe reuse without
-depending on the next plan to reveal a missing request. Keep speculative
-serving disabled; do not select a public draft interface from this fixture.
+**Next: measure the opportunity for shape-flexible replay.** Separate
+stable launch topology from changing addresses, scalar arguments and
+vendor dispatch on current mixed workloads. Compare Gemma with packed
+Qwen4's slot-bound solo replay. Charge first use, patching and retained
+storage against direct execution. The historical [dynamic replay budget](../benchmarks/gemma4-cuda-serving.md#dynamic-replay-budget)
+leaves just 68 µs per fully warm plan at the 3% screen. Require exact
+outputs, safe lane turnover and a measurable end-to-end opportunity
+before changing graph bindings. Do not pad rows to force reuse.
+
+[Worker retirement](resource-protocol.md#state-and-settlement) now
+invalidates request-private state independently of future plans. Keep
+the [host rejection control](resource-protocol.md#host-rejection-control)
+when testing device-resident verification, sampling and drafting. A
+chained implementation must preserve accepted progress, bounded output
+and cancellation without a host round trip per candidate. Speculative
+serving remains disabled.
 
 [Lane turnover](../benchmarks/README.md#lane-turnover-during-continuation)
 preserved all 40 survivors and matched 40 cold replacement answers.

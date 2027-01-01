@@ -2160,6 +2160,37 @@ Even perfect warm reuse missed the 3% screen. Neither variant warrants
 production cache changes or endpoint testing. Capture succeeded for these
 plans only; no general cuBLAS capture or resource-lifetime qualification.
 
+### Dynamic replay budget
+
+The [Grok 5 inference report](https://spacexsi.com/news/grok-5#inference)
+describes patching dynamic state instead of capturing a graph for each
+shape. To estimate the budget for a similar approach, reuse the 359
+whole-step timings above in execution order. Let D be the sum of each
+plan's two bracketing direct times averaged together (9.941852 s), H the
+corresponding sum of warm hit means (9.619054 s). With every graph already
+warm, the 3% screen leaves (0.97 D − H) / 359 = **68.4 µs per plan** for
+additional work. This includes metadata changes, any extra kernels and
+lost overlap, not just the host patch call.
+
+For each hypothetical grouping, charge capture plus first execution on
+the first occurrence of a key and that plan's own warm hit mean on every
+repeat. Assume zero patch cost and no eviction.
+
+| Hypothetical key | First uses | Modeled seconds | Saving vs direct |
+| --- | ---: | ---: | ---: |
+| Rows and emitters | 341 | 10.325 | −3.85% |
+| Rows | 229 | 10.097 | −1.56% |
+| Emitters | 18 | 9.662 | 2.82% |
+| One universal graph | 1 | 9.626 | 3.18% |
+
+Even the single-graph case leaves only 49.1 µs per subsequent hit.
+These are sensitivity estimates from the earlier same-address experiment,
+**not** evidence that any grouping is executable. In particular, vendor
+dispatch and node topology can change with shape. Before implementing
+patches, count compatible topologies and changing bindings on current
+traces. Preserve exact row counts and physical lifetimes; never treat a
+coarser grouping as permission to replay stale arguments.
+
 ### Residual stream traffic (2026-12-19)
 
 At `1174bcf`, screen two disposable E4B execution changes against the
