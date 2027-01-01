@@ -1074,6 +1074,67 @@ This covers packed Qwen4 solo checkpoint reuse and paired turnover,
 not Glimmer. It does not measure when device allocations return to the
 driver.
 
+### Greedy feedback between decode steps
+
+At `251a44cb` on the RTX 4090, use one lane and two permits on the
+2,048-token [active stream](#continuation-alongside-active-decode)
+servers, no Qwen4 checkpoint. Call `active(18080)` alone 27 times per
+fresh server. Run Gemma, Qwen4, Qwen4, Gemma. In a disposable build:
+
+1. Warm once. Record all 64 device-selected IDs and a SHA-256 digest
+   per finite FP32 vocabulary row on the next request. Feed back those
+   exact IDs **instead** of selecting or downloading IDs on request
+   three. Check every full row against request two. A preliminary
+   comparison to cold Gemma failed on the first row despite an equal
+   ID: cold processed 39 prompt tokens, warm reused 32 and processed
+   seven. Compare only matching prompt paths. Qwen4 processed 38 on
+   every request.
+2. Run six ordinary / fixed / fixed / ordinary blocks without full-row
+   checks. Require ordinary IDs to match the recording, frozen stream
+   text, length finish and the same dispatch positions. Keep the
+   normal vocabulary projection, final stream fence, worker, HTTP
+   delivery and next-step input path. This gives the fixed arm advance
+   knowledge of every choice, not a usable sampling algorithm.
+3. For Gemma keep the output allocation but omit `sample_greedy` and
+   `read_u32s` in the fixed arm. Require graph hits in both timed decode
+   paths. For Qwen4 skip `read_greedy` outside solo replay. Time from
+   just before the ID copy through the final sync, also timing the
+   sync separately. In the fixed arm time only the final sync.
+4. Join the drained trace to the client IDs. Average runner time plus
+   the preceding inter-call gap over the 63 decode calls, excluding
+   prompt work. Report total client time through stream completion
+   separately. Each cell covers 12 requests (756 decode calls) per
+   process. Positive savings favor fixed history.
+
+| Model / pass | Ordinary round µs | Fixed round µs | Saved | Client ms ordinary / fixed |
+| --- | ---: | ---: | ---: | ---: |
+| Gemma BF16 A | 11,997 | 11,981 | 0.13% | 769.6 / 768.5 |
+| Gemma BF16 B | 11,990 | 11,981 | 0.08% | 769.1 / 768.6 |
+| Qwen4 packed A | 4,813 | 4,752 | 1.26% | 333.5 / 329.5 |
+| Qwen4 packed B | 4,817 | 4,758 | 1.21% | 333.8 / 329.9 |
+
+On packed Qwen4 the ordinary copy-through-sync interval had a median
+of 4.653 / 4.657 ms. The final sync itself took less than 1 µs median.
+Without selection or a copy, the sync took 4.592 / 4.595 ms. Most of
+the apparent copy cost was waiting for work already submitted. The
+median time to enqueue the ordinary forward was 144 / 145 µs; it can
+overlap execution and is not an additive saving. The eager
+[first group](../crates/ribn-cuda/src/qwen4/block/prefix.rs) still
+uses the chosen token for host embedding and PLE suffix lookups and
+uploads both before replaying the tail.
+
+Gemma instead queues device gathers for both tables from staged IDs.
+Its ordinary stream wait preceded ID readback, which took only 4.25 / 4.21
+µs median. Median traced inter-call gaps were at most 1 µs across
+both models and arms (whole µs, rounded down). All 108 streams in the
+four completed processes passed, including 256 bitwise full-row
+comparisons, with four full drains.
+
+Keep current greedy sampling and completion semantics. This measures
+skipping selection and feedback at the existing fence, not removing
+the fence, pipelining multiple steps or speculative verification. It
+does not cover masked sampling, logprobs or mixed batches.
+
 ### Continuation alongside active decode
 
 Use [active_continuation.py](active_continuation.py) with the same
@@ -1136,6 +1197,26 @@ checkpoint. All pages were 65,536 bytes. Qwen4 serving plan
 bytes in table order, including the same 220,339,716 workspace bytes.
 Pinned bytes stayed at 2,105,344. Do not add logical page grants to
 those device totals or interpret them as observed memory peaks.
+
+#### Budget for one shared snapshot
+
+Use the 16 packed two-lane traces above. Match the primed and returning
+prompt IDs at 768 or 1,024 tokens as in the single-lane cases. Every
+lookup shared four 256-token calls and a final 91-token call with decode.
+On a hypothetical hit, subtract the **entire** runner time of the first
+three or four shared calls from scheduled lookup latency. Leave other
+timing unchanged. The survivor still needs its tokens, but not necessarily
+before the lookup completes. This is a sensitivity calculation, not a
+schedule or a prediction of throughput.
+
+All 16 requests missed by 59.5–66.1 ms. The 768 boundary matched 12
+requests; their residual latency was 96.1–103.2 ms. The 1,024 boundary
+matched eight with 40.5–47.7 ms left. Even the slowest modeled hit at
+768 leaves 96.8 ms for restore and changed execution before the deadline.
+A miss gets no savings. This justifies testing one separately charged
+snapshot alongside live decode, not a checkpoint per lane. Measure
+actual copy, survivor, replacement and cancellation costs before changing
+the [single-lane contract](../docs/resource-protocol.md#current-boundary).
 
 ### Continuation under pressure
 

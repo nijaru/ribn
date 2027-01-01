@@ -16,13 +16,21 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: measure the cost of returning to the host between decode steps.**
-Both Gemma and packed Qwen4 already select plain greedy IDs on device.
-Compare ordinary feedback with a fixed-history control using those same
-IDs. Separate actual waits from overlapped submission and count host
-embedding or PLE dependencies. Charge the full round, not just the copy.
-Require matching full logits and a material saving before proposing
-device-side chaining. Preserve delivery, stop and cancellation bounds.
+**Next: test restoring one complete snapshot alongside live decode.**
+The [paired lookup budget](../benchmarks/README.md#budget-for-one-shared-snapshot)
+leaves at least 96 ms on modeled 768-token hits. Start with a separately
+charged, single-owner snapshot from a solo prime. Compare both widths
+against paired misses on the same arrival schedule. Require exact cold
+answers and survivor output, correct positions, bounded storage, and
+better joint deadline attainment. Test cancellation during restore,
+replacement and full retirement before considering a contract change.
+Keep paired reuse disabled in production.
+
+[Greedy feedback](../benchmarks/README.md#greedy-feedback-between-decode-steps)
+was a small part of solo decode. Skipping selection and ID readback
+while keeping the fence saved under 1.3% on both models. Do not count
+an outstanding forward as removable host overhead. Revisit chaining
+only with evidence for overlap or fewer complete target rounds.
 
 [Mixed graph updates](../benchmarks/gemma4-cuda-serving.md#can-a-mixed-graph-follow-the-next-batch)
 accepted only 83 of 516 transitions and increased runner time 4.58%.
