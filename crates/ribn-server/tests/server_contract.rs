@@ -69,6 +69,7 @@ impl ModelRunner for MockRunner {
         let mut logprob_rows: Vec<ribn_core::RequestTopLogprobs> = Vec::new();
         {
             for seq in &plan.seqs {
+                let entry = self.progress.entry(seq.req_id).or_insert(0);
                 if !seq.emit_token {
                     continue;
                 }
@@ -80,7 +81,6 @@ impl ModelRunner for MockRunner {
                 {
                     self.mask_seen.store(true, Ordering::Relaxed);
                 }
-                let entry = self.progress.entry(seq.req_id).or_insert(0);
                 let token = if *entry < self.output.len() {
                     let token = self.output[*entry];
                     *entry += 1;
@@ -108,6 +108,12 @@ impl ModelRunner for MockRunner {
             sampled_tokens: sampled,
             top_logprobs: (!logprob_rows.is_empty()).then_some(logprob_rows),
         })
+    }
+
+    fn retire_request(&mut self, req_id: u64) {
+        self.progress
+            .remove(&req_id)
+            .expect("retired an unknown request");
     }
 
     fn set_grammar_masks(&mut self, masks: Arc<GrammarMaskRegistry>) {
@@ -524,11 +530,18 @@ struct GatedEngine {
     running: tokio::sync::oneshot::Receiver<()>,
     release: std::sync::mpsc::Sender<()>,
     mixed: Arc<AtomicBool>,
+    retired: tokio::sync::mpsc::UnboundedReceiver<u64>,
 }
 
 fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
+    gated_output(max_requests, fail, vec![97; 200])
+}
+
+fn gated_output(max_requests: usize, fail: bool, output: Vec<u32>) -> GatedEngine {
     struct Blocked {
         runner: MockRunner,
+        retired: tokio::sync::mpsc::UnboundedSender<u64>,
+        fail: bool,
         mixed: Arc<AtomicBool>,
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: std::sync::mpsc::Receiver<()>,
@@ -547,11 +560,22 @@ fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
             if plan.seqs.len() > 1 {
                 self.mixed.store(true, Ordering::Relaxed);
             }
-            self.runner.execute_step(plan)
+            let output = self.runner.execute_step(plan)?;
+            if self.fail {
+                return Err(ribn_core::RibnError::Execution(
+                    "fault after binding".into(),
+                ));
+            }
+            Ok(output)
+        }
+        fn retire_request(&mut self, req_id: u64) {
+            self.runner.retire_request(req_id);
+            let _ = self.retired.send(req_id);
         }
     }
     let (entered, running) = tokio::sync::oneshot::channel();
     let (release, resume) = std::sync::mpsc::channel();
+    let (notify, retired) = tokio::sync::mpsc::unbounded_channel();
     let mixed = Arc::new(AtomicBool::new(false));
     let engine = ServingEngine::new(
         EngineOptions {
@@ -566,10 +590,9 @@ fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
             model_fingerprint: 0,
         },
         Box::new(Blocked {
-            runner: MockRunner {
-                fail,
-                ..MockRunner::new(vec![97; 200], Arc::default())
-            },
+            runner: MockRunner::new(output, Arc::default()),
+            fail,
+            retired: notify,
             mixed: mixed.clone(),
             entered: Some(entered),
             release: resume,
@@ -581,6 +604,7 @@ fn gated_engine(max_requests: usize, fail: bool) -> GatedEngine {
         running,
         release,
         mixed,
+        retired,
     }
 }
 
@@ -662,11 +686,84 @@ async fn drain_waits_for_execution_and_keeps_published_work() {
 }
 
 #[tokio::test]
+async fn disconnect_during_non_emitting_chunk_retires_without_another_step() {
+    let GatedEngine {
+        engine,
+        running,
+        release,
+        mut retired,
+        ..
+    } = gated_engine(1, false);
+    let stream = engine.generate("a".repeat(600), 1).await.unwrap();
+    let id = stream.req_id().0;
+    running.await.unwrap();
+    drop(stream);
+    assert!(retired.try_recv().is_err());
+    release.send(()).unwrap();
+    // No replacement, drain marker or probe to wake the worker.
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), retired.recv())
+            .await
+            .unwrap(),
+        Some(id)
+    );
+    let report = engine.drain().await.unwrap();
+    assert_eq!(report.cancelled_requests, 1);
+    assert_eq!(engine.metrics().snapshot().prefill_tokens_total, 512);
+    assert_eq!(retired.recv().await, None);
+}
+
+#[tokio::test]
+async fn stop_and_local_failure_retire_before_terminal_delivery() {
+    use ribn_engine::{FinishReason, StreamEvent};
+    for token in [97, 999] {
+        let GatedEngine {
+            engine,
+            running,
+            release,
+            mut retired,
+            ..
+        } = gated_output(1, false, vec![token]);
+        let mut stream = engine
+            .submit(ribn_engine::EngineRequest {
+                prompt: "hi".into(),
+                prompt_tokens: None,
+                sampling: ribn_core::SamplingParams {
+                    max_tokens: 1,
+                    ..Default::default()
+                },
+                stop: vec!["a".into()],
+                response_schema: None,
+            })
+            .await
+            .unwrap();
+        running.await.unwrap();
+        release.send(()).unwrap();
+        let event = stream.recv().await.unwrap();
+        assert!(matches!(
+            (token, event),
+            (
+                97,
+                StreamEvent::Finished {
+                    reason: FinishReason::Stop,
+                    ..
+                }
+            ) | (999, StreamEvent::Failed { .. })
+        ));
+        assert_eq!(retired.try_recv().unwrap(), stream.req_id().0);
+        let report = engine.drain().await.unwrap();
+        assert_eq!(report.arena.free_pages, report.arena.total_pages);
+        assert_eq!(retired.recv().await, None);
+    }
+}
+
+#[tokio::test]
 async fn cancelled_while_queued_never_samples_runner_entry() {
     let GatedEngine {
         engine,
         running,
         release,
+        mut retired,
         ..
     } = gated_engine(2, false);
     let mut active = engine.generate("active", 1).await.unwrap();
@@ -679,6 +776,8 @@ async fn cancelled_while_queued_never_samples_runner_entry() {
         (report.completed_requests, report.cancelled_requests),
         (1, 1)
     );
+    assert_eq!(retired.recv().await, Some(active.req_id().0));
+    assert_eq!(retired.recv().await, None);
     let snap = engine.metrics().snapshot();
     assert_eq!(snap.requests_total, 2);
     assert_eq!(snap.preparation.count, 1);
@@ -691,6 +790,7 @@ async fn worker_failure_accounts_for_active_and_queued_publications_only() {
         engine,
         running,
         release,
+        mut retired,
         ..
     } = gated_engine(512, true);
     let mut streams = vec![engine.generate("active", 1).await.unwrap()];
@@ -725,6 +825,7 @@ async fn worker_failure_accounts_for_active_and_queued_publications_only() {
         assert!(stream.recv().await.is_none());
     }
     assert!(engine.drain().await.is_err());
+    assert_eq!(retired.recv().await, None, "called into a faulted owner");
     let after = engine.metrics().snapshot();
     assert_eq!(
         (after.requests_total, after.failed_total),
@@ -744,6 +845,7 @@ async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect()
         running,
         release,
         mixed,
+        mut retired,
     } = gated_engine(2, false);
     let state = Arc::new(AppState {
         message_routes: true,
@@ -787,6 +889,7 @@ async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect()
         }
         // Both responses are retained even though neither needs the runner.
         assert!(engine.generate("retained", 1).await.is_err());
+        let slow_id = slow.req_id().0;
         drop(slow);
         while engine.metrics().snapshot().admission_in_use != 1 {
             tokio::task::yield_now().await;
@@ -799,6 +902,10 @@ async fn saturated_worker_keeps_probes_available_and_readmits_after_disconnect()
         ));
         let report = engine.drain().await.unwrap();
         assert_eq!(report.arena.free_pages, report.arena.total_pages);
+        assert_eq!(retired.recv().await, Some(peer.req_id().0));
+        assert_eq!(retired.recv().await, Some(slow_id));
+        assert_eq!(retired.recv().await, Some(next.req_id().0));
+        assert_eq!(retired.recv().await, None);
         let snap = engine.metrics().snapshot();
         assert_eq!(snap.slots_exhausted, 2);
         assert_eq!(snap.first_runner_wait.count, 3);

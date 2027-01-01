@@ -101,6 +101,14 @@ publishing the drain receipt.
   blocks are not reuse. A later cancellation does not undo settled work.
   The execution owner publishes the [aggregate counters](serving.md)
   before delivering the step's events.
+- On a healthy worker, each request that entered the runner gets one
+  `ModelRunner::retire_request` call before terminal delivery and before
+  another plan can reuse its grant. This includes non-emitting chunks,
+  stop matches, request-local failures and disconnects. No callback for
+  requests cancelled before entry. Retire private bindings, not published
+  checkpoints. This synchronous notification is not a device fence. On
+  owner failure, stop and tear down the runner instead of calling back
+  into potentially faulted state.
 - Drain closes admission and waits for worker teardown. Flush unpinned cache
   entries and check full page recovery before reporting success. Observers
   share the terminal result. Drain does not wait for a client to consume
@@ -122,8 +130,7 @@ then cancels after one through seven outputs with five matches. It
 compares a surviving peer and a probe of the draft branch with cold
 execution, checks actual reuse depth, and recovers every page. The
 fixture charges physical evaluations separately from settled inputs.
-It explicitly clears private rows between synchronous calls on cancellation;
-`ModelRunner` does not notify a backend when a sequence disappears.
+It drives the same retirement hook as the worker between synchronous calls.
 This is not evidence of device rollback, stochastic equivalence or
 speculative serving.
 
@@ -160,7 +167,8 @@ single, non-shareable KV allocation as one recurrent grant. The arena
 charges all 52 layers including the two extra full-attention positions.
 Serving limits prompt plus output to 2,048 tokens. A continuation requires
 the same request ID, exact next position and complete ordered grant.
-Position zero resets the visible history, not the physical allocation.
+Retirement clears the request binding. Position zero resets the visible
+history, not the physical allocation.
 The runner synchronizes before returning logits for host sampling.
 Weights and temporary device allocations are outside the KV grant.
 At startup the runner synchronizes its default stream before checking free
@@ -346,9 +354,10 @@ output. Neither logits nor a sampled token are consumed for that chunk.
 The worker waits for stream completion and returns one receipt
 keyed by request ID; a partial failure faults the worker. Position zero always
 starts empty, even after cancellation or request ID reuse. Other steps must
-match the live request and exact position. A completed or cancelled lane
-may retain its bounded allocation until the next reset or worker teardown.
-No predecessor and replacement history may coexist during reset.
+match the live request and exact position. On normal retirement, drop
+any graph bound to the retiring lane before dropping its decoder state.
+The independent checkpoint and surviving lane remain valid. Stream-ordered
+frees need not return memory to the driver immediately.
 
 Regression owners: [core invariants](../crates/ribn-core/tests/core_invariants.rs),
 [weight placement](../crates/ribn-core/tests/weight_placement.rs),

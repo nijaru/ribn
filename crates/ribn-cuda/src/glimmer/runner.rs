@@ -107,6 +107,11 @@ impl ModelRunner for Runner {
     fn state_layout(&self) -> &StateLayout {
         &self.layout
     }
+    fn retire_request(&mut self, req_id: u64) {
+        if self.owner == Some(req_id) {
+            self.owner = None;
+        }
+    }
     fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
         let [seq] = plan.seqs.as_slice() else {
             return Err(RibnError::Execution("Glimmer requires one sequence".into()));

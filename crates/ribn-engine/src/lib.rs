@@ -870,10 +870,18 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Never reclaim pages while the synchronous runner is executing.
+    /// Only for healthy execution. A fault tears down the entire runner.
+    fn retire(&mut self, req_id: RequestId) -> Option<ActiveRequest> {
+        let ar = self.active.remove(&req_id)?;
+        Self::drop_grammar_mask(&ar, &self.grammar_masks);
+        if ar.entered {
+            self.runner.retire_request(req_id.0);
+        }
+        Some(ar)
+    }
+
     fn finish_cancelled(&mut self, req_id: RequestId) -> Result<()> {
-        if let Some(mut ar) = self.active.remove(&req_id) {
-            Self::drop_grammar_mask(&ar, &self.grammar_masks);
+        if let Some(mut ar) = self.retire(req_id) {
             self.scheduler.cancel_request(req_id)?;
             ar.delivery.terminal(StreamEvent::Finished {
                 reason: FinishReason::Cancelled,
@@ -1027,10 +1035,9 @@ impl<'a> Worker<'a> {
                 prompt_tokens,
                 generated_tokens,
             } => {
-                let Some(mut ar) = self.active.remove(&req_id) else {
+                let Some(mut ar) = self.retire(req_id) else {
                     return Ok(());
                 };
-                Self::drop_grammar_mask(&ar, &self.grammar_masks);
                 let tail = ar.decoder.finish();
                 let tail = match ar.stop.as_mut() {
                     Some(stop) => format!("{}{}", stop.finish(), tail),
@@ -1085,8 +1092,7 @@ impl<'a> Worker<'a> {
         let bytes = match self.tokenizer.token_bytes(token_id) {
             Ok(bytes) if bytes.len() <= MAX_TOKEN_BYTES => bytes,
             _ => {
-                let mut ar = self.active.remove(&req_id).expect("presence checked");
-                Self::drop_grammar_mask(&ar, &self.grammar_masks);
+                let mut ar = self.retire(req_id).expect("presence checked");
                 self.scheduler.cancel_request(req_id)?;
                 ar.delivery.terminal(StreamEvent::Failed {
                     message: "invalid or oversized token piece".into(),
@@ -1118,8 +1124,7 @@ impl<'a> Worker<'a> {
                     logprobs,
                 });
             }
-            if let Some(mut ar) = self.active.remove(&req_id) {
-                Self::drop_grammar_mask(&ar, &self.grammar_masks);
+            if let Some(mut ar) = self.retire(req_id) {
                 self.scheduler.cancel_request(req_id)?;
                 ar.delivery.terminal(StreamEvent::Finished {
                     reason: FinishReason::Stop,

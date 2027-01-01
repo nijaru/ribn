@@ -515,6 +515,22 @@ impl ModelRunner for Runner<'_> {
         self.masks = Some(masks);
     }
 
+    fn retire_request(&mut self, req_id: u64) {
+        for (slot, state) in self.active.iter_mut().enumerate() {
+            if state.as_ref().is_some_and(|(id, _)| *id == req_id) {
+                // A replay executable retains addresses in this history.
+                if self
+                    .replay
+                    .as_ref()
+                    .is_some_and(|(bound, _)| *bound == slot)
+                {
+                    self.replay = None;
+                }
+                *state = None;
+            }
+        }
+    }
+
     fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput> {
         self.enqueue_step(plan)?;
         let stream = self.row.stream().clone();

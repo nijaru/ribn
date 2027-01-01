@@ -1067,6 +1067,13 @@ survived queued cancellation. In all 16 paired cycles the first
 one-permit sample still reported two active requests. Scheduler gauges
 can lag admission; verify reclamation separately at drain.
 
+Repeating all five modes with [explicit request retirement](../docs/resource-protocol.md#state-and-settlement)
+preserved every cold answer, survivor and deadline outcome. All 40
+cancellations reconciled with 165 completions and five full drains.
+This covers packed Qwen4 solo checkpoint reuse and paired turnover,
+not Glimmer. It does not measure when device allocations return to the
+driver.
+
 ### Continuation alongside active decode
 
 Use [active_continuation.py](active_continuation.py) with the same

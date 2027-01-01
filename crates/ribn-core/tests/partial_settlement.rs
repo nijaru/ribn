@@ -120,6 +120,12 @@ impl ModelRunner for Target {
         &self.layout
     }
 
+    fn retire_request(&mut self, req_id: u64) {
+        if req_id == 1 {
+            self.staged.clear();
+        }
+    }
+
     fn execute_step(&mut self, plan: &StepPlan) -> ribn_core::Result<StepOutput> {
         let sampled_tokens = plan
             .seqs
@@ -233,11 +239,13 @@ fn exercise(hybrid: bool, accepted: usize, cancel_after: Option<usize>) {
         }
         let receipt = target.execute_step(&plan).unwrap();
         for event in scheduler.complete_step(receipt).unwrap() {
-            if let StepEvent::Token {
-                req_id, token_id, ..
-            } = event
-            {
-                outputs[req_id.0 as usize - 1].push(token_id);
+            match event {
+                StepEvent::Token {
+                    req_id, token_id, ..
+                } => {
+                    outputs[req_id.0 as usize - 1].push(token_id);
+                }
+                StepEvent::Finished { req_id, .. } => target.retire_request(req_id.0),
             }
         }
         if round == 1 {
@@ -255,10 +263,8 @@ fn exercise(hybrid: bool, accepted: usize, cancel_after: Option<usize>) {
                     ..
                 }) if generated_tokens == round
             ));
-            // The test owner observes cancellation between synchronous calls.
-            // ModelRunner has no cancellation callback for private draft state.
             assert_eq!(target.staged.len(), accepted.saturating_sub(round - 1));
-            target.staged.clear();
+            target.retire_request(1);
         }
     }
     assert_eq!(outputs[0], expected[..delivered]);

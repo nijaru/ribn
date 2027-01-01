@@ -422,6 +422,11 @@ pub trait ModelRunner {
     }
     fn state_layout(&self) -> &StateLayout;
     fn execute_step(&mut self, plan: &StepPlan) -> Result<StepOutput>;
+    /// Forget request-private bindings after the last successful synchronous
+    /// step, before reuse. Serving calls this once per entered request on a
+    /// healthy worker, never as recovery from an execution or settlement fault.
+    /// Preserve published checkpoints. This is not a completion fence.
+    fn retire_request(&mut self, _req_id: u64) {}
     /// Install the shared grammar-mask registry consulted for sequences
     /// carrying a `grammar_mask`. Runners that support constrained
     /// sampling consume masks here; a runner faced with a masked sequence
