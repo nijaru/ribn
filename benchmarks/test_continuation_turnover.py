@@ -65,6 +65,22 @@ class TurnoverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_audit()
 
+    def test_restore_credit_is_separate_from_evaluated_chunks(self):
+        for width in (768, 1024):
+            mode = f"qwen2-{width}"
+            self.row["live"]["reused_prompt_tokens_total"] = 100
+            self.row["trigger"]["prefill_tokens_total"] = 266
+            self.row["released"].update(
+                prefill_tokens_total=522, reused_prompt_tokens_total=100 + width
+            )
+            for i, step in enumerate(self.steps):
+                step.update(position_offset=width + 256 * i, rows=256)
+            with self.subTest(mode=mode):
+                self.assertEqual(self.run_audit(mode), (width + 512, 512, width))
+                self.row["released"]["reused_prompt_tokens_total"] -= 1
+                with self.assertRaises(ValueError):
+                    self.run_audit(mode)
+
     def test_reject_emission_or_noncontiguous_input(self):
         for key, value in [("emit", True), ("position_offset", 752), ("step", 5)]:
             with (

@@ -1218,6 +1218,79 @@ snapshot alongside live decode, not a checkpoint per lane. Measure
 actual copy, survivor, replacement and cancellation costs before changing
 the [single-lane contract](../docs/resource-protocol.md#current-boundary).
 
+#### Restoring a snapshot alongside decode
+
+On the RTX 4090 at `dcf38f47`, test a disposable two-lane dense Qwen4
+build, not a supported server option. Allow two lanes in the CLI,
+CUDA plan and scheduler checkpoint guards. Keep **one** separately
+charged snapshot, not one per lane. Preserve the 257-token step budget,
+256-token chunks and full live grants. Save only on a single-sequence,
+non-emitting step ending exactly at the boundary. Resolve the source
+request by ID rather than assuming the first running request. Restore
+only on exact namespace and prefix match with a nonempty suffix. Copy
+into reset private state on the same stream before suffix execution.
+Keep graph invalidation and the step completion fence.
+
+Repeat [the active workload](#continuation-alongside-active-decode)
+with `--max-concurrency 2`, four permits and `--prefix-checkpoint` set
+to 768, 1024, then omitted. Reverse both case and server order. Audit as
+`qwen2-768`, `qwen2-1024`, `qwen2` respectively. Check the extra
+74,022,912 / 76,644,352 / 0 device bytes and 2,660 arena pages separately.
+Log step, sequence index, physical slot and request on save and restore.
+Join each operation to the step trace. All 32 saves were solo primes.
+All 20 restores used slot 1 alongside the survivor in slot 0.
+
+Medians in ms. Split hits from misses because the equal mix at 1,024
+puts the overall median between two distinct latency ranges.
+
+| Snapshot | Outcome | Lookup | Survivor max gap | Survivor done | Both pass |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Off | Miss | 260.8 | 55.7 | 568.9 | 0/16 |
+| 768 | Hit | 97.9 | 56.3 | 420.9 | 12/12 |
+| 768 | Miss | 261.2 | 55.6 | 569.5 | 0/4 |
+| 1,024 | Hit | 42.0 | 39.4 | 369.5 | 8/8 |
+| 1,024 | Miss | 261.2 | 55.8 | 569.3 | 0/8 |
+
+Every hit met both targets; every miss exceeded 200 ms. At 768, editing
+entry 76 retained the prefix but the next full chunk still stretched
+the survivor gap. At 1,024 a hit left only 91 prompt tokens. All 150
+responses passed, including warmups, and all six processes drained.
+
+Median prime latency was 241.6 ms off, 246.9 at 768 and 248.1 at 1,024.
+The save call took 25.5 / 26.2 ms **including** the wait for preceding
+prefill. Restore submission took 90 / 89 µs, not a device copy timing.
+The complete shared runner calls on hits totaled 95.1 / 39.3 ms median,
+versus 258.1 ms with reuse disabled. These include the stream fence.
+
+**Restored lane turnover.** Use the same candidate with two permits
+and [turnover client](#lane-turnover-during-continuation) modes
+`qwen2-768` and `qwen2-1024`. Instead of editing entry 44 on the
+interrupted request, extend the original table to 144 entries so the
+prefix matches and two complete chunks still leave a suffix. Close
+after observing the first 256 evaluated tokens. Require exactly two
+shared non-emitting chunks, one credit of the restored width and no
+change of snapshot on the mixed step. Repeat each width in a diagnostic
+variant: on the first four cycles close immediately after a host marker
+following restore submission for the interrupted ID. Require zero new
+prefill or reuse credit at the trigger and exactly one settled chunk
+by permit recovery. The marker does not establish whether the GPU was
+still copying or when the worker observed cancellation.
+
+In these four runs separately download each emitting FP32 row after
+synchronization. Require finite scores, device ID equal to lowest-ID
+host argmax and a SHA-256 digest over little-endian FP32 values. Check
+every survivor against the warm stream and every replacement against
+its cold answer by row ordinal. Exclude these runs from latency claims.
+
+All 2,400 emitting rows passed the host selection check. All 32 survivor
+streams (2,048 rows) and 32 replacements matched their controls bitwise.
+The full set of 600 rows also matched across all four processes.
+Eight early closes settled 256 inputs after restore and 24 later closes
+settled 512. All 132 completions and 32 cancellations reconciled across
+four full drains. These runs test slot 1 reuse under a slot 0 survivor,
+not arbitrary save/restore ordering. Paired checkpoints remain disabled
+in the shipped server.
+
 ### Continuation under pressure
 
 Use three fresh, trusted loopback servers, one at a time. Build

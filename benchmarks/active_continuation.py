@@ -15,6 +15,18 @@ from engine_pressure import LONG, stream
 from prefill_pressure import consume
 
 TOKENS = 64
+# Execution width and prefix policy are independent in candidate builds.
+# Each mode names (lanes, expected_reuse policy).
+MODES = {
+    "gem1": (1, "paged"),
+    "gem2": (2, "paged"),
+    "qwen2": (2, "off"),
+    "768": (1, "768"),
+    "1024": (1, "1024"),
+    "qwen2-768": (2, "768"),
+    "qwen2-1024": (2, "1024"),
+}
+
 # Frozen greedy completions for drift detection, not factual-answer targets.
 GEMMA_TEXT = (
     " 13, 14, 15, 16, 17, 18, 19, 20.\n\n"
@@ -125,10 +137,11 @@ class RunAudit:
     """Reconcile every traced input with settled counters and final reclamation."""
 
     def __init__(self, data, trace, mode):
-        self.gemma = mode.startswith("gem")
-        self.paired = mode in ("gem2", "qwen2")
-        self.pages = (1792 if self.gemma else 1330) * (1 + self.paired)
-        self.checkpoint = {"768": 74022912, "1024": 76644352}.get(mode, 0)
+        lanes, self.policy = MODES[mode]
+        self.gemma = self.policy == "paged"
+        self.paired = lanes == 2
+        self.pages = (1792 if self.gemma else 1330) * lanes
+        self.checkpoint = {"768": 74022912, "1024": 76644352}.get(self.policy, 0)
         self.length = 1101 if self.gemma else 1115
         self.prompt = 39 if self.gemma else 38
         self.entries = index_trace(trace)
@@ -216,9 +229,7 @@ def audit(data, trace, server, mode):
         require(prime["text"] == "East" and b["text"] == target[2], row)
         run.verify(prime, run.length, 1, 0)
         decode = run.verify(a, run.prompt, TOKENS, None)
-        depth = expected_reuse(
-            case, "paged" if run.gemma else "off" if run.paired else mode
-        )
+        depth = expected_reuse(case, run.policy)
         lookup = run.verify(b, run.length, 1, depth)
         run.check(row["state"])
         shared, wait = overlap(decode, lookup, run.paired)
@@ -270,7 +281,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=18080)
     parser.add_argument("--qwen", action="store_true")
     parser.add_argument("--reverse", action="store_true")
-    parser.add_argument("--audit", choices=["gem1", "gem2", "qwen2", "768", "1024"])
+    parser.add_argument("--audit", choices=MODES)
     args = parser.parse_args()
     if args.audit:
         if args.qwen or args.reverse:

@@ -3,7 +3,15 @@
 import unittest
 from unittest.mock import patch
 
-from active_continuation import QWEN_TEXT, TOKENS, audit, dispatch, overlap, plan
+from active_continuation import (
+    QWEN_TEXT,
+    TOKENS,
+    RunAudit,
+    audit,
+    dispatch,
+    overlap,
+    plan,
+)
 
 
 class ActiveContinuationTests(unittest.TestCase):
@@ -36,6 +44,36 @@ class ActiveContinuationTests(unittest.TestCase):
         steps[0]["emit"] = True
         with self.assertRaises(ValueError):
             dispatch(steps, 756, 1, 496)
+
+    def test_paired_restore_charges_one_snapshot_and_two_grants(self):
+        trace = {
+            "entries": [],
+            "calls": [],
+            "truncated": False,
+            "calls_truncated": False,
+        }
+        state = {
+            "arena_total_pages": 2660,
+            "arena_page_bytes": 65536,
+            "checkpoint_capacity_bytes": 74022912,
+            "completed_total": 0,
+            "failed_total": 0,
+            "cancelled_total": 0,
+            "prefill_tokens_total": 0,
+            "decode_tokens_total": 0,
+            "reused_prompt_tokens_total": 0,
+        }
+        data = {"initial": state, "warm": {}}
+        with patch.object(RunAudit, "verify"):
+            run = RunAudit(data, trace, "qwen2-768")
+            self.assertTrue(run.paired)
+            self.assertEqual(run.policy, "768")
+            for mode in ("768", "qwen2", "qwen2-1024"):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    RunAudit(data, trace, mode)
+            state["checkpoint_capacity_bytes"] *= 2
+            with self.assertRaises(ValueError):
+                RunAudit(data, trace, "qwen2-768")
 
     def test_serial_checkpoint_scores_scheduled_time_and_requires_drain(self):
         entries, calls = [], []

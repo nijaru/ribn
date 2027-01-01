@@ -16,15 +16,15 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: test restoring one complete snapshot alongside live decode.**
-The [paired lookup budget](../benchmarks/README.md#budget-for-one-shared-snapshot)
-leaves at least 96 ms on modeled 768-token hits. Start with a separately
-charged, single-owner snapshot from a solo prime. Compare both widths
-against paired misses on the same arrival schedule. Require exact cold
-answers and survivor output, correct positions, bounded storage, and
-better joint deadline attainment. Test cancellation during restore,
-replacement and full retirement before considering a contract change.
-Keep paired reuse disabled in production.
+**Next: qualify the shared snapshot across both physical slots.**
+[Paired restore](../benchmarks/README.md#restoring-a-snapshot-alongside-decode)
+met both deadlines on 12/16 pairs at 768 and 8/16 at 1,024, versus
+0/16 without reuse. Those hits all restored into slot 1. Before enabling
+the opt-in path, reverse the roles, restore two independent suffixes
+from the same image and replace the image while an earlier branch is
+live. Check full rows against cold execution, namespace misses, stale
+keys, cancellation, failure and full retirement. Keep one separately
+charged image and no mixed-step saves. Do not choose a default width.
 
 [Greedy feedback](../benchmarks/README.md#greedy-feedback-between-decode-steps)
 was a small part of solo decode. Skipping selection and ID readback
@@ -50,16 +50,15 @@ serving remains disabled.
 
 [Lane turnover](../benchmarks/README.md#lane-turnover-during-continuation)
 preserved all 40 survivors and matched 40 cold replacement answers.
-After interruption Gemma restored 992 of 1,006 settled inputs; paired
-Qwen4 reused none. Permit recovery preceded the scheduler gauge refresh
+After interruption Gemma restored 992 of 1,006 settled inputs; stock
+paired Qwen4 reused none. Permit recovery preceded the scheduler gauge refresh
 in all paired cycles. Only the final drain certified full reclamation.
 
 [Continuation alongside active decode](../benchmarks/README.md#continuation-alongside-active-decode)
-met both deadlines on Gemma with two lanes, not one. Packed Qwen4 paired
-execution removed most queueing but still missed the 200 ms lookup target
-and stretched active gaps. Only late 1,024-token hits met both goals.
-These modes have different memory grants. Keep defaults and single-lane
-checkpoint ownership unchanged.
+met both deadlines on Gemma with two lanes, not one. Without reuse,
+packed Qwen4 paired execution removed most queueing but still missed
+the 200 ms lookup target and stretched active gaps. Of the single-lane
+Qwen4 cases only late 1,024-token hits met both goals.
 
 On the [mixed lookup gate](../benchmarks/README.md#mixed-continuation-economics),
 a 768-token checkpoint survived a relevant edit

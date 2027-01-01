@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
 
-from active_continuation import TOKENS, RunAudit, active, overlap
+from active_continuation import MODES, TOKENS, RunAudit, active, overlap
 from continuation_mix import chat, expected_reuse, lookup_body
 from engine_continuation import require, settled
 from engine_pressure import metrics, request
@@ -48,8 +48,9 @@ def wait(port, predicate):
 
 
 def capture(port, mode):
-    qwen = not mode.startswith("gem")
-    paired = mode in ("gem2", "qwen2")
+    lanes, policy = MODES[mode]
+    qwen = policy != "paged"
+    paired = lanes == 2
     require(metrics(port)["admission_limit"] == 2, "need two permits")
     initial = settled(port, 0)
     warm = active(port)
@@ -67,7 +68,13 @@ def capture(port, mode):
                     m["decode_tokens_total"] >= before["decode_tokens_total"] + 4
                 ),
             )
-            body = lookup_body(qwen, returning(revision, 44))
+            # Leave two full non-emitting chunks after even a 1,024-token restore.
+            interrupted = (
+                source(revision, 76, size=144)
+                if paired and qwen and policy != "off"
+                else returning(revision, 44)
+            )
+            body = lookup_body(qwen, interrupted)
             with request(port, "/v1/chat/completions", body):
                 trigger = wait(
                     port,
@@ -133,6 +140,14 @@ class TurnoverAudit(RunAudit):
             return 0
         self.seen.add(rid)
         depth = 496 if self.gemma else 0
+        if self.checkpoint:
+            depth = int(self.policy)
+            require(
+                released["reused_prompt_tokens_total"]
+                - live["reused_prompt_tokens_total"]
+                == depth,
+                released,
+            )
         width = 255 if self.gemma else 256
         require(delta == width and len(steps) == 2, "missed interruption window")
         overlap(decode, steps, True)
@@ -154,7 +169,7 @@ class TurnoverAudit(RunAudit):
         self.reused += depth
         return pos
 
-    def cycle(self, row, cold, edit, mode):
+    def cycle(self, row, cold, edit):
         prime, survivor, answer = (row[k] for k in ("prime", "active", "replacement"))
         require(
             prime["text"] == "East"
@@ -167,7 +182,7 @@ class TurnoverAudit(RunAudit):
         settled_end = self.interrupted(row, decode)
         depth = expected_reuse(
             {"edit": edit, "size": 0, "distance": 0},
-            "paged" if self.gemma else "off" if self.paired else mode,
+            self.policy,
         )
         if self.gemma and edit == 44 and settled_end:
             depth = settled_end // 16 * 16
@@ -207,7 +222,7 @@ def audit(data, trace, server):
     for cold in data["cold"]:
         run.verify(cold, run.length, 1, 0)
     results = [
-        run.cycle(row, cold, edit, mode)
+        run.cycle(row, cold, edit)
         for row, cold, (_, edit) in zip(
             data["rows"], data["cold"], cases(), strict=True
         )
@@ -239,7 +254,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path)
     choice = parser.add_mutually_exclusive_group(required=True)
-    choice.add_argument("--mode", choices=["gem1", "gem2", "qwen2", "768", "1024"])
+    choice.add_argument("--mode", choices=MODES)
     choice.add_argument("--audit", action="store_true")
     parser.add_argument("--port", type=int, default=18080)
     args = parser.parse_args()
