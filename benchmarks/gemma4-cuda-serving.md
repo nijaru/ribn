@@ -2191,6 +2191,97 @@ patches, count compatible topologies and changing bindings on current
 traces. Preserve exact row counts and physical lifetimes; never treat a
 coarser grouping as permission to replay stale arguments.
 
+### Can a mixed graph follow the next batch?
+
+At `d8f8ea9a` on the RTX 4090, replay the [72/s frozen plans](#wide-mixed-replay-and-batch-sensitivity-2026-12-29)
+including all 152 warmup calls. Select only the 517 subsequent calls
+with both existing streams and new prompt work. Keep exact widths,
+addresses from the actual runner, sampling and FP32 output checks.
+This tests the CUDA driver update path, not the custom runtime described
+in the [Grok 5 report](https://spacexsi.com/news/grok-5#inference).
+
+**One executable, no shape cache.** In a disposable build at
+[`CudaGpuOps::drain_pending`](../crates/ribn-cuda/src/ops.rs), capture
+`launch_all` including vendor calls on the runner stream. Instantiate the
+first graph. On each later mixed call, offer the new graph to
+`cuGraphExecUpdate_v2` against the last mixed executable. On an explicit
+incompatibility destroy the old executable before instantiating the new
+one. Never launch a rejected update. Destroy the source graph, launch
+once and synchronize. Leave intervening non-mixed steps direct. Fail on
+other errors. Retain at most one executable. Its driver allocation
+size is not known.
+
+Time from runner entry through decision readback; exclude the full
+logit download and digest. Run direct, graph inspection, update,
+binding inspection, update, direct. Exclude both inspection passes
+from the comparison. All six passes matched the ordered decisions and
+full FP32 digest over 11,123 rows in 712 calls.
+
+| Mixed runner seconds | First | Second |
+| --- | ---: | ---: |
+| Direct | 14.155 | 14.153 |
+| Recapture and update or instantiate | 14.800 | 14.804 |
+
+The driver accepted **83 of 516** updates. It rejected 429 for topology
+and four for node type, identically in both passes. Median capture took
+923 / 934 µs; successful update alone took 281 / 280 µs. Rejected
+update timing includes destruction of the old executable. Fresh
+instantiation took another 598 / 596 µs median including first use.
+Comparing each plan's two-pass means, even the 83 successful updates
+were all slower than direct (median +0.98 ms). Overall runner time
+increased 4.58%.
+
+**Where the differences arise.** Inspect the source graph in a separate
+pass before destruction. Walk from the single root through the driver
+edges, requiring one chain containing every node. Compare ordered node
+types and kernel function identities within the same process; separately
+compare grid, block and dynamic shared memory. Fingerprints here group
+diagnostic observations only. They do not authorize replay.
+
+- Ten ordered host dispatch patterns became 68 driver type/function
+  sequences, with 1,010–1,218 nodes per graph and 495 distinct launch
+  geometry sequences. Of 87 adjacent mixed calls with equal node count,
+  52 kept their type/function sequence, 31 updated despite changing it
+  and four failed. No adjacent pair kept the same geometry sequence.
+- At the host queue, group by ordered kernel name and arity, staged
+  projection or ordinary BLAS path, prefill flag and cast tile count.
+  Compare each repeat with its group's last occurrence (507 pairs).
+  Scalar metadata travels through device pointers, not by-value kernel
+  arguments. Classify pointers inside the metadata allocation separately
+  from other addresses. Do not infer which scalar values changed.
+- In the dominant 344-vendor-call family (423 comparisons), median
+  changes among 541 custom launches were 541 grid/block tuples, 530
+  metadata pointer lists and 499 other pointer lists. Among the 344
+  vendor calls the median was 344 dimension changes and 344 operand
+  binding changes. Across both families only 15 of 285,171 custom
+  launches kept geometry and all arguments. Fixing metadata addresses
+  alone would still leave 282,303 with changed geometry or other pointers.
+
+**Same-plan control.** In a seventh pass, submit each mixed plan four
+times: direct, capture and execute, warm hit, direct. Keep every input
+and physical mapping fixed and overwrite the same new KV positions.
+Before a hit, require identical pending names, geometry and complete
+launch arguments. Destroy the executable after the hit, outside timing.
+Check decisions and the FP32 digest of every repeat against the first
+execution. The whole pass matched the original replay.
+
+| Region | Mean of bracketing direct totals | Capture + execute | Warm hit | Warm saving |
+| --- | ---: | ---: | ---: | ---: |
+| 517 mixed calls | 14.170 s | 14.725 s | 13.828 s | 2.41% |
+| 294 with ≥17 already emitting | 8.145 s | 8.474 s | 7.942 s | 2.49% |
+
+Every hit beat its bracketing mean, but even removing all 5.07 ms of
+hit validation leaves only 2.45% overall. Free device memory sampled
+with `cuMemGetInfo_v2` fell 8 MiB across the first capture and execution
+and then stayed flat. This process-level observation does not isolate
+graph storage or prove immediate driver reclamation.
+
+Keep mixed vendor calls direct. Even this same-address control misses
+the 3% screen before charging for changing batches. Reconsider only if
+a different lowering removes additional work. This does not apply to
+[slot-bound solo replay](qwen4-execution.md#solo-graph-lifetime-under-interruption)
+or qualify any change to live serving.
+
 ### Residual stream traffic (2026-12-19)
 
 At `1174bcf`, screen two disposable E4B execution changes against the

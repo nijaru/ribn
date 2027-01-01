@@ -1382,6 +1382,32 @@ also compares top-logprob reports for consecutive solo steps against
 alternating two live slots on the same output row. Keep one lane as
 default: graph replay does not overlap the serialized prefill chunks.
 
+### Solo graph lifetime under interruption
+
+At `d8f8ea9a`, run the [lane turnover gate](README.md#lane-turnover-during-continuation)
+on the RTX 4090 in `qwen2` and `768` modes. Instrument a separate release
+build: log step ID, physical slot, request ID and position before solo
+dispatch; record graph presence **after** the short-key threshold check in
+`enqueue_replay`. Record the binding removed by `retire_request`.
+Join to the drained step trace. Require each hit to follow a solo call
+for the same slot and request. The 38-token prompt and 64-token completion
+stay below the split threshold. Include the warmup for execution counts.
+
+| Mode | Runner calls | Mixed calls | First captures | Rebuilds | Hits | Terminal graph drops |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dense single lane, checkpoint 768 | 678 | 0 | 9 | 0 | 558 | 9 |
+| Dense two lanes, no checkpoint | 656 | 56 | 9 | 16 | 486 | 9 |
+
+In paired execution each interrupted prefill and each replacement
+displaced the solo graph once. Median runner time was 4.845 ms on hits
+and 6.416 ms on rebuild calls. The latter **include decode**: even
+eliminating all 16 calls would save only 103 ms of 9.986 runner seconds.
+Both modes matched cold answers and every surviving stream, with 66
+completions, 16 cancellations and two full drains combined. These are
+instrumented observations, not a direct-versus-replay timing comparison.
+Keep one slot-bound executable. Do not retain stale bindings through
+turnover or generalize this reuse to [variable mixed graphs](gemma4-cuda-serving.md#can-a-mixed-graph-follow-the-next-batch).
+
 ### Dense prefix checkpoint cost
 
 This is a storage estimate, not an enabled cache or a measured hit.

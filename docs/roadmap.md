@@ -16,14 +16,21 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: measure the opportunity for shape-flexible replay.** Separate
-stable launch topology from changing addresses, scalar arguments and
-vendor dispatch on current mixed workloads. Compare Gemma with packed
-Qwen4's slot-bound solo replay. Charge first use, patching and retained
-storage against direct execution. The historical [dynamic replay budget](../benchmarks/gemma4-cuda-serving.md#dynamic-replay-budget)
-leaves just 68 µs per fully warm plan at the 3% screen. Require exact
-outputs, safe lane turnover and a measurable end-to-end opportunity
-before changing graph bindings. Do not pad rows to force reuse.
+**Next: measure the cost of returning to the host between decode steps.**
+Both Gemma and packed Qwen4 already select plain greedy IDs on device.
+Compare ordinary feedback with a fixed-history control using those same
+IDs. Separate actual waits from overlapped submission and count host
+embedding or PLE dependencies. Charge the full round, not just the copy.
+Require matching full logits and a material saving before proposing
+device-side chaining. Preserve delivery, stop and cancellation bounds.
+
+[Mixed graph updates](../benchmarks/gemma4-cuda-serving.md#can-a-mixed-graph-follow-the-next-batch)
+accepted only 83 of 516 transitions and increased runner time 4.58%.
+Even same-plan warm hits saved just 2.41% on this workload, below the
+3% screen. Keep mixed vendor calls direct. In contrast, [Qwen4 solo replay](../benchmarks/qwen4-execution.md#solo-graph-lifetime-under-interruption)
+reused a stable binding 486 times during paired turnover. Keep its
+one-executable limit and invalidate on lane changes. Do not pad batches,
+coarsen graph keys or retain stale addresses to manufacture hits.
 
 [Worker retirement](resource-protocol.md#state-and-settlement) now
 invalidates request-private state independently of future plans. Keep
