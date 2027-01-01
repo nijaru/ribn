@@ -106,6 +106,27 @@ publishing the drain receipt.
   share the terminal result. Drain does not wait for a client to consume
   already delivered output or promise to interrupt a device call.
 
+### Host rejection control
+
+[Partial settlement](../crates/ribn-core/tests/partial_settlement.rs)
+tests the current one-token boundary, not a multi-token receipt. A
+deterministic target evaluates six draft inputs in private storage.
+Only the matching prefix survives verification. A staged state enters
+the scheduler's pages only when its token becomes an ordinary planned
+input. Zero matches still produce the target correction. The last
+sampled token is not yet an input, and only complete committed blocks
+can enter the radix cache.
+
+The test sweeps zero through six matches on paged and hybrid layouts,
+then cancels after one through seven outputs with five matches. It
+compares a surviving peer and a probe of the draft branch with cold
+execution, checks actual reuse depth, and recovers every page. The
+fixture charges physical evaluations separately from settled inputs.
+It explicitly clears private rows between synchronous calls on cancellation;
+`ModelRunner` does not notify a backend when a sequence disappears.
+This is not evidence of device rollback, stochastic equivalence or
+speculative serving.
+
 ### Hybrid state and placement
 
 For an indexed layout the scheduler partitions an initially free arena into

@@ -16,12 +16,14 @@ tests dense execution and structural chat. None defines the engine.
 
 ### Next decisions
 
-**Next: test partial settlement at the shared execution boundary.**
-Use a deterministic host runner to separate evaluated inputs, accepted
-progress and reusable blocks. Exercise rejected suffixes across block
-boundaries, cancellation and a surviving peer. Require cold-equivalent
-continuation and no publication of rejected state before considering
-a device path. Keep speculative serving disabled.
+**Next: qualify private state retirement at the worker boundary.**
+The [host rejection control](resource-protocol.md#host-rejection-control)
+preserved cold outputs and block reuse across 28 paged and hybrid cases,
+but its owner explicitly discarded tentative rows. Test terminal cleanup
+through the real worker, including stop, cancellation with no subsequent
+step, failure and drain. Require bounded ownership and safe reuse without
+depending on the next plan to reveal a missing request. Keep speculative
+serving disabled; do not select a public draft interface from this fixture.
 
 [Lane turnover](../benchmarks/README.md#lane-turnover-during-continuation)
 preserved all 40 survivors and matched 40 cold replacement answers.
