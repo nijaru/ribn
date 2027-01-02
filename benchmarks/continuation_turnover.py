@@ -2,8 +2,10 @@
 
 import argparse
 import json
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import groupby
 from pathlib import Path
 from statistics import median
 
@@ -216,7 +218,61 @@ class TurnoverAudit(RunAudit):
         }
 
 
-def audit(data, trace, server):
+def audit_snapshot(data, entries, server, width, slot):
+    """Check actual physical grants and full-row controls, not just token counts."""
+    producers = {r["id"] for r in data["cold"]} | {
+        row["prime"]["id"] for row in data["rows"]
+    }
+    ops = {}
+    rows = {}
+    for line in server.splitlines():
+        if line.startswith(("SAVE ", "RESTORE ")):
+            op, step, index, physical, rid, elapsed = line.split()
+            key = (int(rid), int(step))
+            require(key not in ops and int(elapsed) >= 0, line)
+            ops[key] = (op, int(index), int(physical))
+        elif line.startswith("ROW "):
+            _, rid, step, token, digest = line.split()
+            key = (int(rid), int(step))
+            require(key not in rows and re.fullmatch("[0-9a-f]{64}", digest), line)
+            rows[key] = (int(token), digest)
+
+    expected = {}
+    outputs = {}
+    for number, group in groupby(entries, key=lambda e: e["step"]):
+        batch = list(group)
+        for index, step in enumerate(batch):
+            rid = step["request"]
+            key = (rid, number)
+            if rid not in outputs:
+                outputs[rid] = []
+                if step["position_offset"] == width:
+                    require(len(batch) == 2 and index == 1, step)
+                    expected[key] = ("RESTORE", index, slot)
+            if step["emit"]:
+                require(key in rows, f"missing row {key}")
+                outputs[rid].append(rows.pop(key))
+            if rid in producers and step["position_offset"] + step["rows"] == width:
+                require(len(batch) == 1 and not step["emit"], step)
+                expected[key] = ("SAVE", 0, 1 - slot)
+    require(not rows and ops == expected, "unexpected row or snapshot binding")
+    require(
+        sum(op == "SAVE" for op, _, _ in ops.values()) == len(producers), "missing save"
+    )
+    for cold, cycle in zip(data["cold"], data["rows"], strict=True):
+        for control, actual in (
+            (cold, cycle["replacement"]),
+            (data["warm"], cycle["active"]),
+        ):
+            require(outputs[control["id"]] == outputs[actual["id"]], actual["id"])
+    return {
+        "restore_slot": slot,
+        "restores": len(ops) - len(producers),
+        "rows": sum(map(len, outputs.values())),
+    }
+
+
+def audit(data, trace, server, restore_slot=None):
     mode = data["mode"]
     run = TurnoverAudit(data, trace, mode)
     for cold in data["cold"]:
@@ -228,7 +284,7 @@ def audit(data, trace, server):
         )
     ]
     run.drain(server)
-    return {
+    result = {
         "mode": mode,
         "rows": results,
         "medians": {
@@ -248,6 +304,12 @@ def audit(data, trace, server):
         ),
         "lookup_pass": sum(r["lookup_ms"] <= 200 for r in results),
     }
+    if restore_slot is not None:
+        require(run.paired and run.checkpoint, "need paired snapshot mode")
+        result["snapshot"] = audit_snapshot(
+            data, trace["entries"], server, int(run.policy), restore_slot
+        )
+    return result
 
 
 if __name__ == "__main__":
@@ -257,7 +319,10 @@ if __name__ == "__main__":
     choice.add_argument("--mode", choices=MODES)
     choice.add_argument("--audit", action="store_true")
     parser.add_argument("--port", type=int, default=18080)
+    parser.add_argument("--restore-slot", type=int, choices=(0, 1))
     args = parser.parse_args()
+    if args.restore_slot is not None and not args.audit:
+        parser.error("--restore-slot requires --audit")
     if args.audit:
         print(
             json.dumps(
@@ -265,6 +330,7 @@ if __name__ == "__main__":
                     json.loads(args.path.read_text()),
                     json.loads(args.path.with_suffix(".trace").read_text()),
                     args.path.with_suffix(".server").read_text(),
+                    args.restore_slot,
                 )
             )
         )

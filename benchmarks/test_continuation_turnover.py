@@ -3,10 +3,49 @@
 import unittest
 from unittest.mock import patch
 
-from continuation_turnover import TurnoverAudit
+from continuation_turnover import TurnoverAudit, audit_snapshot
 
 
 class TurnoverTests(unittest.TestCase):
+    def test_physical_slot_is_not_the_plan_row(self):
+        data = {
+            "warm": {"id": 1},
+            "cold": [{"id": 2}],
+            "rows": [
+                {"prime": {"id": 3}, "active": {"id": 4}, "replacement": {"id": 5}}
+            ],
+        }
+        entries = [
+            {"step": n, "request": rid, "position_offset": pos, "rows": 1, "emit": emit}
+            for n, rid, pos, emit in [
+                (1, 1, 0, True),
+                (2, 2, 767, False),
+                (3, 2, 768, True),
+                (4, 3, 767, False),
+                (5, 4, 0, True),
+                (5, 5, 768, True),
+            ]
+        ]
+        h = "a" * 64
+        log = f"""ROW 1 1 1 {h}
+SAVE 2 0 1 2 123
+ROW 2 3 2 {h}
+SAVE 4 0 1 3 123
+RESTORE 5 1 0 5 123
+ROW 4 5 1 {h}
+ROW 5 5 2 {h}"""
+        self.assertEqual(audit_snapshot(data, entries, log, 768, 0)["restores"], 1)
+        for bad in (
+            log.replace("RESTORE 5 1 0", "RESTORE 5 1 1"),
+            log.replace("RESTORE 5 1 0", "RESTORE 5 0 0"),
+            log.replace("SAVE 4", "SAVE 5"),
+            log.replace("ROW 4 5 1", "ROW 4 5 2"),
+            log[:-1] + "b",
+            log + f"\nROW 5 5 2 {h}",
+        ):
+            with self.assertRaises(ValueError):
+                audit_snapshot(data, entries, bad, 768, 0)
+
     def setUp(self):
         self.decode = [{"step": i} for i in range(4)]
         self.row = {

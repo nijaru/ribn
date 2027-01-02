@@ -1282,6 +1282,15 @@ host argmax and a SHA-256 digest over little-endian FP32 values. Check
 every survivor against the warm stream and every replacement against
 its cold answer by row ordinal. Exclude these runs from latency claims.
 
+For the ordinary two-chunk turnover runs, write `SAVE` and `RESTORE`
+followed by step, plan index, physical slot, request ID and host ns.
+Write `ROW` followed by request ID, step, token and lowercase hex digest.
+Run `python3 benchmarks/continuation_turnover.py "$stem.json" --audit --restore-slot 1`.
+To test the inverse, allocate each contiguous live grant at the high end
+of its free run in the diagnostic build, without reversing pages within
+a grant. Require `--restore-slot 0`. Plan index remains 1. A synthetic
+audit fixture is not device evidence for that placement.
+
 All 2,400 emitting rows passed the host selection check. All 32 survivor
 streams (2,048 rows) and 32 replacements matched their controls bitwise.
 The full set of 600 rows also matched across all four processes.
