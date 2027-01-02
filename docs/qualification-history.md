@@ -1,11 +1,9 @@
 # Prior delivery and qualification record
 
-For current priorities and acceptance gates, see the [roadmap](roadmap.md#decision-milestones).
+For current priorities and acceptance gates, see the [roadmap](roadmap.md#next-decisions).
 
-
-The dated entries below describe their original revisions. Older numbered
-work items include superseded implementations and proposals; they are not
-the current backlog. Preserve the measurements and rejection criteria.
+The dated entries below describe their original revisions. They are not current support claims. For the pre-rewrite client comparison,
+trace and static inventory see the [Metal audit](GATE0_AUDIT.md).
 
 **Status (2026-12-09, merged to `main` 2026-12-10):** the six-crate v2 workspace
 replaced the v0 tree on `main` (the numbered order below predates it and
@@ -285,147 +283,34 @@ shifting a few near-tie answers; Ribn and vLLM match the frozen token
 ids exactly and hold 0 losses. Ordering at c1/c4: vLLM ≈ SGLang > Ribn
 on latency/throughput; Ribn = vLLM > SGLang on answer identity.
 
-Next gates, in order:
-1. (done) Quality-divergence investigation: HF-reference rollouts matched
-   vLLM and isolated the three bugs above (layer scalar, proportional-rope
-   pairing, split-K merge). Gate0 quality now passes at c1/c4.
-2. Concurrency scaling: (done) c4 decode serialization fixed via batched
-   GEMV and matched evidence extended to c8/16/32/64, an arrival-rate
-   SLO screen, and the SGLang three-way c1/c4 comparison (above).
-   Remaining: FP8 dispatch path integrated opt-in but failed the
-0-loss Gate0 quality gate (see Conditional work) — decode step cost
-is now quantization-quality-bound, not bandwidth-bound, at the
-current scheme; norm/residual fusion (~2 ms/step) is secondary. The
-decode-protective cap was A/B'd and rejected as default (above). Note
-   default KV sizing caps feasible concurrency at 9 at `--max-model-len
-   8192` on the 4090 (use a smaller model-len cap for higher-concurrency
-   local evidence).
-2. Complete the transactional preparation/submission/settlement, physical retirement,
-   hybrid state and bounded delivery contracts in the resource protocol. Do not enable
-   overlap or unsupported state reuse until these are established.
-3. Compare Gemma 4 E4B against pinned vLLM/SGLang on matched hardware and work, including
-   offered-arrival SLO goodput, tails, pressure and cancellation. Profile before further
-   kernel investment; qualify native BF16, vendor and Rust-CUDA candidates by operation.
-4. Integrate Qwen4 on suitable hardware/artifacts (BF16/FP8 do not fit the 24 GiB
-   RTX 4090). Retain Gemma as a regression control.
+### CUDA FP8 control at aea4bbe
 
-**Earlier priority: competitive serving goodput.** Use Qwen4-35B-A3B as the lead
-integration and serving workload. Ribn remains a general inference engine:
-keep one Rust serving owner across models and devices, and keep model-specific
-semantics and physical execution behind that boundary. Retain Qwen3.8 and
-Gemma 4 as regression and cross-model qualification workloads. Do not promote
-a kernel on a component result alone.
+At Gate 0 the RTX 4090 cuBLASLt E4M3 path used per-output-channel
+weight scales, per-token activation scales and an FP32 post-scale kernel.
+Plain GemmEx returned NOT_SUPPORTED on sm89. In-server vector scaling
+took 36.2 vs 7.0 ms/step in the matmul bracket. The mixed c32 run
+reached 100.77 requests/s (BF16 43.20), TTFT 38.3 ms (130.9) and ITL
+15.3 ms (44.4). At c1 throughput was 6.75 vs 6.88 requests/s. Despite
+the c32 gain, the candidate lost eight answers at c1 and five at c32
+against vLLM BF16 and eight against Ribn BF16 at c32. See the historical
+`ribn-c{1,32}-fp8` and `quality-c{1,32}-fp8{,-vs-bf16}` receipts.
+The zero-loss gate failed.
 
-1. **Establish the Qwen4 baseline before choosing an implementation.** Start
-   with the [Qwen4 qualification plan](../benchmarks/qwen4-qualification.md):
-   pin a text-only artifact, a tokenizer/processor, and a feasible incumbent
-   configuration. First test llama.cpp on the same GGUF and hardware; compare
-   vLLM, SGLang and TensorRT-LLM where the checkpoint, precision, and hardware
-   are comparable, and treat Seppia only as the UD-IQ4_XS local oracle (see
-   [reference engines](../benchmarks/qwen4-qualification.md#reference-engines)).
-   Keep startup failures and unsupported configurations explicit. The existing
-   Gemma CUDA and Metal results remain separate; they do not establish a
-   three-engine quality-equivalent rank.
-2. **Remove work before adding policy.** Separate offer width from physical
-   forward width, then measure exact useful rows, shared decode, and where
-   first-token and inter-token time go. Fix device work or launch/transfer
-   gaps where they dominate. If native lowering still cannot close the gap,
-   compare a vendor or externally prepared forward under the same Rust
-   owner; do not build a general compiler to run that test.
-3. **Select on the endpoint.** Require matched quality and repeated higher
-   deadline goodput without worse peer latency or unsafe pressure recovery.
-   Preserve losses, startup failures and untested workloads. The
-   [competitive matrix](roadmap.md#first-competitive-acceptance-matrix) owns the
-   acceptance scope; a win on one model or device is not an engine-wide claim.
+## Before the workspace rewrite
 
-**2026-11-05 decision: redesign the optimized GPU backend as model-wide
-physical execution while retaining the Rust AR serving authority.**
-The [model-wide design](inference-engine-design.md#model-wide-physical-execution-selected-2026-11-05)
-and [physical resource protocol](resource-protocol.md#model-wide-physical-preparation-and-result-mapping)
-are the implementation contracts. The depth-one Gemma CUDA owner now passes its
-model-wide device, exact-row and fresh six-process serving gates. Ordinary CUDA
-loading selects it within the qualified RTX 4090/E4B/prepared-4K scope; other
-configurations retain serial execution. Competitive acceptance remains open.
+Use the following records for controls, not implementation instructions:
 
-The serial fallback in Gemma's `executor/batch.rs` executes each offered
-sequence with a synchronous decoder call. Its CUDA sixteen/eight-row
-prefill groups tokens from *one* request and still reads PLE to host,
-uploads contexts each layer and reads full logits to host. The promoted
-loopback c4/c8 cohort reached roughly 41 output tokens/s versus fresh
-SGLang 281–291; the models were **not independently quality-equivalent**.
-In the [Qwen equal-artifact follow-up](../benchmarks/runtime-contract.md#qwen-equal-artifact-diagnostic-without-http-slot-rejection-2026-11-21),
-both engines complete 32/32 after the HTTP slot cap increases. Ribn still
-misses the joint latency objective for eleven burst requests versus none
-for llama.cpp, and first content is slower even outside the burst. Trace
-short-prompt prefill on the current device path and resolve output
-quality differences before choosing a kernel or scheduler change. A
-[16-question Qwen pilot](../benchmarks/runtime-contract.md#qwen-equal-artifact-answer-quality-pilot-2026-11-30)
-found that the exported tokenizer's single EOS lost the document stop.
-Restoring it removes those seven losses. A
-[held-out Qwen screen](../benchmarks/runtime-contract.md#qwen-held-out-answer-quality-at-c1-and-c4-2026-11-30)
-then matches all 32 answers, finishes, and core token counts at c1 and c4.
-With that work held constant, two opposite-order c4 pairs drain in about
-59 s for Ribn versus 5.1–5.3 s for llama.cpp. The
-[serial CUDA trace](../benchmarks/runtime-contract.md#qwen-serial-first-content-attribution-2026-11-30)
-finds CUDA activity across 96–97% of Ribn's first-content window, led by
-quantized projections, with recurrent updates and long-prompt attention
-also material. A [width-16 IQ4_XS screen](../benchmarks/runtime-contract.md#width-16-projection-component-screen)
-reduces time on captured FFN down-projection operands by about 25% without
-changing output bits. The [full W16 lane with ordered recurrence](../benchmarks/runtime-contract.md#ordered-recurrence-in-the-width-16-lane)
-matches the serial state and continuation on the pinned artifact and cuts
-the equal-work c1/c4 request window by about 16%. It is opt-in; W8 remains
-the default. The driver now offers already-committed events before its next
-submit. Neither gain closes the external gap. The
-[RTX 4090 component screen](../benchmarks/qwen-prefill-matmul/README.md#real-operand-rtx-4090-screen-2026-12-01)
-shows stock GGML compact MMQ at W64–128 beating repeated W8 Warp by
-7.6–17.9× on four real projections. It preserves encoded
-weights, not the W8 numeric result: sampled relative L2 reaches 2.94%.
-The [full-model pilot](../benchmarks/qwen-prefill-qualification.md#compact-mmq-full-model-pilot-2026-12-01)
-separates width from arithmetic: wide Warp is bit-exact on the common-history
-fixture, while compact MMQ changes logits and every checked state family.
-Both IQ4_XS-only and all-four-encoding W64 replays match all 32 frozen answers,
-finish reasons and token counts. The [on-stream follow-up](../benchmarks/qwen-prefill-qualification.md#on-stream-w64-full-model-timing-2026-12-01)
-reduces direct median prompt-to-first-token time from 1.43 s to 0.51 s on the
-same 32 prompts in two arm orders, with exact signatures. W64 Warp takes 1.09 s;
-the chunk size alone does not explain the gain. The [HTTP follow-up](../benchmarks/qwen-prefill-qualification.md#compact-w64-through-the-http-owner-2026-12-01)
-uses the existing serving owner and allows 64-token prefill offers. It matches
-all held-out responses and cuts c4 drain from 59.37 to 34.43–34.63 s. Only
-4,544 of 6,648 prompt tokens use W64 under the mixed budget; p95 inter-content
-gaps grow from 372 to 685–686 ms. llama.cpp still drains in 5.19–5.47 s on the
-same work. The [exact-range replay](../benchmarks/qwen-prefill-qualification.md#exact-range-replay-and-decode-protection)
-reproduces the near-4K early stop in isolation when 61 compact chunks begin
-at position 63 instead of 0. Warp matches across both plans. The separate
-prefill policy cuts c4 p95 inter-content gaps from 682–684 to 141 ms at
-similar drain but worsens first-content p95 from 2.9 to 7.0 s and lowers
-joint goodput. The [fixed-offer gate](../benchmarks/qwen-prefill-qualification.md#fixed-w64-mixed-offers)
-defers a row rather than clipping it. All three traced near-4K probes keep
-the 61 aligned compact chunks and match W8, with the live peer and retry
-intact. On the matched short c4 backlog it executes all 88 eligible chunks
-and drains in 26.71–26.79 s versus 32.44–34.63 s clipped. The p95 visible
-gap improves, but the worst gap increases and only 3–5 of 32 requests meet
-both limits. Six longer assembled QA cases match W8 signatures and scores;
-this is not broad quality or latency qualification. The [Q/K fusion gate](../benchmarks/qwen-prefill-qualification.md#fused-qk-normalization-in-fixed-w64)
-removes 6,144 copies per traced W64 slice, preserves the tested state bits
-and signatures, and trims matched short c4 drain by 2.9–4.0%. It does not
-consistently improve peer gap tails. W8 stays the default; the earlier
-llama.cpp result is still about 5× faster on the same short c4 backlog.
-The default-off [packed W16 lane](../benchmarks/qwen-prefill-qualification.md#cross-request-packed-w16-prefill)
-shares one forward across complete spans from different requests. The native
-c4 trace packs 63% of prompt tokens and drains about 8% sooner with identical
-emissions, but neither arm meets the joint latency targets.
-[Fixed compact W64 packing](../benchmarks/qwen-prefill-qualification.md#fixed-compact-w64-across-requests)
-keeps the tested logits and continuation bits across changes in peer count,
-physical offset and span boundary. It cuts same-arithmetic native drain by
-29%. The planned-arrival HTTP check matches llama.cpp's frozen signatures
-and scores at 1 and 2.5 offers/s, but meets 15 and 3 deadlines out of 32
-versus llama.cpp's 32 and 31. Padding consumes 52–70% of projection slots,
-and over 88% of decode tokens still use a single-row call. Do not promote.
-The later [HTTP cost attribution and external forward control](../benchmarks/qwen-prefill-qualification.md#http-cost-attribution-and-a-whole-forward-control)
-puts most of the first-content tail in admission wait while the GPU is
-busy. Before selection, require broader long-context quality and repeated
-matched HTTP goodput sweeps. The vLLM/SGLang comparisons still need shared
-model and precision configurations.
-[Gemma evidence](../benchmarks/gemma4-cuda-baseline.md).
+- [CUDA Gemma](../benchmarks/gemma4-cuda-baseline.md) and [Metal Gemma](../benchmarks/gemma4-metal-baseline.md)
+  cover model-wide execution, quantization, pressure and endpoint comparisons.
+- [Qwen prefill](../benchmarks/qwen-prefill-qualification.md) covers mixed
+  widths, shape-sensitive stops, peer gaps and detached executor tests.
+  [Post-submit cancellation](../benchmarks/qwen-prefill-qualification.md#disconnect-after-prefill-submission-at-450-w)
+  showed a zero active gauge 56 ms before same-slot retry entered the vendor.
+  Do not infer retirement from that gauge.
+- [Inkling CPU replay](../benchmarks/inkling-reference/README.md#complete-stock-cpu-replay-2026-11-29)
+  matched ten argmaxes but missed the RMSE bound on six rows.
+- The full retired delivery plan and experiment chronology remain in
+  `git show 2a8d4dd6:docs/qualification-history.md`.
 
 ### Pinned loopback correctness
 
@@ -442,140 +327,6 @@ Device KV pressure, transport admission and numerical quality are separate
 checks. They do not establish that Ribn can replace another engine for a
 workload. That requires comparable answer quality and serving results on the
 same workload, as well as the models, hardware, and API features it needs.
-
-### Earlier delivery plan (historical)
-
-1. **Matched quality/serving baseline.** Start with the Qwen4 reference plan
-   above; the Gemma results below are cross-model controls, not prerequisites
-   for Qwen4 bring-up. Preserve all offered, admitted/rejected, cancelled
-   and completed arrivals with actual usage
-   and terminal semantics. Match the admission envelope, artifact and
-   quality policy; measure TTFT, ITL, E2E, SLO goodput, fairness, pressure,
-   physical memory and recovery. Repair benchmark accounting rather
-   than ranking only successful request subsets. Use the current single-turn
-   runner for this first baseline; causal closed-loop agent replay and
-   job-level metrics need separate client qualification, not an engine
-   orchestrator or a new prerequisite for the first comparison. The
-   [2026-11-11 frozen HTTP QA](../benchmarks/gemma4-cuda-baseline.md#frozen-corpus-http-qa-2026-11-11)
-   completes 128/128 at c1/c4 for both engines, but retains two native lexical
-   losses against SGLang. The [matched Metal comparison with llama.cpp](../benchmarks/gemma4-metal-baseline.md#matched-gemma-e4b-bf16-versus-llamacpp-on-metal-2026-12-01)
-   verifies identical answers, finish reasons and token counts for 128 Gemma
-   E4B requests at c1 and in both c4 orders. Ribn drains these runs about
-   1.5–1.7× as fast on the M3 Max. The [planned-arrival replay](../benchmarks/gemma4-metal-baseline.md#planned-arrival-gemma-e4b-bf16-versus-llamacpp-2026-12-01)
-   also observes higher goodput at the slower schedule, with substantial
-   run-to-run Ribn variation. At the faster schedule neither engine meets
-   the latency limits under the bounded client queue. Vary the load and
-   separately qualify server admission, physical pressure and recovery;
-   this is not general replacement acceptance or CUDA evidence.
-   The [model-wide Metal BF16 screen](../benchmarks/gemma4-metal-baseline.md#frozen-endpoint-qa-at-concurrency-four-2026-11-30)
-   shows no per-question loss to pinned MLX-LM at c1 or c4. Ribn's 128 c4
-   terminal results match its c1 control; MLX-LM changes two answers.
-   The [two BF16 c4 mixed-arrival pairs](../benchmarks/gemma4-metal-baseline.md#reverse-order-bf16-c4-mixed-arrival-repeat-2026-11-30)
-   retain that quality result without rejection. Joint dispatch passes are
-   123/128 and 100/128 for Ribn versus 73/128 and 72/128 for MLX-LM.
-   The [frozen transport split](../benchmarks/gemma4-metal-baseline.md#offline-attribution-of-the-ribn-burst-ttft-change)
-   places the Ribn burst TTFT change after client send completion. The
-   [optional server receipt](serving.md#responses-and-limits) separates
-   preparation/enqueue, admission/first token and first visible SSE in host
-   TCP tests. Pinned AIPerf captures and revalidates those receipts on the
-   actual Rust HTTP path with a host executor. A
-   [single instrumented Metal run](../benchmarks/gemma4-metal-baseline.md#instrumented-ribn-mixed-c4-server-timing-2026-11-30)
-   puts the largest interval after admission on 58/64 burst requests.
-   The [first-submit diagnostic](../benchmarks/gemma4-metal-baseline.md#first-prefill-submit-in-the-mixed-c4-tail-2026-11-30)
-   places almost all of the admission-to-token interval after executor submit
-   in 14/16 long burst requests, but two spent 230–237 ms before submit.
-   Distinguish time in submitted batches from time between them before tuning
-   the larger interval; executor submit is not device launch. Planned-arrival
-   timing remains open.
-   The [host fixed-schedule overload gate](../benchmarks/README.md#host-verification)
-   reconciles three adapter 503s and one completed stream with server counters.
-   It observes model admission separately and verifies recovery on the same
-   server. The [Gemma Metal server-side overload check](../benchmarks/gemma4-metal-baseline.md#server-side-gemma-metal-overload-and-recovery-2026-12-01)
-   separates four active sequences from the HTTP cap. With 12 offers and a
-   12-slot HTTP cap, Ribn queues and drains four matched bursts in 2.07–2.15 s
-   versus llama.cpp's 2.85–3.29 s. Most offers still miss the joint objective,
-   and one extra llama.cpp run changes a response. At four HTTP slots, Ribn
-   sheds eight offers per burst without transport failure. Both servers recover
-   after a separate peer-disconnect wave. Sustained overload, queued/stalled
-   consumers, matched physical scarcity and peak-memory qualification remain open.
-2. **Competitive packed device execution.** Qualify multi-request
-   decode/prefill and compatible attention/state lanes. Measure
-   physical rows/tokens, fallback rates, GPU work, transfers, host
-   gaps, memory and actual HTTP goodput. Then choose indexed-row
-   device PLE, sampled-token readout, capture or fusion from measured
-   losses, not the launch count. Do not repeat unchanged negative
-   M4, descriptors, PLE-only, attention and FFN graph candidates.
-   On Metal, the single-command-buffer model-wide engine (`Gemma4MetalModelWide`
-   + `Gemma4MetalModelWideExecutor`) is now the default `Native` loader path for
-   `head_dim <= 512` with 16-token paged KV (16K context, 2,048 shared blocks),
-   exact content-addressed radix prefix caching, exact KV-pool & slot admission
-   backpressure (`Admission::Deferred` with `Readiness` wakeups and immediate
-   refusal for requests exceeding total pool blocks), mixed-precision BF16 MMA
-   prefill (`512`-token chunking), exact shared-KV tail pruning, bit-exact fused
-   post-norm/residual and `M=1` decode kernels (`Gate+Up+GeGLU`, `PleGate+GeGLU`,
-   `K+V`), parallel softcap/argmax, capability-gated HTTP stochastic sampling,
-   and opt-in affine group-64 weight quantization (`--quantize bf16|q8|q4`,
-   default `bf16` for BF16 packages) plus direct native loading of pre-quantized
-   MLX affine group-64 Q4/Q8 safetensors packages (zero `--quantize` flag needed;
-   mismatched overrides reject explicitly). On M3 Max E4B, BF16 matches 12/12
-   archived CPU BF16 oracle winners (`2,100+ tok/s` direct 512-token prefill,
-   `364+ tok/s` `M=16` decode) and beats `mlx-lm==0.32.2` across all 10 tested
-   BF16 HTTP SSE cohorts on TTFT and batched throughput; both online and
-   pre-quantized `q8` (`7.39 GiB` weights, `0.90 s` pre-quantized load) and `q4`
-   (`3.91 GiB` weights, `0.60 s` pre-quantized load) match 12/12 BF16 oracle
-   winners with bit-exact 512-token prefix caching. With unpack-once `M=2..4`
-   GEMV (`Q4 M=4` `251.8 tok/s` direct) and native pre-quantized loading,
-   same-day serialized live HTTP SSE on the identical 3.94 GiB MLX Q4 package
-   beats `mlx-lm==0.32.2` Q4 across all concurrent cohorts (`c=4`: `217.9` vs
-   `171.2 tok/s`; `c=8`: `307.2` vs `189.3 tok/s`; `c=16`: `444.3` vs
-   `285.2 tok/s`; `c=32` burst: `449.9` vs `223.1 tok/s`; `Prefix burst c=8`:
-   `258.5` vs `157.5 tok/s`; `Mixed c=8`: `263.0` vs `179.8 tok/s`; see
-   [Metal baseline](../benchmarks/gemma4-metal-baseline.md#unpack-once-m24-gemv-and-native-pre-quantized-mlx-safetensors-loading-2026-11-24)).
-   The [six-block HTTP gate](../benchmarks/gemma4-metal-baseline.md#pre-quantized-requalification-and-http-kv-pressure-2026-11-28)
-   confirms deferral, preemption, cancellation and recovery on real E4B.
-   BF16 matched its serial control in the tested burst. The
-   [fixed-history probe](../benchmarks/gemma4-metal-baseline.md#fixed-history-packing-and-replay-isolation)
-   reproduced Q4/Q8 winner changes with packed decode alone. The
-   [Q4 row-grid control](../benchmarks/gemma4-metal-baseline.md#q4-shared-row-grid-gemv-screen-2026-11-29)
-   was bit-exact at widths 2–4 but slowed short width-4 decode, even with axes
-   swapped. Register reuse and threadgroup staging changed the stock singleton
-   results. The [explicit reduction screen](../benchmarks/gemma4-metal-baseline.md#explicit-q4q8-reduction-on-captured-ffn-inputs-2026-11-29)
-   preserved projection and fused outputs across widths 1–4 on real layer-0
-   operands, but changed Q4 and Q8 stock singleton results. Stock shaders
-   compiled with fast math off agreed across the sampled Q8 split and fused
-   paths, but also changed stock results. Keep stock. A replacement must name
-   the serial control it preserves or qualify a new numerical baseline against
-   independent quality checks. Gate cold and cached replay separately before
-   considering promotion.
-   Formal multi-process matched-quality external serving cohorts, quantized task
-   QA, multi-model Metal expansion, and CUDA/4090 packed-batch parity remain open.
-3. **Native versus externally prepared executor, concurrently.**
-   Test a pinned Gemma model and at least two contexts/shapes through
-   a truly Rust-invocable prepared program; compare full numerical/
-   task results, mixed-request goodput, cold compile/load, memory,
-   state/retirement fidelity and integration/maintenance effort.
-   Stock PyTorch is a reference, not the native production candidate.
-   Choose the superior qualified method without prematurely building
-   a universal IR/compiler.
-4. **Capacity and safe overlap.** Close deferred-free accounting,
-   qualify physical resident grants, recomputation progress and
-   stalled-output recovery, then overlap independent submissions
-   with immutable per-submission storage and real fences. Exact hybrid
-   prefix reuse remains a separate workload-dependent experiment.
-5. **Broader architecture/hardware.** Qwen4 is the next text integration.
-   Defer the Inkling 2 Mini port without dropping its evidence. The fixed-loop
-   checkpoint in the pinned [reference replay](../benchmarks/inkling-reference/README.md)
-   is a starting point, not a model-support boundary. The
-   [complete CPU replay](../benchmarks/inkling-reference/README.md#complete-stock-cpu-replay-2026-11-29)
-   matched all ten argmaxes but missed the RMSE bound on six rows. Qualify
-   continuation across loop passes and the sliding-window boundary before
-   exposing support. Continue Gemma VLM's failed
-   full-checkpoint numerical and feature-handoff gates, then test
-   a different architecture and backend. Bind encoder features to processor/model/input
-   identity and exact prompt layout, with bounded structural metadata and producer
-   completion independent of sampled tokens. Gate mismatched grids/lengths/placeholders,
-   delayed production and cancellation before consumer access. Track support velocity
-   and ongoing maintenance, not just model registry entries.
 
 ### Model-wide CUDA cutover (complete for the qualified scope)
 
@@ -760,56 +511,12 @@ numerical qualification and remaining prefill/projection investigation remain op
 and physical-accounting repairs gate their affected paths. Do not relabel count/payload
 or post-enqueue tests as physical-release evidence.
 
-## 4. Dynamic AR, physical execution and model-local integration
-
-### 4b. Block storage, preparation and prefix reuse
-
-Gemma 4 Metal already provides bounded paged storage, exact prefix reuse and
-completion-safe recomputation under pressure. The remaining storage and
-qualification steps here apply to Qwen and other unqualified CUDA paged paths.
-
-1. **Bounded resident backing.** Use a bounded resident K/V arena per required backend
-   layout, matching the qualified common-base reader. Charge physical arenas until safe
-   retirement; maintain separate block-slot occupancy. Include private recurrent state,
-   scratch, table/copy staging and retirement overlap. Qualify paged writes and table
-   lifetime across all selected lanes, not just reads. Initial arena capacity is fixed
-   within the load-time grant; online growth is deferred until peak/retirement evidence.
-2. **Growth preparation.** Integrate physical block grants into the real AR preparation
-   transaction. Reserve whole accepted ranges, settle only valid committed growth, and
-   retain old continuation plus new growth after partial enqueue. Gate abandoned/invalid
-   preparation, positive shortening, waits with healthy-peer progress and local rejection.
-3. **Replay ownership and pressure progress.** `ribn::Engine` retains bounded prompt
-   and committed generation history, protects an output-ready survivor during growth
-   and gives replay priority over fresh admission. Gemma 4 Metal uses these mechanisms
-   and preserves the sampling stream across replay. Qwen and other CUDA paged paths
-   must demonstrate the same forward progress, local rejection of impossible demand
-   and completion-safe retirement before adopting partial-envelope admission.
-4. **Storage qualification with reuse disabled.** Compare real Qwen common histories with
-   contiguous versus paged execution, mixed reaches/positions, tails, pressure, cancellation,
-   failed enqueue and failed retirement. Demonstrate progress and capacity recovery and
-   measure physical peaks, throughput and latency. Preserve the fallback outside scope.
-5. **Exact reuse as a separate experiment.** Add snapshot-scoped immutable content blocks
-   and selected sparse recurrent checkpoints. Require model-specific retained KV coverage
-   and every hybrid component at the restore boundary; copy private recurrence and replay
-   a suffix ending at the prompt's logits-producing token. Gate exact hits, partial tails,
-   missing components, cancellation during restore and uncertain retirement. Size backing
-   for live state plus all retained checkpoint copies and restore/copy peaks; test
-   coincident boundaries, multiple retained turns and a budget that fits live sequences
-   but not their checkpoints. Free checkpoint slots do not refund resident backing. Compare reuse
-   off/on with equal grants, quality and traffic, including copy/retention peaks and replay
-   cost. Enable only where repeated net TTFT/goodput or capacity benefit justifies retention;
-   a nonbeneficial policy remains disabled rather than manufacturing a favorable workload.
-
-Open implementation measurements: arena/block geometry, bounded history envelope,
-workspace grant, victim ordering and checkpoint budget/placement. The decisions are
-bounded resident backing, recomputation first and optional exact reuse—not a universal
-continuation framework or cost vector.
+## Historical hybrid sizing
 
 Recorded hybrid geometry: 149.6 MiB recurrence per sequence, 16.8 MiB KV at 257-token
 reach and 275 MiB KV at 4096. Three private recurrent copies plus one checkpoint exceed
 500 MiB before KV. Dense snapshots and blanket short-request concurrency claims are
-unjustified. Start with no reuse and a few selected completed boundaries; only compare
-more elaborate overlap-aware retention when traces expose useful partial matches.
+unjustified.
 
 ### 4c. Eviction and preemption
 
@@ -822,152 +529,3 @@ sampling continuity and a pool blocked by output credits.
 For Qwen/CUDA, qualify the physical release, all-active pressure, stalled-consumer
 progress, aged readmission and replay contract with each backend's real continuation
 layout. Revisit swap or tiered caching only after measuring replay and retention costs.
-
-### 4d. Scheduling with real costs
-
-**Make physical batches real before rewriting scheduling policy.**
-The AR engine offers aggregate work. The qualified Gemma CUDA executor
-shares physical model work; the fallback still serializes sequences.
-Keep backend-owned physical lanes with exact sequence/state mapping and
-whole-offer resource grants, and preserve the CPU/single-row oracles.
-
-Compare physically packed/ragged decode, prefill and separated mixed
-phases under identical logical offers. Track true batched rows/tokens,
-fallback, transfer and kernel/host costs, pressure, queue age and
-latency-objective goodput. Preserve continuation state and failure retirement.
-Use the [numerical contract](inference-engine-design.md#qualification-and-current-evidence)
-to distinguish arithmetic-preserving changes from reordered execution.
-Do not pad to maximum context merely to batch.
-
-Use [settled model-work counters](../benchmarks/runtime-contract.md#settled-model-work-across-qwen-and-gemma)
-and request timing on Qwen and Gemma to distinguish physical sharing from
-logical batching. On the initial mixed probe CUDA shares no prefill tokens
-on either default path, while Gemma Metal shares both phases. Keep
-an isolated prompt, mixed traffic with live decode peers, and overload
-recovery in the comparison. Pair counters with device traces when
-measuring padding, failed work, transfer or enqueue delays; a settled
-receipt deliberately excludes them.
-
-Do not widen logical offers on the current CUDA lanes. The [two-model
-width-isolation gate](../benchmarks/runtime-contract.md#wider-offers-without-wider-cuda-forwards)
-reduces isolated prefill submissions from nine to two, but physical
-forwards do not change, first content barely moves, and a late peer waits
-roughly 0.81 s longer on Qwen and 0.30 s longer on Gemma.
-
-The [exact-fit compact projection gate](../benchmarks/qwen-prefill-qualification.md#exact-fit-compact-projection-widths)
-removes 38–70% of Qwen's compact projection columns without changing the
-checked bits, but cuts native drain by less than 0.5%. The rest of the
-stack remains padded; this does not measure the cost of all padding.
-
-Lower the number of full model forwards, not just the width of one
-projection. [Gemma CUDA W32](../benchmarks/gemma4-cuda-baseline.md#exact-32-row-cuda-prefill)
-cuts isolated first content from 175–177 ms to 105 ms by reducing nine
-forwards to five; the offer-only control stays at nine. The late peer is
-slower than default, and common-history logits change. Qualify that numerical
-change against the independent reference and rerun matched load before any
-selection change. In the [Qwen full-stack HTTP gate](../benchmarks/qwen-prefill-qualification.md#full-stack-exact-fit-over-http),
-exact fit cuts drain 10–11% under the same offer policy at 2.5 offers/s,
-but still meets both deadlines on only 3/32 matched requests. Wider lone
-prefill offers reach 4/32 and add about 42 ms to the late peer versus exact
-at the original cap. Both preserve the tested responses and disconnect
-recovery; llama.cpp meets 31/32 deadlines. Keep both variants detached.
-
-The [Qwen attribution trace](../benchmarks/qwen-prefill-qualification.md#http-cost-attribution-and-a-whole-forward-control)
-observes 22.10 s of CUDA activity on exact versus 7.87 s on llama.cpp, on
-matched endpoint work. The isolated libllama forward is faster at fixed
-offer caps where output matches, but changes one 640-token prompt's output
-at caps 16 and 128. The [mixed-offer replay](../benchmarks/qwen-prefill-qualification.md#recorded-mixed-offers-through-libllama)
-matches all 374 sampled IDs with both slot mappings and in isolation.
-Libllama takes 24–37% less host-visible step time despite splitting every
-mixed offer; slot order changes the physical split count. Whole-slot reuse
-preserves both tested rows' logits. A split-offer abort leaves both sequences
-partially advanced.
-
-The [detached external executor](../benchmarks/qwen-prefill-qualification.md#detached-libllama-executor-through-ribn-http)
-runs under the same Rust owner and raises matched joint passes from 3/32 to
-13/32 at the original cap; llama.cpp still passes 31/32. The adapter preserves
-the near-4K stop, disconnect recovery and the tested overload retry. It
-reproduces the 640-token output change in the late-pair fixture. The injected
-split failure is never published as a completed offer; a denied drain leaves
-the context quarantined. The [supervised child](../benchmarks/qwen-prefill-qualification.md#supervised-libllama-child-process)
-contains an injected process abort and a missing reply at the HTTP boundary,
-without changing the 13/32 matched deadline result in two normal runs. A
-child exit is not a GPU recovery guarantee. Keep it detached.
-
-The [640-token numerical check](../benchmarks/qwen-prefill-qualification.md#640-token-continuation-against-stock-and-cpu-arithmetic)
-finds a third output from stock HTTP, matching the stock-shaped CUDA call
-and CPU FP32 projection reference at that partition. The fourth-token
-ranking changes with partition even in the CPU FP32 reference. Keep it as
-a shape-sensitive check, not a requirement to reproduce the exact-fit's
-backticks or a waiver of broader quality and stop parity.
-
-[Matched shape tracing](../benchmarks/qwen-prefill-qualification.md#logical-offer-and-physical-split-attribution)
-finds similar logical call counts (278 versus 262) but 515 prefill-bearing
-sub-batches on the child versus 38 on stock. Observed CUDA activity is 15.63
-versus 7.87 s. The child already co-locates more decode inputs across
-sequences. [Lone-prefill width 64](../benchmarks/qwen-prefill-qualification.md#wider-lone-prefill-with-the-supervised-child)
-keeps mixed offers capped at 16 and lifts matched passes from 13/32 to
-19/32 in both arm orders. Physical sub-batches fall from 648–652 to 475.
-It preserves the tested peer and overload recovery outputs, but changes
-the 640-token continuation and stops after two tokens on the near-4K
-probe. Control reaches eight but also misses the archived text. The
-[near-4K capture and replay](../benchmarks/qwen-prefill-qualification.md#near-4k-offer-and-slot-replay)
-reproduces its two first-token choices exactly without HTTP. It finds
-slot-dependent `1+15` splits in the first 62 nominally width-16 spans on
-control but only five on wide. Solo projections of both plans recover
-the stock first token; uniform solo width 64 still changes it. The earlier
-short stop did not recur and remains unqualified. Keep wide detached.
-[Equal-width lowering](../benchmarks/qwen-prefill-qualification.md#equal-width-groups-inside-the-supervised-child)
-keeps the original offers and removes the `1+15` cuts. At cap 16 it
-raises matched deadline passes from 13/32 to 15/32, but the live near-4K
-request stops after two tokens even though its first visible piece matches
-stock. The [matched-history second-token probe](../benchmarks/qwen-prefill-qualification.md#near-4k-second-token-stop-with-matched-history)
-reproduces that stop twice and bitwise in replay. Grouped and isolated
-width 16 have identical logits after token 430 and select end ID 248046;
-stock-shaped computes token 264 instead. The stop does not require peers
-or HTTP. A [fixed-context width sweep](../benchmarks/qwen-prefill-qualification.md#physical-width-at-fixed-context-geometry)
-finds only width 512 reproduces the tested stock logits and near-4K
-response. Eight direct calls and two stock-shaped calls agree with the
-same eight physical spans. Width 64 also loses F1 on one of six long-QA
-cases. The [225 W HTTP shape gate](../benchmarks/qwen-prefill-qualification.md#stock-shaped-prefill-through-the-http-owner-at-225-w)
-keeps all eight physical spans and matches the stock near-4K stop while
-an overlapping peer completes. The trace shows a longer maximum peer
-gap, and the canceled prompt never reaches device prefill on this arm.
-In the [first 225 W arrival order](../benchmarks/qwen-prefill-qualification.md#matched-arrivals-at-225-w-first-order),
-stock-shaped prefill meets both deadlines on 32/32 matched requests vs
-30/32 for stock llama.cpp and 10/32 for the legacy child. Stock has faster
-p95 first content, with two late 64-token completions. A separate
-[both-order 450 W matrix](../benchmarks/qwen-prefill-qualification.md#matched-arrivals-at-450-w-both-orders)
-finds 32/32 vs 31/32 vs 13/32 at matched work. Drain ties stock and
-stock's one miss is just 1–3 ms late. This closes the gap on the short
-Qwen3.8 trace, not a general win or a Qwen4 result. The
-[uninstrumented 450 W peer check](../benchmarks/qwen-prefill-qualification.md#peer-latency-quality-and-pressure-at-450-w)
-preserves the tested stock stops, six QA outputs, and overload recovery,
-but max gap on the stream overlapping near-4K prefill grows 54→165 ms
-against the legacy child; during overload it grows 57→103 ms. A
-[separate stock HTTP peer comparison](../benchmarks/qwen-prefill-qualification.md#stock-http-peer-comparison-and-host-scopes-at-450-w)
-finds two ~570–587 ms pauses on stock vs seven ~161–166 ms pauses on the
-stock-shaped child. Stock changes the long continuation under overlap;
-the child preserves it. No output-matched rank or CUDA time attribution.
-[Buffered child receipts](../benchmarks/qwen-prefill-qualification.md#child-settlement-timing-at-450-w)
-measure 57–61 ms in explicit completion wait after each full-width
-prefill vendor return, versus under 0.4 ms from child reply to next peer
-command. It is not IPC overhead or evidence that the fence is redundant.
-Keep the pilot detached. Preserve output and settlement if exploring
-better overlap, and measure gap frequency and maximum. The [isolated
-post-submit cancellation probe](../benchmarks/qwen-prefill-qualification.md#disconnect-after-prefill-submission-at-450-w)
-counts one submitted 512-token prefix, no canceled usage and a matching
-same-slot retry. Zero active requests precedes the retry's vendor entry
-by 56 ms; it is not device-retirement evidence. Concurrent cancellation,
-residency and device faults remain separate gates. Do not change the
-stop policy to fit this prompt. Before selection,
-qualify idle-child death notification and coordinate device replacement;
-preserve immutable artifact, residency and fault-retirement guarantees.
-Test native same-offer decode grouping separately with physical sharing
-receipts. No new scheduling abstraction is needed.
-
-Compare replay aging and measured-time versus token budgets once the
-physical costs are understood. Depth-two initially overlaps independent
-sequences with separate immutable staging, metadata, workspace, outputs
-and completion owners. Same-sequence work-ahead, graphs and speculation
-need their own qualified state dependencies.

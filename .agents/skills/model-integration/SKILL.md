@@ -7,7 +7,7 @@ description: Use when adding or reviewing model support, connecting a model to s
 
 ## Establish the change boundary
 
-Use the [model-local gate](../../../docs/roadmap.md#4e-model-local-integration-and-composition)
+Use the [model-local gate](../../../docs/roadmap.md#model-local-integration-and-composition)
 for acceptance. For composition, compare the [sequential and coupled counterexamples](../../../docs/pipeline-composition.md).
 Use [execution-contracts](../execution-contracts/SKILL.md) if admission, ownership or readiness changes.
 

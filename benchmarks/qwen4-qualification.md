@@ -8,7 +8,7 @@ scores match Seppia on the tested short histories. The [single-lane engine
 gate](#single-lane-serving-engine) accepts literal text or token IDs and streams
 decoded output. [Two-lane decode](#two-lane-serving-engine) is opt-in. [Raw HTTP completions](#raw-http-completions) remain literal. Keep Qwen3.8 and Gemma 4 as separate
 regression workloads. The [roadmap](../docs/roadmap.md#current-execution-order)
-owns priority and the [model-local gate](../docs/roadmap.md#4e-model-local-integration-and-composition)
+owns priority and the [model-local gate](../docs/roadmap.md#model-local-integration-and-composition)
 owns acceptance.
 
 ## Current serving schedule

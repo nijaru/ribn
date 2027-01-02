@@ -52,12 +52,14 @@ The implementation scales each projected row and its floor by the same
 factor before computing the norm. Squaring even a finite FP32 projection
 directly can overflow. See the [extreme inputs](../examples/tensor-cpu/src/tests.rs). The
 framework supplies reduction and broadcasting, not a hidden normalization
-policy. Compare the full score matrices; ranking can stay with the caller.
+policy. Compare full matrices as a control. When only the best match
+escapes, reuse the normalized projection and reduce candidate tiles.
+Check exact ties independently of rounding-sensitive rankings.
 Changing `B` must not invalidate `a`. The candidate view survives dropping
 the original handle. The public program contains no scratch allocation,
 stream selection, model metadata or explicit graph construction.
 
-The next caller computes `x + down(silu(gate(x)) * up(x))`. This tests
+The model caller computes `x + down(silu(gate(x)) * up(x))`. This tests
 repeated inputs, residuals and composition. An ordinary dense layer must
 not require an expert axis. For a routed layer, apply each expert's
 nonlinearity and down projection before weighting its contribution. With

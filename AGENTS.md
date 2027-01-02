@@ -10,7 +10,7 @@ does not mean server-only. Target single-node Linux CUDA
 (`sm_89`+), with Apple Metal next for development and local use.
 Maintain existing Metal regressions. Prefer CUDA Rust for new custom NVIDIA
 kernels subject to [qualification](docs/cuda-rust-migration.md). Prioritize the
-[shared engine](docs/roadmap.md#next-decisions). Use Gemma, Qwen and
+[shared engine](docs/inference-engine-design.md#four-boundaries). Use Gemma, Qwen and
 Glimmer to test different execution and state strategies.
 Qwen4-35B-A3B BF16 and FP8 checkpoints do not fit the RTX 4090;
 packed GGUF results qualify neither. Gemma 4 E4B is the qualified bring-up vehicle,
@@ -18,11 +18,9 @@ Qwen3.8 a control. Use qualified vendor kernels where they win.
 
 - Work on `main`. v0 APIs are unstable; replace flawed contracts rather
   than adding compatibility shims for obsolete paths.
-- Use [decision milestones](docs/roadmap.md#decision-milestones) to select open-ended
-  work. Follow the active sprint, not the order of past model qualifications.
-  Framework work needs no checkpoint unless the gate says so. For device
-  changes, identify the integration or performance gate before optimizing
-  a reference runner.
+- Select open-ended work from [next decisions](docs/roadmap.md#next-decisions).
+  Keep the standalone numerical caller independent of model loading. Before
+  optimizing a reference runner, identify the integration or performance gate.
 - Follow the relevant owner, not the whole doc set:
   [source map](docs/architecture.md#source-owners) for navigation,
   [target design](docs/inference-engine-design.md) for architecture,

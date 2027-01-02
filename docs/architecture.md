@@ -2,7 +2,8 @@
 
 The [numerical example](../examples/tensor-cpu/README.md) lives outside the
 engine's Cargo workspace. Its [scoring function](../examples/tensor-cpu/src/compose.rs)
-has ndarray and CUDA implementations. Its private operation interface and
+shares the projection with [tiled CPU retrieval](../examples/tensor-cpu/src/lib.rs).
+Only full scoring has a CUDA control. The private operation interface and
 the engine's scratch-backed views are not a public tensor API.
 
 The workspace runs one prepared model per engine. One worker

@@ -14,8 +14,8 @@ Read the owner for the change at hand:
 | How do I collect and audit evidence? | [Benchmark methodology](../benchmarks/README.md), [runtime/device gates](../benchmarks/runtime-contract.md) |
 | Is CUDA Rust a qualified replacement? | [Migration gates](cuda-rust-migration.md) |
 
-[Earlier qualification records](qualification-history.md) describe their
-original revisions. [Foundation](execution-foundation.md) and [composition](pipeline-composition.md)
+[Earlier qualification records](qualification-history.md) and the
+[pre-rewrite Metal audit](GATE0_AUDIT.md) describe their original revisions. [Foundation](execution-foundation.md) and [composition](pipeline-composition.md)
 are counterexamples, not API specifications. Keep qualification data tied to its
 artifact, workload, source revision and device; the roadmap records decisions,
 not a second copy of experiment timelines.

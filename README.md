@@ -5,7 +5,7 @@ You can run the engine today. The framework is at the standalone example
 stage, not yet a library you can depend on.
 
 - **Score feature vectors.** The [CPU example](examples/tensor-cpu/README.md)
-  projects a batch of vectors and compares them with a set of candidates.
+  returns all scores or finds the best match using a bounded score buffer.
   It runs without a GPU or model weights.
 - **Generate text on one GPU.** The CLI and HTTP server share an engine.
   Run Gemma 4 from local SafeTensors on CUDA or Metal, or
