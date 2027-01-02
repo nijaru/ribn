@@ -7,7 +7,9 @@ or importing an inference runtime.
 
 **Current evidence:** the [scoring example](../examples/tensor-cpu/README.md)
 shares one function across ndarray and a CUDA test on fixed fixtures.
-It still requires explicit destination bindings. The goal is a reusable
+The [CPU search](../examples/tensor-cpu/README.md#retrieve-the-best-match-without-retaining-all-scores)
+reuses its normalized projection but reduces scores one tile at a time.
+CUDA still requires explicit destination bindings. The goal is a reusable
 library, not exposing those bindings or renaming another library's methods.
 
 Ribn has two independent callers. A numerical programmer wants to transform
@@ -121,7 +123,7 @@ This is a test of expressibility, not the public error type or a proposed
 universal tensor trait. In particular, a single `T` is convenient for
 symbolic nodes but a borrowed CPU matrix and an owned result have different
 types. Do not force an input clone to make a signature uniform. The direct
-[CPU example](../examples/tensor-cpu/src/main.rs) already handles this well.
+[CPU example](../examples/tensor-cpu/src/lib.rs) already handles this well.
 
 **What survived implementation.** The [shared function](../examples/tensor-cpu/src/compose.rs)
 checks the three logical shapes and runs two products around a row
@@ -136,9 +138,9 @@ The private interface costs more code than the original direct functions.
 Its three ordered destinations expose the schedule: inserting another
 operation would change the binding list. That is acceptable for a fixed
 prepared chain, not for ordinary numerical authoring. Do not publish this
-trait or generalize it into an operation registry. Test the distinction
-between views, values and destinations on the gated layer before extracting
-anything. Add recording only if it removes repeated planning decisions.
+trait or generalize it into an operation registry. The [gated layer](tensor-tradeoffs.md#what-should-the-two-callers-share)
+also needs distinct retained and temporary values. Test bounded retrieval
+on a second backend before extracting any shared storage policy. Add recording only if it removes repeated planning decisions.
 
 ## What the author can rely on
 

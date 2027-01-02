@@ -23,6 +23,12 @@ jobs:
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Check standalone tensor example
+        working-directory: examples/tensor-cpu
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked
+          cargo clippy --locked --all-targets --features cuda -- -D warnings
   benchmark-tests:
     runs-on: ubuntu-latest
     strategy:

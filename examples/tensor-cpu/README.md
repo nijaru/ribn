@@ -14,10 +14,25 @@ three unit candidates are approximately `[0.6,0.8,-0.6]` and `[0,0,0]`.
 A second batch reuses the transposed candidates and returns approximately
 `[0.7071,-0.7071,-0.7071]`. Both results remain available.
 
-[The function](src/main.rs) accepts nonempty FP32 matrix views. Supply
+[The scoring function](src/lib.rs) accepts nonempty FP32 matrix views. Supply
 features `[B,D]`, weights `[D,H]` and transposed candidates `[H,N]`.
 A shape error prints all three shapes: if the last one is `[N,H]`, pass
 its transpose. Candidates must already have unit norm for cosine scores.
+
+## Retrieve the best match without retaining all scores
+
+The [binary](src/main.rs) calls the example library twice: `scores` returns
+all scores and `best_matches` returns one (index, score) per row. With
+a tile width of two the first batch returns `[(1, 0.8), (0, 0.0)]`.
+Both paths project and normalize once per batch. Search reuses one
+`B × min(tile_width, N)` score buffer and keeps B winners, including
+across the final partial tile. This bounds explicit score storage, not
+BLAS scratch or total process memory. Zero tile width and nonfinite
+scores are errors. Exact ties choose the lowest index. Different matrix
+sizes can change floating-point rounding near ties.
+
+Only the full-score path has a CUDA control. The CPU search demonstrates
+a second use of the projection, not a speedup or a public tensor API.
 
 ## Why scale before squaring?
 

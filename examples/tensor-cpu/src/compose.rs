@@ -31,9 +31,20 @@ pub(crate) fn score<O: Ops>(
     candidates_t: O::View<'_>,
     [projection, rows, result]: [O::Dest; 3],
 ) -> Result<O::Value, O::Error> {
+    let q = project(&ops, features, weights, &candidates_t, [projection, rows])?;
+    ops.mm(O::view(&q), candidates_t, result)
+}
+
+pub(crate) fn project<O: Ops>(
+    ops: &O,
+    features: O::View<'_>,
+    weights: O::View<'_>,
+    candidates_t: &O::View<'_>,
+    [projection, rows]: [O::Dest; 2],
+) -> Result<O::Value, O::Error> {
     let x = O::shape(&features);
     let w = O::shape(&weights);
-    let c = O::shape(&candidates_t);
+    let c = O::shape(candidates_t);
     if [x.0, x.1, w.1, c.1].contains(&0) || x.1 != w.0 || w.1 != c.0 {
         return Err(format!(
             "scores: expected nonempty [B,D] × [D,H] × [H,N], got {x:?} × {w:?} × {c:?}"
@@ -41,6 +52,5 @@ pub(crate) fn score<O: Ops>(
         .into());
     }
     let p = ops.mm(features, weights, projection)?;
-    let q = ops.normalize_l2(p, EPS, rows)?;
-    ops.mm(O::view(&q), candidates_t, result)
+    ops.normalize_l2(p, EPS, rows)
 }

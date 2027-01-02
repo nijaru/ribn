@@ -24,7 +24,7 @@ const EXTREMES: [[f32; 2]; 5] = [
     [0., 0.],
 ];
 
-use super::{EPS, scores};
+use super::{EPS, best_matches, scores};
 use candle::scores as candle_scores;
 use candle_core::{DType, Device, Result, Tensor};
 use ndarray::{arr2, array, s};
@@ -125,6 +125,37 @@ fn transpose_aliases_but_copy_is_a_snapshot() -> Result<()> {
     assert_eq!(view.to_vec2::<f32>()?, [[5., 3.], [6., 4.]]);
     assert_eq!(snapshot.to_vec2::<f32>()?, [[1., 3.], [2., 4.]]);
     Ok(())
+}
+
+#[test]
+fn tiled_search_matches_scalar_scores_across_batch_and_tile_sizes() {
+    let candidates = arr2(&PADDED);
+    let c = candidates.slice(s![1..6, ..]);
+    let weights = arr2(&WEIGHTS);
+    for x in [FIRST.as_slice(), SECOND.as_slice()] {
+        let expected = reference(x, &WEIGHTS, &PADDED[1..6]);
+        for width in [1, 2, 3, 5, usize::MAX] {
+            let best = best_matches(arr2(x).view(), weights.view(), c.t(), width).unwrap();
+            assert_eq!(best.len(), expected.len());
+            for ((index, score), row) in best.into_iter().zip(&expected) {
+                let max = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                assert_eq!(index, row.iter().position(|&s| s == max).unwrap());
+                assert!((f64::from(score) - max).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn tiled_search_handles_negative_scores_ties_and_invalid_values() {
+    let x = array![[1.]];
+    let candidates = array![[-3., -2., -1., -1., -4.]];
+    let best = |c: ndarray::ArrayView2<'_, f32>, width| best_matches(x.view(), x.view(), c, width);
+    assert_eq!(best(candidates.view(), 3).unwrap(), [(2, -1.)]);
+    assert!(best(candidates.view(), 0).is_err());
+    assert!(best(candidates.slice(s![.., ..0]), 2).is_err());
+    assert!(best(candidates.t(), 2).is_err());
+    assert!(best(array![[1., f32::NAN]].view(), 1).is_err());
 }
 
 #[test]

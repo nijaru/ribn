@@ -35,6 +35,12 @@ cargo test --workspace --locked --no-run
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+The [standalone example](../examples/tensor-cpu/README.md) has its own
+workspace. In `examples/tensor-cpu` run `cargo fmt --all -- --check`,
+`cargo test --locked` and
+`cargo clippy --locked --all-targets --features cuda -- -D warnings`.
+The ignored CUDA test requires a separately built kernel and GPU.
+
 CUDA builds embed the compiled kernel module in the executable. Rebuild with
 `nvcc` available for device tests. A build without it supports host checks only.
 When comparing revisions, preserve each executable, not a shared path to a
